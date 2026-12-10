@@ -32,6 +32,12 @@ const syntax = readdirSync(join(ROOT, 'js')).filter((f) => f.endsWith('.js'))
   .map((f) => [f, spawnSync(process.execPath, ['--check', join(ROOT, 'js', f)], { encoding: 'utf8' })])
   .filter(([, r]) => r.status !== 0);
 note(!syntax.length, `module syntax: ${syntax.length ? syntax.map(([f]) => f).join(', ') : 'all js/*.js parse'}`);
+
+// 2b. EN/KO strings: key pairs, placeholders, app name, Korean terms, unknown keys (tools/i18n-check.mjs).
+const i18n = spawnSync(process.execPath, [join(ROOT, 'tools/i18n-check.mjs')], { encoding: 'utf8' });
+const i18nErrors = (i18n.stdout || '').split('\n').filter((l) => l.startsWith('error'));
+if (i18n.status !== 0) console.log([...i18nErrors, i18n.error?.message, i18n.stderr?.trim()].filter(Boolean).join('\n'));
+note(i18n.status === 0, `EN/KO strings: ${i18n.status === 0 ? 'no errors' : `${i18nErrors.length} error(s)`}`);
 for (const [f, r] of syntax) console.log(`     ${f}: ${(r.stderr.match(/SyntaxError[^\n]*/) || [''])[0]}`);
 
 // ---- 2. files that would be published --------------------------------------------------------
