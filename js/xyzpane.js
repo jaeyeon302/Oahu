@@ -30,6 +30,7 @@
 import { alignedSeries, overlapWindow } from './align.js';
 import { createPlot3D } from './plot3d.js';
 import { formatPerDiv } from './view.js';
+import { horizontalUnit } from './zoom.js';
 import { firstSegmentNote } from './xyview.js';
 import { PANE_AXES, TIME_AXIS, paneKindOf, setPaneKind, xyzPlan, xyzSlots, slotAt, camerasOf, createLoadGate } from './panes.js';
 
@@ -172,6 +173,8 @@ function sharedRenderer() {
  * @param {(n:string) => (number|undefined)} [o.progressOf]  loading progress of a trace (a zoom
  *        trace: its source's); default state.progress[n]
  * @param {(n:string) => ({tStart:number,tEnd:number}|null)} o.windowOf
+ * @param {(n:string) => (string|undefined)} [o.unitOf]  horizontal unit of a trace's samples
+ *        (TRC HORUNIT; undefined while unknown): the legend's time/div is in its master's
  * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
  * @param {(n:string) => void} o.load
  * @param {() => string[]} o.names
@@ -182,6 +185,8 @@ function sharedRenderer() {
  *        pane's toolbar (perspective, dots, 1:1, All); the camera (views, rotate, zoom) is not one
  * @param {(p:number) => ({x:number,y:number,w:number,h:number}|null)} [o.legendBox]  pane p's
  *        legend as last drawn (overlay CSS px, like the pane rects), null when none
+ * @param {() => Object} [o.aside]  kinds of the panes a smaller layout set aside ({pane: entry}):
+ *        their cameras go into sessions too
  */
 export function createXYZPanes(o) {
   const { state } = o;
@@ -399,6 +404,17 @@ export function createXYZPanes(o) {
     frame(g, 0, 0, w, h, dpr);
   }
 
+  // One 3D pane takes new data per frame: aligning and checking up to 1,000,000 points takes tens
+  // of ms per pane, and several panes fed in one frame (a settled window they share) would hold
+  // the page for their sum. The others wait for the next frames.
+  let fedThisFrame = false;
+  /** True when another pane was fed this frame: this one waits (the next frame is scheduled). */
+  function waitTurn() {
+    if (!fedThisFrame) { fedThisFrame = true; return false; }
+    o.schedule();
+    return true;
+  }
+
   /** Give the pane's plot its data when its inputs changed (a new window once it settles). */
   function feed(view) {
     const plan = planOf(view.pane);
@@ -421,6 +437,7 @@ export function createXYZPanes(o) {
         if (!view.timer) view.timer = setTimeout(() => { view.timer = 0; o.schedule(); }, RETRY - (now - shown.at));
         return;
       }
+      if (waitTurn()) return;
       view.retries++;
     } else if (sameBase && shown.data) {
       // Only the window moved: wait until it has stopped moving.
@@ -429,8 +446,10 @@ export function createXYZPanes(o) {
         if (!view.timer) view.timer = setTimeout(() => { view.timer = 0; o.schedule(); }, SETTLE);
         return;
       }
+      if (waitTurn()) return;
       view.retries = 0;
     } else {
+      if (waitTurn()) return;
       view.retries = 0;
     }
     view.wait = null;
@@ -461,6 +480,7 @@ export function createXYZPanes(o) {
   function sync(rects, dpr, exporting = false) {
     for (const view of [...views.values()]) if (view.pane >= rects.length || !isXYZ(view.pane)) unmount(view);
     if (exporting) return;
+    fedThisFrame = false;
     const lang = o.t('xyz.time');
     const relabel = lang !== language;
     language = lang;
@@ -487,7 +507,7 @@ export function createXYZPanes(o) {
     if (plan.reason) return [{ text: o.t(plan.reason === 'timeTwice' ? 'xyz.timeTwice' : 'xyz.unassigned'), color: MUTED, math: false }];
     const lines = [];
     const w = windowOfPane(p, plan);
-    if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, 'S'), color: TEXT, math: false });
+    if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, horizontalUnit(o.unitOf?.(plan.master))), color: TEXT, math: false });
     const name = (a) => (plan.axes[a] === TIME_AXIS ? o.t('xyz.time') : o.displayName(plan.axes[a]));
     lines.push({ text: o.t('xyz.caption', { x: name('x'), y: name('y'), z: name('z') }), color: colorOf(plan), math: true });
     const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
@@ -595,10 +615,14 @@ export function createXYZPanes(o) {
     drawOverlay,
     sync,
     drawTo,
-    /** Session field plot3d: {pane: camera state} of the 3D panes, or null when there is none. */
+    /**
+     * Session field plot3d: {pane: camera state} of the 3D panes, those a smaller layout set aside
+     * (o.aside) included, or null when there is none.
+     */
     serialize() {
       const out = {};
-      for (const [k, e] of Object.entries(state.paneKind ?? {})) {
+      const kinds = { ...(o.aside?.() ?? {}), ...(state.paneKind ?? {}) };
+      for (const [k, e] of Object.entries(kinds)) {
         if (e?.kind !== 'xyz') continue;
         const view = views.get(Number(k));
         const camera = view?.plot ? view.plot.getState() : (view?.camera ?? cameras.get(e));
@@ -606,12 +630,16 @@ export function createXYZPanes(o) {
       }
       return Object.keys(out).length ? out : null;
     },
-    /** Apply a session's plot3d cameras to the 3D panes (after its pane kinds were applied). */
+    /**
+     * Apply a session's plot3d cameras to the 3D panes, set-aside ones included (after its pane
+     * kinds were applied).
+     */
     load(v) {
       const all = camerasOf(v);
       if (!all) return;
+      const aside = o.aside?.() ?? {};
       for (const [k, camera] of Object.entries(all)) {
-        const e = state.paneKind?.[k];
+        const e = state.paneKind?.[k] ?? (Object.hasOwn(aside, k) ? aside[k] : null);
         if (e?.kind !== 'xyz') continue;
         const view = views.get(Number(k));
         if (view?.plot) applyCamera(view, camera);

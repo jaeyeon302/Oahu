@@ -116,7 +116,9 @@ export function gridMove(rows, current, key) {
     }
     case 'Home': return { row: rows.findIndex(items => items.length), col: 0 };
     case 'End': {
-      const last = rows.findLastIndex(items => items.length);
+      // (No findLastIndex: Chrome and Edge 93 to 96, which the app supports, lack it.)
+      let last = rows.length - 1;
+      while (last > 0 && !rows[last].length) last--;
       return { row: last, col: rows[last].length - 1 };
     }
     default: return null;

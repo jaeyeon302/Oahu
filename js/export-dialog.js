@@ -13,10 +13,10 @@
 // vendor/README.md): it is given every exported byte, so it is not loaded from a CDN.
 
 import {
-  datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
+  accumulate, datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
 } from './export.js';
 import { withUnit } from './format.js';
-import { isSecondsUnit } from './zoom.js';
+import { isSecondsUnit, sameWindow } from './zoom.js';
 
 /** @typedef {import('./types.js').LnbDocument} LnbDocument */
 /** @typedef {import('./types.js').LnbEntry} LnbEntry */
@@ -161,12 +161,10 @@ export function rangeIndices(h, window) {
  * Time of row `steps` counted from `origin` the way export.js and the instrument write the time
  * column: the nominal interval added once per row (not origin + steps*dt, which differs in the
  * last digits). A range export starting at that row then has exactly the times of a full export.
+ * (export.js accumulate: the same sum without a loop over the rows.)
  */
 export function startTime(origin, dt, steps) {
-  const step = nominalInterval(dt);
-  let time = origin;
-  for (let i = 0; i < steps; i++) time += step;
-  return time;
+  return accumulate(origin, nominalInterval(dt), steps);
 }
 
 /**
@@ -190,11 +188,16 @@ export function estimateDatBytes(h, first, rows, subformat, codeRange = null) {
     chars += formatG(h.gain * code - h.offset, 6, 2).length + 2;                // value, CRLF
   }
   if (subformat === 'time+amplitude') {
+    // The times as written: added up row by row (export.js accumulate), so their last digits
+    // drift and most take all 10 digits, not those of origin + row * dt.
     const dt = nominalInterval(h.dt);
-    const origin = segmentOrigin(h, 0);
+    let time = segmentOrigin(h, 0);
+    let at = 0;
     for (let k = 0; k < n; k++) {
       const row = first + Math.round(((rows - 1) * k) / (n - 1));
-      chars += formatG(origin + row * dt, 10, 2).length + 1;                    // time, space
+      time = accumulate(time, dt, row - at);
+      at = row;
+      chars += formatG(time, 10, 2).length + 1;                                 // time, space
     }
   }
   return Math.round((lines * chars) / n);
@@ -263,25 +266,27 @@ export function exportTraceList(doc, loaded, readHeader) {
  * @returns {LnbEntry|undefined}
  */
 export function traceEntry(doc, name) {
-  return doc.traces.findLast((entry) => traceName(entry) === name);
+  // (No findLast: Chrome and Edge 93 to 96, which the app supports, lack it.)
+  for (let i = doc.traces.length - 1; i >= 0; i--) if (traceName(doc.traces[i]) === name) return doc.traces[i];
+  return undefined;
 }
 
 /**
  * Own time windows for the export's "Current view" (decision #30): the scope's (`own`, by trace
- * name), and for a trace the scope has not loaded (hidden since the notebook opened) its Setup.lss
- * window (`lss`, lssTraceWindows) when its header's horizontal unit is seconds, which the scope
- * gives it once it loads (scope.js load()).
+ * name: the Setup.lss windows are in it from the start, scope.js lssWindows, unless the user or a
+ * session removed them). A trace whose header says its horizontal axis is not time (an FFT in Hz)
+ * loses its Setup.lss window (`lss`, lssTraceWindows): the scope drops it too once it knows the
+ * unit (settleUnit), which may be after this export read the header.
  * @param {Object<string, {tStart:number, tEnd:number}>} own   scope state.window
  * @param {Object<string, {tStart:number, tEnd:number}>} lss   scope lssWindows
  * @param {Object[]} traces   exportTraceList result
- * @param {Object<string, Object>} loaded   the traces the scope loaded (state.data), by name
  * @returns {Object<string, {tStart:number, tEnd:number}>}  a new object
  */
-export function exportWindows(own, lss, traces, loaded) {
+export function exportWindows(own, lss, traces) {
   const out = Object.assign(Object.create(null), own);
   for (const { header: h } of traces) {
-    if (!h || out[h.name] || Object.hasOwn(loaded, h.name) || !Object.hasOwn(lss, h.name)) continue;
-    if (isSecondsUnit(h.hUnit)) out[h.name] = { ...lss[h.name] };
+    if (!h || isSecondsUnit(h.hUnit) || !Object.hasOwn(out, h.name) || !Object.hasOwn(lss, h.name)) continue;
+    if (sameWindow(out[h.name], lss[h.name])) delete out[h.name];
   }
   return out;
 }

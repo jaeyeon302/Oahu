@@ -684,6 +684,19 @@ function paint(ctx, box, geometry, x, y, scale) {
   }
 }
 
+/**
+ * Size (CSS px) of a text box as drawn, measured at once with `ctx` (a 2D context): its formulas
+ * as their raw "$..$" text (they are usually that wide or narrower once typeset). A stacked formula
+ * (a fraction, a root) is taller than its raw text, so `formulas` says when to leave room for it.
+ * @returns {{width:number, height:number, formulas:boolean}}
+ */
+export function measureTextBox(ctx, box) {
+  const snapshot = makeTextBox(box);
+  const segments = parseMath(snapshot.text);
+  const { width, height } = measureBox(ctx, snapshot, segments, new Map());
+  return { width, height, formulas: segments.some(segment => segment.type !== 'text') };
+}
+
 export async function renderToCanvas(ctx, box, scale = 1) {
   validateNumber('scale', scale, Number.MIN_VALUE);
   const snapshot = makeTextBox(box);

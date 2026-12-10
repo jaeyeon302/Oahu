@@ -236,8 +236,12 @@ function validateData(data) {
   });
   if (timeAxes > 1) throw new TypeError('At most one axis can use time.');
 
+  // Indexed loops: a million points per pane, several panes after each settled window (for...of
+  // over a typed array is several times slower).
+  const t = data.t;
   let prior = -Infinity;
-  for (const time of data.t) {
+  for (let i = 0; i < t.length; i++) {
+    const time = t[i];
     if (!Number.isFinite(time) || time < prior) {
       throw new TypeError('Time must be finite and non-decreasing.');
     }
@@ -246,7 +250,9 @@ function validateData(data) {
   for (const axis of axes) {
     let lo = Infinity;
     let hi = -Infinity;
-    for (const value of axis.values) {
+    const values = axis.values;
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i];
       if (!Number.isFinite(value)) throw new TypeError('Series values must be finite.');
       if (value < lo) lo = value;
       if (value > hi) hi = value;

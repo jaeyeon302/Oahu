@@ -1,6 +1,6 @@
-// Oahu entry point: opens files, keeps the app state in one store and renders it.
-// Plotting is not part of this module yet; the notebook view is a header, a trace table and
-// the original screen image.
+// Oahu entry point: opens files, keeps the app state in one store and renders it: the tabs (the
+// Scope tab's view is js/scope.js; the Traces table and the original screen image are drawn here),
+// the Open and Save menus, LNB sessions and display presets, banners and notes.
 
 import { fromFile, openLnb, readEntry, readText, parseLss, parseXPortRecord, filetimeToDate } from './lnb.js';
 import { readTrcHeader } from './trc.js';
@@ -76,7 +76,7 @@ const store = createStore({
   reading: null,  // {done, total} while Save ▸ Data reads the traces without a scope view
   tab: GPU ? 'scope' : 'traces',  // 'scope' | 'traces' | 'screen'
   screen: { status: 'idle', url: null, error: null },
-  errors: [],     // dismissible banners as {id, key, vars, issue?} or {id, text: (t) => string}
+  errors: [],     // dismissible banners as {id, key, vars, issue?} or {id, text: (t) => string, details?, from?}
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -432,7 +432,7 @@ function applyLastPreset(doc) {
   const preset = loadLastPreset();
   if (!preset || !presetApplies(preset, scope.state)) return;
   try {
-    scope.applyState(applyPreset(preset, scope.state));
+    scope.applyState(applyPreset(preset, scope.state), { preset: true });
   } catch {
     return;
   }
@@ -518,9 +518,9 @@ async function openExport() {
     const traces = await exportTraceList(s.doc, loaded, (entry) => readTraceHeader(s.doc, entry));
     // Another file opened (or is opening) meanwhile: this dialog would export the previous one.
     if (store.get().doc !== s.doc || store.get().opening || scope !== view) return;
-    // A trace the scope has not loaded has no own window yet: its Setup.lss one counts.
+    // The own windows the view shows (a Setup.lss window of a trace not in seconds goes).
     const scopeState = view
-      ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, traces, loaded) }
+      ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, traces) }
       : undefined;
     openExportDialog({ doc: s.doc, traces, scopeState, store: { file: s.blob }, t });
   } finally {
@@ -635,6 +635,8 @@ async function saveSession() {
   const session = sessionFromState(scope.state, {
     file: sessionFile, annotations: scope.annotations.serialize(), plot3d: scope.plot3d.serialize(),
     version: APP_VERSION, base: loadedSession, // its unknown fields only: the known ones come from the state
+    // What a smaller layout hides: the panes the traces go back to, the pane types set aside.
+    chosen: scope.chosenPanes(), aside: scope.panesAside(),
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
   unsaved = false;
@@ -653,14 +655,17 @@ function savePreset() {
   downloadJson(preset, presetFileName(preset.name || store.get().record?.title || 'oahu'));
 }
 
-/** Values of an opened preset or session that were invalid and left out: a short note, the list on demand. */
-function showIgnored(warnings) {
+/**
+ * Values of an opened preset or session (`from`: 'preset' | 'session') that were invalid and left
+ * out: a short note, the list on demand.
+ */
+function showIgnored(warnings, from) {
   if (!warnings?.length) return;
   const shown = warnings.slice(0, 20);
   showNotice((tx) => tx('banner.ignored', { count: warnings.length }), (tx) => [
     ...shown.map((w) => issueMessage(w, tx)),
     ...(warnings.length > shown.length ? [tx('banner.more', { count: warnings.length - shown.length })] : []),
-  ]);
+  ], from);
 }
 
 function pickJson(kind) {
@@ -678,17 +683,20 @@ async function openJson(file) {
   await fileReady; // the open file's record, to tell whether a session belongs to it
   if (view !== scope) return; // another file was opened meanwhile
   // Problems with the file itself are shown on their own (not as a waveform error: the plots
-  // are unchanged); each message is a whole sentence in the language of the page.
-  if (!r.ok) { showNotice((tr) => issueMessage(r.errors?.[0] ?? r, tr)); return; }
+  // are unchanged); each message is a whole sentence in the language of the page. The banners
+  // of a file of this kind go when another one is applied: they would contradict it.
+  const from = kind === 'preset' ? 'preset' : 'session';
+  if (!r.ok) { showNotice((tr) => issueMessage(r.errors?.[0] ?? r, tr), undefined, from); return; }
   const v = kind === 'preset' ? validatePreset(r.value) : validateSession(r.value);
-  if (!v.ok) { showNotice((tr) => issueMessage(v.errors[0], tr)); return; }
+  if (!v.ok) { showNotice((tr) => issueMessage(v.errors[0], tr), undefined, from); return; }
   if (kind === 'preset') {
-    scope.applyState(applyPreset(v.value, scope.state));
+    scope.applyState(applyPreset(v.value, scope.state), { preset: true });
     syncLayoutSelect();
     if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
     saveLastPreset(v.value);
     loadedPreset = v.value;
-    showIgnored(v.warnings);
+    clearNotices(from);
+    showIgnored(v.warnings, from);
     return;
   }
   // The annotations are checked first (on a scratch copy), so a session that cannot be read
@@ -697,14 +705,15 @@ async function openJson(file) {
   try {
     if (v.value.annotations) incoming.load(v.value.annotations);
   } catch {
-    showNotice((tr) => issueMessage({ code: 'bad-annotations' }, tr));
+    showNotice((tr) => issueMessage({ code: 'bad-annotations' }, tr), undefined, from);
     return;
   }
   // A session replaces the annotations: unsaved ones are asked about first.
   if (!(await confirmDiscard()) || scope !== view) return;
   const match = sessionMatchesFile(v.value, sessionFile);
-  if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
-  showIgnored(v.warnings);
+  clearNotices(from);
+  if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr), undefined, from);
+  showIgnored(v.warnings, from);
   scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
   scope.plot3d.load(v.value.plot3d);                     // 3D cameras, after the pane kinds
   syncLayoutSelect();
@@ -773,10 +782,16 @@ function showError(key, vars, issue) {
 
 /**
  * A banner whose whole text comes from `text(t)`, so it follows later language changes; with
- * `details(t)` (lines), a collapsed Details list under it.
+ * `details(t)` (lines), a collapsed Details list under it. `from`: 'session' | 'preset' when it
+ * is about an LNB session or display preset file (see clearNotices).
  */
-function showNotice(text, details) {
-  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, text, details }] }));
+function showNotice(text, details, from) {
+  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, text, details, from }] }));
+}
+
+/** The banners about earlier LNB session (or display preset) files go: another one is applied now. */
+function clearNotices(from) {
+  store.set((s) => ({ errors: s.errors.filter((e) => e.from !== from) }));
 }
 
 function dismissError(id) {

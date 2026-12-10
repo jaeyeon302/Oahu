@@ -127,21 +127,11 @@ export function wantedPanes(paneOf, chosen) {
 }
 
 /**
- * Panes in a new grid (Layout menu): every trace goes to the pane chosen for it (wantedPanes),
- * then as reassignPanes. So a smaller layout and back (e.g. Quattro -> 1x1 -> Original) brings the
- * placement back.
- * @param {Object<string, number>} paneOf  trace name -> pane index now
- * @param {Object<string, number>} chosen
- * @param {number} paneCount
- */
-export function restorePanes(paneOf, chosen, paneCount) {
-  return reassignPanes(wantedPanes(paneOf, chosen), paneCount);
-}
-
-/**
- * The chosen panes (see wantedPanes) after a session or preset set the panes to `paneOf` in a
- * grid of `paneCount` panes: a trace whose new pane is only its chosen pane moved into that grid
- * (reassignPanes; e.g. a preset's 1x1 layout) keeps its choice; any other new pane is its choice.
+ * The chosen panes (see wantedPanes) after a session set the panes to `paneOf` in a grid of
+ * `paneCount` panes: a trace whose new pane is only its chosen pane moved into that grid
+ * (reassignPanes; e.g. a session saved in a 1x1 layout) keeps its choice; any other new pane is its
+ * choice. (A session that kept its chosen panes, preset.js chosenPanes, sets them after this; a
+ * display preset's layout is a layout change, scope.js changeGrid, and chooses nothing.)
  * @param {Object<string, number>} chosen
  * @param {Object<string, number>} paneOf
  * @param {number} paneCount

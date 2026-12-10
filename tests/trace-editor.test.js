@@ -90,6 +90,7 @@ test('trace editor: an error message joins and leaves a field\'s description lis
 test('popovers: where the focus went decides whether one closes', () => {
   const leave = (o) => focusLeaveAction({ to: true, inForm: false, onAnchor: false, tabbing: false, ...o });
   assert.equal(leave({ to: false }), 'stay');                      // window blur, a removed node
+  assert.equal(leave({ to: false, tabbing: true }), 'back');       // Tab past the page's last control (Safari)
   assert.equal(leave({ inForm: true, tabbing: true }), 'stay');     // Tab between its fields
   assert.equal(leave({ onAnchor: true }), 'stay');                  // a click on the anchor: the host's
   assert.equal(leave({ onAnchor: true, tabbing: true }), 'close');  // Shift+Tab onto the anchor: focus is there

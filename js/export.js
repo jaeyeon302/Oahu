@@ -139,8 +139,58 @@ function segmentOrigin(trace, segment) {
 }
 
 function firstTime(trace, segment, first, dt) {
-  let time = segmentOrigin(trace, segment);
-  for (let i = 0; i < first; i++) time += dt;
+  return accumulate(segmentOrigin(trace, segment), dt, first);
+}
+
+/** Binary exponent e of a finite, non-zero x: 2^e <= |x| < 2^(e+1). */
+function binade(x) {
+  const a = Math.abs(x);
+  let e = Math.floor(Math.log2(a));
+  if (2 ** e > a) e--;
+  else if (2 ** (e + 1) <= a) e++;
+  return e;
+}
+
+/**
+ * `origin` with `step` added `steps` times, one addition after another, each sum rounded to a
+ * double: exactly what `for (...) time += step` gives (the time column of the .dat and .mat
+ * exports, as the instrument writes it), in a number of operations that grows with the binades
+ * the sum passes through, not with `steps` (a 1G-point record: microseconds, not a second).
+ * Within one binade the doubles are the multiples of one unit, so once two additions in a row
+ * added the same amount (a tie rounded to even settles after one), every further addition adds
+ * it again until the sum leaves the binade: those are done at once.
+ * @param {number} origin
+ * @param {number} step
+ * @param {number} steps  a whole number of additions (0: origin)
+ * @returns {number}
+ */
+export function accumulate(origin, step, steps) {
+  if (!(steps > 0)) return origin;
+  if (!Number.isFinite(origin) || !Number.isFinite(step)) return origin + step;
+  let time = origin;
+  let left = steps;
+  let last = NaN; // what the previous addition added, when it stayed in the binade of `time`
+  while (left > 0) {
+    const next = time + step;
+    left--;
+    if (!Number.isFinite(next)) return next;
+    const inBinade = time !== 0 && next !== 0 && (time > 0) === (next > 0) && binade(time) === binade(next);
+    const added = next - time; // exact within one binade
+    time = next;
+    if (!inBinade) { last = NaN; continue; }
+    if (added !== last) { last = added; continue; }
+    if (added === 0) return time; // the step is lost in the rounding: the sum stays
+    // As many more additions as keep the sum inside this binade (one less, for the rounding of
+    // the division), then the next ones one by one across its edge.
+    const e = binade(time);
+    const away = (time > 0) === (added > 0); // |time| grows
+    const room = away ? 2 ** (e + 1) - Math.abs(time) : Math.abs(time) - 2 ** e;
+    const jump = Math.min(left, Math.floor(room / Math.abs(added)) - 1);
+    if (jump > 0) {
+      const ahead = time + jump * added;
+      if ((ahead > 0) === (time > 0) && ahead !== 0 && binade(ahead) === e) { time = ahead; left -= jump; }
+    }
+  }
   return time;
 }
 

@@ -209,8 +209,9 @@ export function keepPaneTraces(map, has) {
 /**
  * Loads that XY and 3D panes ask for on every render while a trace's data is missing. Each trace
  * is asked for once per pane until the pane's kind entry changes (another trace on an axis, another
- * kind, a session): scope.js load() keeps no record of a failed load, so asking again every frame
- * would retry a trace that cannot be read at frame rate, with an error notice each time.
+ * kind, a session), so a render does not call load() for every axis every frame; a pane that asked
+ * for a trace that is neither loaded nor loading knows its read failed (failed()). (scope.js load()
+ * does not read a trace again once its read failed: state.failed.)
  * @param {(name:string) => void} load   start loading a trace (no-op when loading or loaded)
  */
 export function createLoadGate(load) {

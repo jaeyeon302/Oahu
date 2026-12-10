@@ -789,6 +789,50 @@ test('preset: applySession restores onto the open file only and respects the gri
   assert.deepEqual(bare.paneOf, state.paneOf);
 });
 
+test('preset: a session keeps the chosen panes and pane types a smaller layout hid', () => {
+  // A 4x1 layout made 2x1: C2 and F1 were moved from panes 2 and 3, the XY type of pane 3 set
+  // aside; the zoom trace Zc1 on pane 0 was chosen for pane 2.
+  const state = { ...scopeState(), grid: { rows: 2, cols: 1 }, paneOf: { C1: 0, C2: 1, F1: 1, TP01: 1, Zc1: 0 },
+    color: { ...scopeState().color, Zc1: '#000000' }, window: { Zc1: { tStart: 0, tEnd: 1e-3 } }, homeWindow: {},
+    zoom: { Zc1: { source: 'C1' } }, paneKind: {} };
+  const chosen = { C1: 0, C2: 2, F1: 3, TP01: 1, Zc1: 2 };
+  const aside = { 3: { kind: 'xy', x: 'C1', y: 'C2' } };
+  const saved = sessionFromState(state, { chosen, aside });
+  assert.deepEqual(saved.chosenPanes, { C2: 2, F1: 3 }, 'only those not on their chosen pane');
+  assert.equal(saved.zooms[0].chosen, 2);
+  assert.deepEqual(saved.panesAside, aside);
+  const v = validateSession(roundTrip(saved));
+  assert.equal(v.warnings.length, 0);
+  assert.deepEqual(v.value.chosenPanes, { C2: 2, F1: 3 });
+  assert.deepEqual(v.value.panesAside, aside);
+  const patch = applySession(v.value, state);
+  assert.deepEqual(patch.chosenPane, { C1: 0, C2: 2, F1: 3, TP01: 1 }, 'its pane where none was chosen');
+  assert.equal(patch.zooms[0].chosen, 2);
+  assert.deepEqual(patch.paneKindsAside, aside);
+  // Kinds set aside for panes the grid has are no longer aside; names not in the file go.
+  const in4 = applySession(validateSession({ ...roundTrip(saved), grid: { rows: 4, cols: 1 },
+    panesAside: { 3: aside[3], 5: { kind: 'xy', x: 'C9', y: 'F1' } } }).value, state);
+  assert.deepEqual(in4.paneKindsAside, { 5: { kind: 'xy', x: null, y: 'F1' } });
+  // Every trace on its chosen pane: an empty chosenPanes, still written (it places by paneOf).
+  const same = sessionFromState(state, { chosen: { ...state.paneOf } });
+  assert.deepEqual(same.chosenPanes, {});
+  assert.equal('panesAside' in same, false);
+  assert.deepEqual(applySession(validateSession(roundTrip(same)).value, state).chosenPane,
+    { C1: 0, C2: 1, F1: 1, TP01: 1 });
+  // A session saved before them has neither: the scope keeps the choices it has.
+  const old = sessionFromState(state);
+  assert.equal('chosenPanes' in old || 'panesAside' in old || 'chosen' in old.zooms[0], false);
+  const oldPatch = applySession(validateSession(roundTrip(old)).value, state);
+  assert.equal('chosenPane' in oldPatch || 'paneKindsAside' in oldPatch, false);
+  // Bad entries are dropped with a warning, the rest kept.
+  const bad = validateSession({ schema: 'oahu.session/1', chosenPanes: { C1: 1.5, C2: 300, F1: -1, TP01: '2' },
+    panesAside: { 2: { kind: 'polar' }, 4: { kind: 'xyz', x: 't', y: 't', z: 'C1' } } });
+  assert.deepEqual(bad.value.chosenPanes, { F1: -1 });
+  assert.deepEqual(bad.value.panesAside, { 4: { kind: 'xyz', x: 't', y: null, z: 'C1' } });
+  assert.deepEqual(paths(bad.warnings).sort(), ['chosenPanes.C1', 'chosenPanes.C2', 'chosenPanes.TP01',
+    'panesAside.2.kind', 'panesAside.4.y']);
+});
+
 test('preset: sessionMatchesFile decides by fingerprint, then size', () => {
   const s = (file) => validateSession({ schema: 'oahu.session/1', file }).value;
   const saved = s({ name: 'a.lnb', size: 100, fingerprint: FP });

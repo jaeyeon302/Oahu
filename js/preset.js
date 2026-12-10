@@ -36,6 +36,12 @@
 //   panes: {pane index: {kind: "xy", x, y}} the panes that are not time panes (panes.js; "xyz"
 //   with z is kept for the 3D panes); x, y, z are trace names or null. Unknown kinds are dropped
 //   with a warning. Not in presets: like the legend corners, it belongs to one notebook.
+//   What a smaller layout hides, so that a larger one brings it back after the session is opened
+//   again (scope.js setGrid): chosenPanes: {name: pane index} of the file's traces whose chosen pane
+//   is not the pane they are on now (written by every session of this version, {} when none
+//   differs: a session that has it places every trace it lists by it, else by paneOf); a zoom
+//   entry's chosen, when it differs from its pane; panesAside: {pane index: kind entry} like panes,
+//   for the panes beyond the grid whose kind was set aside (only written when there is one).
 //
 // validatePreset/validateSession never throw on user data. They return
 //   { ok, errors, warnings, value }
@@ -448,13 +454,13 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes'];
+  'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
 export const MAX_ALIAS_LENGTH = 1000;
 const ZOOM_KEYS = ['name', 'source', 'window', 'home', 'frame', 'pane', 'visible', 'color', 'alias', 'lineWidth', 'mode',
-  'follow'];
+  'follow', 'chosen'];
 const FILE_KEYS = ['name', 'size', 'fingerprint'];
 
 function fileOf(v, optional) {
@@ -543,6 +549,7 @@ function zoomsOf(v, { warn, optional }) {
     };
     const frame = optional(`${path}.frame`, z.frame, frameOf);
     const pane = optional(`${path}.pane`, z.pane, paneIndexOf);
+    const chosen = optional(`${path}.chosen`, z.chosen, paneIndexOf);
     const color = optional(`${path}.color`, z.color, normalizeColor);
     const alias = optional(`${path}.alias`, z.alias, aliasOf);
     const follow = optional(`${path}.follow`, z.follow, (x) => (typeof x === 'boolean' ? x : null));
@@ -550,6 +557,7 @@ function zoomsOf(v, { warn, optional }) {
     const mode = optional(`${path}.mode`, z.mode, lineModeOf);
     if (frame) entry.frame = frame;
     if (pane !== null) entry.pane = pane;
+    if (chosen !== null) entry.chosen = chosen;
     if (color) entry.color = color;
     if (alias !== null) entry.alias = alias;
     if (follow) entry.follow = true;
@@ -571,6 +579,9 @@ export function validateSession(obj) {
   const w = warner();
   const { warnings, warn, optional } = w;
   const lineModes = optionalMap('lineModes', obj.lineModes, w, lineModeOf);
+  const chosenPanes = optionalMap('chosenPanes', obj.chosenPanes, w, paneIndexOf);
+  const panesAside = optional('panesAside', obj.panesAside,
+    (v) => paneKindsOf(v, { warn, isName: isTraceName, path: 'panesAside' }));
   const value = {
     schema: SESSION_SCHEMA,
     createdWith: optional('createdWith', obj.createdWith,
@@ -597,6 +608,10 @@ export function validateSession(obj) {
     zooms: optional('zooms', obj.zooms, (v) => zoomsOf(v, w)),
     aliases: optionalMap('aliases', obj.aliases, w, aliasOf),
     panes: optional('panes', obj.panes, (v) => paneKindsOf(v, { warn, isName: isTraceName })),
+    // Only when present: sessions saved before this version have neither (applySession keeps
+    // the choices then).
+    ...(chosenPanes ? { chosenPanes } : {}),
+    ...(panesAside && Object.keys(panesAside).length ? { panesAside } : {}),
     ...extras(obj, SESSION_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -616,6 +631,9 @@ export function validateSession(obj) {
  * @param {*} [o.plot3d]       JSON camera states of the 3D panes
  * @param {string} [o.version] app version for createdWith
  * @param {Object} [o.base]    a validated session loaded earlier: its unknown fields are kept
+ * @param {Object<string, number>} [o.chosen]  the scope's chosen panes (scope.chosenPanes()):
+ *        written as chosenPanes and zoom entries' chosen where they differ from the pane now
+ * @param {Object} [o.aside]   pane kinds set aside by a smaller layout (scope.panesAside())
  */
 export function sessionFromState(state, o = {}) {
   const isZoom = isZoomOf(state);
@@ -629,6 +647,14 @@ export function sessionFromState(state, o = {}) {
     if (w) windows[n] = windowCopy(w);
   }
   const lineModes = real(state.lineMode);
+  // The pane a trace goes back to in a larger layout, when it is not the one it is on now.
+  const chosenOf = (n) => {
+    const p = isObject(o.chosen) && Object.hasOwn(o.chosen, n) ? o.chosen[n] : null;
+    return Number.isInteger(p) && p >= -1 && p !== state.paneOf?.[n] ? p : null;
+  };
+  const chosenPanes = isObject(o.chosen)
+    ? Object.fromEntries(Object.keys(real(state.paneOf)).filter((n) => chosenOf(n) !== null).map((n) => [n, chosenOf(n)]))
+    : null;
   // In numeric order (Zc2 before Zc10), whatever order they were made in.
   const zoomEntries = Object.entries(state.zoom ?? {}).sort(([a], [b]) => zoomNumber(a) - zoomNumber(b));
   const zooms = zoomEntries.map(([n, z]) => {
@@ -645,6 +671,7 @@ export function sessionFromState(state, o = {}) {
     const frame = frameCopy(state.frame?.[n]);
     if (frame) entry.frame = frame;
     if (Number.isInteger(state.paneOf?.[n])) entry.pane = state.paneOf[n];
+    if (chosenOf(n) !== null) entry.chosen = chosenOf(n);
     if (state.color?.[n]) entry.color = state.color[n];
     if (typeof state.alias?.[n] === 'string') entry.alias = state.alias[n];
     if (follow) entry.follow = true;
@@ -677,6 +704,8 @@ export function sessionFromState(state, o = {}) {
     zooms: isObject(state.zoom) ? zooms : null,
     aliases: real(state.alias),
     panes: isObject(state.paneKind) ? state.paneKind : null,
+    chosenPanes,
+    panesAside: isObject(state.paneKind) && isObject(o.aside) && Object.keys(o.aside).length ? o.aside : null,
   }).value;
 }
 
@@ -703,6 +732,9 @@ export function sessionFromState(state, o = {}) {
  *           trace that follows; sessionFromState writes the view then)
  *   paneKind  the session's panes (kinds of panes the grid has, moved like paneOf; axes naming
  *           no trace of the file or zoom trace become null); without panes, the current kinds stay
+ *   paneKindsAside  with panes: its panesAside beyond the grid (axes as for paneKind)
+ *   chosenPane  with chosenPanes: the chosen pane of each of the file's traces in its paneOf (its
+ *           chosenPanes entry, else its pane there); zoom entries carry their own chosen
  * With zooms, no map of the patch (paneOf, visible, color, lineWidth, lineMode, frame, alias, window) has
  * entries of the current zoom traces, so a restored zoom trace that reuses a name (Zc1) never
  * meets its old values. The scope applies zooms last: after the maps and window replace the
@@ -751,6 +783,7 @@ export function applySession(session, state) {
         home: noHome ? null : windowCopy(z.home), visible: z.visible };
       if (z.frame) out.frame = frameCopy(z.frame);
       if (Object.hasOwn(moved, z.name)) out.pane = moved[z.name];
+      if (Number.isInteger(z.chosen) && z.chosen >= 0) out.chosen = z.chosen;
       if (z.color) out.color = z.color;
       if (Object.hasOwn(z, 'alias')) out.alias = z.alias;
       if (z.lineWidth) out.lineWidth = z.lineWidth;
@@ -780,7 +813,15 @@ export function applySession(session, state) {
     const has = new Set([...realNames, ...zoomNames]);
     const kinds = keepPaneTraces(keepPaneKinds(session.panes, Math.min(count, MAX_PANES)), (n) => has.has(n));
     patch.paneKind = Object.fromEntries(Object.entries(kinds).map(([p, e]) => [p, { ...e }]));
+    // The kinds a smaller layout set aside: of panes beyond the grid only.
+    const beyond = Object.fromEntries(Object.entries(session.panesAside ?? {}).filter(([p]) => Number(p) >= count));
+    const aside = keepPaneTraces(beyond, (n) => has.has(n));
+    if (Object.keys(aside).length) {
+      patch.paneKindsAside = Object.fromEntries(Object.entries(aside).map(([p, e]) => [p, { ...e }]));
+    }
   }
+  // Chosen panes: the session's for the file's traces it places.
+  if (session.chosenPanes) patch.chosenPane = { ...inFile(session.paneOf), ...inFile(session.chosenPanes) };
   return patch;
 }
 

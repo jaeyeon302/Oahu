@@ -842,6 +842,16 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     setAttr(tr.box, 'aria-label', tx('descriptors.triggerLabel', m.trigger));
   }
 
+  /** Scroll the box list sideways (only it, not the page) so that `item`'s box is in view. */
+  function reveal(item) {
+    const l = list.getBoundingClientRect();
+    const r = item.getBoundingClientRect();
+    if (r.right > l.right - G.padX) list.scrollLeft += r.right - l.right + G.padX;
+    else if (r.left < l.left + G.padX) list.scrollLeft -= l.left + G.padX - r.left;
+  }
+
+  let selectedName = null; // the selected trace as last drawn: its box is revealed when it changes
+
   function update(next) {
     if (disposed) return;
     const wanted = [];
@@ -864,6 +874,13 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
       if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null);
     });
     fillCluster(next);
+    // A box that becomes the selected one is wider: the list scrolls so that it shows whole (the
+    // last box would be cut off at the list's edge).
+    const selected = next.traces.find((trace) => trace.selected)?.name ?? null;
+    if (selected !== selectedName) {
+      selectedName = selected;
+      if (selected !== null && items.has(selected)) reveal(items.get(selected).root);
+    }
   }
 
   // ---- events (delegated) -------------------------------------------------------------------
@@ -894,6 +911,16 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     const box = boxOf(e.target);
     if (box) onPointerDown?.(box.dataset.trace, e, box.parentElement);
   });
+  // A vertical wheel over boxes that do not all fit scrolls them sideways (a mouse has no
+  // sideways wheel, and macOS hides the scroll bar); at either end the page scrolls as before.
+  list.addEventListener('wheel', (e) => {
+    if (e.ctrlKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX) || list.scrollWidth <= list.clientWidth) return;
+    const px = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? list.clientWidth : 1);
+    const max = list.scrollWidth - list.clientWidth;
+    if ((px < 0 && list.scrollLeft <= 0) || (px > 0 && list.scrollLeft >= max - 0.5)) return;
+    e.preventDefault();
+    list.scrollLeft = Math.max(0, Math.min(max, list.scrollLeft + px));
+  }, { passive: false });
   root.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (onTimebase && e.target === tb.box && (e.key === 'Enter' || e.key === 'F2' || e.key === ' ')) {
@@ -920,15 +947,11 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
      * Focus a trace's box; null: the Timebase box (when it is interactive). reveal: also scroll the
      * box list sideways (only it, not the page) so the box is in view, e.g. a new one at its end.
      */
-    focus(name, { reveal = false } = {}) {
+    focus(name, { reveal: show = false } = {}) {
       const el = name === null ? (onTimebase ? tb.box : null) : items.get(name)?.button;
       el?.focus({ preventScroll: true });
-      const item = reveal && name !== null ? items.get(name)?.root : null;
-      if (!item) return;
-      const l = list.getBoundingClientRect();
-      const r = item.getBoundingClientRect();
-      if (r.right > l.right - G.padX) list.scrollLeft += r.right - l.right + G.padX;
-      else if (r.left < l.left + G.padX) list.scrollLeft -= l.left + G.padX - r.left;
+      const item = show && name !== null ? items.get(name)?.root : null;
+      if (item) reveal(item);
     },
     /** Trace whose box is under the viewport point, or null (gaps, the right cluster, elsewhere). */
     traceAt(clientX, clientY) {

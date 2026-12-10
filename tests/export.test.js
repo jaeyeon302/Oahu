@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import {
-  formatG, nominalInterval, datChunks, exportFileName, matVariableName, matByteLength, matParts,
+  formatG, nominalInterval, datChunks, exportFileName, matVariableName, matByteLength, matParts, accumulate,
 } from '../js/export.js';
 
 function makeTrace(o = {}) {
@@ -92,6 +92,40 @@ test('export: single-segment DAT has exact scaling, formatting and line endings'
 test('export: partial DAT advances the original running sum', () => {
   const trace = makeTrace({ raw: new Int8Array(1250001), t0: -0.1, dt: Math.fround(8e-8) });
   assert.equal(dat(trace, { first: 1249999, count: 2 }), '-8.000053005e-08 0\r\n-5.300480119e-13 0\r\n');
+});
+
+test('export: accumulate adds the step one row at a time, bit for bit, without the loop', () => {
+  const loop = (origin, step, steps) => {
+    let time = origin;
+    for (let i = 0; i < steps; i++) time += step;
+    return time;
+  };
+  // Seeded cases: records of 10 to 200 000 rows over spans from 1 ps to 10 ks, nominal and odd
+  // steps, origins before, at and after the trigger (some far from the span).
+  let seed = 12345;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let k = 0; k < 400; k++) {
+    const steps = Math.floor(10 ** (1 + rnd() * 4.3));
+    const span = 10 ** (-12 + rnd() * 16);
+    const step = rnd() < 0.5 ? nominalInterval(span / steps) : (span / steps) * (1 + rnd());
+    const origin = (rnd() - 0.7) * span * 2 * (rnd() < 0.2 ? 1000 : 1);
+    const want = loop(origin, step, steps);
+    assert.ok(Object.is(accumulate(origin, step, steps), want), `${origin} + ${step} x ${steps}: ${want}`);
+  }
+  // Ties rounded to even, a step lost in the rounding, crossing zero, negative steps, binade edges.
+  for (const [origin, step, steps] of [[1, 2 ** -53, 1000], [1, 3 * 2 ** -53, 1000], [1, 2 ** -54, 10], [-1, 1e-3, 3000],
+    [0.75, -(2 ** -20), 2 ** 20], [-0.1, Math.fround(8e-8), 1249999], [0, 0.1, 100], [2 ** 52, 0.5, 100], [-0, 1e-300, 5]]) {
+    assert.ok(Object.is(accumulate(origin, step, steps), loop(origin, step, steps)), `${origin} + ${step} x ${steps}`);
+  }
+  // No rows: the origin; non-finite inputs as the loop gives them after one row.
+  assert.equal(accumulate(-0.1, 8e-8, 0), -0.1);
+  assert.equal(accumulate(-0.1, 8e-8, -5), -0.1);
+  assert.ok(Number.isNaN(accumulate(NaN, 1, 3)));
+  assert.equal(accumulate(1, Infinity, 3), Infinity);
+  assert.equal(accumulate(Number.MAX_VALUE, Number.MAX_VALUE, 2), Infinity);
+  // A 1G-row record: far fewer operations than rows (the loop would take seconds).
+  const big = accumulate(-0.1, nominalInterval(0.2 / 1e9), 1e9);
+  assert.ok(Math.abs(big - 0.1) < 1e-6, `${big}`);
 });
 
 test('export: sequence DAT restarts at each segment origin', () => {

@@ -5,7 +5,7 @@ import {
 import { withUnit } from './format.js';
 import {
   createTextBox, deserialize, fontLoadWatcher, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, makeTextBox,
-  parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
+  measureTextBox, parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
 } from './textbox.js';
 
 export const I18N = {
@@ -138,9 +138,12 @@ const fontSizeOf = item => item.box?.fontSize ?? item.fontSize ?? DEFAULT_FONT_S
 const colorOf = item => item.box?.color ?? item.color;
 const hasBorder = box => box.border !== null && box.border !== 'none';
 
+// The properties bar sits beside the layer, not in it (the layer's z-index 1 makes it a stacking
+// context): at z-index 3 it is above the pane legends' buttons (scope.css .scope-legends, 2), which
+// would otherwise take the clicks on its controls where it covers a legend.
 const PROPERTIES_STYLE = `
   .oahu-annotation-properties {
-    position: absolute; z-index: 2; box-sizing: border-box; width: max-content;
+    position: absolute; z-index: 3; box-sizing: border-box; width: max-content;
     max-width: 100%; max-height: 100%; overflow: auto; padding: 3px; gap: 3px;
     flex-wrap: wrap; align-items: center; background: #fff; border: 1px solid #d5d5d5;
     border-radius: 2px; font: 12px ${FONT_FAMILY}; color: #212121;
@@ -560,8 +563,10 @@ export function createAnnotationLayer(container, {
   textSurface.style.zIndex = '0';
   handles.style.zIndex = '1';
   svg.style.touchAction = 'none';
-  root.append(styles, svg, textSurface, handles, vectorFocus, properties);
-  container.append(root);
+  root.append(styles, svg, textSurface, handles, vectorFocus);
+  container.append(root, properties);
+  /** The layer or its properties bar (a sibling of the layer, see PROPERTIES_STYLE). */
+  const inLayer = node => root.contains(node) || properties.contains(node);
 
   let tool = 'select';
   let selectedId = null;
@@ -606,7 +611,14 @@ export function createAnnotationLayer(container, {
 
   function changeProperty(patch) {
     const item = selectedId && annotations.get(selectedId);
-    if (tool === 'select' && item && !properties.hidden) annotations.update(item.id, patch(item));
+    if (tool !== 'select' || !item || properties.hidden) return;
+    const change = patch(item);
+    if (item.kind === 'text' && change.box) {
+      // A text made bigger from its bar (font size, Border) moves to stay inside its pane, as when typed.
+      const fitted = fitText({ ...item, ...change });
+      if (fitted.at !== item.at) change.at = fitted.at;
+    }
+    annotations.update(item.id, change);
   }
 
   function propertyControl(tag, key, option) {
@@ -892,14 +904,16 @@ export function createAnnotationLayer(container, {
             const pending = draft;
             draft = null;
             if (text.trim()) {
-              selectedId = annotations.add({ ...pending, box: { ...pending.box, text } });
+              selectedId = annotations.add(fitText({ ...pending, box: { ...pending.box, text } }));
             }
             return;
           }
           const current = annotations.get(item.id);
           if (current?.kind !== 'text') return;
-          if (text.trim()) annotations.update(item.id, { box: { ...current.box, text } });
-          else annotations.remove(item.id);
+          if (text.trim()) {
+            const edited = fitText({ ...current, box: { ...current.box, text } });
+            annotations.update(item.id, edited.at === current.at ? { box: edited.box } : { box: edited.box, at: edited.at });
+          } else annotations.remove(item.id);
         },
         onEditEnd(commit, byKey) {
           if (draft?.id === item.id) draft = null;
@@ -936,6 +950,27 @@ export function createAnnotationLayer(container, {
     const previous = entry.editor.box;
     if (Object.keys(box).some(key => box[key] !== previous[key])) void entry.editor.update(box);
     return entry.editor;
+  }
+
+  /**
+   * A text box moved up and left as far as it needs to fit in its pane (moveItem: not past the
+   * pane's top or left edge): the pane clips it, on screen and in the PNG, so a text typed near the
+   * bottom or right edge would lose its last lines or characters. The item itself when it fits.
+   */
+  function fitText(item) {
+    const panes = paneMap();
+    const pane = panes.get(item.at?.pane);
+    const at = pane && anchorToPoint(item.at, pane);
+    if (!at) return item;
+    const box = deserialize(item.box);
+    const size = measureTextBox(measure, box);
+    const width = size.width;
+    // Room for stacked formulas, which typeset taller than their raw text.
+    const height = size.height + (size.formulas ? Math.ceil(0.5 * (box.fontSize ?? DEFAULT_FONT_SIZE)) : 0);
+    const { x, y, w, h } = pane.rect;
+    const dx = Math.max(x - at.x, Math.min(0, x + w - (at.x + width)));
+    const dy = Math.max(y - at.y, Math.min(0, y + h - (at.y + height)));
+    return dx < 0 || dy < 0 ? moveItem(item, Math.min(0, dx), Math.min(0, dy), panes) : item;
   }
 
   function positionOverride(panes) {
@@ -1093,7 +1128,7 @@ export function createAnnotationLayer(container, {
     // The host's own controls first (a pane legend opens its settings, it is not drawn on).
     if (isReserved?.(point, event)) return;
     // Moving focus out of an editor can commit a change and replace the SVG nodes.
-    if (root.contains(doc.activeElement)) doc.activeElement.blur();
+    if (inLayer(doc.activeElement)) doc.activeElement.blur();
     const panes = paneMap();
     if (tool === 'select') {
       // As drawn: a stacked label is moved from where it is shown, not from its stored fallback.
@@ -1277,12 +1312,13 @@ export function createAnnotationLayer(container, {
     const colorPicker = event.target.type === 'color' && properties.contains(event.target);
     const keyContext = colorPicker ? { key: event.key, keyCode: event.keyCode, isComposing: event.isComposing } : event;
     if (!barEscape && shouldIgnoreGlobalKey(keyContext)) return;
-    const undo = (event.ctrlKey || event.metaKey) && key === 'z' && !event.shiftKey;
-    const redo = ((event.ctrlKey || event.metaKey) && key === 'z' && event.shiftKey) ||
-      (event.ctrlKey && key === 'y');
-    // Ctrl/⌘+D: by the typed letter, or the physical key when an input source (Korean) types another.
-    const duplicate = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey &&
-      (key === 'd' || (event.code === 'KeyD' && !/^[a-z]$/i.test(event.key)));
+    // Ctrl/⌘ + a letter: the typed letter, or the physical key when an input source (Korean)
+    // types another character.
+    const letter = l => key === l || (event.code === `Key${l.toUpperCase()}` && !/^[a-z]$/i.test(event.key));
+    const undo = (event.ctrlKey || event.metaKey) && letter('z') && !event.shiftKey;
+    const redo = ((event.ctrlKey || event.metaKey) && letter('z') && event.shiftKey) ||
+      (event.ctrlKey && letter('y'));
+    const duplicate = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && letter('d');
     if (key === 'escape' && gesture) {
       cancelGesture();
       render();
@@ -1361,7 +1397,7 @@ export function createAnnotationLayer(container, {
    */
   function leaveLayer(event) {
     const to = event.relatedTarget;
-    if (!to || root.contains(to) || !selectedId || selectedId !== keySelected) return;
+    if (!to || inLayer(to) || !selectedId || selectedId !== keySelected) return;
     keySelected = null;
     selectedId = null;
     propertiesDismissed = false;
@@ -1370,7 +1406,7 @@ export function createAnnotationLayer(container, {
 
   function activateOnPointer(event) {
     activate();
-    if (event.button === 0 && event.isPrimary && tool === 'select' && selectedId && !root.contains(event.target)) {
+    if (event.button === 0 && event.isPrimary && tool === 'select' && selectedId && !inLayer(event.target)) {
       selectedId = null;
       propertiesDismissed = false;
       render();
@@ -1380,7 +1416,7 @@ export function createAnnotationLayer(container, {
   // The scope canvas is a sibling, so a wheel event on a control cannot bubble to it.
   function wheelOnProperties(event) {
     const surface = doc.elementsFromPoint(event.clientX, event.clientY).find(element =>
-      element !== container && container.contains(element) && !root.contains(element));
+      element !== container && container.contains(element) && !inLayer(element));
     const consumed = surface && !surface.dispatchEvent(new view.WheelEvent('wheel', event));
     if (consumed || event.target.type === 'number') event.preventDefault();
     event.stopPropagation();
@@ -1390,6 +1426,8 @@ export function createAnnotationLayer(container, {
   container.addEventListener('pointerdown', activateOnPointer, true);
   root.addEventListener('focusin', activate);
   root.addEventListener('focusout', leaveLayer);
+  properties.addEventListener('focusin', activate);
+  properties.addEventListener('focusout', leaveLayer);
   root.addEventListener('pointerdown', pointerDown);
   properties.addEventListener('wheel', wheelOnProperties, { passive: false });
   doc.addEventListener('pointermove', pointerMove, true);
@@ -1529,6 +1567,7 @@ export function createAnnotationLayer(container, {
       if (activeLayers.get(doc) === root) activeLayers.delete(doc);
       for (const id of textViews.keys()) removeTextView(id);
       root.remove();
+      properties.remove();
       if (needsPosition && container.style.position === 'relative') container.style.position = originalPosition;
     },
   };

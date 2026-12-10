@@ -128,6 +128,11 @@
 }
 .legend-font-row button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 .legend-font-row input { width: 56px; text-align: right; }
+/* The − and + buttons beside it step the value: no spin arrows of the browser's own as well
+   (Safari and Firefox always show them, crowding the number). */
+.legend-font-row input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+.legend-font-row input[type="number"]::-webkit-inner-spin-button,
+.legend-font-row input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 
 /* Zoom dialog (js/trace-editor.js openZoomEditor): one check box per waveform of the pane, in a
    list with thin lines that scrolls when long, then the pane to show the zooms in. */
@@ -169,7 +174,9 @@
 
 /* 3D panes (js/xyzpane.js): a white host over the pane rect holding the plot3d.js canvas, a copy
    of the overlay's legend (no pointer events) and the view toolbar. */
-.scope-3d { position: absolute; overflow: hidden; background: #fff; }
+/* No text selection: a drag over a pane whose plot is hidden (no common time range) reaches the
+   host, and would select the toolbar's words. */
+.scope-3d { position: absolute; overflow: hidden; background: #fff; -webkit-user-select: none; user-select: none; }
 .scope-3d-plot { cursor: grab; }
 .scope-3d-plot:active { cursor: grabbing; }
 .scope-3d-cap { pointer-events: none; }

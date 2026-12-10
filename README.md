@@ -101,7 +101,7 @@ annotation with the others.
 
 | Gesture | Action |
 |---|---|
-| Mouse wheel | Zoom time about the pointer. |
+| Mouse wheel (or a trackpad pinch) | Zoom time about the pointer. |
 | Sideways scroll (two-finger swipe, tilt wheel) | Pan. |
 | `Alt`/`Option`+drag or middle-button drag (touch, **Select** tool: one finger) | Pan. |
 | Drag (**Select** tool) | Draw a zoom area, which makes [zoom traces](#zoom-traces). |
@@ -167,7 +167,9 @@ original trace's samples.
 
 The strip under the panes looks like the one on the scope: one box per trace (name, signal name,
 scale and offset or time/div), the zoom traces after the notebook's own, then the **HD**
-(resolution), **Timebase** and **Trigger** boxes.
+(resolution), **Timebase** and **Trigger** boxes. When the trace boxes do not all fit, they scroll
+sideways (a sideways swipe, or the mouse wheel over them); a box that becomes the selected one
+scrolls into view.
 
 - **Click** a trace box (or press `Enter` or `F2` on it) to select the trace and edit it. The box of
   the selected trace is wider, and `Shift`+wheel acts on that trace until you click an empty part of
@@ -205,7 +207,8 @@ scale and offset or time/div), the zoom traces after the notebook's own, then th
 Each pane has a legend inside it: the time/div and each trace's signal name (math included) and
 scale. When a line is too long, the signal name is cut with "…" and the scale stays whole. A trace
 whose samples could not be read shows **read failed** instead of its scale, here and in its box in
-the descriptor strip. Click the legend to set:
+the descriptor strip (its message is shown once; it is read again only when the file is opened
+again). Click the legend to set:
 
 | Setting | Choices |
 |---|---|
@@ -227,12 +230,15 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 | Line | `L` | `Shift` for 45° steps. |
 | Rectangle | `R` | |
 | Circle | `C` | `Shift` for a round one. |
-| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). |
+| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar. |
 
 - An annotation selected with the Select tool shows a properties bar: color (swatches or a custom
   color) for all; line width for arrows, lines, rectangles and circles; arrow heads (none,
   one-sided, double-sided, so a line becomes an arrow and back) for arrows and lines; fill for
-  rectangles and circles; font size and border for texts and trace labels.
+  rectangles and circles; font size and border for texts and trace labels; **Background** (white
+  behind the text, or none) for texts; **Duplicate** (`Ctrl+D` or `⌘D`) for arrows, lines,
+  rectangles, circles and texts: a copy 10 px down and to the right (up and to the left at a pane
+  edge), selected.
 - **Trace labels**: the labels the scope showed on its traces (Setup.lss `LabelsText`) arrive as
   editable labels. When the scope saved a position for a label (`LabelsPosition`), it points at its
   trace with a leader line that ends in a dot at both ends; other labels are stacked at the top left
@@ -242,10 +248,11 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 - **Keyboard**: with the **Select** tool, `Tab` reaches the annotations as one stop. The arrow keys
   select one and go to the next or previous one (its properties bar shows), `Enter` or `F2` edits a
   text or division label, and `Delete` deletes it. An annotation selected this way is unselected
-  when the focus moves on. Undo and Redo pressed there keep the focus on the annotations: an
-  annotation the step brings back is selected, otherwise the focus stays on the selected one, or
-  on the layer when the step removed it. A text edit finished with `Esc` or
-  `Shift`/`Ctrl`/`⌘`+`Enter` gives the focus back to the text. See also [Keyboard](#keyboard).
+  when the focus moves on. `Ctrl+D` or `⌘D` duplicates it. Undo and Redo pressed there keep the
+  focus on the annotations: an annotation the step brings back is selected, otherwise the focus
+  stays on the selected one, or on the layer when the step removed it. A text edit finished with
+  `Esc` or `Shift`/`Ctrl`/`⌘`+`Enter` gives the focus back to the text. See also
+  [Keyboard](#keyboard).
 - Annotation changes can be undone: see [Undo and redo](#undo-and-redo).
 
 ### Undo and redo
@@ -254,7 +261,7 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 through one history of up to 200 steps. The keys work on the Scope tab when no text field has the
 focus and no menu, dialog or editor is open. Undo steps are:
 
-- annotation changes (add, move, change, delete);
+- annotation changes (add, move, change, delete, duplicate);
 - an **Apply** in the trace editor: its color, own time window and label change together, as one
   step;
 - making the zoom traces of a zoom area, copying a trace with `Alt`/`Option`, and **Delete zoom**;
@@ -277,14 +284,16 @@ keyboard (drawing a zoom area or an annotation needs a pointer):
 - In an editor or a legend's settings, `Enter` applies (also on a check box, a radio button or a
   closed list) and `Esc` closes it without changes. Moving the focus out of it with `Tab` or
   `Shift`+`Tab` closes it too, and the focus goes back to its box or legend.
-- The tool keys and Undo/Redo: see [Annotations](#annotations) and [Undo and redo](#undo-and-redo).
+- The tool keys, `Ctrl+D`/`⌘D` (duplicate the selected annotation) and Undo/Redo: see
+  [Annotations](#annotations) and [Undo and redo](#undo-and-redo). Like the tool keys, `Ctrl`/`⌘`
+  with Z, Y or D follows the physical key.
 
 ### Saving
 
 | Save ▾ | What you get |
 |---|---|
-| **LNB session…** | `<notebook>.oahu.json` (`oahu.oahu.json` for `.trc` files, without the file name and fingerprint): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own time windows, zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels and annotations. Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
-| **Display preset…** | `<title>.preset.json`: the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size and the language. Open it with **Open ▾ ▸ Display preset…**. |
+| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own time windows, zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
+| **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size and the language. Open it with **Open ▾ ▸ Display preset…**. |
 | **Data (.mat, .dat, original files)…** | The export dialog (below). |
 | **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |
 
@@ -296,7 +305,7 @@ The export dialog:
 
 | Option | Choices |
 |---|---|
-| Traces | The notebook's traces that are on or were shown since the notebook opened (turn a trace on to add it; a zoom trace or an XY or 3D axis adds the trace it shows), with their point and segment counts. The traces that are on are ticked. |
+| Traces | Every trace of the notebook (not the zoom traces), with its point and segment counts; the headers of traces not shown yet are read when the dialog opens. The traces that are on are ticked. A trace whose header cannot be read is listed as "cannot be read: original file only". |
 | Range | Current view (the timebase window, or each trace's own window) or the full record |
 | Format | MATLAB `.mat` (all traces in one file); `.dat` with time and amplitude (the scope's MATLAB format); `.dat` with amplitude only; the notebook's original files (`.trc`, `.lss`, `.png`) |
 | File name | Title and number, as the scope names its files (`C1--Trace--00000.dat`) |
@@ -340,7 +349,8 @@ say so, they stay blank until it is restored, and **Save ▾ ▸ Image** says wh
 - The browser's local storage keeps only your language, the last display preset you saved or
   opened, and the last 8 trace colors you applied.
 - A saved LNB session contains the notebook's file name, size and a fingerprint (a hash of its first
-  and last bytes), so that O‘ahu can tell whether the session belongs to the open file. Keep that in
+  and last bytes), so that O‘ahu can tell whether the session belongs to the open file; for `.trc`
+  files, the first file's name and the size and fingerprint of the files together. Keep that in
   mind before sharing a session file.
 
 ## Supported files

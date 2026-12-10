@@ -177,6 +177,7 @@ export function createScopeView(container, o) {
   const xy = createXYPanes({
     get renderer() { return renderer; }, // the current one: a new one after a restored WebGL context
     ctx, state, t, windowOf, displayName, load, font: legendFont,
+    unitOf: (n) => unitOf(n), // its legend's time/div in the X trace's horizontal unit
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
     names: () => names,
@@ -184,11 +185,13 @@ export function createScopeView(container, o) {
   // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
   const xyz = createXYZPanes({
     overlay, ctx, state, t, windowOf, displayName, load, schedule, font: legendFont,
+    unitOf: (n) => unitOf(n),
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
     names: () => names,
     onEdit: () => o.onTraceChange?.(null),
     legendBox: (p) => legendBounds[p] ?? null, // the toolbar keeps clear of it
+    aside: () => paneKindsAside,
   });
   let xyDrop = null;        // while a box is dragged: {pane, axis} of the XY/3D axis slot under it (pane -1: none)
   let paneKindsAside = {};  // kinds of panes a smaller layout dropped, back when they return (panes.js keepPaneKinds)
@@ -207,7 +210,7 @@ export function createScopeView(container, o) {
   }
   // Horizontal unit (TRC HORUNIT) of the notebook's traces whose header was read: by load(), or
   // ahead for the non-channel traces (readUnits) so their box and editor are right while they are off.
-  const hUnit = {};
+  const hUnit = nameMap();
 
   const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory, onReadError: o.onReadError });
   let disposed = false;
@@ -644,7 +647,9 @@ export function createScopeView(container, o) {
   let workerFailed = false; // reported once
   async function load(n, first = false) {
     const name = sourceOf(n);
-    if (!Object.hasOwn(entryOf, name) || state.data[name] || state.progress[name] !== undefined) return;
+    // A trace whose samples could not be read is not read again: the file is the same, and each
+    // failure would add its banner once more (legend Apply, layout change, preset or session).
+    if (!Object.hasOwn(entryOf, name) || state.data[name] || state.progress[name] !== undefined || state.failed[name]) return;
     state.progress[name] = 0;
     refreshStrip();
     try {
@@ -1413,8 +1418,8 @@ export function createScopeView(container, o) {
   function editTimebase(el) {
     if (editorOpen() && editor.kind === 'timebase') { editor.focus(); return; }
     if (!state.view) return;
-    const { tStart, tEnd } = state.view;
-    const shown = { perDiv: (tEnd - tStart) / 10, center: (tStart + tEnd) / 2 };
+    // The centre as the trace editor shows its own window: 0 when only a rounding error away from it.
+    const shown = { perDiv: (state.view.tEnd - state.view.tStart) / 10, center: windowCenter(state.view) };
     editor = openTimebaseEditor({
       container,
       anchor: el.getBoundingClientRect(),
@@ -1620,6 +1625,31 @@ export function createScopeView(container, o) {
     o.onTraceChange?.(n);
   }
 
+  /**
+   * Change the pane grid (Layout menu, a display preset's layout): every trace goes to its chosen
+   * pane, or to the last pane when the grid has no such pane, and from there to the last time pane
+   * when the last pane is an XY or 3D pane (panes.js gatherOnTimePane). Panes that still exist
+   * keep their type, zero-level setting and legend corner and arrangement; the types of panes that
+   * go are set aside until a layout has them again. Not an undo step.
+   */
+  function changeGrid(grid) {
+    // The zoom dialog lists the panes, and its area belongs to one: it closes.
+    if (editorOpen() && editor.kind === 'zoom') closeEditor();
+    state.grid = grid;
+    const count = grid.rows * grid.cols;
+    // Each trace's chosen pane (or its pane now), then moved into the grid; the traces of panes
+    // that are gone onto the last pane, or the last time pane before it.
+    const wanted = wantedPanes(state.paneOf, chosenPane);
+    ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(wanted,
+      reassignPanes(wanted, count), keepPaneKinds(state.paneKind, count, paneKindsAside), count));
+    state.paneOf = nameMap(state.paneOf);
+    xy.clear();
+    keepZeroLevels();
+    keepLegendSettings();
+    refreshStrip();
+    schedule();
+  }
+
   // ---- interaction --------------------------------------------------------------------------
   function paneAt(x, y) {
     return rects().findIndex((r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
@@ -1682,6 +1712,33 @@ export function createScopeView(container, o) {
     }
     schedule();
   }, { passive: false });
+
+  // Safari: a trackpad pinch comes as gesture events (GestureEvent, WebKit only), where the other
+  // browsers send Ctrl + wheel turns (above). Over the stage it never zooms the page: over a time
+  // or XY pane it zooms time about the pointer as the wheel does, over a 3D pane its view. (Not
+  // on a touch screen: there a pinch also comes as touches, which the panes take themselves.)
+  const trackpadPinch = (e) => !(navigator.maxTouchPoints > 0) && (e.preventDefault(), true);
+  let pinchScale = 1;
+  stage.addEventListener('gesturestart', (e) => { if (trackpadPinch(e)) pinchScale = 1; });
+  stage.addEventListener('gestureend', (e) => trackpadPinch(e));
+  stage.addEventListener('gesturechange', (e) => {
+    if (!trackpadPinch(e)) return;
+    if (!state.view || !(e.scale > 0) || !Number.isFinite(e.scale)) return;
+    const factor = pinchScale / e.scale; // fingers apart: < 1, a shorter window
+    pinchScale = e.scale;
+    const at = stagePoint(e);
+    const p = paneAt(at.x, at.y);
+    if (xyz.isXYZ(p)) {
+      // As a wheel turn of the same zoom (OrbitControls dollies on deltaY).
+      xyz.wheel(p, { deltaY: 1500 * Math.log(factor), deltaMode: 0, clientX: e.clientX, clientY: e.clientY });
+      return;
+    }
+    if (!onPanes(e) && !e.target?.classList?.contains('scope-legend-hit')) return;
+    const r = rects()[p >= 0 ? p : 0];
+    const f = Math.min(1, Math.max(0, (at.x - r.x) / r.w));
+    changeWindows(targetsAt(p), (w) => zoomWindow(w, f, factor));
+    schedule();
+  });
 
   // Presses on the panes (zoom.js pressAction):
   //   pan        Alt/Option + left drag or middle drag (any annotation tool), one finger (touch,
@@ -2008,45 +2065,49 @@ export function createScopeView(container, o) {
      * time pane when the last pane is an XY or 3D pane (panes.js gatherOnTimePane). Panes that
      * still exist keep their type, zero-level setting and legend corner and arrangement.
      */
-    setGrid(grid) {
-      // The zoom dialog lists the panes, and its area belongs to one: it closes.
-      if (editorOpen() && editor.kind === 'zoom') closeEditor();
-      state.grid = grid;
-      const count = grid.rows * grid.cols;
-      // Each trace's chosen pane (or its pane now), then moved into the grid; the traces of panes
-      // that are gone onto the last pane, or the last time pane before it.
-      const wanted = wantedPanes(state.paneOf, chosenPane);
-      ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(wanted,
-        reassignPanes(wanted, count), keepPaneKinds(state.paneKind, count, paneKindsAside), count));
-      state.paneOf = nameMap(state.paneOf);
-      xy.clear();
-      keepZeroLevels();
-      keepLegendSettings();
-      refreshStrip();
-      schedule();
-    },
+    setGrid: (grid) => changeGrid(grid),
     /** Show or hide a trace (loads it on first show). */
     setVisible: (name, on) => setVisible(name, on),
+    /**
+     * The pane each trace goes back to when a layout has it (see setGrid), as {name: pane}: a copy,
+     * for LNB sessions (preset.js sessionFromState o.chosen).
+     */
+    chosenPanes: () => ({ ...chosenPane }),
+    /** Kinds of the panes a smaller layout set aside ({pane: entry}, a copy), for LNB sessions. */
+    panesAside: () => Object.fromEntries(Object.entries(paneKindsAside).map(([p, e]) => [p, { ...e }])),
     /**
      * Apply a saved state patch (session/preset, preset.js applySession/applyPreset): grid, panes,
      * visibility, colours, frames, view, aliases, zero levels and legend corners and arrangements
      * (kept only for panes the grid has), legend font size; then (R15 sessions) the own time
      * windows (`window`: authoritative for the notebook's non-channel traces) and last the zoom
      * traces (`zooms`: the current ones are dropped, these added; a missing frame comes from the
-     * source when it loads). An open editor is closed first (its edits were of the state before).
-     * Not an undo step: the caller clears the undo timeline after a session.
+     * source when it loads). A session's `chosenPane` (trace -> pane) and `paneKindsAside` (pane ->
+     * kind entry) are what a larger layout brings back (see setGrid). o.preset: a display preset's
+     * patch, whose layout is a layout change like the Layout menu's (its paneOf, the panes now
+     * moved into its grid, is no choice of panes). An open editor is closed first (its edits were
+     * of the state before). Changed colours are one undo step (the scope labels follow them); the
+     * rest is not undoable: the caller clears the undo timeline after a session.
+     * @param {Object} patch
+     * @param {{preset?: boolean}} [o]
      */
-    applyState(patch) {
+    applyState(patch, { preset = false } = {}) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      const { alias, window: windows, zooms, ...rest } = patch;
+      const { alias, window: windows, zooms, chosenPane: chosen, paneKindsAside: aside, ...rest } = patch;
+      const presetGrid = preset && isObject(rest.grid) ? rest.grid : null;
+      if (preset) { delete rest.grid; delete rest.paneOf; }   // changeGrid below
       const colors = state.color;
       const paneOfBefore = state.paneOf;
-      if (rest.paneKind) paneKindsAside = {};   // a session's panes replace the set-aside ones
+      // A session's panes replace the set-aside ones (by those it set aside, when it kept them).
+      if (rest.paneKind) paneKindsAside = isObject(aside) ? { ...aside } : {};
       Object.assign(state, rest);
       for (const k of NAME_MAPS) if (isObject(rest[k])) state[k] = nameMap(rest[k]);
-      // Panes a session or preset set are chosen, unless only moved into its grid (choosePanes).
+      // Panes a session set are chosen, unless only moved into its grid (choosePanes); a session
+      // that kept the chosen panes sets them as they were.
       if (isObject(rest.paneOf)) chosenPane = nameMap(choosePanes(chosenPane, rest.paneOf, state.grid.rows * state.grid.cols));
+      if (isObject(chosen)) {
+        for (const [n, p] of Object.entries(chosen)) if (names.includes(n) && Number.isInteger(p) && p >= -1) chosenPane[n] = p;
+      }
       // Changed colours (a preset's) as one undo step, so the scope labels follow them: a colour
       // change is undoable wherever it comes from (as in the trace editor); the preset's other
       // display settings are not, so undo right after a preset reverts its colours only.
@@ -2076,12 +2137,14 @@ export function createScopeView(container, o) {
       keepZeroLevels();
       keepLegendSettings();
       state.paneKind = keepPaneKinds(state.paneKind, state.grid.rows * state.grid.cols, paneKindsAside);
-      // A preset's layout (its paneOf is the current one, reassigned; a session brings its own panes).
+      // A session without panes (saved before pane types) keeps the current kinds: traces it moved
+      // onto a last pane that is an XY or 3D pane go to a time pane.
       if (rest.grid && rest.paneOf && !rest.paneKind) {
         ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(paneOfBefore, state.paneOf,
           state.paneKind, state.grid.rows * state.grid.cols));
         state.paneOf = nameMap(state.paneOf);
       }
+      if (presetGrid) changeGrid(presetGrid);
       xy.clear();
       for (const n of names) if (state.visible[n]) load(n);
       refreshStrip();
@@ -2112,7 +2175,7 @@ export function createScopeView(container, o) {
      * fractions), sources, target}, or null (headless checks).
      */
     get lastZoomRequest() {
-      return lastZoomRequest && structuredClone(lastZoomRequest);
+      return lastZoomRequest && JSON.parse(JSON.stringify(lastZoomRequest)); // (plain numbers and names)
     },
     /**
      * Redraw everything, e.g. after the language changed (the strip's texts are translated). An

@@ -191,7 +191,7 @@ const KEYS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty
   'from', 'to', 'at', 'box', 'space', 'pane', 'trace', 't', 'v', 'width', 'heads', 'fill', 'axis', 'text',
   'fontSize', 'hidden', 'boxed', 'stacked', 'dash', 'unit', 'legendArrangements', 'windows', 'zooms', 'source',
   'window', 'home', 'frame', 'alias', 'Zc1', 'Zc2', 'zc2', 'C16', 'C17', 'k'.repeat(200), 'panes', 'z', 'mode',
-  'range'];
+  'range', 'chosenPanes', 'panesAside', 'chosen'];
 
 const PRESET_SCHEMAS = ['oahu.preset/1', ' oahu.preset/1 ', 'oahu.preset/01', 'oahu.preset/2', 'oahu.preset/0',
   'oahu.preset/99999999999999999999', 'OAHU.preset/1', 'oahu.Preset/1', 'oahu.preset/1x', 'oahu.preset/-1',
@@ -316,6 +316,11 @@ const BOUNDARIES = {
     { 256: { kind: 'xy', x: 'C1', y: 'C2' } }, { '007': { kind: 'xy', x: 'C1', y: 'C2' } },
     { constructor: { kind: 'xy', x: 'C1', y: 'C2' } }],
   range: ['view', 'all', 'All', '', null],
+  // Chosen panes (session chosenPanes entries, a zoom entry's chosen) and kinds set aside.
+  chosenPanes: [-2, -1, 0, 3, 255, 256, 1.5, '2', null],
+  chosen: [-2, -1, 0, 3, 255, 256, 1.5, '2', null],
+  panesAside: [null, {}, [], { 9: { kind: 'xy', x: 'C1', y: 'C2' } }, { 0: { kind: 'xyz', x: 't', y: 't', z: 'C1' } },
+    { 300: { kind: 'xy', x: 'C1', y: 'C2' } }],
   z: ['C1', 't', 'T', '', 'Zc1', null, 0],
   items: [null, {}, '', [], [null], [{}], [[]]],
   box: [null, {}, { schema: 'oahu.textbox/1' }, { schema: 'oahu.textbox/1', id: 'b', x: 0, y: 0 }],
@@ -512,6 +517,9 @@ const SESSION_DOCS = [
     plot3d: clone(CAMERA), aliases: { C1: 'V_{in}' }, legendArrangements: { 0: '2xN', 3: '1xN' },
     lineModes: { C1: 'dots', F1: 'line' },
     panes: { 1: { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' }, 3: { kind: 'xyz', x: 't', y: 'C1', z: 'F1', range: 'all' } },
+    // What a smaller layout hid: the pane each trace goes back to, the kinds of the panes beyond.
+    chosenPanes: { C2: 5, TP01: -1, F1: 3, Zc1: 2 },
+    panesAside: { 5: { kind: 'xy', x: 'C2', y: 'F1' }, 7: { kind: 'xyz', x: 'Zc1', y: 't', z: 'C1' }, 2: { kind: 'xy', x: 'C1', y: null } },
   }),
   // R15: own windows, zoom traces and aliases (some entries bad, one from a newer version, one that
   // follows the global view).
@@ -530,8 +538,9 @@ const SESSION_DOCS = [
         frame: { center: 0, perDiv: 2, name: 'C2' } },
       { name: 'Zc4', source: 'zc2', window: { tStart: 0, tEnd: 1 }, alias: '' },
       { name: 'Zc3', source: 'Zc1', window: { tStart: 0, tEnd: 1 } },
-      { name: 'Zc5', source: 'F1', window: { tStart: -1e-3, tEnd: 1e-3 }, follow: true, pane: 3 },
+      { name: 'Zc5', source: 'F1', window: { tStart: -1e-3, tEnd: 1e-3 }, follow: true, pane: 3, chosen: 6 },
     ],
+    chosenPanes: {},
     legendArrangements: { 0: 'Nx1', 1: '2xN', 255: '1xN' },
     panes: { 0: { kind: 'xy', x: 'Zc1', y: 'C1' }, 2: { kind: 'xyz', x: 'Zc3', y: 'zc2', z: 't' } },
   }),
@@ -781,7 +790,8 @@ const finiteSpan = (w) => Number.isFinite(w.tEnd - w.tStart);
 const isFrame = (fr) => plainObject(fr) && Number.isFinite(fr.center) && Number.isFinite(fr.perDiv) && fr.perDiv > 0;
 const isAlias = (a) => typeof a === 'string' && a.length <= MAX_ALIAS_LENGTH;
 const isPane = (p, count) => Number.isInteger(p) && p >= -1 && p < count;
-const ZOOM_FIELDS = ['name', 'source', 'window', 'home', 'visible', 'frame', 'pane', 'color', 'alias', 'follow'];
+const ZOOM_FIELDS = ['name', 'source', 'window', 'home', 'visible', 'frame', 'pane', 'chosen', 'color', 'alias',
+  'follow'];
 
 /** Property 1 for windows and zooms of a session value (R15). */
 function checkR15Value(v, code) {
@@ -803,7 +813,7 @@ function checkR15Value(v, code) {
     const ok = plainObject(z) && isZoomName(z.name) && !names.has(z.name) && isTraceName(z.source) &&
       isWindow(z.window) && isWindow(z.home) && typeof z.visible === 'boolean' &&
       (!Object.hasOwn(z, 'frame') || isFrame(z.frame)) && (!Object.hasOwn(z, 'pane') || isPane(z.pane, panes)) &&
-      (!Object.hasOwn(z, 'color') || HEX_UPPER.test(z.color)) && (!Object.hasOwn(z, 'alias') || isAlias(z.alias)) &&
+      (!Object.hasOwn(z, 'chosen') || isPane(z.chosen, panes)) && (!Object.hasOwn(z, 'color') || HEX_UPPER.test(z.color)) && (!Object.hasOwn(z, 'alias') || isAlias(z.alias)) &&
       (!FOLLOW || !Object.hasOwn(z, 'follow') || z.follow === true);
     expect(ok, code, () => `zoom ${brief(z)}`);
     expect(finiteSpan(z.window) && finiteSpan(z.home), 'session.value-view-span', () => `zoom ${brief(z)}`);
@@ -841,6 +851,10 @@ function checkSessionValue(v) {
   expect(v.annotations !== undefined && v.plot3d !== undefined, code, 'annotations or plot3d undefined');
   if (v.legendArrangements !== null) checkCorners(v.legendArrangements, panes, code, 'legendArrangements', LEGEND_ARRANGEMENTS);
   expect(v.panes === null || paneKindsOk(v.panes, panes, isTraceName), code, () => `panes ${brief(v.panes)}`);
+  // Only when the file had them (sessions saved before them have neither); panesAside never empty.
+  if (Object.hasOwn(v, 'chosenPanes')) checkTraceMap(v.chosenPanes, code, 'chosenPanes', (p) => isPane(p, panes));
+  expect(!Object.hasOwn(v, 'panesAside') || (paneKindsOk(v.panesAside, panes, isTraceName) &&
+    Object.keys(v.panesAside).length > 0), code, () => `panesAside ${brief(v.panesAside)}`);
   checkR15Value(v, code);
 }
 
@@ -871,7 +885,8 @@ function paneKindsOk(map, count, isName) {
 // lineMode: line modes (lines track); paneKind: the session's pane kinds (panes track).
 const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf'];
 const SESSION_PATCH_KEYS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame', 'grid', 'view',
-  'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize', 'alias', 'window', 'zooms', 'paneKind'];
+  'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize', 'alias', 'window', 'zooms', 'paneKind',
+  'chosenPane', 'paneKindsAside'];
 
 const isZoomOf = (state) => (n) => Object.hasOwn(state.zoom ?? {}, n);
 /** The file's own traces: keys of state.color that are not zoom traces. */
@@ -946,6 +961,24 @@ function checkSessionPatch(patch, session, state) {
     const known = new Set([...realNames(state), ...zoomNames]);
     expect(paneKindsOk(patch.paneKind, Math.min(count, 256), (n) => known.has(n)), code,
       () => `paneKind ${brief(patch.paneKind)} for ${count} panes`);
+  }
+  // Kinds set aside: with panes only, of panes beyond the grid, axes as for paneKind; never empty.
+  expect(!Object.hasOwn(patch, 'paneKindsAside') || !!patch.paneKind, code, 'paneKindsAside without paneKind');
+  if (patch.paneKindsAside) {
+    const zoomNames = session.zooms ? (patch.zooms ?? []).map((z) => z.name) : Object.keys(state.zoom ?? {});
+    const known = new Set([...realNames(state), ...zoomNames]);
+    const aside = patch.paneKindsAside;
+    expect(paneKindsOk(aside, 256, (n) => known.has(n)) && Object.keys(aside).length > 0 &&
+      Object.keys(aside).every((p) => Number(p) >= count), code, () => `paneKindsAside ${brief(aside)} for ${count} panes`);
+  }
+  // Chosen panes: with the session's chosenPanes only, every one of the file's traces it places.
+  expect(Object.hasOwn(patch, 'chosenPane') === !!session.chosenPanes, code, 'chosenPane without chosenPanes or the other way');
+  if (patch.chosenPane) {
+    const real = new Set(realNames(state));
+    expect(plainObject(patch.chosenPane), code, 'chosenPane');
+    for (const [n, p] of Object.entries(patch.chosenPane)) {
+      expect(real.has(n) && isPane(p, MAX_GRID * MAX_GRID), `${code}-chosen`, () => `chosenPane.${n} = ${brief(p)}`);
+    }
   }
   // A frame in the state is {center, perDiv}: scope.js spreads it into objects that already have
   // a name (zero-level markers) and a unit, colour and alias (pane info for the annotations).
@@ -1037,7 +1070,8 @@ function checkR15Patch(patch, session, state, count) {
  * the patch's (scope.js addZoom). Does not modify its arguments.
  */
 function applyPatch(state, patch) {
-  const { alias, window, zooms, ...rest } = patch;
+  // chosenPane and paneKindsAside are no state fields (the scope keeps them; sessionFromState o).
+  const { alias, window, zooms, chosenPane, paneKindsAside, ...rest } = patch;
   const next = { ...state, ...rest };
   if (alias) next.alias = { ...(state.alias ?? {}), ...alias };
   if (window) next.window = { ...window };
@@ -1187,8 +1221,11 @@ function checkSession(input, rng, stats) {
     const next = applyPatch(state, patch);
     const nSnap = snap(next);
     const file = rng.pick(FILES);
+    // The scope's chosen panes and set-aside kinds after the patch (scope.js applyState).
+    const chosen = patch.chosenPane ? { ...(state.paneOf ?? {}), ...patch.chosenPane } : undefined;
     const o = { file, annotations: v.annotations, plot3d: v.plot3d, version: rng.pick([undefined, '0.1.0']),
-      ...(rng.chance(0.5) ? { base: v } : {}) };
+      ...(rng.chance(0.5) ? { base: v } : {}), ...(chosen ? { chosen } : {}),
+      ...(patch.paneKindsAside ? { aside: patch.paneKindsAside } : {}) };
     const saved = call('session.from-state-throws', () => sessionFromState(next, o));
     expect(snap(next) === nSnap, 'session.from-state-mutates', 'sessionFromState changed the state');
     expect(saved !== null, 'session.from-state-invalid', 'sessionFromState returned null');
@@ -1230,6 +1267,17 @@ function checkSession(input, rng, stats) {
     if (arrangements && json(saved.legendArrangements) !== json(arrangements)) throw lost('legendArrangements');
     if (patch.paneKind && json(saved.panes) !== json(patch.paneKind)) throw lost('panes');
     if (Object.keys(patch.paneKind ?? {}).length) stats.panePatches++;
+    if (patch.chosenPane) stats.chosenPatches++;
+    if (patch.paneKindsAside) stats.asidePatches++;
+    // A chosen pane that is not the pane now is saved; one that is, is not.
+    if (chosen) {
+      for (const n of realNames(state)) {
+        const want = Object.hasOwn(chosen, n) && chosen[n] !== next.paneOf[n] ? chosen[n] : undefined;
+        const got = Object.hasOwn(saved.chosenPanes ?? {}, n) ? saved.chosenPanes[n] : undefined;
+        if (got !== want) throw lost(`chosenPanes.${n}`);
+      }
+    }
+    if (patch.paneKindsAside && json(saved.panesAside) !== json(patch.paneKindsAside)) throw lost('panesAside');
     checkR15RoundTrip(v, patch, saved, state, next, lost);
     stats.applied++;
   }
@@ -1484,7 +1532,7 @@ function fuzz(target, check) {
   const seed = SEEDS[target];
   const stats = FUZZ_STATS[target] = { seed, inputs: 0, accepted: 0, refused: 0, warnings: 0, applied: 0,
     annotations: 0, loaded: 0, refusedLoads: 0, zoomPatches: 0, windowPatches: 0, aliasPatches: 0, panePatches: 0,
-    known: {} };
+    chosenPatches: 0, asidePatches: 0, known: {} };
   const protos = protoNames();
   const run = (label, rebuild, input, rng) => {
     stats.inputs++;
@@ -1524,6 +1572,8 @@ test(`validate-fuzz: sessions: ${ITERATIONS} seeded inputs through validate, app
     `too few accepted or refused: ${json(stats)}`);
   assert.ok(stats.zoomPatches > 300 && stats.windowPatches > 300 && stats.aliasPatches > 300 && stats.panePatches > 300,
     `too few patches with zoom traces, own windows, aliases or pane kinds: ${json(stats)}`);
+  assert.ok(stats.chosenPatches > 300 && stats.asidePatches > 100,
+    `too few patches with chosen panes or pane kinds set aside: ${json(stats)}`);
 });
 
 test(`validate-fuzz: annotation lists: ${ITERATIONS} seeded inputs through load, save and load`, () => {

@@ -137,10 +137,22 @@ function mountPopover(o, form, first, info) {
     form.style.left = `${left - host.left - o.container.clientLeft}px`;
     form.style.top = `${top - host.top - o.container.clientTop}px`;
   };
-  place(o.anchor);
+  let anchorNow = o.anchor;
+  place(anchorNow);
   const reposition = (anchor) => {
+    anchorNow = anchor;
     if (form.isConnected && overlaps(form.getBoundingClientRect(), anchor)) place(anchor);
   };
+  // It grew (the axis rows of an XY or 3D pane type appeared) past the bottom or right of the
+  // window: placed again, so that Cancel and Apply stay in sight.
+  const grown = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(() => {
+    if (!form.isConnected) return;
+    const r = form.getBoundingClientRect();
+    const vw = doc.documentElement.clientWidth || win.innerWidth;
+    const vh = doc.documentElement.clientHeight || win.innerHeight;
+    if (r.bottom > vh || r.right > vw) place(anchorNow);
+  }) : null;
+  grown?.observe(form);
 
   // A press on a part that takes no focus (its title, a legend, the hint, the padding) focuses
   // the form rather than the page, so Escape still closes it and keys stay out of the scope.
@@ -159,9 +171,11 @@ function mountPopover(o, form, first, info) {
     if (e.key === 'Escape' && !composing && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); close(); }
     // Enter during Korean IME composition finishes the syllable; it must not submit.
     if (e.key === 'Enter' && (composing || e.isComposing || e.keyCode === 229)) { e.preventDefault(); return; }
-    // Enter on a check box, a radio button or a closed list applies the form, like in a text field.
+    // Enter on a check box, a radio button or a closed list applies the form, like in a text field;
+    // so does Enter on the form itself: Safari (WebKit) does not focus a check box, radio button or
+    // button that is clicked, the form (tabIndex -1) gets the focus instead.
     const choice = /^(checkbox|radio)$/.test(e.target.type) || (e.target.type === 'select-one' && !e.defaultPrevented);
-    if (e.key === 'Enter' && choice) { e.preventDefault(); form.requestSubmit(); }
+    if (e.key === 'Enter' && (choice || e.target === form)) { e.preventDefault(); form.requestSubmit(); }
   });
   const outside = (e) => {
     if (form.contains(e.target) || o.anchorElement?.contains(e.target)) return;
@@ -190,6 +204,7 @@ function mountPopover(o, form, first, info) {
 
   function close({ restoreFocus = true } = {}) {
     if (!form.isConnected && open !== handle) return;
+    grown?.disconnect();
     doc.removeEventListener('pointerdown', outside, true);
     doc.removeEventListener('keydown', escapeOutside);
     form.remove();
@@ -209,14 +224,16 @@ function mountPopover(o, form, first, info) {
  * What the focus leaving a popover's form does (mountPopover): 'stay' open (it went nowhere, into
  * the form, or onto the anchor by a pointer or a script: the host handles the anchor's clicks),
  * 'close', or 'back' (close, and the focus goes back to the anchor: it left by Tab or Shift+Tab for
- * another place). Tab or Shift+Tab onto the anchor itself (the Timebase box, just before the
- * popover) closes it there.
+ * another place, the browser's own controls included: in Safari, Tab past the last control of
+ * the page goes there, to no element). Tab or Shift+Tab onto the anchor itself (the Timebase box,
+ * just before the popover) closes it there.
  * @param {{to:boolean, inForm:boolean, onAnchor:boolean, tabbing:boolean}} o
  *        to: it went to an element; tabbing: a Tab key moved it
  * @returns {'stay'|'close'|'back'}
  */
 export function focusLeaveAction({ to, inForm, onAnchor, tabbing }) {
-  if (!to || inForm || (onAnchor && !tabbing)) return 'stay';
+  if (!to) return tabbing ? 'back' : 'stay';
+  if (inForm || (onAnchor && !tabbing)) return 'stay';
   return tabbing && !onAnchor ? 'back' : 'close';
 }
 

@@ -2,12 +2,16 @@ import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { parseLss, decodeText } from '../js/lnb.js';
 import {
-  gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, restorePanes, choosePanes, wantedPanes,
+  gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, choosePanes, wantedPanes,
   initialView,
   lssTimeWindow, headerVerticalFrame, niceStep, LAYOUT_PRESETS, copyFrame, horizontalDelay, timebaseView,
   zeroLevelMarkers, legendBox, legendLayout, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
   LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT, layoutChoice, legendLineRoom,
 } from '../js/layout.js';
+
+/** Panes in a new grid as scope.js setGrid puts them (before gatherOnTimePane): each trace to its
+ * chosen pane (wantedPanes), then moved into the grid (reassignPanes). */
+const restorePanes = (paneOf, chosen, paneCount) => reassignPanes(wantedPanes(paneOf, chosen), paneCount);
 import { gatherOnTimePane, keepPaneKinds } from '../js/panes.js';
 
 test('layout: MAUI grid modes (Quattro is 2x2, Quad is 4 stacked)', () => {

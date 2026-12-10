@@ -3,7 +3,7 @@ import { buildTrc, buildLnb, buildLss } from './fixtures.js';
 import { parseTrc, parseTrcHeader, timeAt } from '../js/trc.js';
 import { openLnb, fromBytes, readEntry } from '../js/lnb.js';
 import { buildPyramid } from '../js/lod.js';
-import { datChunks, matParts } from '../js/export.js';
+import { datChunks, matParts, formatG, nominalInterval } from '../js/export.js';
 import {
   I18N, RAW_BUDGET, FORMATS, rangeIndices, startTime, estimateDatBytes, originalEntries, zipOverhead,
   formatBytes, formatSeconds, planExport, readRows, loadExportTrace, matFileParts, exportTraceList, uniqueFileName,
@@ -174,6 +174,24 @@ test('export-dialog: startTime adds the nominal interval once per row', () => {
   for (let i = 0; i < 1000; i++) time += 8e-8;
   assert.equal(startTime(-0.1, Math.fround(8e-8), 1000), time);
   assert.equal(startTime(-0.1, 8e-8, 0), -0.1);
+  // A row far into a long record: the same sum as the loop (export.js accumulate).
+  time = -0.1;
+  for (let i = 0; i < 3000000; i++) time += 5e-9;
+  assert.equal(startTime(-0.1, 5e-9, 3000000), time);
+});
+
+test('export-dialog: the time column estimate follows the running sum the export writes', () => {
+  // A long record whose times drift in their last digits: most take all 10 significant digits.
+  const rows = 1000000;
+  const h = { dt: nominalInterval(0.2 / rows), t0: -0.1, segments: [], segmentCount: 1, gain: 0.001, offset: 0, word: true };
+  const timeColumn = estimateDatBytes(h, 0, rows, 'time+amplitude', [0, 0]) - estimateDatBytes(h, 0, rows, 'amplitude', [0, 0]);
+  let actual = 0;
+  let time = -0.1;
+  for (let i = 0; i < rows; i++) {
+    actual += formatG(time, 10, 2).length + 1;
+    time += h.dt;
+  }
+  assert.ok(Math.abs(timeColumn - actual) <= 0.02 * actual, `estimate ${timeColumn}, actual ${actual}`);
 });
 
 test('export-dialog: a range export has exactly the lines of a full export (.dat)', async () => {
@@ -387,25 +405,27 @@ test('export-dialog: two traces of one name are one row; header and samples come
   assert.deepEqual(originals.files.map((f) => [f.name, f.entry.offset]), [['C1.trc', 0], ['C1(2).trc', parts[0].length]]);
 });
 
-test('export-dialog: exportWindows adds the Setup.lss window of a trace the scope has not loaded', () => {
+test('export-dialog: exportWindows keeps the windows the view shows; a Setup.lss window of an FFT goes', () => {
   const w = (tStart, tEnd) => ({ tStart, tEnd });
-  const own = { F2: w(0, 1), Zc1: w(2, 3) };
+  // The scope put the Setup.lss windows of F1, F2 and F4 in its state when it opened; the user made
+  // F3 follow the timebase again (its window is gone), F2 has a window of its own now.
+  const own = { F1: w(1e-3, 1.5e-3), F2: w(0, 1), F4: w(8, 9), Zc1: w(2, 3) };
   const lss = { F1: w(1e-3, 1.5e-3), F2: w(4, 5), F3: w(6, 7), F4: w(8, 9), F5: w(1, 2) };
   const traces = [
     { header: { name: 'C1', hUnit: 'S' } },
-    { header: { name: 'F1', hUnit: 'S' } },   // never loaded: its Setup.lss window
-    { header: { name: 'F2', hUnit: 'S' } },   // own window set before its data came: kept
-    { header: { name: 'F3', hUnit: 'S' } },   // loaded, following the timebase again: none
-    { header: { name: 'F4', hUnit: 'Hz' } },  // an FFT: its Setup.lss window is no time window
+    { header: { name: 'F1', hUnit: 'S' } },   // its Setup.lss window, still shown: kept
+    { header: { name: 'F2', hUnit: 'Hz' } },  // a window that is not the Setup.lss one: kept
+    { header: { name: 'F3', hUnit: 'S' } },   // follows the timebase: its Setup.lss window does not come back
+    { header: { name: 'F4', hUnit: 'Hz' } },  // an FFT the scope has not settled yet: no time window
     { name: 'F5', error: 'VERTICAL_GAIN' },   // unreadable
   ];
-  const out = exportWindows(own, lss, traces, { F3: { header: { name: 'F3' } } });
-  assert.deepEqual({ ...out }, { F2: w(0, 1), Zc1: w(2, 3), F1: w(1e-3, 1.5e-3) });
-  assert.ok(out.F1 !== lss.F1, 'a copy');
-  assert.deepEqual(Object.keys(own), ['F2', 'Zc1'], 'own unchanged');
-  const odd = exportWindows({}, { constructor: w(0, 1) }, [{ header: { name: 'constructor', hUnit: 's' } }], {});
-  assert.deepEqual({ ...odd }, { constructor: w(0, 1) }, 'a name like an Object member');
-  assert.deepEqual({ ...exportWindows(own, {}, traces, {}) }, own, 'no Setup.lss windows');
+  const out = exportWindows(own, lss, traces);
+  assert.deepEqual({ ...out }, { F1: w(1e-3, 1.5e-3), F2: w(0, 1), Zc1: w(2, 3) });
+  assert.deepEqual(Object.keys(own), ['F1', 'F2', 'F4', 'Zc1'], 'own unchanged');
+  const odd = exportWindows({ constructor: w(0, 1) }, { constructor: w(0, 1) }, [{ header: { name: 'constructor', hUnit: 'Hz' } }]);
+  assert.deepEqual({ ...odd }, {}, 'a name like an Object member');
+  assert.deepEqual({ ...exportWindows(own, {}, traces) }, own, 'no Setup.lss windows');
+  assert.deepEqual({ ...exportWindows({}, lss, traces) }, {}, 'none added');
 });
 
 test('export-dialog: traces without samples in the range are left out', async () => {

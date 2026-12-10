@@ -1,5 +1,6 @@
 // Tiny observable store: the whole app state is one plain object that is replaced, never
-// mutated, so subscribers can compare old and new values by reference. Undo/redo comes later.
+// mutated, so subscribers can compare old and new values by reference. (Undo/redo is the scope
+// view's, js/history.js.)
 
 /**
  * @template S

@@ -22,6 +22,7 @@
 import { xyPairs } from './align.js';
 import { drawXY, xyCaption, firstSegmentNote } from './xyview.js';
 import { formatPerDiv } from './view.js';
+import { horizontalUnit } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
 import {
   PANE_KINDS, SELECTABLE_PANE_KINDS, PANE_AXES, TIME_AXIS, paneKindOf, xySlots, slotAt, nearestPoint, xyToPane, formatValue,
@@ -45,6 +46,8 @@ const MUTED = '#707070';
  * @param {(n:string) => (number|undefined)} [o.progressOf]  loading progress of a trace (a zoom
  *        trace: its source's); default state.progress[n]
  * @param {(n:string) => ({tStart:number,tEnd:number}|null)} o.windowOf
+ * @param {(n:string) => (string|undefined)} [o.unitOf]  horizontal unit of a trace's samples
+ *        (TRC HORUNIT; undefined while unknown): the legend's time/div is in it
  * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
  * @param {(n:string) => void} o.load           start loading a trace (no-op when loading/loaded)
  * @param {() => string[]} o.names              every trace name
@@ -109,7 +112,8 @@ export function createXYPanes(o) {
     if (!x || !y) return [{ text: o.t('xy.unassigned'), color: MUTED, math: false }];
     const lines = [];
     const w = o.windowOf(x);
-    if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, 'S'), color: '#212121', math: false });
+    // In the X trace's horizontal unit, as a time pane's legend (an FFT: Hz).
+    if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, horizontalUnit(o.unitOf?.(x))), color: '#212121', math: false });
     const fx = state.frame[x], fy = state.frame[y];
     if (fx && fy) {
       const unit = (n) => o.traceData(n)?.vUnit || '';
@@ -344,25 +348,27 @@ export function paneTypeSection(doc, o) {
     const v = o.entry[axis];
     selects[axis].value = [...selects[axis].options].some((op) => op.value === v) ? v : '';
   }
-  const sync = () => {
+  /** fill: the kind was just chosen, so its empty axes take the defaults (not when the settings
+   * open on a pane of that kind: an axis left empty, or emptied by a deleted zoom trace, stays so). */
+  const sync = (fill = false) => {
     const k = current();
     showAxes(k);
     // XY and 3D panes have no zero levels: hide that option of the legend settings meanwhile.
     const zero = el.closest('form')?.querySelector('input[name="zeroLevels"]')?.closest('label');
     if (zero) zero.hidden = k !== 'yt';
-    if (k !== 'yt') {
+    if (fill && k !== 'yt') {
       for (const axis of PANE_AXES[k]) if (!selects[axis].value && defaults[k][axis]) selects[axis].value = defaults[k][axis];
     }
   };
   el.addEventListener('change', (e) => {
-    if (e.target.name === 'paneKind') sync();
+    if (e.target.name === 'paneKind') sync(true);
     // Time on one axis only: choosing it for one clears it on the others.
     else if (e.target.value === TIME_AXIS) {
       for (const axis of PANE_AXES.xyz) if (selects[axis] !== e.target && selects[axis].value === TIME_AXIS) selects[axis].value = '';
     }
   });
   // The form is attached after this returns: sync once it is.
-  queueMicrotask(sync);
+  queueMicrotask(() => sync());
   return {
     element: el,
     value: () => {
