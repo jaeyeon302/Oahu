@@ -379,8 +379,13 @@ export function createScopeView(container, o) {
     return LEGEND_CORNERS.includes(corner) ? corner : 'tr';
   }
 
-  /** Arrangement of a pane's legend items. */
+  // An arrangement picked in the open legend popover but not applied yet: drawn on screen only,
+  // never stored, so Save ▸ LNB session and Save ▸ Image keep the applied one.
+  let legendPreview = null; // {pane, arrangement}
+
+  /** Arrangement of a pane's legend items (the popover's preview first). */
   function arrangementOf(p) {
+    if (legendPreview?.pane === p) return legendPreview.arrangement;
     const a = Object.hasOwn(state.legendArrangements ?? {}, p) ? state.legendArrangements[p] : null;
     return LEGEND_ARRANGEMENTS.includes(a) ? a : LEGEND_ARRANGEMENT;
   }
@@ -499,7 +504,7 @@ export function createScopeView(container, o) {
       corner,
       arrangement: arrangementOf(p),
       onPreview: (arrangement) => {
-        setArrangement(p, arrangement);
+        legendPreview = { pane: p, arrangement };
         schedule();
       },
       zeroLevels: state.zeroLevels.includes(p),
@@ -509,13 +514,17 @@ export function createScopeView(container, o) {
       onApply: ({ corner: next, arrangement, zeroLevels, fontSize }) => {
         if (next === 'tr') delete state.legendCorners[p];
         else state.legendCorners[p] = next;
+        legendPreview = null;
         setArrangement(p, arrangement);
         setZeroLevels(p, zeroLevels);
         state.legendFontSize = fontSize;
         schedule();
       },
       onClose: () => legendButtons[p]?.focus(),
-      onClosed: () => legendButtons[p]?.setAttribute('aria-expanded', 'false'),
+      onClosed: () => {
+        legendButtons[p]?.setAttribute('aria-expanded', 'false');
+        if (legendPreview?.pane === p) { legendPreview = null; schedule(); }
+      },
     });
     button.setAttribute('aria-expanded', 'true');
   }
@@ -880,7 +889,10 @@ export function createScopeView(container, o) {
   async function exportCanvas(scale = 2) {
     await prepareLegends(scale);
     const model = stripModel();
+    const preview = legendPreview;
+    legendPreview = null;           // the image shows applied settings only
     render(scale);
+    legendPreview = preview;
     const width = glCanvas.clientWidth;
     const panesHeight = glCanvas.height / scale; // CSS px of the panes, as drawn
     const stripH = layoutDescriptorStrip(model, width).height;

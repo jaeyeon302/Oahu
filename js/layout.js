@@ -247,12 +247,16 @@ export function legendLayout(rect, widths, {
   const slots = Math.max(1, Math.floor((rect.h - 2 * (inset + pad)) / lineHeight));
   const room = Math.max(0, Math.floor(rect.w - 2 * (inset + pad)));
   const asked = arrangement === '1xN' ? 1 : arrangement === '2xN' ? 2 : n;
+  // The row count is chosen by the width of the whole table, before it is cut to the pane's
+  // height; choosing by the cut table would let a larger font (cut earlier, so narrower) show
+  // more items than a smaller one.
   let table = null;
   for (let rows = Math.min(asked, n); rows <= n; rows++) {
     const cols = Math.ceil(n / rows);
     if (table && cols === table.cols) continue; // same table as with fewer rows
     table = legendTable(widths, cols, slots, ellipsisWidth, gap);
-    if (cols === 1 || table.textWidth <= room) break;
+    const whole = legendTable(widths, cols, Infinity, 0, gap);
+    if (cols === 1 || Math.max(whole.textWidth, table.textWidth) <= room) break;
   }
   const { cols, colWidths, more, lines } = table;
   if (cols === 1) colWidths[0] = Math.min(colWidths[0], room);

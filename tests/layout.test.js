@@ -308,10 +308,12 @@ test('layout: a legend too tall for its pane ends with a "…" cell', () => {
   // Narrower still: 3 columns with the "…" need 249 px: 2 columns of 3 items and "…".
   const tighter = legendLayout({ ...rect, w: 260 }, widths, { ...o, arrangement: '2xN' });
   assert.deepEqual([tighter.rows, tighter.cols, tighter.lines, tighter.more, tighter.colWidths], [2, 2, 3, true, [75, 90]]);
-  // Only one row of room: 1 x N shows what fits in a row of 3 and ends with "…".
+  // Only one row of room: the whole table needs 2 columns to fit the width (3 need 249 px), so
+  // the one row shows the first item and "…". The columns are chosen before the height cut, so a
+  // larger font never shows more items than a smaller one.
   const flat = legendLayout({ x: 0, y: 0, w: 260, h: 30 }, widths, { ...o, arrangement: '1xN' });
-  assert.deepEqual([flat.rows, flat.cols, flat.lines, flat.more, flat.h], [1, 3, 2, true, 22]);
-  assert.deepEqual(flat.colWidths, [60, 90, 10]);
+  assert.deepEqual([flat.rows, flat.cols, flat.lines, flat.more, flat.h], [1, 2, 1, true, 22]);
+  assert.deepEqual(flat.cells.map((c) => c.item), [0, -1]);
   // No room at all: just the "…" cell.
   const tiny = legendLayout({ x: 0, y: 0, w: 1000, h: 20 }, widths, { ...o, arrangement: 'Nx1' });
   assert.deepEqual([tiny.lines, tiny.more, tiny.h, tiny.textWidth], [0, true, 22, 10]);
@@ -320,4 +322,23 @@ test('layout: a legend too tall for its pane ends with a "…" cell', () => {
 test('layout: pane rectangles without a label row give the panes the full height', () => {
   const [a, b] = paneRects({ rows: 2, cols: 1 }, 808, 608, { gap: 8, labelHeight: 0 });
   assert.deepEqual([a.h, b.y, b.h], [292, 308, 292]);
+});
+
+test('layout: a larger legend font never shows more items than a smaller one', () => {
+  // Invented item widths per px of font size (time/div first, then six traces).
+  const perPx = [5, 6, 7, 6, 5, 7, 6];
+  for (const [w, h] of [[280, 111.25], [295, 117.5], [231.5, 87.25], [180, 60], [320, 70], [140, 120], [400, 45]]) {
+    const rect = { x: 0, y: 0, w, h };
+    for (const arrangement of ['1xN', '2xN', 'Nx1']) {
+      let before = Infinity;
+      for (let size = 8; size <= 24; size++) {
+        const l = legendLayout(rect, perPx.map((k) => k * size), {
+          arrangement, lineHeight: (size * 4) / 3, gap: size, ellipsisWidth: size,
+        });
+        const shown = l ? l.lines : 0;
+        assert.ok(shown <= before, `${w}x${h} ${arrangement}: font ${size} shows ${shown} items, font ${size - 1} showed ${before}`);
+        before = shown;
+      }
+    }
+  }
 });
