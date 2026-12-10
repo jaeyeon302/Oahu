@@ -1,6 +1,6 @@
 import {
-  anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, leaderLine, pointToAnchor, scopeLabelText,
-  stackLabels, traceView,
+  anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, followTraces, leaderLine, pointToAnchor,
+  scopeLabelText, stackLabels, traceView,
 } from './annotate.js';
 import { withUnit } from './format.js';
 import {
@@ -31,6 +31,9 @@ export const I18N = {
     'annotate.fontSmaller': 'Decrease font size',
     'annotate.fontLarger': 'Increase font size',
     'annotate.border': 'Border',
+    // Text boxes: a white background, or none (the waveform shows through).
+    'annotate.background': 'Background',
+    'annotate.duplicate': 'Duplicate (Ctrl+D or ⌘D)',
     'annotate.color': 'Color',
     'annotate.customColor': 'Custom color',
     'annotate.lineWidth': 'Line width',
@@ -70,6 +73,8 @@ export const I18N = {
     'annotate.fontSmaller': '글자 크기 줄이기',
     'annotate.fontLarger': '글자 크기 키우기',
     'annotate.border': '테두리',
+    'annotate.background': '배경',
+    'annotate.duplicate': '복제 (Ctrl+D 또는 ⌘D)',
     'annotate.color': '색상',
     'annotate.customColor': '사용자 지정 색상',
     'annotate.lineWidth': '선 굵기',
@@ -113,6 +118,9 @@ const HEADS_KEYS = { none: 'annotate.headsNone', end: 'annotate.headsOne', both:
 const BOXED = new Set(['rect', 'ellipse']);
 /** Smallest side of a selected shape's focus box (px): an arrow's heads with the padding. */
 const MIN_FOCUS = 12;
+/** Kinds that Duplicate copies (scope labels belong to their trace), and how far the copy moves (px). */
+const DUPLICABLE = new Set(['arrow', 'rect', 'ellipse', 'text']);
+const DUPLICATE_OFFSET = 10;
 const activeLayers = new WeakMap();
 let layerNumber = 0;
 
@@ -318,10 +326,11 @@ function describe(item, panes, measure, valueAt, typeset) {
 
 /**
  * Scope labels follow their trace: drawn in the pane that shows it, hidden while it is off, and
- * not drawn at all while the label itself is turned off (hidden).
+ * not drawn at all while the label itself is turned off (hidden). Other items anchored to a trace
+ * follow it to the pane that shows it (followTraces).
  */
 function placeLabel(item, panes) {
-  if (item?.kind !== 'scopelabel') return item ?? null;
+  if (item?.kind !== 'scopelabel') return item ? followTraces(item, panes) : null;
   if (item.hidden) return null;
   if (Object.hasOwn(panes.get(item.pane)?.traces ?? {}, item.trace)) return item;
   for (const pane of panes.values()) {
@@ -423,6 +432,38 @@ function moveItem(item, dx, dy, panes) {
     return { ...label, t: item.t + dx / pane.rect.w * (tEnd - tStart) };
   }
   return { ...item, at: moved[0] };
+}
+
+/**
+ * Where Duplicate puts the copy of `item` (as drawn): `offset` px below and to the right, else
+ * above and to the left. moveItem keeps pane anchors in their pane by moving less, so a copy fits
+ * only when it moved the whole offset on both axes and every point stays in its pane. When neither
+ * fits, the one of them that stays in its panes and moved farther (a copy 3 px from the original
+ * would all but cover it); when neither stays, the one below and to the right. Pure.
+ * @param {Object} item                  arrow, line, rect, ellipse or text box
+ * @param {Map<number, PaneInfo>} panes  by pane index
+ * @param {number} [offset]              px
+ * @returns {Object}  the moved copy (`item` itself when it cannot move)
+ */
+export function duplicatePlacement(item, panes, offset = DUPLICATE_OFFSET) {
+  const anchorsOf = copy => [copy.at, copy.from, copy.to].filter(Boolean);
+  const pointOf = anchor => anchorToPoint(anchor, panes.get(anchor.pane));
+  const start = pointOf(anchorsOf(item)[0]);
+  const tries = [offset, -offset].map(d => {
+    const copy = moveItem(item, d, d, panes);
+    const shown = copy !== item && anchorsOf(copy).every(anchor => {
+      const point = pointOf(anchor);
+      return point && contains(panes.get(anchor.pane).rect, point);
+    });
+    const end = shown ? pointOf(anchorsOf(copy)[0]) : null;
+    const dx = start && end ? Math.abs(end.x - start.x) : 0;
+    const dy = start && end ? Math.abs(end.y - start.y) : 0;
+    return { copy, shown, fits: shown && dx > offset - 0.5 && dy > offset - 0.5, distance: Math.hypot(dx, dy) };
+  });
+  const fits = tries.find(attempt => attempt.fits);
+  if (fits) return fits.copy;
+  const shown = tries.filter(attempt => attempt.shown);
+  return shown.length ? shown.reduce((a, b) => (b.distance > a.distance ? b : a)).copy : tries[0].copy;
 }
 
 /**
@@ -658,6 +699,9 @@ export function createAnnotationLayer(container, {
           propertyButton({ key: 'annotate.border',
             patch: ({ box }) => ({ box: { ...box, border: hasBorder(box) ? null : box.color } }),
             pressed: ({ box }) => hasBorder(box) });
+          propertyButton({ key: 'annotate.background',
+            patch: ({ box }) => ({ box: { ...box, background: box.background === 'transparent' ? '#FFFFFF' : 'transparent' } }),
+            pressed: ({ box }) => box.background !== 'transparent' });
         } else if (item.kind === 'scopelabel') {
           // The label's box: frame and white background (boxed), or the text and leader only.
           propertyButton({ key: 'annotate.border',
@@ -666,6 +710,16 @@ export function createAnnotationLayer(container, {
         }
       }
       addColorControls(colors);
+      if (DUPLICABLE.has(item.kind)) {
+        const button = propertyControl('button', 'annotate.duplicate');
+        button.type = 'button';
+        const icon = svgElement('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': 'true' });
+        icon.append(svgElement('path', {
+          d: 'M5.5 5.5h8v8h-8z M10.5 3V2.5h-8v8H3', fill: 'none', stroke: 'currentColor', 'stroke-width': 1,
+        }));
+        button.append(icon);
+        button.addEventListener('click', duplicateSelected);
+      }
     }
     properties.setAttribute('aria-label', translate('annotate.properties'));
     for (const sync of syncProperties) sync(item);
@@ -1148,6 +1202,31 @@ export function createAnnotationLayer(container, {
     if (item?.kind === 'divlabel') editOverride(item);
   }
 
+  /**
+   * Duplicate (Ctrl/⌘+D, the properties bar): a copy of the selected arrow, line, shape or text box,
+   * DUPLICATE_OFFSET px below and to the right (above and to the left when that leaves its pane,
+   * duplicatePlacement), as one undo step; the copy is selected. false when nothing that can be
+   * copied is selected.
+   */
+  function duplicateSelected() {
+    const shown = tool === 'select' && selectedId ? shownItems.get(selectedId) : null;
+    if (!shown || !DUPLICABLE.has(shown.kind)) return false;
+    const { id: _, ...item } = shown;
+    let copy = duplicatePlacement(item, paneMap());
+    if (copy.kind === 'text') {
+      let id;
+      do {
+        id = `${prefix}-text-${++draftNumber}`;
+      } while (annotations.get(id));
+      copy = { ...copy, id, box: { ...copy.box, id } };
+    }
+    selectedId = annotations.add(copy);
+    propertiesDismissed = false;
+    render();
+    selection?.focus.focus({ preventScroll: true });
+    return true;
+  }
+
   /** Keys reach this layer only while it is on screen and nothing above it (a dialog) owns them. */
   function ownsKeys() {
     if (!container.isConnected || !container.getClientRects().length || !keysEnabled()) return false;
@@ -1165,6 +1244,9 @@ export function createAnnotationLayer(container, {
     const undo = (event.ctrlKey || event.metaKey) && key === 'z' && !event.shiftKey;
     const redo = ((event.ctrlKey || event.metaKey) && key === 'z' && event.shiftKey) ||
       (event.ctrlKey && key === 'y');
+    // Ctrl/⌘+D: by the typed letter, or the physical key when an input source (Korean) types another.
+    const duplicate = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey &&
+      (key === 'd' || (event.code === 'KeyD' && !/^[a-z]$/i.test(event.key)));
     if (key === 'escape' && gesture) {
       cancelGesture();
       render();
@@ -1176,7 +1258,10 @@ export function createAnnotationLayer(container, {
       selection.focus.focus({ preventScroll: true });
     } else if (undo || redo) {
       if (!(undo ? annotations.undo() : annotations.redo())) return;
-    } else if ((key === 'delete' || key === 'backspace') && selectedId) {
+    } else if (duplicate) {
+      if (!duplicateSelected()) return;
+    } else if ((key === 'delete' || key === 'backspace') && tool === 'select' && selectedId) {
+      // Only a selection that is shown (the Select tool's) is deleted.
       annotations.remove(selectedId);
     } else {
       return;
@@ -1229,6 +1314,12 @@ export function createAnnotationLayer(container, {
       activate();
       cancelGesture();
       tool = next;
+      // The selection is the Select tool's (outline, handles, properties bar): another tool drops it,
+      // so Delete never removes an item that is not shown as selected.
+      if (tool !== 'select') {
+        selectedId = null;
+        propertiesDismissed = false;
+      }
       svg.style.pointerEvents = tool === 'select' ? 'none' : 'auto';
       svg.style.cursor = tool === 'select' ? '' : 'crosshair';
       render();

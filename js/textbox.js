@@ -346,6 +346,33 @@ export function loadMathEngine() {
   return mathEngine;
 }
 
+// ---- Untrusted TeX -----------------------------------------------------------------------------
+// Formulas come from files (Setup.lss names and labels, LNB sessions, text boxes), so they are
+// checked before MathJax sees them: \mmlToken (the base package) sets any MathML attribute, e.g.
+// mglyph src (fetched while typesetting) or style/class/id (copied into the page with the SVG).
+// The other names are not loaded (no autoload) and are refused here too, in case that changes.
+const UNSAFE_TEX = /\\(?:mmlToken|href|style|class|cssId|unicode|require|bbox|data|color|textcolor|colorbox|fcolorbox|enclose|texttip|mathtip|toggle)/;
+// Attributes of the typeset SVG that could load something or reach the page's CSS and ids. MathJax
+// writes none of them inside its SVG itself (the root keeps its own style: vertical-align).
+const UNSAFE_SVG_ATTRIBUTE = /^(?:style|class|id|href|xlink:href|src|data-mjx-href|on.*)$/i;
+const CSS_FETCH = /url\s*\(|image(?:-set)?\s*\(|\\/i;
+
+/** Whether TeX may be typeset: a string without the macros above (raw text is shown otherwise). */
+export function isSafeTex(tex) {
+  return typeof tex === 'string' && !UNSAFE_TEX.test(tex);
+}
+
+/** Remove what could fetch a URL or style the page from a typeset SVG's descendants (in place). */
+function cleanSvg(svg) {
+  for (const node of svg.querySelectorAll('*')) {
+    for (const { name, value } of [...node.attributes]) {
+      const inert = /^(?:data|aria)-/i.test(name) && name.toLowerCase() !== 'data-mjx-href';
+      if (UNSAFE_SVG_ATTRIBUTE.test(name) || (!inert && CSS_FETCH.test(value))) node.removeAttribute(name);
+    }
+  }
+  return svg;
+}
+
 // ---- Inline formulas in one-line names (descriptor strip, scope labels) ----------------------
 // Typeset once per TeX string, whoever asks first; later views read the settled result
 // synchronously (inlineSvgNow), so redrawing an unchanged name never re-typesets or flickers.
@@ -367,13 +394,14 @@ export function inlineSvg(tex) {
     bounded(inlineSvgs, 256);
     entry = { svg: undefined, promise: null };
     entry.promise = (async () => {
+      if (!isSafeTex(tex)) return null;
       await loadMathEngine();
       const node = await window.MathJax.tex2svgPromise(tex, { display: false });
       const all = node.querySelectorAll('svg');
       const svg = all.length === 1 ? all[0] : null;
       // One line in ex units only: a line break (\\) gives width="100%", which no line can hold.
       const ex = (name) => /^\d*\.?\d+(?:e[+-]?\d+)?ex$/i.test(svg.getAttribute(name) ?? '');
-      return svg && ex('width') && ex('height') && !svg.querySelector('[data-mjx-error], foreignObject, image') ? svg : null;
+      return svg && ex('width') && ex('height') && !svg.querySelector('[data-mjx-error], foreignObject, image') ? cleanSvg(svg) : null;
     })().catch(() => null).then((svg) => {
       entry.svg = svg;
       return svg;
@@ -461,6 +489,7 @@ function fontEx(box) {
 }
 
 async function formulaImage(type, value, box, ex) {
+  if (!isSafeTex(value)) throw new Error('Formula refused: it could load or style something');
   const node = await window.MathJax.tex2svgPromise(value, { display: type === 'display' });
   // Inline line breaking can otherwise return several sibling SVG fragments.
   const fragments = node.querySelectorAll('svg');

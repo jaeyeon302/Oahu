@@ -807,7 +807,8 @@ test('preset: sessionMatchMessage names the saved file only when the session rec
   assert.equal(sessionMatchMessage('match', s({ name: 'a.lnb' })), null);
   assert.equal(sessionMatchMessage('different', s({ name: 'run 12.lnb', size: 5 })),
     'This LNB session was saved for a different file. Only traces with the same names are restored. It was saved for run 12.lnb.');
-  // A session of loose .trc files has no file, and a damaged one may have no valid name:
+  // A session of loose .trc files saved by an earlier version, or of files that could not be read,
+  // has no file, and a damaged one may have no valid name:
   // no "{name}" or "null" may reach the user.
   for (const session of [s(undefined), s({ name: 7, size: 5 })]) {
     for (const match of ['different', 'unknown']) {

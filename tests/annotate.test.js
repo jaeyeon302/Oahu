@@ -2,8 +2,9 @@ import {
   anchorToPoint, angledAnchor, annotationTraces, ARROW_HEADS, createAnnotations, detachTraceEdits, divLabelText, findScopeLabel, importScopeLabels,
   limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelRecolor, scopeLabelText, shortcutTool,
   isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall, traceView,
+  followTraces, mergeSessionAnnotations, labelTracesKept,
 } from '../js/annotate.js';
-import { I18N } from '../js/annotate-layer.js';
+import { I18N, duplicatePlacement } from '../js/annotate-layer.js';
 import { decodeText, parseLss } from '../js/lnb.js';
 import { deserialize, makeTextBox, serialize } from '../js/textbox.js';
 import { buildLss } from './fixtures.js';
@@ -918,4 +919,125 @@ test('scope labels follow a trace colour change unless given another colour', ()
   assert.deepEqual(scopeLabelRecolor(items, before, {}), []);
   assert.deepEqual(scopeLabelRecolor(items, before, { C1: '#00dbdb' }), []);
   assert.deepEqual(scopeLabelRecolor(items, {}, { C1: '#1D966B' }), []);
+});
+
+test('annotation colours: only #RRGGBB reaches the SVG; anything else (url(...) from a session) is the default', () => {
+  const model = createAnnotations([
+    { ...arrow(), id: 'u', color: 'url(http://127.0.0.1:1/x.svg#a)' },
+    { ...rectangle(), id: 'r', color: 'red; background:url(x)', fill: null },
+    { kind: 'ellipse', id: 'e', from: paneAt(0.1, 0.1), to: paneAt(0.2, 0.2), color: 42 },
+    { id: 'd', kind: 'divlabel', pane: 0, axis: 'x', trace: null, at: paneAt(0.5, 0.5), text: null, color: 'url(#x)' },
+    { id: 's', kind: 'scopelabel', pane: 0, trace: 'C1', t: null, text: '', at: paneAt(0, 0), color: '#1d966b' },
+  ]);
+  assert.deepEqual(model.list().map((item) => item.color), ['#212121', '#212121', '#212121', '#212121', '#1d966b']);
+  model.update('s', { color: 'url(http://127.0.0.1:1/y.svg#a)' });
+  assert.equal(model.get('s').color, '#212121');
+  assert.equal(JSON.stringify(model.serialize()).includes('url('), false);
+});
+
+test('followTraces: items on a trace that moved to another pane are drawn there, pointing at the same spot', () => {
+  const panes = (paneOf) => new Map([0, 1, 2].map((index) => [index, {
+    index, rect: { x: 0, y: 300 * index, w: 400, h: 300 }, view: { tStart: 0, tEnd: 1 },
+    traces: Object.fromEntries(Object.entries(paneOf).filter(([, p]) => p === index)
+      .map(([n]) => [n, { center: 0, perDiv: 1, unit: 'V', color: '#000000' }])),
+  }]));
+  const on = (trace, pane, t = 0.5) => ({ space: 'data', pane, trace, t, v: 1 });
+  const arrowOn = { id: 'a', kind: 'arrow', from: on('C4', 1), to: paneAt(0.2, 0.3, 1), color: '#212121', width: 1.5, heads: 'end' };
+  // C4 is still in pane 1: unchanged (the same object).
+  assert.equal(followTraces(arrowOn, panes({ C4: 1 })), arrowOn);
+  // C4 moved to pane 0 (layout 1×1, a trace box dragged): the data anchor and the pane anchor of
+  // the pane it left go along; the stored item is not changed.
+  const moved = followTraces(arrowOn, panes({ C4: 0 }));
+  assert.deepEqual(moved, { ...arrowOn, from: on('C4', 0), to: paneAt(0.2, 0.3, 0) });
+  assert.deepEqual(arrowOn.from, on('C4', 1));
+  // The point on the waveform is the same in the new pane.
+  assert.deepEqual(anchorToPoint(moved.from, panes({ C4: 0 }).get(0)), { x: 200, y: 112.5 });
+  // Off (shown nowhere): unchanged, so it is hidden as before.
+  assert.equal(followTraces(arrowOn, panes({})), arrowOn);
+  // Ends on two traces: each goes with its own; a text box anchored to a trace too.
+  const span = { id: 'r', kind: 'rect', from: on('C1', 0), to: on('C4', 1, 0.7), color: '#212121', width: 1.5, fill: null };
+  assert.deepEqual(followTraces(span, panes({ C1: 0, C4: 2 })), { ...span, to: on('C4', 2, 0.7) });
+  const text = { id: 't', kind: 'text', at: on('F1', 2), box: {} };
+  assert.deepEqual(followTraces(text, panes({ F1: 1 })).at, on('F1', 1));
+  // Pane-anchored items and labels stay.
+  const free = { id: 'f', kind: 'rect', from: paneAt(0.1, 0.1, 1), to: paneAt(0.3, 0.3, 1), color: '#212121', width: 1.5, fill: null };
+  assert.equal(followTraces(free, panes({ C4: 0 })), free);
+  // Stored where they are drawn (scope deleteZoom does), the zoom trace's removal keeps them.
+  const stored = followTraces(arrowOn, panes({ C4: 0 }));
+  assert.deepEqual(detachTraceEdits([stored], 'C4', { window: { tStart: 0, tEnd: 1 }, frame: { center: 0, perDiv: 1 }, pane: 0 }),
+    [{ id: 'a', patch: { from: { space: 'pane', pane: 0, x: 0.5, y: 0.375 } } }]);
+});
+
+test('mergeSessionAnnotations: another file\'s session keeps this notebook\'s labels it has none for', () => {
+  const label = (trace, text, id = `scope-label-${trace}`) => ({
+    id, kind: 'scopelabel', pane: 0, trace, t: null, text, at: paneAt(0.02, 0.04), color: '#212121', stacked: true,
+  });
+  const current = [label('C1', 'Ia'), label('C3', 'Vbus'), { ...arrow(), id: 'annotation-1', color: '#212121', width: 1.5, heads: 'end' }];
+  const incoming = [
+    label('C1', 'Y label'),
+    label('C5', 'Y only C5'),                                                       // not in this file
+    { id: 'annotation-1', kind: 'arrow', from: paneAt(0.1, 0.1), to: dataAt(0, 0, 'C5'), color: '#212121', width: 1.5, heads: 'end' },
+    { id: 'annotation-2', kind: 'arrow', from: paneAt(0.1, 0.1), to: dataAt(0, 0, 'C2'), color: '#212121', width: 1.5, heads: 'end' },
+    { id: 'scope-label-C3', kind: 'rect', from: paneAt(0.1, 0.1), to: paneAt(0.2, 0.2), color: '#212121', width: 1.5, fill: null },
+  ];
+  const merged = mergeSessionAnnotations(current, incoming, ['C1', 'C2', 'C3']);
+  // C3's own label stays (its id is taken by the session, so it gets a new one); C1 takes the
+  // session's; items on C5 are left out; the current arrow is replaced by the session's items.
+  const { id: _, ...vbus } = label('C3', 'Vbus');
+  assert.deepEqual(merged, [vbus, incoming[0], incoming[3], incoming[4]]);
+  const model = createAnnotations();
+  model.load({ schema: 'oahu.annotations/1', items: merged });
+  assert.deepEqual(model.list().filter((item) => item.kind === 'scopelabel').map((item) => item.text), ['Vbus', 'Y label']);
+  assert.equal(new Set(model.list().map((item) => item.id)).size, 4);
+  // keepFor: labels of traces the session replaced (zoom traces) are not kept.
+  assert.deepEqual(mergeSessionAnnotations([label('Zc1', 'old zoom')], [], ['C1', 'Zc1'], ['C1']), []);
+});
+
+test('labelTracesKept: another file\'s session keeps the zoom traces\' labels unless it replaced the zoom traces', () => {
+  const label = (trace, text) => ({
+    id: `scope-label-${trace}`, kind: 'scopelabel', pane: 0, trace, t: null, text, at: paneAt(0.02, 0.04), color: '#212121', stacked: true,
+  });
+  const isZoom = (name) => name === 'Zc1';
+  const traces = ['C1', 'C2', 'Zc1'];
+  // No zooms list (a session saved before zoom traces): Zc1 stays, and so does its label.
+  assert.deepEqual(labelTracesKept(traces, isZoom, false), traces);
+  const current = [label('C1', 'Ia'), label('Zc1', 'zoom label')];
+  const merged = mergeSessionAnnotations(current, [label('C1', 'Y')], traces, labelTracesKept(traces, isZoom, false));
+  assert.deepEqual(merged.map((item) => `${item.trace}:${item.text}`), ['Zc1:zoom label', 'C1:Y']);
+  // A zooms list replaced the zoom traces: a Zc1 now is another zoom trace, the old label goes.
+  assert.deepEqual(labelTracesKept(traces, isZoom, true), ['C1', 'C2']);
+  assert.deepEqual(mergeSessionAnnotations(current, [label('C1', 'Y')], traces, labelTracesKept(traces, isZoom, true))
+    .map((item) => `${item.trace}:${item.text}`), ['C1:Y']);
+});
+
+test('duplicatePlacement: the copy goes 10 px down-right, else up-left, never a few px onto the original', () => {
+  const panes = new Map([[0, pane]]);
+  // Where the copy's first point went (px), rounded.
+  const shiftOf = (copy, item) => {
+    const [a, b] = [item, copy].map((x) => anchorToPoint(x.at ?? x.from, pane));
+    return [Math.round((b.x - a.x) * 1e6) / 1e6, Math.round((b.y - a.y) * 1e6) / 1e6];
+  };
+  const rect = (from, to) => ({ kind: 'rect', from, to, color: '#212121', width: 1.5, fill: null });
+  // Room: down-right.
+  const middle = rect(paneAt(0.1, 0.15), paneAt(0.4, 0.8));
+  assert.deepEqual(shiftOf(duplicatePlacement(middle, panes), middle), [10, 10]);
+  assert.deepEqual(middle.from, paneAt(0.1, 0.15));
+  const text = { kind: 'text', at: paneAt(0.5, 0.5), box: {} };
+  assert.deepEqual(shiftOf(duplicatePlacement(text, panes), text), [10, 10]);
+  // 3 px from the bottom-right corner: down-right would move it only 3 px, so up-left.
+  const corner = rect(paneAt(0.8, 0.85), paneAt(0.997, 0.99625));
+  assert.deepEqual(shiftOf(duplicatePlacement(corner, panes), corner), [-10, -10]);
+  // On the bottom-left corner neither moves the whole way: the one that moved farther (a tie:
+  // down-right), so the copy is still 10 px away.
+  const bottomLeft = rect(paneAt(0.05, 0.8), paneAt(0, 1));
+  assert.deepEqual(shiftOf(duplicatePlacement(bottomLeft, panes), bottomLeft), [10, 0]);
+  // 4 px from the right edge and at the top: down-right moves 4 px and 10 px, up-left 10 px and 0.
+  const topRight = rect(paneAt(0.5, 0), paneAt(0.996, 0.2));
+  assert.deepEqual(shiftOf(duplicatePlacement(topRight, panes), topRight), [4, 10]);
+  // A data anchor is not held in the pane: 5 px above the bottom, the copy goes up-left.
+  const low = { kind: 'arrow', from: paneAt(0.2, 0.3), to: dataAt(0, -19.75), color: '#212121', width: 1.5, heads: 'end' };
+  assert.deepEqual(shiftOf(duplicatePlacement(low, panes), low), [-10, -10]);
+  // No room at all (the whole pane): the item itself, where it is.
+  const whole = rect(paneAt(0, 0), paneAt(1, 1));
+  assert.equal(duplicatePlacement(whole, panes), whole);
 });

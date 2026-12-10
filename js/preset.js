@@ -804,8 +804,9 @@ export function sessionMatchesFile(session, fileInfo) {
 
 /**
  * Warning for the result of sessionMatchesFile, or null for 'match'. Names the file the session
- * was saved for when it records one (sessions of loose .trc files have none). Plain text: show
- * it with textContent, since the name comes from the session file.
+ * was saved for when it records one (sessions of loose .trc files saved by earlier versions, or of
+ * files that could not be read, have none). Plain text: show it with textContent, since the name
+ * comes from the session file.
  * @param {'match'|'different'|'unknown'} match
  * @param {Object} session  validated session
  * @param {(key:string, vars?:Object) => string} [t]

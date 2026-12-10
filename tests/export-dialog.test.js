@@ -6,7 +6,8 @@ import { buildPyramid } from '../js/lod.js';
 import { datChunks, matParts } from '../js/export.js';
 import {
   I18N, RAW_BUDGET, FORMATS, rangeIndices, startTime, estimateDatBytes, originalEntries, zipOverhead,
-  formatBytes, formatSeconds, planExport, readRows, loadExportTrace, matFileParts,
+  formatBytes, formatSeconds, planExport, readRows, loadExportTrace, matFileParts, exportTraceList, uniqueFileName,
+  traceEntry, exportWindows,
 } from '../js/export-dialog.js';
 
 // Deterministic sine with noise, as raw codes.
@@ -278,6 +279,133 @@ test('export-dialog: file names follow MAUI <trace>--<title>--NNNNN', async () =
     assert.deepEqual(planExport({ traces: both, format: 'dat', counter }).errors, [{ key: 'export.error.counter', vars: undefined }]);
   }
   assert.equal(planExport({ traces: [], format: 'mat' }).errors[0].key, 'export.error.noTraces');
+});
+
+test('export-dialog: uniqueFileName adds (2), (3)... and ignores letter case', () => {
+  const taken = new Set();
+  const make = (base) => (suffix) => `${base}${suffix}.dat`;
+  assert.deepEqual(['C1', 'C1', 'c1', 'C2', 'C1'].map((b) => uniqueFileName(make(b), taken)),
+    ['C1.dat', 'C1(2).dat', 'c1(3).dat', 'C2.dat', 'C1(4).dat']);
+  assert.deepEqual([...taken], ['c1.dat', 'c1(2).dat', 'c1(3).dat', 'c2.dat', 'c1(4).dat']);
+});
+
+test('export-dialog: .dat and original names in one ZIP are unique after unsafe characters go', async () => {
+  // Loose files "C1?.trc", "C1*.trc", "C1:.trc" (legal on macOS and Linux) and "c1.trc" next to "C1.trc".
+  const dat = planExport({ traces: ['C1?', 'C1*', 'C1:'].map((name) => shape({ name })), format: 'dat' });
+  assert.deepEqual(dat.files.map((f) => f.name), ['C1_--Trace--00000.dat', 'C1_(2)--Trace--00000.dat', 'C1_(3)--Trace--00000.dat']);
+  assert.deepEqual(dat.items.map((i) => i.name), ['C1?', 'C1*', 'C1:']);
+  assert.equal(dat.size, dat.files.reduce((n, f) => n + f.size, 0) + zipOverhead(dat.files.map((f) => f.name)));
+  const cased = planExport({ traces: ['C1', 'c1'].map((name) => shape({ name })), format: 'dat-amplitude' });
+  assert.deepEqual(cased.files.map((f) => f.name), ['C1--Trace--00000.dat', 'c1(2)--Trace--00000.dat']);
+  // MAT variables were already unique (matVariableName).
+  assert.deepEqual(planExport({ traces: ['C1?', 'C1*'].map((name) => shape({ name })), format: 'mat' }).items.map((i) => i.variable),
+    ['C1_', 'C1__2']);
+  const entry = (filename, size) => ({ filename, size, offset: 0 });
+  const originals = [entry('C1?.trc', 10), entry('C1*.trc', 11), entry('c1_.TRC', 12), entry('Setup.lss', 13), entry('README', 1), entry('README', 2)];
+  const plan = planExport({ traces: [], format: 'original', originals });
+  assert.deepEqual(plan.errors, []);
+  assert.deepEqual(plan.files.map((f) => f.name), ['C1_.trc', 'C1_(2).trc', 'c1_(3).TRC', 'Setup.lss', 'README', 'README(2)']);
+  assert.deepEqual(plan.files.map((f) => f.size), [10, 11, 12, 13, 1, 2]);
+});
+
+test('export-dialog: original files need no chosen trace (Setup.lss and ScreenDump.png on their own)', async () => {
+  const { doc } = await notebook();
+  const originals = originalEntries(doc, []);
+  assert.deepEqual(originals.map((e) => e.filename), ['Setup.lss']);
+  const plan = planExport({ traces: [], format: 'original', originals });
+  assert.deepEqual(plan.errors, []);
+  assert.deepEqual(plan.files.map((f) => f.name), ['Setup.lss']);
+  assert.equal(plan.archive, null);
+  // Loose .trc files have neither: nothing to save without a trace.
+  assert.equal(planExport({ traces: [], format: 'original', originals: [] }).errors[0].key, 'export.error.noTraces');
+  for (const format of ['mat', 'dat', 'dat-amplitude']) {
+    assert.equal(planExport({ traces: [], format, originals }).errors[0].key, 'export.error.noTraces', format);
+  }
+});
+
+test('export-dialog: exportTraceList offers every notebook trace in notebook order', async () => {
+  const files = ['C2', 'C10', 'F1', 'C1', 'M1'].map((name) => ({
+    name: `${name}.trc`, bytes: buildTrc(name === 'F1' ? { raw: [1, 2], gain: 0 } : { raw: [1, 2, 3] }),
+  }));
+  const doc = await openLnb(fromBytes(buildLnb(files)));
+  const order = doc.traces.map((e) => e.filename.replace(/\.trc$/, ''));
+  assert.deepEqual(order, ['C1', 'C2', 'C10', 'F1', 'M1']);
+  // Loaded by the scope in another order (C2 was switched on last); C1 and C10 are hidden (not loaded).
+  const td = (name) => ({ name, header: { name }, pyramid: { levels: [] } });
+  const loaded = { M1: td('M1'), C2: td('C2') };
+  const read = [];
+  const readHeader = async (entry) => {
+    read.push(entry.filename);
+    return parseTrcHeader(await readEntry(doc, entry), entry.size, { name: entry.filename });
+  };
+  const list = await exportTraceList(doc, loaded, readHeader);
+  assert.deepEqual(list.map((x) => x.header?.name ?? x.name), order);
+  assert.equal(list[order.indexOf('C2')], loaded.C2, 'a loaded trace brings its TraceData (pyramid)');
+  assert.equal(list[order.indexOf('M1')], loaded.M1);
+  assert.deepEqual(read.sort(), ['C1.trc', 'C10.trc', 'F1.trc'], 'only the traces not loaded are read');
+  assert.equal(list[order.indexOf('C1')].header.count, 3);
+  const bad = list[order.indexOf('F1')];
+  assert.equal(bad.header, undefined);
+  assert.equal(bad.name, 'F1');
+  assert.ok(/VERTICAL_GAIN/.test(bad.error), bad.error);
+  // A header-only trace plans and exports like a loaded one; an unreadable one is an original file only.
+  const c1 = list[order.indexOf('C1')];
+  const plan = planExport({ traces: [c1], format: 'dat' });
+  assert.deepEqual(plan.errors, []);
+  const trace = await loadExportTrace(doc.source, doc.traces[order.indexOf('C1')], plan.items[0]);
+  assert.deepEqual([...trace.raw], [1, 2, 3]);
+  assert.deepEqual(originalEntries(doc, ['F1']).map((e) => e.filename), ['F1.trc']);
+  assert.ok(I18N.en['export.unreadable'] && I18N.ko['export.unreadable']);
+});
+
+test('export-dialog: two traces of one name are one row; header and samples come from the last', async () => {
+  // Loose files C1.trc from two folders (main.js readTraceFiles keeps both entries), and C2.trc.
+  const parts = [buildTrc({ raw: [1, 2, 3] }), buildTrc({ raw: [7, 8, 9, 10] }), buildTrc({ raw: [5, 6] })];
+  const bytes = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  const entries = ['C1.trc', 'C1.trc', 'C2.trc'].map((filename, index) => {
+    const entry = { index, filename, type: 2, attributes: 0, offset, size: parts[index].length, lastWriteTime: '' };
+    bytes.set(parts[index], offset);
+    offset += parts[index].length;
+    return entry;
+  });
+  const doc = { source: fromBytes(bytes), header: null, entries, traces: entries, setup: null, screenDump: null };
+  assert.equal(traceEntry(doc, 'C1'), entries[1], 'the last, as the scope view entryOf');
+  assert.equal(traceEntry(doc, 'C2'), entries[2]);
+  assert.equal(traceEntry(doc, 'C3'), undefined);
+  const readHeader = async (e) => parseTrcHeader(await readEntry(doc, e), e.size, { name: e.filename.replace(/\.trc$/, '') });
+  const list = await exportTraceList(doc, {}, readHeader);
+  assert.deepEqual(list.map((x) => [x.header.name, x.header.count]), [['C1', 4], ['C2', 2]]);
+  const scopeC1 = { header: list[0].header, pyramid: { levels: [] } }; // loaded by the scope (last entry)
+  assert.equal((await exportTraceList(doc, { C1: scopeC1 }, readHeader))[0], scopeC1);
+  const plan = planExport({ traces: [list[0]], format: 'dat' });
+  assert.deepEqual(plan.files.map((f) => f.name), ['C1--Trace--00000.dat']);
+  const trace = await loadExportTrace(doc.source, traceEntry(doc, 'C1'), plan.items[0]);
+  assert.deepEqual([...trace.raw], [7, 8, 9, 10]);
+  // Original files: both entries.
+  const originals = planExport({ traces: [list[0]], format: 'original', originals: originalEntries(doc, ['C1']) });
+  assert.deepEqual(originals.files.map((f) => [f.name, f.entry.offset]), [['C1.trc', 0], ['C1(2).trc', parts[0].length]]);
+});
+
+test('export-dialog: exportWindows adds the Setup.lss window of a trace the scope has not loaded', () => {
+  const w = (tStart, tEnd) => ({ tStart, tEnd });
+  const own = { F2: w(0, 1), Zc1: w(2, 3) };
+  const lss = { F1: w(1e-3, 1.5e-3), F2: w(4, 5), F3: w(6, 7), F4: w(8, 9), F5: w(1, 2) };
+  const traces = [
+    { header: { name: 'C1', hUnit: 'S' } },
+    { header: { name: 'F1', hUnit: 'S' } },   // never loaded: its Setup.lss window
+    { header: { name: 'F2', hUnit: 'S' } },   // own window set before its data came: kept
+    { header: { name: 'F3', hUnit: 'S' } },   // loaded, following the timebase again: none
+    { header: { name: 'F4', hUnit: 'Hz' } },  // an FFT: its Setup.lss window is no time window
+    { name: 'F5', error: 'VERTICAL_GAIN' },   // unreadable
+  ];
+  const out = exportWindows(own, lss, traces, { F3: { header: { name: 'F3' } } });
+  assert.deepEqual({ ...out }, { F2: w(0, 1), Zc1: w(2, 3), F1: w(1e-3, 1.5e-3) });
+  assert.ok(out.F1 !== lss.F1, 'a copy');
+  assert.deepEqual(Object.keys(own), ['F2', 'Zc1'], 'own unchanged');
+  const odd = exportWindows({}, { constructor: w(0, 1) }, [{ header: { name: 'constructor', hUnit: 's' } }], {});
+  assert.deepEqual({ ...odd }, { constructor: w(0, 1) }, 'a name like an Object member');
+  assert.deepEqual({ ...exportWindows(own, {}, traces, {}) }, own, 'no Setup.lss windows');
 });
 
 test('export-dialog: traces without samples in the range are left out', async () => {

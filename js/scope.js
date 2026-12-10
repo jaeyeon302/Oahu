@@ -19,7 +19,7 @@ import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
 import {
   createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit, scopeLabelRecolor, detachTraceEdits,
-  annotationTraces,
+  annotationTraces, followTraces,
 } from './annotate.js';
 import { readTrcHeader } from './trc.js';
 import { createHistory } from './history.js';
@@ -496,7 +496,14 @@ export function createScopeView(container, o) {
     history.perform({
       redo: () => {
         before = annotations.list();
-        for (const edit of detachTraceEdits(before, n, { window: windowOf(n), frame: state.frame[n] ?? null })) {
+        // Items on it drawn in the pane it moved to (followTraces) are first stored there, so they
+        // stay where they are seen.
+        const panes = new Map(paneInfos().map((pane) => [pane.index, pane]));
+        for (const item of before) {
+          const placed = followTraces(item, panes);
+          if (placed !== item && ['at', 'from', 'to'].some((k) => item[k]?.trace === n)) annotations.update(item.id, placed);
+        }
+        for (const edit of detachTraceEdits(annotations.list(), n, { window: windowOf(n), frame: state.frame[n] ?? null })) {
           if (edit.remove) annotations.remove(edit.remove);
           else annotations.update(edit.id, edit.patch);
         }
@@ -625,7 +632,9 @@ export function createScopeView(container, o) {
       if (!state.view) {
         state.view = traceExtent(d); // a sequence trace: all segments overlaid
       }
-      state.homeView ??= { ...state.view };
+      // Home is the notebook's own window (Setup.lss, else this first record), never a view an LNB
+      // session set while the traces were still loading.
+      state.homeView ??= iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : traceExtent(d);
     } catch (err) {
       o.onStatus?.(t('scope.loadError', { name, message: err.message }));
     } finally {
@@ -1728,6 +1737,8 @@ export function createScopeView(container, o) {
    * preserveDrawingBuffer is not needed.
    */
   async function exportCanvas(scale = 2) {
+    // Hidden (another tab) or squeezed to nothing: an error, not a picture 1 pixel wide.
+    if (!glCanvas.clientWidth || !glCanvas.clientHeight) throw new Error(t('scope.imageNoRoom'));
     await prepareLegends(scale);
     const model = stripModel();
     const preview = [legendPreview, fontPreview];
@@ -1794,6 +1805,8 @@ export function createScopeView(container, o) {
     windowOf: (n) => { const w = windowOf(n); return w ? { ...w } : null; },
     /** Time window of pane p (its first visible trace's), or null. */
     paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
+    /** Setup.lss own windows by notebook trace name (lssTraceWindows), given in load(). A copy. */
+    lssWindows: { ...lssWindows },
     /** Set (null: drop) the own time window of a non-channel trace, as one undo step. */
     setOwnWindow: (n, w) => setOwnWindow(n, w),
     /** Every trace with a box: the notebook's, then the zoom traces (Zc1, Zc2, ...). A copy. */

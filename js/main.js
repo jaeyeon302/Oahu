@@ -7,7 +7,10 @@ import { readTrcHeader } from './trc.js';
 import { createStore } from './state.js';
 import { t, getLanguage, setLanguage, hasStoredLanguage, applyI18n, dictionaries } from './i18n.js';
 import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
-import { I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob } from './export-dialog.js';
+import {
+  I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob, exportTraceList, exportDialogStatus, closeExportDialog,
+  exportWindows,
+} from './export-dialog.js';
 import { I18N as XY_I18N } from './xyview.js';
 import { I18N as XYZ_I18N } from './xyzpane.js';
 import { I18N as PLOT3D_I18N } from './plot3d.js';
@@ -18,11 +21,12 @@ import {
   fileFingerprint, presetFileName, sessionFileName, imageFileName, downloadJson, readJsonFile, issueMessage,
 } from './preset.js';
 import { createScopeView, screenColors } from './scope.js';
-import { createAnnotations, shortcutTool } from './annotate.js';
+import { createAnnotations, labelTracesKept, mergeSessionAnnotations, shortcutTool } from './annotate.js';
 import { createMenus, isMenuOpen } from './menu.js';
 import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
 import { TraceStore } from './trace-store.js';
 import { withUnit } from './format.js';
+import { APP_VERSION } from './version.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -190,6 +194,7 @@ async function openFile(files) {
   try {
     const opened = await readDocument(files);
     if (seq !== openSeq) return;
+    closeExportDialog(); // it exports the notebook it was opened for
     releaseScreen();
     disposeScope();
     disposeDataStore();
@@ -208,6 +213,10 @@ async function openFile(files) {
 function openFiles(fileList) {
   const files = [...fileList];
   if (!files.length) return;
+  // The export dialog belongs to the notebook on screen: it closes when another one has been read
+  // (openFile; a file that cannot be opened leaves both), and nothing opens while it writes a file
+  // (its progress is shown, and it has Cancel).
+  if (exportDialogStatus() === 'busy') return;
   if (files.every((f) => isTrcName(f.name))) {
     openFile(files);
     return;
@@ -229,11 +238,16 @@ const HEAD_BYTES = 64 * 1024; // covers the block header, WAVEDESC and the user 
 
 /** The header values of one trace, read from its first bytes. */
 async function readTraceInfo(doc, entry) {
+  return summarize(await readTraceHeader(doc, entry));
+}
+
+/** The parsed header of one trace (parseTrcHeader), read from its first bytes. */
+async function readTraceHeader(doc, entry) {
   // A damaged directory can claim more bytes than the file holds: check against what is there.
   const available = Math.max(0, Math.min(entry.size, doc.source.size - entry.offset));
   const read = (length) => doc.source.read(entry.offset, Math.min(length, available));
   // More is read when the user text or the sequence's trigger times are longer.
-  return summarize(await readTrcHeader(read, available, { name: traceName(entry) }, HEAD_BYTES));
+  return readTrcHeader(read, available, { name: traceName(entry) }, HEAD_BYTES);
 }
 
 /** The header values the table and the detail view show. */
@@ -329,6 +343,8 @@ function disposeScope() {
   scope?.dispose();
   scope = null;
   scopeDoc = null;
+  sessionFile = null;   // the next notebook's record comes from rememberFile
+  loadedSession = null;
   syncFileMenus();
   renderAnnotateTools(); // disabled until the next scope view (never without WebGL 2)
 }
@@ -353,7 +369,7 @@ async function syncScope(s) {
     syncLayoutSelect();
     renderAnnotateTools();
     syncFileMenus();
-    rememberFile(s);
+    fileReady = rememberFile(s);
   } catch (e) {
     showError('scope.error', { detail: messageOf(e) });
   }
@@ -428,21 +444,39 @@ function renderAnnotateTools() {
   $('annotate-redo').disabled = !scope?.history.canRedo();
 }
 
+// The notebook (doc) whose Save ▸ Data reads trace headers before its dialog opens. Per notebook:
+// a read cut off by another file never ends (TraceStore.dispose) and must not block the next one.
+let exportOpening = null;
+
 /**
- * Save ▸ Data: the export dialog (.mat, .dat, original files) for the traces the scope loaded;
- * without a scope view (no WebGL 2, or its tab not shown yet) for all the notebook's traces.
+ * Save ▸ Data: the export dialog (.mat, .dat, original files) for every trace of the notebook, in
+ * notebook order (exportTraceList). The traces the scope loaded bring their data; the others
+ * (hidden, or not read yet) only their headers. Without a scope view (no WebGL 2, or its tab not
+ * shown yet) all the notebook's traces are read first.
  */
 async function openExport() {
   const s = store.get();
-  if (scope) {
-    const traces = Object.values(scope.state.data);
-    openExportDialog({ doc: s.doc, traces, scopeState: scope.state, store: { file: s.blob }, t });
-    return;
+  const view = scope;
+  if (!s.doc || !s.blob || s.reading || exportOpening === s.doc) return;
+  exportOpening = s.doc;
+  try {
+    let loaded = view?.state.data;
+    if (!view) {
+      const read = await readAllTraces(s.doc, s.blob);
+      if (store.get().doc !== s.doc || scope) return;
+      loaded = Object.fromEntries(read.map((td) => [td.header.name, td]));
+    }
+    const traces = await exportTraceList(s.doc, loaded, (entry) => readTraceHeader(s.doc, entry));
+    // Another file opened (or is opening) meanwhile: this dialog would export the previous one.
+    if (store.get().doc !== s.doc || store.get().opening || scope !== view) return;
+    // A trace the scope has not loaded has no own window yet: its Setup.lss one counts.
+    const scopeState = view
+      ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, traces, loaded) }
+      : undefined;
+    openExportDialog({ doc: s.doc, traces, scopeState, store: { file: s.blob }, t });
+  } finally {
+    if (exportOpening === s.doc) exportOpening = null;
   }
-  if (!s.doc || !s.blob || s.reading) return;
-  const traces = await readAllTraces(s.doc, s.blob);
-  if (store.get().doc !== s.doc || scope || !traces.length) return;
-  openExportDialog({ doc: s.doc, traces, store: { file: s.blob }, t });
 }
 
 // Traces read for Save ▸ Data when there is no scope view: one TraceStore per notebook.
@@ -488,6 +522,12 @@ async function saveImage() {
   if (!view) return;
   const name = imageFileName(store.get().file?.names[0]);
   try {
+    // The picture is the Scope tab: from another tab it is shown first (hidden, it has no size).
+    if (store.get().tab !== 'scope') {
+      selectTab('scope');
+      await nextFrame();
+      if (view !== scope) return;
+    }
     const blob = await canvasBlob(await view.exportCanvas(2));
     if (view === scope) downloadBlob(blob, name);
   } catch (e) {
@@ -495,35 +535,72 @@ async function saveImage() {
   }
 }
 
-// ---- sessions and presets -------------------------------------------------------------------
-let sessionFile = null;  // {name, size, fingerprint} of the open notebook
-let pendingJson = null;  // 'session' | 'preset' while the file picker is open
-// The session last opened on this notebook (validated): saving again keeps the fields this
-// version does not know (a newer version's), as validateSession keeps them on opening.
-let openedSession = null;
-
-async function rememberFile(s) {
-  sessionFile = null;
-  openedSession = null; // a new notebook: a session opened on the last one is not its base
-  if (s.kind === 'lnb' && s.blob) {
-    sessionFile = { name: s.file.names[0], size: s.blob.size, fingerprint: await fileFingerprint(s.blob) };
-  }
+/** Resolves at the next animation frame (or after 100 ms where frames wait, e.g. a background page). */
+function nextFrame() {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => resolve());
+    setTimeout(resolve, 100);
+  });
 }
 
-function saveSession() {
-  if (!scope) return;
+// ---- sessions and presets -------------------------------------------------------------------
+let sessionFile = null;   // {name, size, fingerprint} of the open notebook (loose .trc: the first file's name)
+let fileReady = Promise.resolve(); // settles when sessionFile is known
+let loadedSession = null; // the LNB session opened for this very file: its fields from newer versions are saved again
+let loadedPreset = null;  // the display preset opened or saved last in this tab
+let pendingJson = null;   // 'session' | 'preset' while the file picker is open
+
+/**
+ * Record which file(s) the scope view shows, for LNB sessions: name, size and fingerprint of the
+ * notebook, or of the joined loose .trc files (sorted, so the same files give the same record).
+ * Kept only while the same document is open (a slow read must not label the next file).
+ */
+async function rememberFile(s) {
+  sessionFile = null;
+  if (!s.blob || (s.kind !== 'lnb' && s.kind !== 'trc')) return;
+  const { doc, blob } = s;
+  let fingerprint;
+  try {
+    fingerprint = await fileFingerprint(blob);
+  } catch {
+    return; // unreadable now: sessions are saved without a file record
+  }
+  if (store.get().doc === doc) sessionFile = { name: s.file.names[0], size: blob.size, fingerprint };
+}
+
+async function saveSession() {
+  const view = scope;
+  if (!view) return;
+  await fileReady;
+  if (view !== scope) return;
   const session = sessionFromState(scope.state, {
     file: sessionFile, annotations: scope.annotations.serialize(), plot3d: scope.plot3d.serialize(),
-    base: openedSession, // only its unknown fields: every known one is written from the state
+    version: APP_VERSION, base: loadedSession, // its unknown fields only: the known ones come from the state
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
 }
 
+/**
+ * Save ▸ Display preset: this notebook's look on top of the preset in use (the one opened or saved
+ * last in this tab, else the last one stored), so its traces not in this notebook, its name and
+ * fields of newer versions stay; it also becomes the stored last preset. Named after the preset.
+ */
 function savePreset() {
   if (!scope) return;
-  const preset = presetFromState(scope.state, getLanguage());
+  const preset = presetFromState(scope.state, getLanguage(), { base: loadedPreset ?? loadLastPreset() });
+  loadedPreset = preset;
   saveLastPreset(preset);
-  downloadJson(preset, presetFileName(store.get().record?.title || 'oahu'));
+  downloadJson(preset, presetFileName(preset.name || store.get().record?.title || 'oahu'));
+}
+
+/** Values of an opened preset or session that were invalid and left out: a short note, the list on demand. */
+function showIgnored(warnings) {
+  if (!warnings?.length) return;
+  const shown = warnings.slice(0, 20);
+  showNotice((tx) => tx('banner.ignored', { count: warnings.length }), (tx) => [
+    ...shown.map((w) => issueMessage(w, tx)),
+    ...(warnings.length > shown.length ? [tx('banner.more', { count: warnings.length - shown.length })] : []),
+  ]);
 }
 
 function pickJson(kind) {
@@ -535,8 +612,11 @@ function pickJson(kind) {
 async function openJson(file) {
   const kind = pendingJson;
   pendingJson = null;
-  if (!file || !scope) return;
+  const view = scope;
+  if (!file || !view) return;
   const r = await readJsonFile(file);
+  await fileReady; // the open file's record, to tell whether a session belongs to it
+  if (view !== scope) return; // another file was opened meanwhile
   // Problems with the file itself are shown on their own (not as a waveform error: the plots
   // are unchanged); each message is a whole sentence in the language of the page.
   if (!r.ok) { showNotice((tr) => issueMessage(r.errors?.[0] ?? r, tr)); return; }
@@ -547,41 +627,58 @@ async function openJson(file) {
     syncLayoutSelect();
     if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
     saveLastPreset(v.value);
+    loadedPreset = v.value;
+    showIgnored(v.warnings);
     return;
   }
   // The annotations are checked first (on a scratch copy), so a session that cannot be read
   // changes nothing, and the reason is shown instead of an unhandled rejection.
+  const incoming = createAnnotations();
   try {
-    if (v.value.annotations) createAnnotations().load(v.value.annotations);
+    if (v.value.annotations) incoming.load(v.value.annotations);
   } catch {
     showNotice((tr) => issueMessage({ code: 'bad-annotations' }, tr));
     return;
   }
   const match = sessionMatchesFile(v.value, sessionFile);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
+  showIgnored(v.warnings);
   scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
   scope.plot3d.load(v.value.plot3d);                     // 3D cameras, after the pane kinds
   syncLayoutSelect();
-  if (v.value.annotations) scope.annotations.load(v.value.annotations);
+  if (v.value.annotations) {
+    // A session of this very file restores its annotations as saved; one that may be another
+    // file's keeps this notebook's trace labels it has none for, and drops items on traces this
+    // file lacks (mergeSessionAnnotations); labels of zoom traces stay unless it replaced them.
+    const traces = Object.keys(scope.state.color);
+    const own = labelTracesKept(traces, (n) => Object.hasOwn(scope.state.zoom ?? {}, n), !!v.value.zooms);
+    scope.annotations.load(match === 'match' ? v.value.annotations
+      : { ...incoming.serialize(), items: mergeSessionAnnotations(scope.annotations.list(), incoming.list(), traces, own) });
+  }
   scope.history.clear(); // a restored session starts a new undo timeline
-  openedSession = v.value;
+  loadedSession = match === 'match' ? v.value : null;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Banners and the GPU check
 
 let errorSeq = 0;
+const openDetails = new Set(); // ids of banners whose Details list the user opened
 
 function showError(key, vars) {
   store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, key, vars }] }));
 }
 
-/** A banner whose whole text comes from `text(t)`, so it follows later language changes. */
-function showNotice(text) {
-  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, text }] }));
+/**
+ * A banner whose whole text comes from `text(t)`, so it follows later language changes; with
+ * `details(t)` (lines), a collapsed Details list under it.
+ */
+function showNotice(text, details) {
+  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, text, details }] }));
 }
 
 function dismissError(id) {
+  openDetails.delete(id);
   store.set((s) => ({ errors: s.errors.filter((e) => e.id !== id) }));
 }
 
@@ -740,6 +837,18 @@ function renderBanners(s) {
     const close = el('button', { type: 'button', className: 'button button-quiet', textContent: t('banner.dismiss') });
     close.addEventListener('click', () => dismissError(err.id));
     const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: err.text ? err.text(t) : t(err.key, err.vars) }), close]);
+    if (err.details) {
+      // Rebuilt on every change (language, another banner): a list the user opened stays open.
+      const details = el('details', { className: 'banner-details', open: openDetails.has(err.id) }, [
+        el('summary', { textContent: t('banner.details') }),
+        el('ul', {}, err.details(t).map((line) => el('li', { textContent: line }))),
+      ]);
+      details.addEventListener('toggle', () => {
+        if (details.open) openDetails.add(err.id);
+        else openDetails.delete(err.id);
+      });
+      banner.append(details);
+    }
     banner.setAttribute('role', 'alert');
     banners.push(banner);
   }
@@ -977,6 +1086,9 @@ function bindEvents() {
     input.value = ''; // so that choosing the same file again still fires "change"
   });
 
+  // Ctrl/Cmd+O opens the app's file picker wherever the focus is: this listener captures, so it
+  // runs before menus, popovers and text boxes that keep their keys, and the browser's own Open
+  // dialog never shows. Not while an export is being written (its modal dialog has Cancel).
   window.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing) return;
     // e.key is the typed letter (layout-aware); fall back to the physical key when an IME
@@ -984,8 +1096,8 @@ function bindEvents() {
     const isO = e.key.toLowerCase() === 'o' || (e.code === 'KeyO' && !/^[a-z]$/i.test(e.key));
     if (!isO) return;
     e.preventDefault();
-    pick();
-  });
+    if (exportDialogStatus() !== 'busy') pick();
+  }, true);
 
   // Drag and drop anywhere. dragenter/dragleave fire for every child element, so count depth.
   let dragDepth = 0;

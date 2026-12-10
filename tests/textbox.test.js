@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import {
-  I18N, deserialize, layoutLines, makeTextBox, parseMath, serialize, shouldIgnoreGlobalKey,
+  I18N, deserialize, isSafeTex, layoutLines, makeTextBox, parseMath, serialize, shouldIgnoreGlobalKey,
 } from '../js/textbox.js';
 
 const text = value => ({ type: 'text', value });
@@ -153,4 +153,21 @@ test('textbox: ignores composition and native form controls in global shortcuts'
   assert.equal(shouldIgnoreGlobalKey({ target: { tagName: 'DIV', isContentEditable: true } }), true);
   assert.equal(shouldIgnoreGlobalKey({ key: 'z', ctrlKey: true, target: { tagName: 'CANVAS' } }), false);
   assert.equal(shouldIgnoreGlobalKey({}), false);
+});
+
+test('textbox: TeX that could fetch a URL or style the page is refused before typesetting', () => {
+  for (const tex of ['i_{\\alpha}', 'v_{a}', '\\frac{1}{2}', '\\text{한글}', '\\displaystyle\\sum_k', '\\scriptstyle x',
+    '\\colon', '\\textstyle a', '\\def\\x{a}\\x']) {
+    assert.equal(isSafeTex(tex), true, tex);
+  }
+  for (const tex of [
+    '\\mmlToken{mi}[style=background-image:url(http://127.0.0.1:1/a.png)]{V}',
+    'x\\mmlToken{mglyph}[src=http://127.0.0.1:1/b.png,width=10,height=10]{}',
+    '\\text{$\\mmlToken{mi}[id=screen-message]{q}$}', '\\def\\m{\\mmlToken}\\m{mi}[class=c]{x}',
+    '\\href{http://x}{a}', '\\style{color:red}{a}', '\\class{c}{a}', '\\cssId{i}{a}', '\\unicode{x41}',
+    '\\require{html}', '\\bbox[background:url(x)]{a}', '\\color{red}{a}', '\\data{a=b}{x}',
+  ]) {
+    assert.equal(isSafeTex(tex), false, tex);
+  }
+  assert.equal(isSafeTex(null), false);
 });

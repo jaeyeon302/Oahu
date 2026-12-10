@@ -15,6 +15,7 @@ import {
   datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
 } from './export.js';
 import { withUnit } from './format.js';
+import { isSecondsUnit } from './zoom.js';
 
 /** @typedef {import('./types.js').LnbDocument} LnbDocument */
 /** @typedef {import('./types.js').LnbEntry} LnbEntry */
@@ -49,6 +50,7 @@ export const I18N = {
     'export.traces': 'Traces',
     'export.points': '{points} points',
     'export.segments': '{points} points in {segments} segments',
+    'export.unreadable': 'cannot be read: original file only',
     'export.range': 'Range',
     'export.range.view': 'Current view, {start} to {end}',
     'export.range.viewEach': "Current view (each trace's own time window)",
@@ -83,6 +85,7 @@ export const I18N = {
     'export.traces': '트레이스',
     'export.points': '{points}점',
     'export.segments': '{segments}개 세그먼트, {points}점',
+    'export.unreadable': '읽을 수 없음: 원본 파일로만 내보낼 수 있음',
     'export.range': '범위',
     'export.range.view': '현재 화면, {start}부터 {end}까지',
     'export.range.viewEach': '현재 화면 (트레이스별 시간 창)',
@@ -226,6 +229,80 @@ export function originalEntries(doc, names) {
   return [...chosen, doc.setup, doc.screenDump].filter(Boolean);
 }
 
+/**
+ * The traces Save ▸ Data offers: every trace of the notebook in notebook order, hidden and not yet
+ * loaded ones too (zoom traces made in O‘ahu are no notebook entries). A trace in `loaded` (e.g.
+ * the scope view's TraceData) brings its header and pyramid; for any other only the header is
+ * read, with readHeader(entry): the export reads the samples it writes. A trace whose header
+ * cannot be read is {name, error}, which the dialog offers as an original file only. Two entries
+ * of one name give one trace, that of traceEntry.
+ * @param {LnbDocument} doc
+ * @param {Object<string, {header:Object}>} loaded   by trace name
+ * @param {(entry:LnbEntry) => Promise<Object>} readHeader   parseTrcHeader result of the entry
+ * @returns {Promise<({header:Object, pyramid?:Object}|{name:string, error:string})[]>}
+ */
+export function exportTraceList(doc, loaded, readHeader) {
+  const listed = doc.traces.filter((entry) => traceEntry(doc, traceName(entry)) === entry);
+  return Promise.all(listed.map(async (entry) => {
+    const name = traceName(entry);
+    if (Object.hasOwn(loaded, name) && loaded[name]) return loaded[name];
+    try {
+      return { header: await readHeader(entry) };
+    } catch (e) {
+      return { name, error: e?.message ?? String(e) };
+    }
+  }));
+}
+
+/**
+ * The notebook entry of trace `name` ("C1"). When two entries have that name (loose .trc files of
+ * one name from two folders, a damaged notebook) the last one, as in the scope view (its entryOf)
+ * and main.js readAllTraces: a trace's header, pyramid and exported samples come from one file.
+ * @param {LnbDocument} doc
+ * @param {string} name
+ * @returns {LnbEntry|undefined}
+ */
+export function traceEntry(doc, name) {
+  return doc.traces.findLast((entry) => traceName(entry) === name);
+}
+
+/**
+ * Own time windows for the export's "Current view" (decision #30): the scope's (`own`, by trace
+ * name), and for a trace the scope has not loaded (hidden since the notebook opened) its Setup.lss
+ * window (`lss`, lssTraceWindows) when its header's horizontal unit is seconds, which the scope
+ * gives it once it loads (scope.js load()).
+ * @param {Object<string, {tStart:number, tEnd:number}>} own   scope state.window
+ * @param {Object<string, {tStart:number, tEnd:number}>} lss   scope lssWindows
+ * @param {Object[]} traces   exportTraceList result
+ * @param {Object<string, Object>} loaded   the traces the scope loaded (state.data), by name
+ * @returns {Object<string, {tStart:number, tEnd:number}>}  a new object
+ */
+export function exportWindows(own, lss, traces, loaded) {
+  const out = Object.assign(Object.create(null), own);
+  for (const { header: h } of traces) {
+    if (!h || out[h.name] || Object.hasOwn(loaded, h.name) || !Object.hasOwn(lss, h.name)) continue;
+    if (isSecondsUnit(h.hUnit)) out[h.name] = { ...lss[h.name] };
+  }
+  return out;
+}
+
+/**
+ * The first of make(''), make('(2)'), make('(3)'), ... that is not in `taken` (lower-case names
+ * already in one ZIP), which it joins. Letter case does not count, as on macOS and Windows; removing
+ * unsafe characters can also make names equal ('C1?' and 'C1*' both give 'C1_').
+ * @param {(suffix:string) => string} make
+ * @param {Set<string>} taken
+ */
+export function uniqueFileName(make, taken) {
+  for (let k = 1; ; k++) {
+    const name = make(k > 1 ? `(${k})` : '');
+    if (!taken.has(name.toLowerCase())) {
+      taken.add(name.toLowerCase());
+      return name;
+    }
+  }
+}
+
 function utf8Length(str) {
   let bytes = 0;
   for (const char of str) {
@@ -282,7 +359,8 @@ export function formatSeconds(seconds) {
  * errors / warnings: {key, vars} for I18N (an export with errors must not run).
  *
  * @param {Object} o
- * @param {{header:Object, pyramid?:Object}[]} o.traces  chosen traces (TraceData from TraceStore)
+ * @param {{header:Object, pyramid?:Object}[]} o.traces  chosen traces (TraceData from TraceStore,
+ *                                                       or {header}); 'original' uses originals
  * @param {string} o.format                              one of FORMATS
  * @param {{tStart:number, tEnd:number}|null|((name:string) => ({tStart:number, tEnd:number}|null))} [o.window]
  *   one window for every trace, or a function of the trace name giving each trace its own (R15
@@ -304,13 +382,18 @@ export function planExport({
   }
   const fileName = (source, ext) => exportFileName({ source, title, counter, ext });
 
-  if (!traces.length || (format === 'original' && !originals.length)) {
+  // Original files need no trace: Setup.lss and ScreenDump.png can be saved on their own.
+  if (format === 'original' ? !originals.length : !traces.length) {
     error('export.error.noTraces');
     return plan;
   }
   if (format === 'original') {
+    const taken = new Set();
     for (const entry of originals) {
-      plan.files.push({ name: entry.filename.replace(UNSAFE_FILE_CHARS, '_'), size: entry.size, entry });
+      const safe = entry.filename.replace(UNSAFE_FILE_CHARS, '_');
+      const dot = safe.lastIndexOf('.');
+      const [stem, ext] = dot > 0 ? [safe.slice(0, dot), safe.slice(dot)] : [safe, ''];
+      plan.files.push({ name: uniqueFileName((suffix) => stem + suffix + ext, taken), size: entry.size, entry });
     }
   } else {
     planTraces(plan, traces, window, budget, fileName);
@@ -328,6 +411,7 @@ export function planExport({
 
 function planTraces(plan, traces, window, budget, fileName) {
   const taken = new Set();
+  const datNames = new Set(); // .dat files in one ZIP, lower case (uniqueFileName)
   const windowOf = typeof window === 'function' ? (name) => window(name) ?? null : () => window;
   let matBytes = MAT_HEADER_BYTES;
   for (const { header: h, pyramid } of traces) {
@@ -357,7 +441,7 @@ function planTraces(plan, traces, window, budget, fileName) {
       }
     } else {
       const size = estimateDatBytes(h, first, rows, DAT_SUBFORMAT[plan.format], pyramidRange(pyramid));
-      plan.files.push({ name: fileName(h.name, 'dat'), size, item });
+      plan.files.push({ name: uniqueFileName((suffix) => fileName(h.name + suffix, 'dat'), datNames), size, item });
       plan.exact = false;
     }
     plan.items.push(item);
@@ -497,6 +581,7 @@ const STYLE = `
 .oahu-export-list { max-height: 10.5rem; overflow: auto; }
 .oahu-export-option { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; cursor: pointer; }
 .oahu-export-option input { margin: 0; accent-color: #212121; flex: none; transform: translateY(1px); }
+.oahu-export-option.is-disabled { opacity: 0.4; cursor: default; }
 .oahu-export-muted { color: #666666; }
 .oahu-export-fields { display: flex; gap: 16px; flex-wrap: wrap; }
 .oahu-export-fields label { display: flex; flex-direction: column; gap: 4px; }
@@ -527,6 +612,20 @@ const STYLE = `
 let naming = { title: 'Trace', counter: 0 };
 let dialogCount = 0;
 const CANCELLED = new Error('export cancelled');
+let active = null;      // the open dialog: {busy: () => boolean, close: () => void}
+
+/** The export dialog: null when none is open, else 'open', or 'busy' while it writes a file. */
+export function exportDialogStatus() {
+  return active ? (active.busy() ? 'busy' : 'open') : null;
+}
+
+/**
+ * Close the open export dialog, if any (one that is writing stops at its next chunk and saves
+ * nothing). For another notebook opening: the dialog exports the one it was opened for.
+ */
+export function closeExportDialog() {
+  active?.close();
+}
 
 function fill(text, vars) {
   return vars ? text.replace(/\{(\w+)\}/g, (match, k) => (vars[k] === undefined ? match : String(vars[k]))) : text;
@@ -603,8 +702,8 @@ const BLOB_TYPE = { mat: 'application/octet-stream', dat: 'text/plain', 'dat-amp
  * Open the export dialog (modal). Resolves with the saved file name, or null when cancelled.
  * @param {Object} o
  * @param {LnbDocument} o.doc
- * @param {Object[]} o.traces       loaded traces in list order (TraceStore.load results: TraceData
- *                                  with header and pyramid)
+ * @param {Object[]} o.traces       the notebook's traces in notebook order (exportTraceList): TraceData
+ *                                  (header, pyramid) or {header}; {name, error} when unreadable
  * @param {{visible?:Object<string,boolean>, view?:{tStart:number,tEnd:number}|null,
  *          window?:Object<string,{tStart:number,tEnd:number}>}} [o.scopeState]
  *                                  scope state: visible traces are checked first; view is the
@@ -626,14 +725,21 @@ export function openExportDialog(o) {
   const windows = o.scopeState?.window ?? {};
   const ownWindow = (name) => (Object.hasOwn(windows, name) && windows[name]) || null;
   const viewOf = (name) => ownWindow(name) ?? view;
-  const eachOwn = o.traces.some(({ header: h }) => ownWindow(h.name));
+  const nameOf = (td) => td.header?.name ?? td.name;
+  const eachOwn = o.traces.some((td) => td.header && ownWindow(td.header.name));
   const id = `oahu-export-${++dialogCount}`;
-  const byName = new Map(o.traces.map((td) => [td.header.name, td]));
+  const byName = new Map(o.traces.map((td) => [nameOf(td), td]));
   injectStyle();
 
   // ---- form ----
   const heading = make('h2', { id: `${id}-title`, textContent: t('export.title') });
-  const traceBoxes = o.traces.map(({ header: h }) => {
+  const traceBoxes = o.traces.map(({ header: h, name, error }) => {
+    if (!h) {
+      // Its header cannot be read: only its original file can be saved (update() enables it).
+      const label = option('checkbox', 'trace', name, name, t('export.unreadable'));
+      label.title = error;
+      return label;
+    }
     const note = h.segmentCount > 1
       ? t('export.segments', { points: h.count.toLocaleString('en-US'), segments: h.segmentCount })
       : t('export.points', { points: h.count.toLocaleString('en-US') });
@@ -707,13 +813,13 @@ export function openExportDialog(o) {
     const format = checked('format');
     const chosen = traceBoxes.filter((label) => label.firstChild.checked).map((label) => byName.get(label.firstChild.value));
     return planExport({
-      traces: chosen,
+      traces: format === 'original' ? chosen : chosen.filter((td) => td.header),
       format,
       window: checked('range') === 'view' ? viewOf : null,
       title: titleInput.value,
       counter: counterValue(),
       budget,
-      originals: format === 'original' ? originalEntries(o.doc, chosen.map((td) => td.header.name)) : [],
+      originals: format === 'original' ? originalEntries(o.doc, chosen.map(nameOf)) : [],
     });
   }
 
@@ -725,6 +831,15 @@ export function openExportDialog(o) {
   }
 
   function update() {
+    // A trace that cannot be read is offered for the original files only (unchecked otherwise).
+    const notOriginal = checked('format') !== 'original';
+    for (const label of traceBoxes) {
+      const input = label.firstChild;
+      if (byName.get(input.value).header) continue;
+      input.disabled = notOriginal;
+      if (input.disabled) input.checked = false;
+      label.classList.toggle('is-disabled', input.disabled);
+    }
     const plan = currentPlan();
     traceSet.disabled = busy;
     rangeSet.disabled = busy || plan.format === 'original';
@@ -765,7 +880,7 @@ export function openExportDialog(o) {
     if (cancelled) throw CANCELLED;
   }
 
-  const entryOf = (name) => o.doc.traces.find((entry) => traceName(entry) === name);
+  const entryOf = (name) => traceEntry(o.doc, name);
   const load = (item) => loadExportTrace(o.doc.source, entryOf(item.name), item);
 
   async function* entryParts(entry) {
@@ -887,9 +1002,11 @@ export function openExportDialog(o) {
   });
 
   const opener = document.activeElement;
+  const handle = { busy: () => busy, close: () => dialog.close() };
   return new Promise((resolve) => {
     dialog.addEventListener('close', () => {
       cancelled = true;   // closed by any means while writing: the writer stops and saves nothing
+      if (active === handle) active = null;
       dialog.remove();
       opener?.focus?.();
       resolve(result);
@@ -897,5 +1014,6 @@ export function openExportDialog(o) {
     document.body.append(dialog);
     update();
     dialog.showModal();
+    active = handle;
   });
 }

@@ -109,6 +109,7 @@ export const dictionaries = {
     'nb.footerTraces': '{count} traces',
     'scope.error': 'The waveforms could not be drawn: {detail}',
     'scope.loadError': 'Trace {name} could not be read: {message}',
+    'scope.imageNoRoom': 'the panes have no room on the screen. Make the window larger.',
     'traces.hint': 'Expand a row to see every field of its WAVEDESC header.',
 
     'col.trace': 'Trace',
@@ -150,6 +151,10 @@ export const dictionaries = {
     'screen.caption': '{name}, {width} × {height}\u202fpx', // narrow gap before a unit (format.js)
 
     'banner.dismiss': 'Close',
+    // Open ▸ Display preset / LNB session: values the file had that were invalid and left out.
+    'banner.ignored': '{count} invalid value(s) in this file were ignored; the rest was applied.',
+    'banner.details': 'Details',
+    'banner.more': '… and {count} more',
     'footer.before': 'This web Labnote viewer was prompted by ', // + the jaeyeonpark.kr link
     'footer.after': ' and implemented by Claude.',
     'gpu.title': 'GPU acceleration (WebGL 2) is required.',
@@ -268,6 +273,7 @@ export const dictionaries = {
     'nb.footerTraces': '트레이스 {count}개',
     'scope.error': '파형을 그리지 못했습니다: {detail}',
     'scope.loadError': '{name} 트레이스를 읽지 못했습니다: {message}',
+    'scope.imageNoRoom': '화면에 Pane을 그릴 자리가 없습니다. 창을 키우세요.',
     'traces.hint': '행을 펼치면 해당 트레이스의 WAVEDESC 헤더 값을 모두 볼 수 있습니다.',
 
     'col.trace': '트레이스',
@@ -309,6 +315,9 @@ export const dictionaries = {
     'screen.caption': '{name}, {width} × {height} 픽셀',
 
     'banner.dismiss': '닫기',
+    'banner.ignored': '이 파일의 잘못된 값 {count}개를 무시하고 나머지를 적용했습니다.',
+    'banner.details': '자세히',
+    'banner.more': '… 외 {count}개',
     'footer.before': '이 웹 Labnote 뷰어는 ', // + the jaeyeonpark.kr link
     'footer.after': '의 요청으로 Claude가 구현했습니다.',
     'gpu.title': 'GPU 가속(WebGL 2)이 필요합니다.',

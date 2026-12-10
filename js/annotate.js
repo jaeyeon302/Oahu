@@ -7,6 +7,7 @@ const COLOR = '#212121';
 const WIDTH = 1.5;
 const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const FILL = /^#[\da-f]{8}$/i;
+const HEX_COLOR = /^#[\da-f]{6}$/i;
 /** Arrow heads, in the order the properties bar offers them: none (a line), at the end, at both ends. */
 export const ARROW_HEADS = Object.freeze(['none', 'end', 'both']);
 
@@ -48,7 +49,10 @@ function normalizeAnchor(anchor, paneOnly = false) {
 
 function normalizeItem(item) {
   requireValue(isObject(item), 'item must be an object');
-  const { id, kind, color = COLOR, width = WIDTH } = item;
+  const { id, kind, width = WIDTH } = item;
+  // The colour goes into SVG stroke/fill and canvas styles: only #RRGGBB, anything else (e.g. a
+  // url(...) from a shared session, which the browser would fetch) becomes the default.
+  const color = typeof item.color === 'string' && HEX_COLOR.test(item.color) ? item.color : COLOR;
   requireValue(id === undefined || isString(id), 'id must be a non-empty string');
   if (kind === 'text') {
     const at = normalizeAnchor(item.at);
@@ -61,7 +65,6 @@ function normalizeItem(item) {
     return { id, kind, at, box };
   }
 
-  requireValue(isString(color), 'color must be a non-empty string');
   // An ellipse is stored like a rectangle: the corners of the box it is inscribed in.
   if (kind === 'arrow' || kind === 'rect' || kind === 'ellipse') {
     const from = normalizeAnchor(item.from);
@@ -454,6 +457,78 @@ export function annotationTraces(items) {
     }
   }
   return out;
+}
+
+/**
+ * An item as drawn after the traces it points at moved to other panes (a layout change, a trace
+ * box dragged, a session or preset): each data anchor goes to the pane that now shows its trace,
+ * and the item's pane anchors in the pane it left go along, so the item keeps pointing at the same
+ * place on the waveform. Anchors on a trace shown in their own pane, or nowhere (off), stay.
+ * Scope labels have their own rule (the layer's placeLabel). Returns `item` itself when nothing
+ * moves; the stored item is not changed.
+ * @param {Object} item
+ * @param {Map<number, PaneInfo>} panes  by pane index
+ * @returns {Object}
+ */
+export function followTraces(item, panes) {
+  const keys = ['at', 'from', 'to'].filter(key => isObject(item?.[key]));
+  const moved = new Map(); // pane left -> pane that shows the trace now
+  const out = { ...item };
+  for (const key of keys) {
+    const anchor = item[key];
+    if (anchor.space !== 'data' || own(panes.get(anchor.pane)?.traces, anchor.trace)) continue;
+    const home = [...panes.values()].find(pane => own(pane.traces, anchor.trace));
+    if (!home) continue;
+    const index = home.index ?? 0;
+    out[key] = { ...anchor, pane: index };
+    if (!moved.has(anchor.pane)) moved.set(anchor.pane, index);
+  }
+  if (!moved.size) return item;
+  for (const key of keys) {
+    const anchor = item[key];
+    if (anchor.space === 'pane' && moved.has(anchor.pane)) out[key] = { ...anchor, pane: moved.get(anchor.pane) };
+  }
+  return out;
+}
+
+/**
+ * The annotations to load from an LNB session that may belong to another file ('different' or
+ * 'unknown'): the session's items, except its scope labels and items anchored to traces this file
+ * does not have (they could never be drawn, and would be saved again with this notebook), plus
+ * this notebook's scope labels of the traces in `keepFor` that the session has no label for (the
+ * banner says only traces with the same names are restored). A kept label whose id the session
+ * also uses gets a new one (no id: the list assigns it).
+ * @param {Object[]} current           annotations.list() of the open notebook
+ * @param {Object[]} incoming          the session's items, normalised (createAnnotations().load)
+ * @param {Iterable<string>} traces    the file's traces after the session is applied
+ * @param {Iterable<string>} [keepFor] traces whose current labels may stay (default: traces)
+ * @returns {Object[]}
+ */
+export function mergeSessionAnnotations(current, incoming, traces, keepFor = traces) {
+  const names = new Set(traces);
+  const keep = new Set(keepFor);
+  const onFile = anchor => !isObject(anchor) || anchor.space !== 'data' || names.has(anchor.trace);
+  const items = incoming.filter(item => (item.kind === 'scopelabel' ? names.has(item.trace)
+    : ['at', 'from', 'to'].every(key => onFile(item[key]))));
+  const covered = new Set(items.filter(item => item.kind === 'scopelabel').map(item => item.trace));
+  const ids = new Set(items.map(item => item.id));
+  const kept = current.filter(item => item.kind === 'scopelabel' && keep.has(item.trace) && !covered.has(item.trace))
+    .map(({ id, ...rest }) => (ids.has(id) ? rest : { id, ...rest }));
+  return [...kept, ...items];
+}
+
+/**
+ * keepFor of mergeSessionAnnotations: the file's traces after the session is applied, without
+ * the zoom traces when the session replaced them (it has a zooms list, see preset applySession).
+ * A session without one (saved before zoom traces, or written by hand) keeps the zoom traces as
+ * they are, and so their labels.
+ * @param {string[]} traces                   the file's traces after the session is applied
+ * @param {(name:string) => boolean} isZoom
+ * @param {boolean} replacesZooms             the session has a zooms list
+ * @returns {string[]}
+ */
+export function labelTracesKept(traces, isZoom, replacesZooms) {
+  return replacesZooms ? traces.filter(name => !isZoom(name)) : traces;
 }
 
 const LABEL_X = 0.02;      // scope labels stack at the pane's top-left, like importScopeLabels
