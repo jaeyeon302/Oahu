@@ -45,6 +45,15 @@
     </div>
     <input type="file" id="file-input" accept=".lnb,.trc,.zip" multiple hidden>
     <input type="file" id="session-input" accept=".json,application/json" hidden>
+    <!-- The notebook's tabs, centred in the top bar; hidden until a notebook is open (js/main.js). -->
+    <div class="tabs" id="tabs" role="tablist" hidden>
+      <button type="button" role="tab" id="tab-scope" data-tab="scope"
+              aria-controls="panel-scope" aria-selected="true" data-i18n="tab.scope">Scope</button>
+      <button type="button" role="tab" id="tab-traces" data-tab="traces"
+              aria-controls="panel-traces" aria-selected="false" tabindex="-1" data-i18n="tab.traces">Traces</button>
+      <button type="button" role="tab" id="tab-screen" data-tab="screen"
+              aria-controls="panel-screen" aria-selected="false" tabindex="-1" data-i18n="tab.screen">Original screen</button>
+    </div>
     <p class="status" id="status" role="status" aria-live="polite"></p>
     <div class="lang" role="group" aria-labelledby="lang-label">
       <span id="lang-label" class="visually-hidden" data-i18n="lang.label">Language</span>
@@ -69,14 +78,6 @@
         <ul class="nb-notes" id="nb-notes"></ul>
       </header>
 
-      <div class="tabs" role="tablist">
-        <button type="button" role="tab" id="tab-scope" data-tab="scope"
-                aria-controls="panel-scope" aria-selected="true" data-i18n="tab.scope">Scope</button>
-        <button type="button" role="tab" id="tab-traces" data-tab="traces"
-                aria-controls="panel-traces" aria-selected="false" tabindex="-1" data-i18n="tab.traces">Traces</button>
-        <button type="button" role="tab" id="tab-screen" data-tab="screen"
-                aria-controls="panel-screen" aria-selected="false" tabindex="-1" data-i18n="tab.screen">Original screen</button>
-      </div>
 
       <section class="panel" role="tabpanel" id="panel-traces" aria-labelledby="tab-traces">
         <div class="toolbar">

@@ -566,6 +566,7 @@ function render(s, prev) {
 
   $('empty-state').hidden = Boolean(s.doc);
   $('notebook').hidden = !s.doc;
+  $('tabs').hidden = !s.doc;
   if (!s.doc) return;
 
   if (s.doc !== prev.doc) buildTraceRows(s.doc);

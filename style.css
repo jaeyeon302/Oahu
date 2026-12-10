@@ -83,6 +83,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 /* ----- Top bar ------------------------------------------------------------------------------ */
 
 .topbar {
+  position: relative; /* the tabs are centred on the whole bar */
   display: grid;
   grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
@@ -173,6 +174,8 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 }
 
 .status {
+  justify-self: end;
+  max-width: calc(50vw - 240px); /* right of the centred tabs */
   overflow: hidden;
   font-size: 12px;
   color: var(--chrome-muted);
@@ -254,10 +257,19 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 
 /* ----- Tabs --------------------------------------------------------------------------------- */
 
-.tabs { display: flex; gap: var(--gutter); border-bottom: 1px solid var(--chrome-line); }
+/* In the top bar, centred on the window; the selected tab's red line sits on the bar's bottom rule. */
+.tabs {
+  position: absolute;
+  top: 0;
+  bottom: -1px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: var(--gutter);
+}
+.tabs[hidden] { display: none; }
 .tabs [role="tab"] {
-  margin-bottom: -1px;
-  padding: 10px 0 8px;
+  padding: 2px 0 0;
   border: 0;
   border-bottom: 2px solid transparent;
   background: none;
