@@ -428,8 +428,9 @@ function moveItem(item, dx, dy, panes) {
 /**
  * @param {HTMLElement} container
  * @param {Object} o
- * @param {(point:{x:number,y:number}) => boolean} [o.isReserved]  points (container px) that belong
- *        to the host, e.g. the scope's pane legends: no annotation gesture starts there
+ * @param {(point:{x:number,y:number}, event:PointerEvent) => boolean} [o.isReserved]  presses that
+ *        belong to the host (point in container px), e.g. on the scope's pane legends or its pan
+ *        gesture: no annotation gesture starts, and the press goes on to the host
  * @param {() => boolean} [o.keysEnabled]  false while the host's keys belong elsewhere (another
  *        tab, a popover or menu): no Delete, Undo/Redo or Escape. The layer itself also ignores
  *        keys while its container is not shown or a <dialog> it is not in is open.
@@ -1004,7 +1005,7 @@ export function createAnnotationLayer(container, {
     const handle = target?.dataset.annotationHandle;
     const point = layerPoint(event);
     // The host's own controls first (a pane legend opens its settings, it is not drawn on).
-    if (isReserved?.(point)) return;
+    if (isReserved?.(point, event)) return;
     // Moving focus out of an editor can commit a change and replace the SVG nodes.
     if (root.contains(doc.activeElement)) doc.activeElement.blur();
     const panes = paneMap();

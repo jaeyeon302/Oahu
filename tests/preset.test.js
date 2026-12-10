@@ -558,6 +558,25 @@ test('preset: session maps from a file never touch the open zoom traces; presets
   assert.equal(sessionFromState(real).colors.Zc7, '#123456');
 });
 
+test('preset: applyPreset leaves zoom traces alone, even one named like a preset entry', () => {
+  // A preset grown on a notebook that had a real trace "Zc1" must not recolour this file's zoom
+  // trace Zc1 (membership is state.zoom, as in presetFromState).
+  const state = zoomState();
+  const preset = validatePreset({
+    schema: 'oahu.preset/1',
+    traces: { C1: { color: '#1D966B' }, Zc1: { color: '#123456', lineWidth: 4 }, Zc2: { lineWidth: 2 } },
+  }).value;
+  const patch = applyPreset(preset, state);
+  assert.equal(patch.color.C1, '#1D966B');
+  assert.equal(patch.color.Zc1, '#CCCC00', 'the zoom trace keeps its colour');
+  assert.equal(patch.lineWidth.Zc1, 3, 'and its line width');
+  assert.equal(Object.hasOwn(patch.lineWidth, 'Zc2'), false);
+  // A notebook trace called Zc7 is a real trace: the preset applies to it.
+  const real = { ...scopeState(), color: { ...scopeState().color, Zc7: '#000000' } };
+  const p2 = validatePreset({ schema: 'oahu.preset/1', traces: { Zc7: { color: '#123456' } } }).value;
+  assert.equal(applyPreset(p2, real).color.Zc7, '#123456');
+});
+
 test('preset: sessions keep the panes that show zero levels', () => {
   const s = sessionFromState({ ...scopeState(), zeroLevels: [2, 0] });
   assert.deepEqual(s.zeroLevels, [0, 2]);

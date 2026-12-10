@@ -186,3 +186,51 @@ test('history: standalone annotations keep a private history', () => {
   assert.equal(a.list().length, 0);
   assert.equal(b.list().length, 1);
 });
+
+test('history: perform runs a step now, records only it, and its redo works from the state then', () => {
+  const h = createHistory();
+  const notes = createAnnotations([arrow('a'), arrow('b')], { history: h });
+  const c = cell(h);
+  let calls = 0;
+  h.subscribe(() => calls++);
+  // A step like "delete a zoom trace": its own annotation edits (pushed inside, ignored) and a
+  // change it works out from the state of the moment (here: c.value + 1).
+  let before = null;
+  let added = null;
+  h.perform({
+    redo: () => {
+      before = notes.list();
+      notes.remove('a');
+      added = c.value + 1;
+      c.value = added;
+    },
+    undo: () => {
+      c.value = added - 1;
+      notes.replace(before);
+    },
+  });
+  assert.deepEqual(notes.list().map((item) => item.id), ['b']);
+  assert.equal(c.value, 1);
+  assert.equal(calls, 1, 'recorded once');
+  assert.equal(h.undo(), true);
+  assert.deepEqual(notes.list().map((item) => item.id), ['a', 'b'], 'annotations back, in order');
+  assert.equal(c.value, 0);
+  assert.equal(h.canUndo(), false, 'the annotation edits were not steps of their own');
+  c.value = 5; // a change that is no undo step, made after the undo
+  assert.equal(h.redo(), true);
+  assert.equal(c.value, 6, 'redone from the state at that time');
+  assert.deepEqual(notes.list().map((item) => item.id), ['b']);
+  assert.equal(h.canRedo(), false);
+  // In a transaction it joins the other steps; a step that throws records nothing.
+  h.transaction(() => {
+    c.set(10);
+    h.perform({ redo: () => { c.value = 11; }, undo: () => { c.value = 10; } });
+  });
+  assert.equal(c.value, 11);
+  h.undo();
+  assert.equal(c.value, 6, 'one undo step for both');
+  assert.throws(() => h.perform({ redo: () => { throw new Error('boom'); }, undo: () => {} }), /boom/);
+  h.redo();
+  assert.equal(c.value, 11, 'the failed step did not clear the redo list');
+  assert.throws(() => h.perform({ redo: () => {} }), /undo\(\) and redo\(\)/);
+});

@@ -27,7 +27,9 @@ export const I18N = {
   en: {
     'descriptors.strip': 'Trace descriptors',
     'descriptors.traces': 'Traces',
-    'descriptors.traceHint': 'Click to edit the name, scale, center and label. Drag onto a pane to move the trace there, or onto another box to copy the scale and center to that trace. Text between $…$ is shown as math.',
+    'descriptors.traceHint': 'Click to edit the name, scale, center and label. Drag onto a pane to move the trace there, or hold Alt (Option on a Mac) as you drop to show a copy of it there as well. Drag onto another box to copy the scale and center to that trace. Text between $…$ is shown as math.',
+    // On a dragged box while Alt/Option is held over a pane: the drop shows a copy of the trace.
+    'descriptors.copyCue': 'Copy',
     'descriptors.traceLabel': '{name} {alias}: {line1}, {line2}',
     'descriptors.traceOff': '{label} (off)',
     'descriptors.timebase': 'Timebase',
@@ -43,7 +45,8 @@ export const I18N = {
   ko: {
     'descriptors.strip': '트레이스 정보',
     'descriptors.traces': '트레이스',
-    'descriptors.traceHint': '클릭하면 신호명, 배율, 중앙값, 레이블을 편집합니다. 칸으로 끌어다 놓으면 트레이스를 그 칸으로 옮기고, 다른 상자에 놓으면 배율과 중앙값을 그 트레이스에 복사합니다. $…$ 사이의 글은 수식으로 표시됩니다.',
+    'descriptors.traceHint': '클릭하면 신호명, 배율, 중앙값, 레이블을 편집합니다. Pane으로 끌어다 놓으면 트레이스를 그 Pane으로 옮기고, Alt(Mac은 Option)를 누른 채 놓으면 트레이스는 그대로 두고 그 Pane에 복제본을 하나 더 표시합니다. 다른 상자에 놓으면 배율과 중앙값을 그 트레이스에 복사합니다. $…$ 사이의 글은 수식으로 표시됩니다.',
+    'descriptors.copyCue': '복제',
     'descriptors.traceLabel': '{name} {alias}: {line1}, {line2}',
     'descriptors.traceOff': '{label} (꺼짐)',
     // Instrument terms: the headings stay as on the scope.
@@ -529,6 +532,9 @@ const CSS = `
 .oahu-desc-chip[hidden]{display:none}
 .oahu-desc.oahu-desc-ghost{position:fixed;z-index:2147483647;top:0;left:0;display:block;background:none;pointer-events:none;opacity:.9}
 .oahu-desc-ghost .oahu-desc-item{box-shadow:0 3px 10px rgba(0,0,0,.3)}
+.oahu-desc-copy{position:absolute;z-index:3;top:-9px;right:-14px;display:none;height:18px;padding:0 7px 0 5px;border-radius:9px;background:${COLOR.selectedOutline};color:#FFFFFF;font:600 12px/18px ${FAMILY};white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,.35)}
+.oahu-desc-ghost.is-copy .oahu-desc-copy{display:block}
+html.oahu-desc-copying,html.oahu-desc-copying *{cursor:copy!important}
 `;
 
 function ensureStyle(doc) {
@@ -565,10 +571,11 @@ function setAttr(el, name, value) {
  * @param {(name: string, event: PointerEvent, element: HTMLElement) => void} [o.onPointerDown]
  * @param {(element: HTMLElement) => void} [o.onTimebase]
  * @returns {{update: (model: DescriptorModel) => void, element: HTMLElement, timebase: HTMLElement,
- *            itemOf: (name: string) => HTMLElement|null, focus: (name: string|null) => void,
+ *            itemOf: (name: string) => HTMLElement|null,
+ *            focus: (name: string|null, o?: {reveal?: boolean}) => void,
  *            traceAt: (clientX: number, clientY: number) => string|null,
  *            setDropTarget: (name: string|null) => void, dragImage: (name: string) => HTMLElement|null,
- *            dispose: () => void}}
+ *            setDragCopy: (ghost: HTMLElement, on: boolean) => void, dispose: () => void}}
  */
 export function createDescriptorStrip(container, { t, onSelect, onToggle, onPointerDown, onTimebase } = {}) {
   const doc = container.ownerDocument;
@@ -854,10 +861,19 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     timebase: tb.box,
     /** The box (list item, toggle included) of a trace, e.g. to anchor a popover. */
     itemOf: (name) => items.get(name)?.root ?? null,
-    /** Focus a trace's box; null: the Timebase box (when it is interactive). */
-    focus(name) {
+    /**
+     * Focus a trace's box; null: the Timebase box (when it is interactive). reveal: also scroll the
+     * box list sideways (only it, not the page) so the box is in view, e.g. a new one at its end.
+     */
+    focus(name, { reveal = false } = {}) {
       const el = name === null ? (onTimebase ? tb.box : null) : items.get(name)?.button;
       el?.focus({ preventScroll: true });
+      const item = reveal && name !== null ? items.get(name)?.root : null;
+      if (!item) return;
+      const l = list.getBoundingClientRect();
+      const r = item.getBoundingClientRect();
+      if (r.right > l.right - G.padX) list.scrollLeft += r.right - l.right + G.padX;
+      else if (r.left < l.left + G.padX) list.scrollLeft -= l.left + G.padX - r.left;
     },
     /** Trace whose box is under the viewport point, or null (gaps, the right cluster, elsewhere). */
     traceAt(clientX, clientY) {
@@ -871,6 +887,7 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     /**
      * A copy of a box to follow the pointer while it is dragged (position: fixed; set left/top).
      * Ids are removed so the copy cannot duplicate any (MathJax uses none with fontCache "none").
+     * It carries a hidden "+ Copy" mark (setDragCopy).
      */
     dragImage(name) {
       const item = items.get(name);
@@ -882,12 +899,21 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
       const copy = item.root.cloneNode(true);
       copy.classList.remove('is-drop-target');
       for (const node of copy.querySelectorAll('[id]')) node.removeAttribute('id');
-      ghost.append(copy);
+      ghost.append(copy, span('oahu-desc-copy', `+ ${tx('descriptors.copyCue')}`));
       return ghost;
+    },
+    /**
+     * Show (on) or hide the "+ Copy" mark of a dragged box (dragImage) and the copy pointer: a drop
+     * now would copy the trace. Turn it off before the drag image is removed (the pointer).
+     */
+    setDragCopy(ghost, on) {
+      ghost?.classList.toggle('is-copy', on);
+      doc.documentElement.classList.toggle('oahu-desc-copying', on);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
+      doc.documentElement.classList.remove('oahu-desc-copying'); // disposed during a drag
       items.clear();
       root.remove();
     },

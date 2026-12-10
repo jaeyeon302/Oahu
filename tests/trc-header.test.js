@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import { buildTrc } from './fixtures.js';
-import { parseTrc, parseTrcHeader } from '../js/trc.js';
+import { parseTrc, parseTrcHeader, readTrcHeader } from '../js/trc.js';
 
 test('trc header: parsing only the first bytes gives the same metadata as a full parse', () => {
   const raw = Array.from({ length: 5000 }, (_, i) => (i * 37) % 2000 - 1000);
@@ -30,4 +30,24 @@ test('trc header: a too-short head asks for more bytes; a too-small total size i
     assert.equal(h.segments.length, 2);
   }
   assert.throws(() => parseTrcHeader(bytes, bytes.length - 1), /truncated/);
+});
+
+test('trc header: readTrcHeader reads the first bytes, then more while the header asks', async () => {
+  const bytes = buildTrc({ raw: [1, 2, 3, 4, 5, 6], segments: 3, trigTimes: [[0, 0], [1, 1e-6], [2, 2e-6]], userText: 'x'.repeat(500) });
+  const reads = [];
+  const read = async (length) => { reads.push(length); return bytes.subarray(0, length); };
+  const full = parseTrc(bytes, { name: 'F1' });
+  // Enough at once: one read of `first` bytes (never more than the trace).
+  let h = await readTrcHeader(read, bytes.length, { name: 'F1' });
+  assert.deepEqual(reads, [bytes.length]);
+  for (const k of ['name', 'count', 'hUnit', 'vUnit', 'segmentCount']) assert.equal(h[k], full[k], k);
+  assert.equal(h.dataStart, parseTrcHeader(bytes, bytes.length).dataStart);
+  // A short first read: the descriptor, then the blocks it declares.
+  reads.length = 0;
+  h = await readTrcHeader(read, bytes.length, { name: 'F1' }, 100);
+  assert.ok(reads.length >= 2 && reads[reads.length - 1] < bytes.length, `reads ${reads}`);
+  assert.equal(h.segments.length, 3);
+  assert.equal(h.hUnit, full.hUnit);
+  // Not a trace: the parser's error.
+  await assert.rejects(() => readTrcHeader(async (n) => new Uint8Array(n), 4000), /not found/);
 });

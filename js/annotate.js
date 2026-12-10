@@ -204,6 +204,14 @@ export function createAnnotations(items = [], { history = createHistory() } = {}
     clear() {
       if (current.length) commit([]);
     },
+    /**
+     * Replace the whole list (checked like load; ids kept) as one change (one undo step), e.g. a
+     * host step putting back the annotations it changed.
+     */
+    replace(items) {
+      const next = readItems(items);
+      if (JSON.stringify(next) !== JSON.stringify(current)) commit(next);
+    },
     // The shared timeline: the most recent step may be another kind of change (see above).
     undo: () => history.undo(),
     redo: () => history.redo(),
@@ -392,21 +400,18 @@ export function findScopeLabel(items, trace) {
  * The annotation changes that let a trace go away (a zoom trace is deleted), so nothing points at
  * it any more and a later trace reusing its name inherits nothing:
  *   {remove: id}      its scope labels
- *   {id, patch}       items with a data anchor on it: that anchor becomes a pane anchor where the
- *                     trace showed it (its window and frame), clamped to the pane; a division label
- *                     that showed its scale shows no trace's
- *   {remove: id}      items with a data anchor on it that was not drawn (the trace is off, or in
- *                     another pane than the anchor's): they were hidden, and nothing could show
- *                     them again, so a pane anchor must not make them appear
+ *   {id, patch}       items with a data anchor on it: that anchor becomes a pane anchor (same pane)
+ *                     where the trace's window and frame put it, clamped to the pane; a division
+ *                     label that showed its scale shows no trace's
+ * Items the user drew are never removed: one that was hidden (the trace is off, or in another pane
+ * than the anchor's) shows again at that place.
  * @param {Object[]} items      annotations (annotations.list())
  * @param {string} trace
- * @param {{window?:{tStart:number,tEnd:number}|null, frame?:{center:number,perDiv:number}|null,
- *          pane?:number|null}} [o]
- *   the trace's time window and vertical frame as drawn (missing: the anchor goes to the middle),
- *   and the pane that shows it (null: none, it is off; missing: its anchors count as drawn)
+ * @param {{window?:{tStart:number,tEnd:number}|null, frame?:{center:number,perDiv:number}|null}} [o]
+ *   the trace's time window and vertical frame (missing: the anchor goes to the middle)
  * @returns {Array<{remove:string}|{id:string, patch:Object}>}
  */
-export function detachTraceEdits(items, trace, { window = null, frame = null, pane } = {}) {
+export function detachTraceEdits(items, trace, { window = null, frame = null } = {}) {
   const span = isWindow(window) ? window.tEnd - window.tStart : NaN;
   const framed = isObject(frame) && Number.isFinite(frame.center) && Number.isFinite(frame.perDiv) && frame.perDiv > 0;
   const toPane = anchor => {
@@ -415,7 +420,6 @@ export function detachTraceEdits(items, trace, { window = null, frame = null, pa
     return { space: 'pane', pane: anchor.pane, x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
   };
   const onTrace = anchor => isObject(anchor) && anchor.space === 'data' && anchor.trace === trace;
-  const drawn = anchor => pane === undefined || (pane !== null && anchor.pane === pane);
   const out = [];
   for (const item of items) {
     if (item.kind === 'scopelabel') {
@@ -428,11 +432,26 @@ export function detachTraceEdits(items, trace, { window = null, frame = null, pa
     }
     const keys = ['at', 'from', 'to'].filter(key => onTrace(item[key]));
     if (!keys.length) continue;
-    if (!keys.every(key => drawn(item[key]))) {
-      out.push({ remove: item.id });
-      continue;
-    }
     out.push({ id: item.id, patch: Object.fromEntries(keys.map(key => [key, toPane(item[key])])) });
+  }
+  return out;
+}
+
+/**
+ * Names of the traces annotations point at: scope labels, division labels showing a trace's
+ * scale, data anchors. A new trace must not take one of these names (it would inherit them).
+ * @param {Object[]} items
+ * @returns {Set<string>}
+ */
+export function annotationTraces(items) {
+  const out = new Set();
+  for (const item of items ?? []) {
+    if (!isObject(item)) continue;
+    if ((item.kind === 'scopelabel' || item.kind === 'divlabel') && isString(item.trace)) out.add(item.trace);
+    for (const key of ['at', 'from', 'to']) {
+      const anchor = item[key];
+      if (isObject(anchor) && anchor.space === 'data' && isString(anchor.trace)) out.add(anchor.trace);
+    }
   }
   return out;
 }

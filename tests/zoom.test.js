@@ -127,6 +127,12 @@ test('press on the panes: pan, zoom-area candidate or nothing', () => {
   assert.equal(pressAction(mouse(1), { pane: 0, onLegend: true }), null, 'not panned on a legend either');
   for (const tool of ['arrow', 'line', 'rect', 'ellipse', 'text']) {
     assert.equal(pressAction(mouse(0), { pane: 0, tool }), null, `${tool} tool draws instead`);
+    assert.equal(pressAction({ button: 0, pointerType: 'touch' }, { pane: 0, tool }), null, `${tool}: a finger draws`);
+    // The pan gestures work with every tool.
+    assert.equal(pressAction(mouse(0, { altKey: true }), { pane: 0, tool }), 'pan', `${tool}: Alt/Option + left pans`);
+    assert.equal(pressAction(mouse(1), { pane: 0, tool }), 'pan', `${tool}: middle button pans`);
+    assert.equal(pressAction(mouse(1), { pane: -1, tool }), 'pan', `${tool}: also between panes`);
+    assert.equal(pressAction(mouse(1), { pane: 0, tool, onLegend: true }), null, `${tool}: not on a legend`);
   }
   assert.equal(pressAction(mouse(0), { pane: 2, tool: 'select' }), 'zoom');
 });

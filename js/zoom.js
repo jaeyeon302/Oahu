@@ -3,6 +3,7 @@
 // - which traces may have their own time window (every non-channel trace) and its edits
 // - window zoom and pan math, and which windows a wheel turn, pan or double-click acts on
 // - the zoom area dragged on a pane, and the window and vertical frame a zoom trace gets from it
+// - what dropping a trace box does, and the zoom trace that copies a trace (Alt/Option + drop)
 // - initial own windows of math/memory/zoom traces from Setup.lss (<trace>.Zoom.HorZoom/HorPos)
 
 import { timebaseView } from './layout.js';
@@ -170,20 +171,24 @@ export function windowCenter(w) {
 
 /**
  * What a pointer press on the panes starts (R15):
- *   'pan'   middle button; left button with Alt/Option; a touch (one finger)
+ *   'pan'   middle button or left button with Alt/Option, with any annotation tool; with the
+ *           Select tool also a touch (one finger)
  *   'zoom'  left button without Alt/Ctrl/Meta, Select tool, inside a pane: a zoom-area candidate
  *           (moved isZoomDrag px: the zoom area; less: a click, which does nothing)
- *   null    anything else: on a legend (a control), another annotation tool, between panes for
- *           the zoom area, a right press, Ctrl/Meta + press (a context menu on macOS)
+ *   null    anything else: on a legend (a control), a plain press with a drawing tool (it draws),
+ *           between panes for the zoom area, a right press, Ctrl/Meta + press (a context menu on
+ *           macOS)
  * Pan works between panes too (on the global view). Annotation items under the pointer take their
- * own press before it reaches the panes.
+ * own left press (without Alt) before it reaches the panes.
  * @param {{button:number, altKey?:boolean, ctrlKey?:boolean, metaKey?:boolean, pointerType?:string}} e
  * @param {{tool?:string, pane:number, onLegend?:boolean}} at   pane: index under the pointer, -1 none
  * @returns {'pan'|'zoom'|null}
  */
 export function pressAction(e, { tool = 'select', pane, onLegend = false }) {
-  if (onLegend || tool !== 'select') return null;
-  if (e.button === 1 || (e.button === 0 && (e.altKey || e.pointerType === 'touch'))) return 'pan';
+  if (onLegend) return null;
+  if (e.button === 1 || (e.button === 0 && e.altKey)) return 'pan';
+  if (tool !== 'select') return null; // a plain press draws
+  if (e.button === 0 && e.pointerType === 'touch') return 'pan';
   if (e.button !== 0 || e.ctrlKey || e.metaKey || !(pane >= 0)) return null;
   return 'zoom';
 }
@@ -271,6 +276,64 @@ export function zoomDialogDefaults({ inPane, selected = null, paneCount, occupie
     if (!busy.has(p)) { target = p; break; }
   }
   return { checked, target };
+}
+
+/**
+ * What dropping a dragged trace box of the descriptor strip does:
+ *   {kind: 'scale', target}  onto another trace's box: that trace gets this one's scale and center
+ *                            (Alt/Option makes no difference there)
+ *   {kind: 'copy', pane}     onto a pane with Alt/Option held: a copy of the trace shows there too
+ *                            (traceCopySpec); the trace stays where it is
+ *   {kind: 'move', pane}     onto a pane: the trace moves there
+ *   null                     anywhere else (its own box, a gap, the right cluster)
+ * @param {{box?:string|null, pane?:number, altKey?:boolean}} at  box: the other trace whose box is
+ *   under the pointer (null: none); pane: the pane under the pointer (-1: none)
+ * @returns {{kind:'scale', target:string}|{kind:'copy'|'move', pane:number}|null}
+ */
+export function boxDropAction({ box = null, pane = -1, altKey = false } = {}) {
+  if (typeof box === 'string' && box) return { kind: 'scale', target: box };
+  if (Number.isInteger(pane) && pane >= 0) return { kind: altKey ? 'copy' : 'move', pane };
+  return null;
+}
+
+/**
+ * The zoom trace that is a copy of a trace (Alt/Option + drop of its box on a pane): a zoom of
+ * factor 1, so the trace shows in several panes at once. Named `name`, in pane `pane`, visible,
+ * with the trace's frame (null: it gets its source's when that loads), colour and signal name. Its
+ * samples come from `source`, the trace's notebook trace (a zoom trace's own source). A trace with
+ * its own time window gives the copy that window and its home window (where a double-click takes
+ * it; none: the global view's home); a trace that follows the global view gives neither, so the
+ * copy follows it too. A trace that follows it only until its Setup.lss own window comes with its
+ * header (lssPending: it has not loaded yet, or is such a copy itself) gives a copy marked
+ * lssPending: true, which takes that window too when the source loads (scope.js).
+ * @param {string} name   the copy's name (nextZoomName)
+ * @param {{source:string, window?:TimeWindow|null, home?:TimeWindow|null,
+ *          frame?:{center:number, perDiv:number}|null, color?:string, alias?:string,
+ *          lssPending?:boolean}} trace
+ *   window: the trace's own window (null: it follows the global view)
+ * @param {number} pane
+ * @returns {{name:string, source:string, window:TimeWindow|null, home:TimeWindow|null,
+ *            frame:{center:number, perDiv:number}|null, pane:number, visible:true, color?:string,
+ *            alias?:string, lssPending?:true}}
+ */
+export function traceCopySpec(name, {
+  source, window = null, home = null, frame = null, color, alias, lssPending = false,
+}, pane) {
+  const copy = (w) => (isWindow(w) ? { tStart: w.tStart, tEnd: w.tEnd } : null);
+  const own = copy(window);
+  return {
+    name,
+    source,
+    window: own,
+    home: own ? copy(home) : null,
+    frame: frame && Number.isFinite(frame.center) && Number.isFinite(frame.perDiv)
+      ? { center: frame.center, perDiv: frame.perDiv } : null,
+    pane,
+    visible: true,
+    color,
+    alias,
+    ...(lssPending === true && !own ? { lssPending: true } : {}),
+  };
 }
 
 /**

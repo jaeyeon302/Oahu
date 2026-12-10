@@ -3,7 +3,7 @@
 // the original screen image.
 
 import { fromFile, openLnb, readEntry, readText, parseLss, parseXPortRecord, filetimeToDate } from './lnb.js';
-import { parseTrcHeader } from './trc.js';
+import { readTrcHeader } from './trc.js';
 import { createStore } from './state.js';
 import { t, getLanguage, setLanguage, hasStoredLanguage, applyI18n, dictionaries } from './i18n.js';
 import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
@@ -227,13 +227,8 @@ async function readTraceInfo(doc, entry) {
   // A damaged directory can claim more bytes than the file holds: check against what is there.
   const available = Math.max(0, Math.min(entry.size, doc.source.size - entry.offset));
   const read = (length) => doc.source.read(entry.offset, Math.min(length, available));
-  const opts = { name: traceName(entry) };
-  try {
-    return summarize(parseTrcHeader(await read(HEAD_BYTES), available, opts));
-  } catch (e) {
-    if (!e.needBytes) throw e; // long user text or many sequence segments: read that much
-    return summarize(parseTrcHeader(await read(e.needBytes), available, opts));
-  }
+  // More is read when the user text or the sequence's trigger times are longer.
+  return summarize(await readTrcHeader(read, available, { name: traceName(entry) }, HEAD_BYTES));
 }
 
 /** The header values the table and the detail view show. */

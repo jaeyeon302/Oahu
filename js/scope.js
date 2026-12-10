@@ -17,12 +17,14 @@ import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
 import {
   createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit, scopeLabelRecolor, detachTraceEdits,
+  annotationTraces,
 } from './annotate.js';
+import { readTrcHeader } from './trc.js';
 import { createHistory } from './history.js';
 import {
-  canOwnWindow, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName, ownWindowAfterEdit,
-  panWindow, paneWindow, pressAction, sameWindow, scrollIntent, snapCenter, sortZoomNames, wheelDelta, windowCenter,
-  windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea, zoomWindow,
+  boxDropAction, canOwnWindow, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName,
+  ownWindowAfterEdit, panWindow, paneWindow, pressAction, sameWindow, scrollIntent, snapCenter, sortZoomNames,
+  traceCopySpec, wheelDelta, windowCenter, windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea, zoomWindow,
 } from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
 import { openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openEditor } from './trace-editor.js';
@@ -87,6 +89,7 @@ export function createScopeView(container, o) {
   container.innerHTML = `
     <div class="scope-stage"><canvas class="scope-gl"></canvas><canvas class="scope-overlay"></canvas><div class="scope-legends"></div></div>
     <div class="scope-strip"></div>`;
+  const stage = container.querySelector('.scope-stage');
   const glCanvas = container.querySelector('.scope-gl');
   const overlay = container.querySelector('.scope-overlay');
   const legendHost = container.querySelector('.scope-legends');
@@ -121,7 +124,8 @@ export function createScopeView(container, o) {
     // Zoom traces made in O‘ahu (R15): Zc name -> {source}, the notebook trace whose samples it
     // shows (a zoom of a zoom shows its root's). A zoom trace has its own paneOf, visible, color,
     // alias, frame, window and homeWindow entries but never one in data or progress: it reuses
-    // its source's data, pyramid and tiles (sourceOf, dataOf, progressOf).
+    // its source's data, pyramid and tiles (sourceOf, dataOf, progressOf). lssPending: true on a
+    // copy (copyTrace) waiting for its source's Setup.lss window (load; never saved in a session).
     zoom: {},
     selected: null,
     // Signal names: Setup.lss Alias, else the label; the user can rename (LaTeX $...$ allowed).
@@ -136,10 +140,18 @@ export function createScopeView(container, o) {
   const legendBounds = [];
 
   // Math, memory and zoom traces the scope showed with their own horizontal zoom (Setup.lss
-  // <trace>.Zoom.HorZoom/HorPos) get that window in load(), once the trace's header shows that its
-  // horizontal unit is seconds (not e.g. an FFT in Hz). Until then (also while it is off) the
-  // trace follows the timebase.
+  // <trace>.Zoom.HorZoom/HorPos) open with that window, also while they are off (their box shows
+  // it), and it is their home window. It only means time when the trace's horizontal unit is
+  // seconds: once its header is read (settleUnit) a trace in another unit (e.g. an FFT in Hz)
+  // loses it again. From then on the window is like any other: an edit or a session decides.
   const lssWindows = lssTraceWindows(o.lss, baseNames, iv.time);
+  for (const [n, w] of Object.entries(lssWindows)) {
+    state.window[n] = { ...w };
+    state.homeWindow[n] = { ...w };
+  }
+  // Horizontal unit (TRC HORUNIT) of the notebook's traces whose header was read: by load(), or
+  // ahead for the non-channel traces (readUnits) so their box and editor are right while they are off.
+  const hUnit = {};
 
   const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory });
   let disposed = false;
@@ -157,13 +169,14 @@ export function createScopeView(container, o) {
   // Annotations (arrows, lines, text...). The scope's own trace labels
   // (Setup.lss LabelsText/LabelsPosition) arrive as editable "scopelabel" annotations.
   const annotations = createAnnotations(o.lss ? importScopeLabels(o.lss, state.paneOf, state.color) : [], { history });
-  const layer = createAnnotationLayer(container.querySelector('.scope-stage'), {
+  const layer = createAnnotationLayer(stage, {
     annotations,
     getPanes: paneInfos,
     valueAt,
     t,
     onChange: () => o.onAnnotationsChange?.(),
-    isReserved: (point) => legendAt(point.x, point.y) >= 0, // a legend opens its settings instead
+    // A legend opens its settings instead; Alt/Option + press pans the panes with any tool.
+    isReserved: (point, e) => legendAt(point.x, point.y) >= 0 || e?.altKey === true,
     keysEnabled: o.keysEnabled, // the host: Scope tab shown, no popover or menu open
   });
 
@@ -245,7 +258,7 @@ export function createScopeView(container, o) {
   // A zoom trace (Zc1, Zc2, ...) shows its source's samples with its own time window, frame,
   // colour, alias, pane and visibility. Creating the zoom traces of one zoom area is one undo step;
   // deleting one is one step with the annotation edits that detach it (its labels go, anchors on
-  // it stay where they were as pane anchors, items it did not show go too).
+  // it become pane anchors where its window and frame put them).
 
   const copyWindow = (w) => (w ? { tStart: w.tStart, tEnd: w.tEnd } : null);
   const copyFrameOf = (f) => (f ? { center: f.center, perDiv: f.perDiv } : null);
@@ -262,15 +275,18 @@ export function createScopeView(container, o) {
       visible: state.visible[n] !== false,
       color: state.color[n],
       alias: state.alias[n],
+      ...(state.zoom[n].lssPending ? { lssPending: true } : {}),
     };
   }
 
   /**
    * Add a zoom trace to the state (no redraw; see zoomsChanged). Missing fields come from the
    * source: pane, colour, alias (its signal name) and frame (filled when the source loads if it
-   * has none yet). A pane beyond the grid becomes the last pane.
+   * has none yet). A pane beyond the grid becomes the last pane. lssPending: a copy (copyTrace)
+   * that waits for its source's Setup.lss window (takeLssWindow); when the source has loaded
+   * meanwhile (undone before the load, redone after it), it takes that window now.
    * @param {{name:string, source:string, window?:Object|null, home?:Object|null, frame?:Object|null,
-   *          pane?:number, visible?:boolean, color?:string, alias?:string}} spec
+   *          pane?:number, visible?:boolean, color?:string, alias?:string, lssPending?:boolean}} spec
    */
   function addZoom(spec) {
     const n = spec.name;
@@ -289,6 +305,23 @@ export function createScopeView(container, o) {
     const frame = spec.frame ?? state.frame[source];
     if (frame) state.frame[n] = copyFrameOf(frame);
     else delete state.frame[n];
+    if (spec.lssPending === true) {
+      if (state.data[source]) takeLssWindow(n, source);
+      else state.zoom[n].lssPending = true;
+    }
+  }
+
+  /**
+   * Copy z of notebook trace `source` (copyTrace), made while a Setup.lss own window of the source
+   * waited for its header, now that the source has loaded: it shows that window too (home: the
+   * same), as the source does, unless it got its own window meanwhile or the source's horizontal
+   * unit is no time (load).
+   */
+  function takeLssWindow(z, source) {
+    const d = state.data[source];
+    if (!d || hasOwnWindow(z) || !Object.hasOwn(lssWindows, source) || !isSecondsUnit(d.hUnit)) return;
+    state.window[z] = { ...lssWindows[source] };
+    state.homeWindow[z] ??= { ...lssWindows[source] };
   }
 
   /** Remove a zoom trace from every map of the state (no redraw; see zoomsChanged). */
@@ -321,7 +354,20 @@ export function createScopeView(container, o) {
     zoomsChanged(list);
   }
 
+  /** Add zoom traces (full specs, as zoomSpec) as one undo step. Returns their names. */
+  function addZoomsStep(specs) {
+    const list = specs.map((spec) => spec.name);
+    let shown = specs; // as they are when the step is redone (undo keeps their last state)
+    addZooms(shown);
+    history.push({
+      undo: () => { shown = list.map(zoomSpec); removeZooms(list); },
+      redo: () => addZooms(shown),
+    });
+    return list;
+  }
+
   const isFraction = (v) => Number.isFinite(v) && v >= 0 && v <= 1;
+  const inGrid = (p) => Number.isInteger(p) && p >= 0 && p < state.grid.rows * state.grid.cols;
 
   /**
    * Make one zoom trace per source from a zoom area (js/zoom.js zoomArea: {w, h, fx0, fx1, fy0,
@@ -339,10 +385,10 @@ export function createScopeView(container, o) {
       isFraction(area.fx0) && isFraction(area.fx1) && isFraction(area.fy0) && isFraction(area.fy1) &&
       area.fx0 <= area.fx1 && area.fy0 <= area.fy1;
     if (!ok || !Array.isArray(sources)) return [];
-    const count = state.grid.rows * state.grid.cols;
-    const inGrid = (p) => Number.isInteger(p) && p >= 0 && p < count;
     const dest = inGrid(target) ? target : inGrid(pane) ? pane : 0;
-    const taken = [...names];
+    // Names annotations still point at are taken too (e.g. those of a zoom trace a session could
+    // not restore): a new zoom trace must not inherit their labels and anchors.
+    const taken = [...names, ...annotationTraces(annotations.list())];
     const specs = [];
     for (const s of new Set(sources)) {
       if (typeof s !== 'string' || !names.includes(s)) continue;
@@ -356,40 +402,66 @@ export function createScopeView(container, o) {
         pane: dest, visible: true, color: state.color[s], alias: aliasOf(s),
       });
     }
-    if (!specs.length) return [];
-    const list = specs.map((spec) => spec.name);
-    let shown = specs; // as they are when the step is redone (undo keeps their last state)
-    addZooms(shown);
-    history.push({
-      undo: () => { shown = list.map(zoomSpec); removeZooms(list); },
-      redo: () => addZooms(shown),
-    });
-    return list;
+    return specs.length ? addZoomsStep(specs) : [];
   }
 
   /**
-   * Delete zoom trace n with its labels, as one undo step (annotations anchored on it stay where
-   * they were, on the pane; those it did not show, being off or elsewhere, are deleted too); the
-   * focus goes to its source's box. Returns whether it was deleted.
+   * Show a copy of trace n in pane `pane` too (Alt/Option + drop of its box on a pane), as one undo
+   * step: a zoom trace of factor 1 (zoom.js traceCopySpec) with n's own time window and home
+   * window, or none when n follows the global view (the copy follows it too), n's frame, colour
+   * and signal name (none: the name of the notebook trace it shows, so its legend says what it
+   * copies); visible. n stays as it is. A copy of a zoom trace shows its source's samples.
+   * Returns the copy's name, or null (n is no trace, or the pane is not in the grid).
+   * @param {string} n
+   * @param {number} pane
+   * @returns {string|null}
+   */
+  function copyTrace(n, pane) {
+    if (typeof n !== 'string' || !names.includes(n) || !inGrid(pane)) return null;
+    const own = hasOwnWindow(n);
+    const source = sourceOf(n);
+    // Setup.lss own windows are set when the view opens (and dropped once a header shows that the
+    // unit is not seconds: settleUnit), so a trace that follows the global view really follows it
+    // and its copy follows too: no copy waits for a window any more.
+    const pending = isZoom(n) && state.zoom[n].lssPending === true;
+    const spec = traceCopySpec(nextZoomName(names), {
+      source,
+      window: own ? state.window[n] : null,
+      home: state.homeWindow[n] ?? null,
+      frame: state.frame[n] ?? null,
+      color: state.color[n],
+      alias: aliasOf(n) || source,
+      lssPending: pending,
+    }, pane);
+    return addZoomsStep([spec])[0];
+  }
+
+  /**
+   * Delete zoom trace n with its labels, as one undo step (annotations anchored on it become pane
+   * anchors where its window and frame put them; see detachTraceEdits); the focus goes to its
+   * source's box. Returns whether it was deleted.
    */
   function deleteZoom(n) {
     if (!isZoom(n)) return false;
     const source = state.zoom[n].source;
-    history.transaction(() => {
-      // Items on it that were not drawn (it is off, or in another pane) go instead of appearing.
-      const edits = detachTraceEdits(annotations.list(), n, {
-        window: windowOf(n), frame: state.frame[n] ?? null, pane: state.visible[n] ? state.paneOf[n] : null,
-      });
-      for (const edit of edits) {
-        if (edit.remove) annotations.remove(edit.remove);
-        else annotations.update(edit.id, edit.patch);
-      }
-      let spec = zoomSpec(n);
-      removeZooms([n]);
-      history.push({
-        undo: () => addZooms([spec]),
-        redo: () => { spec = zoomSpec(n); removeZooms([n]); },
-      });
+    let spec = null;
+    let before = null; // the annotations before they were detached from it
+    // Done, and redone, from the state of that moment (its window, frame and pane may change after
+    // an undo without an undo step): the annotation edits are worked out each time.
+    history.perform({
+      redo: () => {
+        before = annotations.list();
+        for (const edit of detachTraceEdits(before, n, { window: windowOf(n), frame: state.frame[n] ?? null })) {
+          if (edit.remove) annotations.remove(edit.remove);
+          else annotations.update(edit.id, edit.patch);
+        }
+        spec = zoomSpec(n);
+        removeZooms([n]);
+      },
+      undo: () => {
+        addZooms([spec]);
+        annotations.replace(before);
+      },
     });
     strip.focus(source);
     return true;
@@ -490,12 +562,7 @@ export function createScopeView(container, o) {
         schedule();
       });
       state.data[name] = d;
-      // A Setup.lss own window only means time when the trace's horizontal unit is seconds. An own
-      // window set in the trace editor before the data came is kept.
-      if (Object.hasOwn(lssWindows, name) && isSecondsUnit(d.hUnit)) {
-        state.homeWindow[name] ??= { ...lssWindows[name] };
-        if (!hasOwnWindow(name)) state.window[name] = { ...lssWindows[name] };
-      }
+      settleUnit(name, d.hUnit);
       // Keep a frame the user already set in the trace editor.
       state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
       // Zoom traces of it restored without a frame start with its frame.
@@ -512,6 +579,46 @@ export function createScopeView(container, o) {
       delete state.progress[name];
       refreshStrip();
       schedule();
+    }
+  }
+
+  /**
+   * The horizontal unit of notebook trace `name` is known: a Setup.lss window it still has from
+   * the start is dropped (with its home window) when the unit is not seconds. A window an edit or
+   * a session gave it is not the Setup.lss one, and stays.
+   */
+  function settleUnit(name, unit) {
+    if (typeof unit !== 'string' || Object.hasOwn(hUnit, name)) return;
+    hUnit[name] = unit;
+    const w = lssWindows[name];
+    if (!w || isSecondsUnit(unit)) return;
+    let changed = false;
+    if (sameWindow(state.window[name] ?? null, w)) { delete state.window[name]; changed = true; }
+    if (sameWindow(state.homeWindow[name] ?? null, w)) delete state.homeWindow[name];
+    if (changed) { refreshStrip(); schedule(); }
+  }
+
+  /** Horizontal unit of trace n's samples (a zoom trace: its source's), or undefined while unknown. */
+  const unitOf = (n) => dataOf(n)?.hUnit ?? hUnit[sourceOf(n)];
+
+  /**
+   * Read the headers (a few kB each, no samples) of the notebook's non-channel traces that are not
+   * loaded, one after another, for their horizontal unit. A header that cannot be read is left to
+   * load(), which reports it when the trace is shown.
+   */
+  async function readUnits() {
+    for (const name of baseNames) {
+      if (disposed) return;
+      if (!canOwnWindow(name) || Object.hasOwn(hUnit, name) || state.data[name] || state.progress[name] !== undefined) continue;
+      const e = entryOf[name];
+      const available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
+      try {
+        const h = await readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
+          available, { name });
+        if (!disposed) settleUnit(name, h.hUnit);
+      } catch {
+        // load() says what is wrong with it
+      }
     }
   }
 
@@ -561,10 +668,12 @@ export function createScopeView(container, o) {
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
-      if (state.dropTarget === p) {      // drop target while a trace box is dragged
+      if (state.dropTarget === p) {      // drop target while a trace box is dragged; dashed: a copy
         ctx.strokeStyle = '#178BE9';
         ctx.lineWidth = 2;
+        ctx.setLineDash(dropCopy ? [6, 4] : []);
         ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+        ctx.setLineDash([]);
       }
     });
     // The zoom area being dragged, or waiting for its dialog: on screen only (render(scale) is the
@@ -957,8 +1066,8 @@ export function createScopeView(container, o) {
   // ---- descriptor strip --------------------------------------------------------------------
   // Every trace of the notebook has a box (natural order); an off trace's box is 80% transparent.
   // Click: select + edit name / scale / center / label. Toggle: on/off. Drag onto a pane: move
-  // the trace there; onto another box: copy its scale and center to that trace. Timebase box:
-  // edit the shown time window.
+  // the trace there (Alt/Option held at the drop: show a copy there too); onto another box: copy
+  // its scale and center to that trace. Timebase box: edit the shown time window.
   const strip = createDescriptorStrip(stripHost, {
     t,
     onSelect: (n) => selectTrace(n),
@@ -967,6 +1076,7 @@ export function createScopeView(container, o) {
     onTimebase: (el) => editTimebase(el),
   });
   let suppressClick = false;
+  let dropCopy = false; // a dragged trace box would be copied to the outlined pane (Alt/Option)
   let editor = null; // the popover this view opened (trace, timebase, legend or zoom editor)
   let colorPreview = null; // {n, color}: the trace editor shows trace n in a draft colour; color: its own
   const editorOpen = () => editor !== null && openEditor() === editor;
@@ -1035,8 +1145,10 @@ export function createScopeView(container, o) {
     const known = state.frame[n] ?? iv.channelFrame[n];
     const frame = known ?? { center: 0, perDiv: 1 };
     const label = findScopeLabel(annotations.list(), n);
-    // Non-channel traces: their time window (own, or the timebase's they follow).
-    const shownWindow = canOwnWindow(n) ? windowOf(n) : null;
+    // Non-channel traces: their time window (own, or the timebase's they follow). Not for one whose
+    // horizontal unit is not seconds (e.g. an FFT in Hz): its axis is no time.
+    const unit = unitOf(n);
+    const shownWindow = canOwnWindow(n) && (unit === undefined || isSecondsUnit(unit)) ? windowOf(n) : null;
     const shownFollow = !hasOwnWindow(n);
     editor = openTraceEditor({
       container,
@@ -1118,16 +1230,28 @@ export function createScopeView(container, o) {
 
   /**
    * Drag a trace box (5 px threshold; Escape cancels). Over a pane, the pane is outlined and the
-   * drop moves the trace there (and turns it on); over another box, that box is outlined and the
-   * drop copies this trace's scale and center to it.
+   * drop moves the trace there (and turns it on); with Alt/Option held at the drop it stays where
+   * it is and a copy of it (copyTrace) shows in that pane too: the outline is dashed and the
+   * dragged box shows "+ Copy" while Alt is down (pressing or releasing it during the drag counts).
+   * Over another box, that box is outlined and the drop copies this trace's scale and center to it,
+   * with or without Alt (zoom.js boxDropAction).
    */
   function startDrag(e, n) {
     if (e.button !== 0 || !e.isPrimary) return;
     const x0 = e.clientX, y0 = e.clientY;
     let ghost = null;
     let boxTarget = null;
+    let alt = e.altKey; // Alt/Option is down (macOS Option sets altKey)
     const stage = container.querySelector('.scope-stage');
+    const action = () => boxDropAction({ box: boxTarget, pane: state.dropTarget, altKey: alt });
+    /** Show whether a drop now would copy the trace (dashed pane outline, "+ Copy" on the box). */
+    const showIntent = () => {
+      const copying = Boolean(ghost) && action()?.kind === 'copy';
+      if (ghost) strip.setDragCopy(ghost, copying);
+      if (copying !== dropCopy) { dropCopy = copying; schedule(); }
+    };
     const move = (ev) => {
+      alt = ev.altKey;
       if (!ghost) {
         if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return;
         ghost = strip.dragImage(n);
@@ -1143,6 +1267,7 @@ export function createScopeView(container, o) {
       const r = stage.getBoundingClientRect();
       const pane = over ? -1 : paneAt(ev.clientX - r.left, ev.clientY - r.top);
       if (pane !== state.dropTarget) { state.dropTarget = pane; schedule(); }
+      showIntent();
     };
     // The click that ends a drag must not open the editor (or, released over another box, clear
     // the selection): it follows the pointerup in the same task.
@@ -1155,26 +1280,62 @@ export function createScopeView(container, o) {
       document.removeEventListener('pointerup', up);
       document.removeEventListener('pointercancel', cancel);
       document.removeEventListener('keydown', key, true);
-      const pane = state.dropTarget;
+      document.removeEventListener('keyup', key, true);
+      const drop = how === 'drop' ? action() : null;
       state.dropTarget = -1;
+      dropCopy = false;
       strip.setDropTarget(null);
       if (ghost) {
+        strip.setDragCopy(ghost, false);
         ghost.remove();
         if (how === 'drop') swallowClick();
         // Cancelled with Escape while the button is still down: its click comes with the pointerup.
         else if (how === 'escape') document.addEventListener('pointerup', swallowClick, { capture: true, once: true });
-        if (how === 'drop' && boxTarget) copyScale(n, boxTarget);
-        else if (how === 'drop' && pane >= 0) moveTrace(n, pane);
+        if (alt) swallowAltRelease();
+        if (drop?.kind === 'scale') copyScale(n, drop.target);
+        else if (drop?.kind === 'move') moveTrace(n, drop.pane);
+        else if (drop?.kind === 'copy') {
+          const made = copyTrace(n, drop.pane);
+          if (made) strip.focus(made, { reveal: true });
+        }
       }
       schedule();
     };
-    const up = () => finish('drop');
+    const up = (ev) => { alt = ev.altKey; finish('drop'); };
     const cancel = () => finish('cancel');
-    const key = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish('escape'); } };
+    const key = (ev) => {
+      if (ev.key === 'Escape' && ev.type === 'keydown') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finish('escape');
+      } else if (ev.key === 'Alt') {
+        ev.preventDefault(); // (Windows, Linux: no browser menu on its release)
+        alt = ev.type === 'keydown';
+        showIntent();
+      }
+    };
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
     document.addEventListener('pointercancel', cancel);
     document.addEventListener('keydown', key, true);
+    document.addEventListener('keyup', key, true);
+  }
+
+  /**
+   * Alt/Option was down when a box drag ended: its release, which usually comes after, does not
+   * open the browser's menu (Windows, Linux). Only the next key release is looked at.
+   */
+  function swallowAltRelease() {
+    const done = () => {
+      document.removeEventListener('keyup', release, true);
+      document.removeEventListener('pointerdown', done, true);
+    };
+    const release = (ev) => {
+      if (ev.key === 'Alt') ev.preventDefault();
+      done();
+    };
+    document.addEventListener('keyup', release, true);
+    document.addEventListener('pointerdown', done, true);
   }
 
   /** Box dropped on another box: the target trace gets the source's scale and center. */
@@ -1213,13 +1374,27 @@ export function createScopeView(container, o) {
     for (const n of targets.own) if (hasOwnWindow(n)) state.window[n] = change(state.window[n]);
   }
 
-  overlay.addEventListener('wheel', (e) => {
-    if (!state.view) return;
+  // The pane gestures (wheel, pan, zoom area, double-click) are taken on the stage: with an
+  // annotation tool other than Select the layer's drawing surface lies over the canvas, and its
+  // wheel turns, double-clicks and the presses it leaves (middle button, Alt/Option + left) come up
+  // from there. Not from a control on the stage: a legend's button (it forwards its wheel turns to
+  // the canvas), the properties bar, a text or label being edited.
+  const onPanes = (e) => e.target instanceof Element &&
+    !e.target.closest('button, input, textarea, select, .oahu-annotation-properties');
+  /** A pointer event in CSS px of the stage (also outside it while the pointer is captured). */
+  function stagePoint(e) {
+    const box = overlay.getBoundingClientRect();
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  }
+
+  stage.addEventListener('wheel', (e) => {
+    if (!state.view || !onPanes(e)) return;
     e.preventDefault();
     const rs = rects();
-    const p = paneAt(e.offsetX, e.offsetY);
+    const at = stagePoint(e);
+    const p = paneAt(at.x, at.y);
     const r = rs[p >= 0 ? p : 0];
-    const f = Math.min(1, Math.max(0, (e.offsetX - r.x) / r.w));
+    const f = Math.min(1, Math.max(0, (at.x - r.x) / r.w));
     const intent = scrollIntent(e);
     if (intent === 'scale') {
       // Shift + wheel: vertical scale of the selected trace, or of every trace in the pane under the
@@ -1246,8 +1421,8 @@ export function createScopeView(container, o) {
   }, { passive: false });
 
   // Presses on the panes (zoom.js pressAction):
-  //   pan        Alt/Option + left drag, middle drag, one finger (touch): the windows the wheel would
-  //              change there follow the pointer
+  //   pan        Alt/Option + left drag or middle drag (any annotation tool), one finger (touch,
+  //              Select tool): the windows the wheel would change there follow the pointer
   //   zoom area  a plain left drag (Select tool) inside a pane: a grey box clamped to that pane;
   //              an area under 4 px (isZoomAreaDrag, on the clamped box) is a click and does
   //              nothing; Escape, pointercancel or a lost capture cancel it; on release the zoom
@@ -1255,15 +1430,11 @@ export function createScopeView(container, o) {
   let drag = null; // {kind: 'pan', id, x, w, view, own} | {kind: 'zoom', id, pane, start, area}
   let zoomShown = null; // the zoom area drawn ({pane, fx0, fx1, fy0, fy1, ...}): dragged or in its dialog
   // A middle press must not start the browser's autoscroll (Windows) or paste (Linux).
-  overlay.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
-  overlay.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
-  /** A pointer event in CSS px of the stage (also outside it while the pointer is captured). */
-  function stagePoint(e) {
-    const box = overlay.getBoundingClientRect();
-    return { x: e.clientX - box.left, y: e.clientY - box.top };
-  }
-  overlay.addEventListener('pointerdown', (e) => {
-    if (!state.view || drag) return;
+  stage.addEventListener('mousedown', (e) => { if (e.button === 1 && onPanes(e)) e.preventDefault(); });
+  stage.addEventListener('auxclick', (e) => { if (e.button === 1 && onPanes(e)) e.preventDefault(); });
+  // (The drag's moves and release come to the overlay, which captures the pointer.)
+  stage.addEventListener('pointerdown', (e) => {
+    if (!state.view || drag || !onPanes(e)) return;
     const at = stagePoint(e);
     const p = paneAt(at.x, at.y);
     const action = pressAction(e, { tool: layer.getTool(), pane: p, onLegend: legendAt(at.x, at.y) >= 0 });
@@ -1366,7 +1537,7 @@ export function createScopeView(container, o) {
       onApply: ({ sources, target }) => {
         lastZoomRequest = { pane: p, area: { ...area }, sources: [...sources], target };
         const made = createZooms({ pane: p, area: { ...area }, sources, target });
-        if (made?.length && strip.itemOf(made[0])) strip.focus(made[0]);
+        if (made?.length && strip.itemOf(made[0])) strip.focus(made[0], { reveal: true });
         else back();
       },
       onClose: backAfterPress,
@@ -1376,11 +1547,16 @@ export function createScopeView(container, o) {
 
   // Double-click: the windows the wheel would change there go back home (global: homeView; own:
   // the trace's home window, else homeView). Not undoable.
-  overlay.addEventListener('dblclick', (e) => {
-    if (legendAt(e.offsetX, e.offsetY) >= 0) return; // (the legend's button normally takes it)
+  // With a drawing tool too (its clicks make nothing, except the Text tool's: there the second
+  // click lands in the new text).
+  stage.addEventListener('dblclick', (e) => {
+    // Not on an annotation (Select tool: a double-click edits a division label or a text).
+    if (!onPanes(e) || e.target.closest('[data-annotation-id]')) return;
+    const at = stagePoint(e);
+    if (legendAt(at.x, at.y) >= 0) return; // (the legend's button normally takes it)
     // The second press of a double-click dragged a zoom area: its dialog is open, keep the view.
     if (zoomShown || (editorOpen() && editor.kind === 'zoom')) return;
-    const targets = targetsAt(paneAt(e.offsetX, e.offsetY));
+    const targets = targetsAt(paneAt(at.x, at.y));
     if (targets.global && state.homeView) state.view = { ...state.homeView };
     for (const n of targets.own) {
       const home = state.homeWindow[n] ?? state.homeView;
@@ -1392,11 +1568,12 @@ export function createScopeView(container, o) {
   // The stage, not only the view: it shrinks when the strip grows (e.g. its scroll bar appears).
   const ro = new ResizeObserver(() => schedule());
   ro.observe(container);
-  ro.observe(container.querySelector('.scope-stage'));
+  ro.observe(stage);
 
   refreshStrip();
   schedule();
   for (const n of names) if (state.visible[n]) load(n);
+  void readUnits();
 
   /**
    * The picture of the screen for the PNG export (Save ▸ Image), at `scale` device pixels per CSS
@@ -1476,6 +1653,12 @@ export function createScopeView(container, o) {
     createZooms: (spec) => createZooms(spec),
     /** Delete zoom trace n (with its labels) as one undo step; false when n is no zoom trace. */
     deleteZoom: (n) => deleteZoom(n),
+    /**
+     * Show a copy of trace n in pane p too (as Alt/Option + drop of its box there): a zoom trace of
+     * factor 1 with n's time window (or none: it follows the timebase like n), frame, colour and
+     * signal name; one undo step. Returns the copy's name, or null.
+     */
+    copyTrace: (n, p) => copyTrace(n, p),
     /** Annotation tool: 'select' | 'arrow' | 'line' | 'rect' | 'ellipse' | 'text'. */
     setTool: (tool) => layer.setTool(tool),
     getTool: () => layer.getTool(),
@@ -1529,8 +1712,9 @@ export function createScopeView(container, o) {
         for (const n of Object.keys(state.zoom)) dropZoom(n);
         const real = new Set(baseNames.map((n) => n.toLowerCase()));
         for (const spec of zooms) {
+          // lssPending is a mark of this view (copyTrace), never one of a session file.
           if (Object.hasOwn(entryOf, spec?.source) && isZoomName(spec.name) &&
-            !real.has(spec.name.toLowerCase()) && !isZoom(spec.name)) addZoom(spec);
+            !real.has(spec.name.toLowerCase()) && !isZoom(spec.name)) addZoom({ ...spec, lssPending: false });
         }
         syncNames();
       }

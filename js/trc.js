@@ -341,6 +341,28 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
   };
 }
 
+/**
+ * Read and parse only the header part of a .trc of `totalSize` bytes (see parseTrcHeader), with
+ * `read(length)` giving its first `length` bytes: `first` bytes, then more while the header asks
+ * for them (long user text, many sequence segments).
+ * @param {(length:number) => Promise<Uint8Array>} read
+ * @param {number} totalSize
+ * @param {{name?: string}} [opts]
+ * @param {number} [first]
+ */
+export async function readTrcHeader(read, totalSize, opts = {}, first = 64 * 1024) {
+  let length = Math.min(first, totalSize);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return parseTrcHeader(await read(length), totalSize, opts);
+    } catch (e) {
+      // needBytes grows with each answer (descriptor, then the blocks it declares): a few rounds.
+      if (!e.needBytes || e.needBytes <= length || attempt >= 3) throw e;
+      length = e.needBytes;
+    }
+  }
+}
+
 /** Physical value of point i (all segments concatenated): gain * raw[i] - offset. NaN when out of range. */
 export function valueAt(trace, i) {
   return trace.gain * trace.raw[i] - trace.offset;

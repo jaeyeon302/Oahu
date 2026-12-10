@@ -5,6 +5,7 @@
 // A step is a change that is already applied: {undo(), redo()}. Pushing one clears the redo list.
 // Steps pushed while a step is being undone or redone are ignored (the replay re-applies state; it
 // must not record it again). transaction(fn) joins every step fn pushes into one undo step.
+// perform(step) does a step that is not applied yet (its redo), recording only that step.
 
 /** Undo steps kept (the oldest is dropped beyond this). */
 export const HISTORY_LIMIT = 200;
@@ -13,6 +14,7 @@ export const HISTORY_LIMIT = 200;
  * @param {{limit?: number}} [o]
  * @returns {{
  *   push: (step: {undo: () => void, redo: () => void}) => void,
+ *   perform: (step: {undo: () => void, redo: () => void}) => void,
  *   transaction: <T>(fn: () => T) => T,
  *   undo: () => boolean, redo: () => boolean,
  *   canUndo: () => boolean, canRedo: () => boolean,
@@ -72,6 +74,26 @@ export function createHistory({ limit = HISTORY_LIMIT } = {}) {
         throw new TypeError('history: a step needs undo() and redo()');
       }
       if (replaying) return;
+      if (depth > 0) collected.push(step);
+      else record(step);
+    },
+    /**
+     * Do a step that is not applied yet: run step.redo() now, as a replay (steps it pushes, e.g.
+     * annotation edits, are ignored: the step undoes and redoes them itself), then record it like
+     * push. Its redo can then work out its change from the state at the time it is redone. During
+     * a replay the step only runs. A step whose redo throws is not recorded.
+     */
+    perform(step) {
+      if (!step || typeof step.undo !== 'function' || typeof step.redo !== 'function') {
+        throw new TypeError('history: a step needs undo() and redo()');
+      }
+      if (replaying) { step.redo(); return; }
+      replaying = true;
+      try {
+        step.redo();
+      } finally {
+        replaying = false;
+      }
       if (depth > 0) collected.push(step);
       else record(step);
     },

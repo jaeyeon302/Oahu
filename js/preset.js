@@ -325,7 +325,8 @@ export function presetFromState(state, lang, o = {}) {
 
 /**
  * Patch for the scope state that applies a validated preset: colours and line widths of the
- * traces in the open file, the pane legends' font size, and (unless o.layout is false) the default
+ * traces in the open file (not of zoom traces made in O‘ahu, even one called like a preset entry),
+ * the pane legends' font size, and (unless o.layout is false) the default
  * layout, with traces moved off panes that no longer exist. Does not modify `state`.
  * preset.language (null = keep) is for the caller to pass to setLanguage.
  * @returns {{color:Object, lineWidth:Object, legendFontSize?:number, grid?:{rows:number,cols:number},
@@ -334,8 +335,10 @@ export function presetFromState(state, lang, o = {}) {
 export function applyPreset(preset, state, o = {}) {
   const color = { ...(state.color ?? {}) };
   const lineWidth = { ...(state.lineWidth ?? {}) };
+  const isZoom = isZoomOf(state);
   for (const [n, entry] of Object.entries(preset.traces ?? {})) {
     if (!Object.hasOwn(color, n)) continue;   // trace not in this file
+    if (isZoom(n)) continue;                   // a zoom trace made here is no trace a preset knows
     if (entry.color) color[n] = entry.color;
     if (entry.lineWidth) lineWidth[n] = entry.lineWidth;
   }

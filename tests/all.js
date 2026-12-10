@@ -28,6 +28,7 @@ import './history.test.js';
 import './zoom.test.js';
 import './segments.test.js';
 import './color-picker.test.js';
+import './trace-copy.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

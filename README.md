@@ -13,22 +13,30 @@ Open the app at <https://www.jaeyeonpark.kr/Oahu/> (a static GitHub Pages site; 
   **Display preset** (the look, for any notebook), **Data** (`.mat`, `.dat` or the original files)
   and **Image** (the panes with annotations and the descriptor strip as a PNG at 2× resolution).
 - **Scope tab** (default): the waveforms drawn with the GPU in the oscilloscope's own grid layout,
-  trace labels and colors (recovered from the notebook's screen dump). Wheel zooms time; drag,
-  Alt/Option+drag, middle-button drag or a sideways scroll pans; double-click resets; Shift+wheel
-  changes the vertical scale of the selected trace (or of the pane under the cursor). Math, memory
-  and zoom traces may have their own time window (from the notebook's Setup.lss zoom, or set in the
-  trace editor: Time/div, Center time, or Follow the timebase); the wheel and pan act on every
-  window shown in the pane under the cursor. **Layout** switches between the scope's original grid and 1×1 … 4×4.
+  trace labels and colors (recovered from the notebook's screen dump). Wheel zooms time;
+  Alt/Option+drag, middle-button drag or a sideways scroll pans (with any annotation tool);
+  double-click resets; Shift+wheel changes the vertical scale of the selected trace (or of the pane
+  under the cursor). **Zoom**: drag over a pane (Select tool) to draw a zoom area, then pick the
+  waveforms and the pane to show them in: each becomes a zoom trace (Zc1, Zc2, …) with its own box,
+  time window and scale, drawn from the original's samples. Edit it like any trace, or remove it
+  with **Delete zoom** in its editor; making and deleting zooms can be undone. Math, memory and zoom
+  traces may have their own time window (from the notebook's Setup.lss zoom, or set in the trace
+  editor: Time/div, Center time, or Follow the timebase); the wheel and pan act on every window
+  shown in the pane under the cursor. LNB sessions keep the zoom traces, the time windows and the
+  signal names. **Layout** switches between the scope's original grid and 1×1 … 4×4.
   **Descriptor strip** under the panes, as on the scope: one box per trace (name, signal name with
   LaTeX, V/div and offset or T/div) and HD, Timebase and Trigger. Click a box to edit its signal
   name, scale, center, waveform label and (not for channels) time window; its power button turns the trace on or off; drag it onto
-  a pane to move the trace there, or onto another box to copy its scale and center. Click the
+  a pane to move the trace there (hold Alt/Option as you drop to show a copy there as well: a zoom
+  trace Zc with the same time window, scale, color and signal name, or without one the notebook
+  trace's name such as F2; Undo removes it), or onto another box to copy its scale and center. Click the
   Timebase box to set the time/div and the time at the middle of the screen. A legend inside each
   pane shows the time/div and each trace's signal name (LaTeX included) and scale; click it to move
   it to another corner, mark where each trace's zero level is, or change the legend font size.
   **Annotation tools**: arrows and lines (Shift for 45° steps; a line becomes an arrow and back
   in its properties bar), rectangles, circles (Shift for a round one), and text with LaTeX
-  (`$...$`) and Korean input; Undo/Redo (one history with the trace time-window edits). Keys: S or Esc Select, A Arrow, L Line, R Rectangle,
+  (`$...$`) and Korean input; Undo/Redo (one history with the trace time-window edits and the
+  zoom traces). Keys: S or Esc Select, A Arrow, L Line, R Rectangle,
   C Circle, T Text. Waveform labels point at their trace with a leader line that ends in a dot at
   both ends; a box around a label is off unless turned on.
 - **Traces tab**: every trace with its points, sample interval, start time, unit, gain and offset,
