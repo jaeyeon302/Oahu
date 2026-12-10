@@ -8,7 +8,7 @@
 //   point is within half a sample of its time and drawing costs the pane width, not S or P;
 // - zoomed in with few segments visible, each visible segment as its own raw polyline (exact).
 
-import { LOD_FACTOR, pairCount } from './lod.js';
+import { LOD_FACTOR, pairCount, pyramidBytes } from './lod.js';
 
 /** Most [min, max] pairs kept at the overlay's finest level (16 MB); coarser blocks beyond. */
 export const OVERLAY_PAIRS = 1 << 22;
@@ -79,6 +79,16 @@ export function overlayLayout(table, dt, o = {}) {
   let base = 0;
   while (pairCount(length, base, factor) > maxPairs) base++;
   return { shifts, length, base, factor };
+}
+
+/**
+ * Bytes of the overlay of `layout` (overlayLayout) as overlayPyramid keeps it, its level `base`
+ * and every level above, counted up to one pair like lod.js pyramidBytes: an upper bound that
+ * trace-store.js reserves before the trace is read.
+ */
+export function overlayBytes(layout) {
+  const { length, base, factor } = layout;
+  return (base === 0 ? 4 * length : 0) + pyramidBytes(length, Math.max(1, base), factor);
 }
 
 /** Streams a sequence trace's codes into its overlay (min/max per overlay index or block). */

@@ -376,6 +376,25 @@ test('preset: sessions save own windows, zoom traces and aliases, and validate t
   assert.deepEqual(sessionFromState(made).zooms.map((z) => z.name), ['Zc1', 'Zc2', 'Zc10']);
 });
 
+test('preset: a preset entry named like a zoom trace never recolours the zoom trace made here', () => {
+  // A notebook may hold a real Zc1.trc, so a preset may have a "Zc1" entry: not this view's Zc1.
+  const state = zoomState();
+  const preset = validatePreset({
+    schema: 'oahu.preset/1', traces: { C1: { color: '#112233' }, Zc1: { color: '#778899', lineWidth: 2 } },
+  }).value;
+  assert.ok(Object.hasOwn(preset.traces, 'Zc1'));
+  const patch = applyPreset(preset, state);
+  assert.equal(patch.color.C1, '#112233');
+  assert.equal(patch.color.Zc1, '#CCCC00');
+  assert.equal(patch.lineWidth.Zc1, 3);
+  const onlyZoom = validatePreset({ schema: 'oahu.preset/1', traces: { Zc1: { color: '#778899' } } }).value;
+  assert.equal(presetApplies(onlyZoom, state), false);
+  // Without a zoom trace of that name (a notebook's own Zc1), the entry applies.
+  const own = { ...scopeState(), color: { ...scopeState().color, Zc1: '#00FF00' } };
+  assert.equal(applyPreset(onlyZoom, own).color.Zc1, '#778899');
+  assert.equal(presetApplies(onlyZoom, own), true);
+});
+
 test('preset: a session from before R15 changes no windows, zoom traces or aliases', () => {
   const old = validateSession({ schema: 'oahu.session/1', paneOf: { C1: 1 } });
   assert.deepEqual(old.warnings, []);

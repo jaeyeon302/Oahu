@@ -32,8 +32,10 @@
 .trace-editor {
   position: absolute; z-index: 20; width: 240px; padding: 10px 12px; display: grid; gap: 8px;
   max-height: calc(100vh - 8px); overflow-y: auto; scrollbar-width: thin; /* OK stays reachable on short screens */
+  scroll-padding-bottom: 48px; container-type: scroll-state; /* a focused field clears the actions */
   background: #fff; border: 1px solid #212121; border-radius: 0; font-size: 12px; color: #212121;
 }
+.trace-editor:focus { outline: none; } /* focused by a press on its title or padding (Escape closes it) */
 .trace-editor-title { margin: 0; font-weight: 700; }
 .trace-editor label { display: grid; gap: 3px; }
 .trace-editor input { font: inherit; font-variant-numeric: tabular-nums; padding: 4px 6px; border: 1px solid #d5d5d5; border-radius: 0; }
@@ -54,7 +56,16 @@
 .trace-editor-color .oahu-cp-palette { gap: 4px; }
 .trace-editor-color .oahu-cp-custom .oahu-cp-field { grid-auto-flow: column; align-items: center; gap: 6px; }
 .trace-editor-error { margin: 0; color: #ff0000; font-size: 11px; }
-.trace-editor-actions { display: flex; justify-content: flex-end; gap: 6px; }
+/* The actions stay in sight when a tall editor scrolls (short screens): stuck to the bottom of the
+   visible part on a white band that covers the editor's bottom padding (bottom: -10px: sticky
+   keeps clear of the padding), the fields scrolling under it; a line above it while more is below. */
+.trace-editor-actions {
+  display: flex; justify-content: flex-end; gap: 6px;
+  position: sticky; bottom: -10px; z-index: 1; margin: -4px 0 -10px; padding: 4px 0 10px; background: #fff;
+}
+@container scroll-state(scrollable: bottom) {
+  .trace-editor-actions { box-shadow: 0 -1px 0 #d5d5d5; }
+}
 .trace-editor-actions button { font: inherit; padding: 4px 10px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; cursor: pointer; }
 .trace-editor-actions .primary { background: #212121; border-color: #212121; color: #fff; }
 .trace-editor-actions .trace-editor-delete { margin-right: auto; }

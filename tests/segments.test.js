@@ -4,7 +4,7 @@ import { parseTrcHeader, timeAt } from '../js/trc.js';
 import { buildPyramid, chooseLevel, columnEnvelope } from '../js/lod.js';
 import {
   segmentTable, overlayWindow, overlayLayout, OverlayBuilder, overlayPyramid, segmentRanges, segmentIndexAt,
-  rawTileCount, withinOneSegment,
+  rawTileCount, withinOneSegment, overlayBytes,
 } from '../js/segments.js';
 import { drawTrace, traceExtent, sampleIndexAt } from '../js/view.js';
 
@@ -144,6 +144,18 @@ test('segments: overlay pyramid has the PyramidBuilder shape and works with choo
       assert.equal(Math.min(env[0], env[2], env[4], env[6]), mn);
       assert.equal(Math.max(env[1], env[3], env[5], env[7]), mx);
     }
+  }
+});
+
+test('segments: overlayBytes bounds what the overlay pyramid keeps (reserved before reading)', () => {
+  for (const [P, starts, maxPairs] of [[10, [0, 0], Infinity], [1000, [0, 3.5, 900], Infinity], [5000, [0, 1e4], 64], [3, [0, 1], 1]]) {
+    const table = segmentTable(header(P, starts, 1));
+    const layout = overlayLayout(table, 1, { maxPairs });
+    const ov = new OverlayBuilder(table, layout);
+    ov.push(new Int16Array(table.S * P), 0);
+    const kept = overlayPyramid(ov.finish()).levels.reduce((sum, l) => sum + (l?.byteLength ?? 0), 0);
+    const bound = overlayBytes(layout);
+    assert.ok(bound >= kept && bound <= kept * 1.2 + 64, `P ${P}: reserved ${bound}, kept ${kept}`);
   }
 });
 
@@ -354,6 +366,54 @@ test('view: not resident, segments needing more tiles than the limit are drawn f
       });
     }
   }
+});
+
+test('view: drawings of one frame never read more raw tiles than the cache holds', () => {
+  // A source and its zoom traces share one TraceData and tile cache (R15 + sequences): 4 segments
+  // of 3000 points, all starting at t = 0, tiles of 1000; a window of 20 samples reads one tile of
+  // every segment (4 tiles). The cache holds 8 tiles; one drawing may read up to 16.
+  const S = 4, P = 3000, T = 1000;
+  const raw = new Int16Array(S * P).map((_, i) => Math.floor(i / P) * 10 + (i % 3));
+  const cache = new Map();
+  const reads = [];
+  const d = sequenceData(raw, P, Array(S).fill(0), 1, {
+    rawTiles: { size: T, bytes: 2 * T, limit: 16, cache, cacheBytes: 8 * 2 * T }, onRaw: (a, b) => reads.push([a, b]),
+  });
+  const at = (k) => ({ tStart: k * T + 400, tEnd: k * T + 420 });   // tile k of every segment
+  const frame = (windows) => {
+    reads.length = 0;
+    const frameTiles = new Map();
+    const kinds = windows.map((w) => {
+      const r = fakeRenderer(100);
+      drawTrace(r, RECT, d, w, V, [1, 1, 1, 1], null, frameTiles);
+      return [...new Set(r.calls.map((c) => c.kind))].join();
+    });
+    const tiles = new Set();
+    for (const [a, b] of reads) for (let t = Math.floor(a / T); t <= Math.floor((b - 1) / T); t++) tiles.add(t);
+    return { kinds, tiles: tiles.size };
+  };
+  // Zoomed out (pyramid) first: it reads no raw and takes nothing; then three raw windows, of
+  // which two fit (8 tiles) and the third is drawn from the pyramid, the same every frame.
+  for (let f = 0; f < 3; f++) {
+    assert.deepEqual(frame([traceExtent(d), at(0), at(1), at(2)]), { kinds: ['env', 'raw', 'raw', 'env'], tiles: 8 });
+  }
+  // Without a frame allowance (one drawing alone) each drawing only has its own limit.
+  reads.length = 0;
+  for (const k of [0, 1, 2]) drawTrace(fakeRenderer(100), RECT, d, at(k), V, [1, 1, 1, 1]);
+  assert.equal(reads.length, 3 * S);
+  // A single sweep counts the tiles of its one read.
+  const sweep = new Int16Array(10 * T).map((_, i) => i % 7);
+  const one = {
+    count: sweep.length, dt: 1, t0: 0, gain: 1, offset: 0, pyramid: buildPyramid(sweep), segments: null, overlay: null,
+    rawTiles: { size: T, bytes: 2 * T, limit: 4, cache, cacheBytes: 3 * 2 * T }, rawRange: (a, b) => sweep.subarray(a, b),
+  };
+  const frameTiles = new Map();
+  const kinds = [0, 1, 2, 3, 4].map((k) => {
+    const r = fakeRenderer(100);
+    drawTrace(r, RECT, one, at(k), V, [1, 1, 1, 1], null, frameTiles);
+    return r.calls[0].kind;
+  });
+  assert.deepEqual(kinds, ['raw', 'raw', 'raw', 'env', 'env']);
 });
 
 test('view: raw missing, a segment shorter than a pyramid block is still drawn', () => {

@@ -136,6 +136,9 @@ function mountPopover(o, form, first, info) {
     if (form.isConnected && overlaps(form.getBoundingClientRect(), anchor)) place(anchor);
   };
 
+  // A press on a part that takes no focus (its title, a legend, the hint, the padding) focuses
+  // the form rather than the page, so Escape still closes it and keys stay out of the scope.
+  form.tabIndex = -1;
   let composing = false;
   form.addEventListener('compositionstart', () => { composing = true; });
   form.addEventListener('compositionend', () => { composing = false; });

@@ -15,8 +15,10 @@ import { withUnit } from './format.js';
  * @property {Object} pyramid      From lod.js (buildPyramid / PyramidBuilder.result()).
  * @property {(start: number, end: number) => (Int8Array|Int16Array|null)} rawRange
  *           Raw samples [start, end) if resident, else null (the finest kept level is drawn instead).
- * @property {{size: number, limit: number}|null} [rawTiles]  Not resident: raw is read in tiles
- *           of `size` samples, at most `limit` tiles per frame (trace-store.js).
+ * @property {{size: number, limit: number, bytes?: number, cache?: object, cacheBytes?: number}|null} [rawTiles]
+ *           Not resident: raw is read in tiles of `size` samples (`bytes` each), at most `limit`
+ *           tiles per drawing, from a tile cache (`cache`, shared by the file's traces) that holds
+ *           `cacheBytes` (trace-store.js; takeRawTiles).
  * @property {import('./segments.js').SegmentTable|null} [segments]  Sequence traces: segment starts.
  * @property {Object|null} [overlay]  Sequence traces: min/max pyramid of all segments overlaid
  *           (segments.js overlayPyramid; index p at segments.tMin + p*dt).
@@ -43,8 +45,11 @@ let xsScratch = new Float32Array(4096);
  * @param {number[]} color
  * @param {{width:number, mode:'line'|'dots'}} [style]  line width and mode (line-style.js
  *        lineStyleOf); omitted: the 1 px line
+ * @param {Map<object, number>} [frameTiles]  One per frame, shared by all its drawings (a trace
+ *        and its zoom traces draw the same data): raw tile bytes each tile cache may still read
+ *        (takeRawTiles). Omitted: this drawing is the only one.
  */
-export function drawTrace(renderer, rect, trace, view, vertical, color, style) {
+export function drawTrace(renderer, rect, trace, view, vertical, color, style, frameTiles) {
   const span = view.tEnd - view.tStart;
   if (!(span > 0) || trace.count === 0) return;
   const scale = { gain: trace.gain, offset: trace.offset, center: vertical.center, perDiv: vertical.perDiv };
@@ -56,17 +61,53 @@ export function drawTrace(renderer, rect, trace, view, vertical, color, style) {
     if (truncated && trace.overlay) {
       drawRecord(renderer, rect, view, scale, color, style, trace.overlay, null, sq.tMin, trace.dt, 0, trace.overlay.count);
     } else {
-      // Not resident: if the visible segments need more raw tiles than the cache may spend on one
-      // trace, draw them from the pyramid (finest kept level) instead of refetching evicted tiles.
+      // Not resident: if the visible segments need more raw tiles than one drawing may read, or
+      // than this frame has left, draw them from the pyramid (finest kept level) instead of
+      // refetching evicted tiles.
       const tiles = trace.rawTiles;
-      const rawRange = tiles && rawTileCount(ranges, sq.P, tiles.size) > tiles.limit ? null : trace.rawRange;
+      const count = tiles ? rawTileCount(ranges, sq.P, tiles.size) : 0;
+      const rawRange = tiles && count > tiles.limit ? null : frameRawRange(trace, frameTiles, count);
       for (const { s } of ranges) {
         drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, rawRange, sq.starts[s], trace.dt, s * sq.P, (s + 1) * sq.P);
       }
     }
     return;
   }
-  drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, trace.rawRange, trace.t0, trace.dt, 0, trace.count);
+  drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, frameRawRange(trace, frameTiles), trace.t0, trace.dt, 0, trace.count);
+}
+
+/**
+ * Whether one drawing may read `count` raw tiles of a trace that is not resident; if so they are
+ * taken from the frame's allowance. All drawings of a frame together read at most as many tile
+ * bytes as their tile cache holds, so no tile fetched for the frame evicts another one the same
+ * frame needs (each tile that arrives redraws: the next frame would fetch it again, forever).
+ * @param {Map<object, number>|undefined} frameTiles  bytes left per tile cache this frame
+ * @param {{bytes?: number, cache?: object, cacheBytes?: number}} tiles  the trace's rawTiles
+ * @param {number} count
+ */
+function takeRawTiles(frameTiles, tiles, count) {
+  if (!frameTiles || !tiles.cache) return true;
+  const left = frameTiles.get(tiles.cache) ?? tiles.cacheBytes;
+  const need = count * tiles.bytes;
+  if (!(need <= left)) return false;
+  frameTiles.set(tiles.cache, left - need);
+  return true;
+}
+
+/**
+ * trace.rawRange for one drawing of a frame. Not resident: the first read takes `count` tiles
+ * (default: the tiles of that read) from the frame's allowance (takeRawTiles); without them the
+ * drawing reads no raw samples, so the pyramid is drawn. A drawing at pyramid zoom reads none and
+ * takes nothing.
+ */
+function frameRawRange(trace, frameTiles, count) {
+  const tiles = trace.rawTiles;
+  if (!tiles || !frameTiles) return trace.rawRange;
+  let ok;
+  return (start, end) => {
+    ok ??= takeRawTiles(frameTiles, tiles, count ?? Math.floor((end - 1) / tiles.size) - Math.floor(start / tiles.size) + 1);
+    return ok ? trace.rawRange(start, end) : null;
+  };
 }
 
 /**

@@ -400,12 +400,13 @@ export function applyPreset(preset, state, o = {}) {
 
 /**
  * Whether `preset` changes anything in `state` when applied: a layout, a legend font size, or a
- * colour or line width for a trace in this file.
+ * colour or line width for a trace in this file (not a zoom trace).
  */
 export function presetApplies(preset, state) {
   if (preset.defaultLayout || legendFontSizeOf(preset.legendFontSize) !== null) return true;
+  const isZoom = isZoomOf(state);
   return Object.entries(preset.traces ?? {}).some(([n, entry]) =>
-    Object.hasOwn(state.color ?? {}, n) && Boolean(entry?.color || entry?.lineWidth));
+    Object.hasOwn(state.color ?? {}, n) && !isZoom(n) && Boolean(entry?.color || entry?.lineWidth));
 }
 
 /** localStorage, or null where it is missing (jsc) or blocked (privacy settings throw on access). */

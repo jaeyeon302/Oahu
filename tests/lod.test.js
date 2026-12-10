@@ -126,6 +126,19 @@ test('trace store: pyramids count towards the memory budget', () => {
   assert.equal(r.overBudget, true);
   // Very large traces start from level 2.
   assert.equal(planLoad(300 * MiB, 0, 4096 * MiB).keepFrom, 2);
+  // A sequence trace's overlay is reserved with its pyramid: raw codes that would fit without it
+  // are not kept, and it counts towards dropping pyramid levels and the budget.
+  const overlay = 18 * MiB;
+  const fits = planLoad(100 * MiB, 340 * MiB, 512 * MiB, 1);
+  assert.equal(fits.keepRaw, true);
+  const seq = planLoad(100 * MiB, 340 * MiB, 512 * MiB, 1, overlay);
+  assert.equal(seq.keepRaw, false);
+  assert.equal(seq.raw, 0);
+  assert.equal(seq.pyramid, fits.pyramid + overlay);
+  assert.deepEqual([440, 500].map((used) => planLoad(100 * MiB, used * MiB, 512 * MiB, 1).keepFrom), [1, 2]);
+  assert.deepEqual([440, 500].map((used) => planLoad(100 * MiB, used * MiB, 512 * MiB, 1, overlay).keepFrom), [2, MAX_KEEP_FROM]);
+  assert.equal(planLoad(100 * MiB, 500 * MiB, 512 * MiB, 1).overBudget, false);
+  assert.equal(planLoad(100 * MiB, 500 * MiB, 512 * MiB, 1, overlay).overBudget, true);
 });
 
 test('trace store: 16-bit traces reserve the pyramid of their real sample count', () => {

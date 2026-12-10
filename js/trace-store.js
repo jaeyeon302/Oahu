@@ -3,8 +3,8 @@
 // Memory policy (file and trace sizes are unbounded):
 // - Every loaded trace keeps its min/max pyramid (about 29% of the raw size with all levels;
 //   very large traces drop level 1 to stay near 4%). A sequence trace also keeps its overlay
-//   (segments.js: 4 bytes per point of one segment, at most 16 MB, plus its pyramid), counted
-//   with the pyramids once built.
+//   (segments.js: 4 bytes per point of one segment, at most 16 MB, plus its pyramid), reserved
+//   with its pyramid.
 // - Pyramids and resident raw codes together stay under `rawBudget` bytes where they can (see
 //   planLoad): a trace drops its lowest pyramid levels when its pyramid would not fit, and keeps
 //   raw codes only when they fit too. `onMemory` fires once when a trace's raw codes are not kept
@@ -13,6 +13,7 @@
 //   cache; `onUpdate` fires when a requested tile arrives so the view can redraw.
 
 import { pyramidBytes } from './lod.js';
+import { overlayBytes, overlayLayout, segmentTable } from './segments.js';
 import { parseTrcHeader } from './trc.js';
 
 const TILE = 1 << 20;
@@ -26,14 +27,17 @@ export const MAX_KEEP_FROM = 3;
  * for 8-bit; read from its header), when `used` bytes (pyramids and resident raw codes) are taken
  * of `budget`. Its pyramid keeps levels from keepFrom up: 1, or 2 above 256 MiB, raised (up to
  * MAX_KEEP_FROM) while the pyramid would not fit; raw codes are kept only when they fit as well.
+ * `overlay`: bytes of a sequence trace's overlay (segments.js overlayBytes), kept whatever
+ * keepFrom is and reserved with the pyramid.
  * @returns {{keepFrom:number, keepRaw:boolean, pyramid:number, raw:number, overBudget:boolean}}
- *          pyramid and raw: bytes to reserve; overBudget: the pyramid alone does not fit
+ *          pyramid (with the overlay) and raw: bytes to reserve; overBudget: the pyramid alone
+ *          does not fit
  */
-export function planLoad(size, used, budget, sampleBytes = 1) {
+export function planLoad(size, used, budget, sampleBytes = 1, overlay = 0) {
   const count = Math.floor(size / sampleBytes);
   let keepFrom = size > 256 * MiB ? 2 : 1;
-  while (keepFrom < MAX_KEEP_FROM && used + pyramidBytes(count, keepFrom) > budget) keepFrom++;
-  const pyramid = pyramidBytes(count, keepFrom);
+  while (keepFrom < MAX_KEEP_FROM && used + overlay + pyramidBytes(count, keepFrom) > budget) keepFrom++;
+  const pyramid = pyramidBytes(count, keepFrom) + overlay;
   const keepRaw = used + pyramid + size <= budget;
   return { keepFrom, keepRaw, pyramid, raw: keepRaw ? size : 0, overBudget: used + pyramid > budget };
 }
@@ -84,14 +88,17 @@ export class TraceStore {
     // Plan from the header: the sample width decides the pyramid's size (16-bit codes: half as
     // many samples as bytes). Loads started together plan one after another as headers arrive.
     let plan = null;
-    let pyramidBytes = 0; // reserved once planned, the real size once built
+    let reserved = 0; // pyramid and overlay bytes: reserved once planned, the real size once built
     const p = this._header(entry, name).then((h) => {
       const sampleBytes = h.word ? 2 : 1;
-      plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes);
+      // A sequence trace's overlay is kept too (as the worker builds it).
+      const table = h.segmentCount > 1 ? segmentTable(h) : null;
+      const overlay = table ? overlayBytes(overlayLayout(table, h.dt)) : 0;
+      plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes, overlay);
       const { keepRaw, keepFrom } = plan;
       this.rawUsed += plan.raw;
-      pyramidBytes = plan.pyramid;
-      this.pyramidUsed += pyramidBytes;
+      reserved = plan.pyramid;
+      this.pyramidUsed += reserved;
       if ((!keepRaw || plan.overBudget) && !this.memoryWarned) {
         this.memoryWarned = true;
         this.onMemory();
@@ -104,14 +111,14 @@ export class TraceStore {
     }).then(({ header, pyramid, raw, segments, overlay }) => {
       const bytes = (pyr) => (pyr?.levels ?? []).reduce((sum, level) => sum + (level?.byteLength ?? 0), 0);
       const built = bytes(pyramid) + bytes(overlay);
-      this.pyramidUsed += built - pyramidBytes;
-      pyramidBytes = built;
+      this.pyramidUsed += built - reserved;
+      reserved = built;
       return this._traceData(name, entry, header, pyramid, raw, segments, overlay);
     });
     p.catch(() => {
       if (plan) {
         this.rawUsed -= plan.raw;
-        this.pyramidUsed -= pyramidBytes;
+        this.pyramidUsed -= reserved;
       }
       this.traces.delete(name);
     });
@@ -147,9 +154,16 @@ export class TraceStore {
       overlay,    // sequence traces: pyramid of all segments overlaid (view.js draws it), else null
       resident: !!raw,
       // Not resident: raw comes from the tile cache. view.js reads at most `limit` tiles of
-      // `size` samples per frame from one trace (a quarter of the cache), so tiles fetched for a
-      // frame are not evicted by the same frame and refetched forever.
-      rawTiles: raw ? null : { size: TILE, limit: Math.max(4, Math.floor(store.tileBudget / (TILE * (h.word ? 2 : 1)) / 4)) },
+      // `size` samples per drawing (a quarter of the cache), and all drawings of a frame (a trace,
+      // its zoom traces, other traces of this file) at most `cacheBytes` from `cache`, so tiles
+      // fetched for a frame are not evicted by the same frame and refetched forever.
+      rawTiles: raw ? null : {
+        size: TILE,
+        bytes: TILE * (h.word ? 2 : 1),
+        limit: Math.max(4, Math.floor(store.tileBudget / (TILE * (h.word ? 2 : 1)) / 4)),
+        cache: store.tiles,
+        cacheBytes: store.tileBudget,
+      },
       rawRange(start, end) {
         if (raw) return raw.subarray(start, end);
         return store._tileRange(name, entry, h, start, end);

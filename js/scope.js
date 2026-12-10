@@ -297,6 +297,8 @@ export function createScopeView(container, o) {
 
   /** Everything that makes zoom trace n, to add it back later (addZoom). */
   function zoomSpec(n) {
+    // Its editor's draft colour is no colour of the trace: keep its own (previewColor).
+    const draft = colorPreview?.n === n && state.color[n] === colorPreview.shown;
     return {
       name: n,
       source: state.zoom[n].source,
@@ -305,7 +307,7 @@ export function createScopeView(container, o) {
       frame: copyFrameOf(state.frame[n]),
       pane: state.paneOf[n],
       visible: state.visible[n] !== false,
-      color: state.color[n],
+      color: draft ? colorPreview.color : state.color[n],
       alias: state.alias[n],
       ...(Object.hasOwn(state.lineWidth, n) ? { lineWidth: state.lineWidth[n] } : {}),
       ...(Object.hasOwn(state.lineMode, n) ? { mode: state.lineMode[n] } : {}),
@@ -699,6 +701,9 @@ export function createScopeView(container, o) {
     ctx.clearRect(0, 0, overlay.width, overlay.height);
     ctx.textBaseline = 'alphabetic';
     legendBounds.length = rs.length;
+    // Raw tiles this frame's drawings may still read (view.js takeRawTiles): a source and its
+    // zoom traces share one tile cache, so their windows must not evict each other's tiles.
+    const frameTiles = new Map();
     rs.forEach((r, p) => {
       renderer.drawGrid(r);
       const inPane = paneTraces(p);
@@ -706,7 +711,7 @@ export function createScopeView(container, o) {
       for (const n of inPane) {
         const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
-        if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n));
+        if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles);
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
