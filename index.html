@@ -109,13 +109,16 @@
         <div class="scope-toolbar">
           <p class="muted scope-hint" data-i18n="scope.hint">Wheel: zoom time · Drag: pan · Double-click: reset</p>
           <div class="annotate-tools" role="toolbar" aria-label="Annotation tools">
-            <!-- Shortcuts (js/main.js): S or Esc, A, R, C, T. -->
+            <!-- Shortcuts (js/main.js): S or Esc, A, L, R, C, T. -->
             <button type="button" class="tool" data-tool="select" aria-pressed="true" aria-keyshortcuts="S Escape"
                     title="Select (S or Esc)" aria-label="Select (S or Esc)"
                     data-i18n="annotate.select" data-i18n-title="annotate.selectTitle" data-i18n-label="annotate.selectTitle">Select</button>
             <button type="button" class="tool" data-tool="arrow" aria-pressed="false" aria-keyshortcuts="A"
                     title="Arrow (A)" aria-label="Arrow (A)"
                     data-i18n="annotate.arrow" data-i18n-title="annotate.arrowTitle" data-i18n-label="annotate.arrowTitle">Arrow</button>
+            <button type="button" class="tool" data-tool="line" aria-pressed="false" aria-keyshortcuts="L"
+                    title="Line (L)" aria-label="Line (L)"
+                    data-i18n="annotate.line" data-i18n-title="annotate.lineTitle" data-i18n-label="annotate.lineTitle">Line</button>
             <button type="button" class="tool" data-tool="rect" aria-pressed="false" aria-keyshortcuts="R"
                     title="Rectangle (R)" aria-label="Rectangle (R)"
                     data-i18n="annotate.rect" data-i18n-title="annotate.rectTitle" data-i18n-label="annotate.rectTitle">Rectangle</button>
@@ -125,7 +128,6 @@
             <button type="button" class="tool" data-tool="text" aria-pressed="false" aria-keyshortcuts="T"
                     title="Text (T)" aria-label="Text (T)"
                     data-i18n="annotate.text" data-i18n-title="annotate.textTitle" data-i18n-label="annotate.textTitle">Text</button>
-            <button type="button" class="tool" data-tool="divlabel" aria-pressed="false" data-i18n="annotate.divlabel">Division label</button>
             <button type="button" class="tool tool-icon" id="annotate-undo" title="Undo" aria-label="Undo"
                     data-i18n-title="annotate.undo" data-i18n-label="annotate.undo">
               <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 17a8 8 0 0 0-14.6-4.5" /><path d="M4 7.5v5h5" /></svg>

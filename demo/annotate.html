@@ -38,10 +38,10 @@
   <nav>
     <button type="button" data-tool="select" data-i18n="annotate.select">Select</button>
     <button type="button" data-tool="arrow" data-i18n="annotate.arrow">Arrow</button>
+    <button type="button" data-tool="line" data-i18n="annotate.line">Line</button>
     <button type="button" data-tool="rect" data-i18n="annotate.rect">Rectangle</button>
     <button type="button" data-tool="ellipse" data-i18n="annotate.ellipse">Circle</button>
     <button type="button" data-tool="text" data-i18n="annotate.text">Text</button>
-    <button type="button" data-tool="divlabel" data-i18n="annotate.divlabel">Division label</button>
     <button type="button" id="undo" data-i18n="annotate.undo">Undo</button>
     <button type="button" id="redo" data-i18n="annotate.redo">Redo</button>
     <button type="button" id="zoom-in" data-label="annotate.zoomIn">+</button>
@@ -80,6 +80,7 @@
   ].join('\n'));
   const annotations = createAnnotations([
     ...importScopeLabels(syntheticSetup, { C1: 0 }, { C1: channels.C1.color }),
+    // Division labels saved before the tool was removed still load and draw (double-click edits).
     {
       kind: 'divlabel', pane: 0, axis: 'x', trace: null, text: null,
       at: { space: 'pane', pane: 0, x: 0.02, y: 0.88 },
@@ -96,6 +97,11 @@
       id: 'demo-arrow', kind: 'arrow',
       from: { space: 'pane', pane: 0, x: 0.41, y: 0.25 },
       to: { space: 'pane', pane: 0, x: 0.61, y: 0.49 },
+    },
+    {
+      id: 'demo-line', kind: 'arrow', heads: 'none',
+      from: { space: 'pane', pane: 1, x: 0.08, y: 0.75 },
+      to: { space: 'pane', pane: 1, x: 0.48, y: 0.75 },
     },
     {
       id: 'demo-rect', kind: 'rect',

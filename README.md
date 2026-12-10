@@ -23,11 +23,11 @@ Open the app at <https://www.jaeyeonpark.kr/Oahu/> (a static GitHub Pages site; 
   Timebase box to set the time/div and the time at the middle of the screen. A legend inside each
   pane shows the time/div and each trace's signal name (LaTeX included) and scale; click it to move
   it to another corner, mark where each trace's zero level is, or change the legend font size.
-  **Annotation tools**: arrows, rectangles, circles (Shift for a round one), text with LaTeX
-  (`$...$`) and Korean input, and division labels such as "400 ns/div" that follow the zoom;
-  Undo/Redo. Keys: S or Esc Select, A Arrow, R Rectangle, C Circle, T Text. Waveform labels point
-  at their trace with a leader line that ends in a dot at both ends; a box around a label is off
-  unless turned on.
+  **Annotation tools**: arrows and lines (Shift for 45° steps; a line becomes an arrow and back
+  in its properties bar), rectangles, circles (Shift for a round one), and text with LaTeX
+  (`$...$`) and Korean input; Undo/Redo. Keys: S or Esc Select, A Arrow, L Line, R Rectangle,
+  C Circle, T Text. Waveform labels point at their trace with a leader line that ends in a dot at
+  both ends; a box around a label is off unless turned on.
 - **Traces tab**: every trace with its points, sample interval, start time, unit, gain and offset,
   and where it was shown on the oscilloscope. Only the first bytes of each trace are read for this,
   so notebooks of any size open at once. Expand a row to see every WAVEDESC field.

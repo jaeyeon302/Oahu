@@ -1,6 +1,7 @@
 import {
-  anchorToPoint, createAnnotations, divLabelText, findScopeLabel, importScopeLabels, parseLabelsPosition,
-  pointToAnchor, scopeLabelEdit, scopeLabelText, shortcutTool, isEditableTarget, TOOL_KEYS, leaderLine, stackLabels,
+  anchorToPoint, angledAnchor, ARROW_HEADS, createAnnotations, divLabelText, findScopeLabel, importScopeLabels,
+  limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelText, shortcutTool,
+  isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall,
 } from '../js/annotate.js';
 import { I18N } from '../js/annotate-layer.js';
 import { decodeText, parseLss } from '../js/lnb.js';
@@ -35,10 +36,21 @@ function assertTypeError(fn) {
 test('annotation property controls have English and Korean labels', () => {
   assert.deepEqual(Object.keys(I18N.en), Object.keys(I18N.ko));
   for (const control of ['properties', 'fontSize', 'fontSmaller', 'fontLarger', 'border',
-    'color', 'customColor', 'lineWidth', 'fill', 'headsOne', 'headsBoth']) {
+    'color', 'customColor', 'lineWidth', 'fill', 'headsNone', 'headsOne', 'headsBoth', 'line', 'lineTitle']) {
     assert.ok(I18N.en[`annotate.${control}`]);
     assert.ok(I18N.ko[`annotate.${control}`]);
   }
+  // The Line tool and its head choices; the Division label tool is gone.
+  assert.equal(I18N.en['annotate.line'], 'Line');
+  assert.equal(I18N.ko['annotate.line'], '선');
+  assert.equal(I18N.en['annotate.lineTitle'], 'Line (L)');
+  assert.equal(I18N.ko['annotate.lineTitle'], '선 (L)');
+  assert.deepEqual(['headsNone', 'headsOne', 'headsBoth'].map(key => I18N.en[`annotate.${key}`]),
+    ['No arrow heads', 'One-sided arrow', 'Double-sided arrow']);
+  assert.deepEqual(['headsNone', 'headsOne', 'headsBoth'].map(key => I18N.ko[`annotate.${key}`]),
+    ['화살촉 없음', '한쪽 화살표', '양쪽 화살표']);
+  assert.equal(Object.hasOwn(I18N.en, 'annotate.divlabel'), false);
+  assert.equal(Object.hasOwn(I18N.ko, 'annotate.divlabel'), false);
 });
 
 test('annotations insert, update, remove and clear in insertion order', () => {
@@ -147,6 +159,167 @@ test('arrowheads toggle in one undo step and round-trip through session JSON', (
   const restored = createAnnotations();
   restored.load(json);
   assert.deepEqual(restored.serialize(), json);
+});
+
+test('lines are arrows without heads: validate, serialize, and switch heads in one undo step each', () => {
+  assert.deepEqual([...ARROW_HEADS], ['none', 'end', 'both']);
+  const model = createAnnotations([arrow()]);
+  const [old] = model.list();
+  assert.equal(old.heads, 'end');                                    // arrows saved before keep theirs
+  const id = model.add({ kind: 'arrow', heads: 'none', from: paneAt(0.1, 0.5), to: dataAt(0.02, 3) });
+  const line = model.get(id);
+  assert.deepEqual(line, {
+    id, kind: 'arrow', from: paneAt(0.1, 0.5), to: dataAt(0.02, 3), color: '#212121', width: 1.5, heads: 'none',
+  });
+  const json = JSON.parse(JSON.stringify(model.serialize()));
+  assert.equal(json.items[1].heads, 'none');
+  const restored = createAnnotations();
+  restored.load(json);
+  assert.deepEqual(restored.serialize(), json);
+  assert.deepEqual(restored.get(id), line);
+  // The properties bar: none -> one-sided -> double-sided -> none, each one undo step.
+  for (const heads of ['end', 'both', 'none']) model.update(id, { heads });
+  assert.equal(model.get(id).heads, 'none');
+  for (const heads of ['both', 'end', 'none']) {
+    assert.equal(model.undo(), true);
+    assert.equal(model.get(id).heads, heads);
+  }
+  model.update(id, { heads: 'none' });                               // unchanged: no history entry
+  assert.equal(model.canRedo(), true);
+  for (const heads of ['', 'start', 'None', null, 0, true]) {
+    assertTypeError(() => model.add({ ...arrow(), heads }));
+  }
+  assert.throws(() => model.update(id, { heads: 'start' }), /invalid arrow heads/);
+  assert.deepEqual(model.get(id), line);
+});
+
+test('Shift snaps a line end to 45° steps; a cut end keeps the direction inside the pane', () => {
+  const start = { x: 100, y: 100 };
+  // Horizontal and vertical: the other coordinate is exactly the start's.
+  assert.deepEqual(snapAngle(start, { x: 180, y: 112 }), { x: 180, y: 100 });
+  assert.deepEqual(snapAngle(start, { x: 20, y: 85 }), { x: 20, y: 100 });
+  assert.deepEqual(snapAngle(start, { x: 108, y: 30 }), { x: 100, y: 30 });
+  assert.deepEqual(snapAngle(start, { x: 95, y: 160 }), { x: 100, y: 160 });
+  // Diagonals: the projection onto the 45° direction (|dx| = |dy|), in all four quadrants.
+  assert.deepEqual(snapAngle(start, { x: 150, y: 140 }), { x: 145, y: 145 });
+  assert.deepEqual(snapAngle(start, { x: 60, y: 50 }), { x: 55, y: 55 });
+  assert.deepEqual(snapAngle(start, { x: 140, y: 50 }), { x: 145, y: 55 });
+  assert.deepEqual(snapAngle(start, { x: 50, y: 140 }), { x: 55, y: 145 });
+  // Boundaries: below 22.5° stays horizontal, above it goes diagonal; 180° and -180° are the same.
+  assert.deepEqual(snapAngle(start, { x: 200, y: 141 }), { x: 200, y: 100 });   // 22.3°
+  assert.deepEqual(snapAngle(start, { x: 200, y: 142 }), { x: 171, y: 171 });   // 22.8°
+  assert.deepEqual(snapAngle(start, { x: 0, y: 100 }), { x: 0, y: 100 });
+  assert.deepEqual(snapAngle(start, { x: 0, y: 99.999 }), { x: 0, y: 100 });
+  // No movement: the start itself (a new object).
+  const same = snapAngle(start, { x: 100, y: 100 });
+  assert.deepEqual(same, start);
+  assert.ok(same !== start);
+  for (let i = 0; i < 64; i++) {
+    const a = (i / 64) * 2 * Math.PI;
+    const end = snapAngle(start, { x: 100 + 50 * Math.cos(a), y: 100 + 50 * Math.sin(a) });
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    assert.ok(dx === 0 || dy === 0 || Math.abs(Math.abs(dx) - Math.abs(dy)) < 1e-9, `angle ${i}`);
+    assert.ok(Math.hypot(dx, dy) > 0 && Math.hypot(dx, dy) <= 50 + 1e-9, `length ${i}`);
+  }
+  // Cut back to the pane along the same direction.
+  const rect = { x: 0, y: 0, w: 200, h: 160 };
+  assert.deepEqual(limitToRect(start, { x: 150, y: 150 }, rect), { x: 150, y: 150 });   // inside
+  assert.deepEqual(limitToRect(start, { x: 300, y: 100 }, rect), { x: 200, y: 100 });
+  assert.deepEqual(limitToRect(start, { x: 100, y: -50 }, rect), { x: 100, y: 0 });
+  assert.deepEqual(limitToRect(start, { x: 200, y: 200 }, rect), { x: 160, y: 160 });   // bottom first
+  assert.deepEqual(limitToRect(start, { x: -40, y: 240 }, rect), { x: 40, y: 160 });
+  assert.deepEqual(limitToRect(start, { x: -100, y: -100 }, rect), { x: 0, y: 0 });
+  assert.deepEqual(limitToRect({ x: 200, y: 100 }, { x: 260, y: 100 }, rect), { x: 200, y: 100 }); // on the edge
+});
+
+// Four panes in a 2 x 2 grid with 8 px gaps (layer px). Panes 0 and 1 show C1, pane 3 only C2.
+function gridPanes() {
+  const view = { tStart: -1, tEnd: 1 };
+  const c1 = { center: 0, perDiv: 1, unit: 'V', color: '#FF9122' };
+  const rects = [{ x: 0, y: 0 }, { x: 208, y: 0 }, { x: 0, y: 168 }, { x: 208, y: 168 }];
+  const traces = [{ C1: c1 }, { C1: c1 }, {}, { C2: { ...c1, unit: 'A' } }];
+  return new Map(rects.map(({ x, y }, index) =>
+    [index, { index, rect: { x, y, w: 200, h: 160 }, view, traces: traces[index] }]));
+}
+
+function assertNear(actual, expected, message) {
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), message);
+  for (const [key, value] of Object.entries(expected)) {
+    if (typeof value === 'number') assert.ok(Math.abs(actual[key] - value) < 1e-9, `${message}: ${key} ${actual[key]}`);
+    else assert.equal(actual[key], value, `${message}: ${key}`);
+  }
+}
+
+test('Shift line ends: anchored like the fixed end, in its pane or the pointer\'s, else cut back', () => {
+  const panes = gridPanes();
+  // A pane-anchored end: the snapped end is anchored to the pane (not to a nearby trace).
+  const fixedPane = paneAt(0.5, 0.625);                                   // (100, 100)
+  assert.deepEqual(angledAnchor(fixedPane, { x: 180, y: 112 }, panes), paneAt(0.9, 0.625));
+  // A trace-anchored end: the other end on the same trace, so the line stays level on Shift+wheel.
+  const fixedData = dataAt(0, 0);                                         // (100, 80) on C1
+  assert.deepEqual(anchorToPoint(fixedData, panes.get(0)), { x: 100, y: 80 });
+  assert.deepEqual(angledAnchor(fixedData, { x: 150, y: 85 }, panes), dataAt(0.5, 0));
+  // Into the pane the pointer is in: there on the same trace when it shows it, else to the pane.
+  assert.deepEqual(angledAnchor(fixedData, { x: 258, y: 85 }, panes), { ...dataAt(-0.5, 0), pane: 1 });
+  assert.deepEqual(angledAnchor(fixedData, { x: 308, y: 288 }, panes), paneAt(0.5, 0.75, 3));
+  // Between the panes: cut back to the edge of the fixed end's pane, at the same angle.
+  assert.deepEqual(angledAnchor(fixedPane, { x: 204, y: 103 }, panes), paneAt(1, 0.625));
+  assertNear(angledAnchor(fixedPane, { x: 170, y: 160 }, panes), paneAt(0.8, 1), 'diagonal into the gap');
+  // The snapped end would land in a third pane the pointer is not in (pointer in pane 2, end in
+  // pane 0, fixed end in pane 3): cut back to pane 3 instead, still at 45°.
+  const fixed3 = paneAt(0.46, 0.825, 3);                                  // (300, 300)
+  const cut = angledAnchor(fixed3, { x: 100, y: 170 }, panes);
+  assertNear(cut, paneAt(0, 0.25, 3), 'third pane');
+  const end = anchorToPoint(cut, panes.get(3));
+  assert.ok(Math.abs((300 - end.x) - (300 - end.y)) < 1e-9);
+  // From a point on the pane edge straight out: the end is the start itself (tooSmall drops it).
+  const edge = paneAt(1, 0.625);
+  const out = angledAnchor(edge, { x: 205, y: 100 }, panes);
+  assert.deepEqual(out, edge);
+  assert.equal(tooSmall({ kind: 'arrow', heads: 'none', from: edge, to: out }, panes), true);
+  // The fixed end is not shown (no such pane or trace), or lies outside its pane when the end has
+  // to be cut back: null, and the layer places the end without the constraint.
+  assert.equal(angledAnchor(paneAt(0.5, 0.5, 7), { x: 10, y: 10 }, panes), null);
+  assert.equal(angledAnchor(dataAt(0, 0, 'C9'), { x: 10, y: 10 }, panes), null);
+  assert.equal(angledAnchor(dataAt(0, 10), { x: 100, y: -50 }, panes), null);  // start at y = -120
+});
+
+test('arrows, lines, rectangles and ellipses shorter than MIN_SPAN px are too small to keep', () => {
+  const panes = gridPanes();
+  assert.equal(MIN_SPAN, 2);
+  const line = (from, to, kind = 'arrow') => ({ kind, from, to });
+  assert.equal(tooSmall(line(paneAt(0.5, 0.5), paneAt(0.5, 0.5)), panes), true);
+  assert.equal(tooSmall(line(paneAt(0.5, 0.5), paneAt(0.505, 0.5)), panes), true);    // 1 px
+  assert.equal(tooSmall(line(paneAt(0.5, 0.5), paneAt(0.515, 0.5)), panes), false);   // 3 px
+  assert.equal(tooSmall(line(paneAt(0.5, 0.5), paneAt(0.5, 0.5), 'rect'), panes), true);
+  assert.equal(tooSmall(line(paneAt(0.5, 0.5), paneAt(0.5, 0.5), 'ellipse'), panes), true);
+  assert.equal(tooSmall(line(paneAt(0.5, 0), paneAt(0.5, 1)), panes), false);         // 160 px
+  // One end in each pane: measured in layer px, so two "equal" fractions are far apart.
+  assert.equal(tooSmall(line(paneAt(1, 0.5), paneAt(0, 0.5, 1)), panes), false);      // 8 px
+  // An end that is not shown cannot be measured; items without two ends are never too small.
+  assert.equal(tooSmall(line(paneAt(0.5, 0.5), dataAt(0, 0, 'C9')), panes), false);
+  assert.equal(tooSmall({ kind: 'text', at: paneAt(0.5, 0.5) }, panes), false);
+  assert.equal(tooSmall(null, panes), false);
+});
+
+test('only a new item or an edit that makes an item too small is refused; a tiny one can still move', () => {
+  const panes = gridPanes();
+  const arrow = (from, to) => ({ id: 'a', kind: 'arrow', heads: 'end', from, to });
+  const tiny = arrow(paneAt(0.5, 0.5), paneAt(0.505, 0.5));                          // 1 px
+  const fine = arrow(paneAt(0.5, 0.5), paneAt(0.6, 0.5));                            // 20 px
+  // A new item (no item before) that is too small is not made; one large enough is.
+  assert.equal(becomesTooSmall(null, { ...tiny, id: undefined }, panes), true);
+  assert.equal(becomesTooSmall(null, { ...fine, id: undefined }, panes), false);
+  // An end dragged onto the other end: refused, the arrow keeps its old ends.
+  assert.equal(becomesTooSmall(fine, { ...fine, to: fine.from }, panes), true);
+  // A move keeps the span: an arrow already under MIN_SPAN (both ends on a trace, then zoomed
+  // out) still moves, and its ends can still be dragged.
+  assert.equal(becomesTooSmall(tiny, arrow(paneAt(0.2, 0.3), paneAt(0.205, 0.3)), panes), false);
+  assert.equal(becomesTooSmall(tiny, { ...tiny, to: paneAt(0.8, 0.5) }, panes), false);
+  assert.equal(becomesTooSmall(fine, arrow(paneAt(0.2, 0.3), paneAt(0.3, 0.3)), panes), false);
+  // Items without two ends are never refused.
+  assert.equal(becomesTooSmall(null, { kind: 'text', at: paneAt(0.5, 0.5) }, panes), false);
 });
 
 test('text box font size, border and colour round-trip and undo individually', () => {
@@ -560,11 +733,11 @@ test('ellipses validate, serialize and undo like rectangles', () => {
   assert.throws(() => model.add({ kind: 'ellipse', from: paneAt(0.1, 0.2) }), /anchor/);
 });
 
-test('tool shortcuts: S/Esc, A, R, T, C by physical key, also with a Korean input source', () => {
+test('tool shortcuts: S/Esc, A, L, R, T, C by physical key, also with a Korean input source', () => {
   const key = (code, k, extra = {}) => ({ code, key: k, target: { tagName: 'BUTTON' }, ...extra });
-  assert.deepEqual(TOOL_KEYS, { KeyS: 'select', KeyA: 'arrow', KeyR: 'rect', KeyT: 'text', KeyC: 'ellipse' });
-  const latin = { KeyS: 's', KeyA: 'a', KeyR: 'r', KeyT: 't', KeyC: 'c' };
-  const korean = { KeyS: 'ㄴ', KeyA: 'ㅁ', KeyR: 'ㄱ', KeyT: 'ㅅ', KeyC: 'ㅊ' };
+  assert.deepEqual(TOOL_KEYS, { KeyS: 'select', KeyA: 'arrow', KeyL: 'line', KeyR: 'rect', KeyT: 'text', KeyC: 'ellipse' });
+  const latin = { KeyS: 's', KeyA: 'a', KeyL: 'l', KeyR: 'r', KeyT: 't', KeyC: 'c' };
+  const korean = { KeyS: 'ㄴ', KeyA: 'ㅁ', KeyL: 'ㅣ', KeyR: 'ㄱ', KeyT: 'ㅅ', KeyC: 'ㅊ' };
   for (const [code, tool] of Object.entries(TOOL_KEYS)) {
     assert.equal(shortcutTool(key(code, latin[code])), tool, code);
     assert.equal(shortcutTool(key(code, korean[code])), tool, `${code} (Korean)`);
@@ -572,7 +745,12 @@ test('tool shortcuts: S/Esc, A, R, T, C by physical key, also with a Korean inpu
   }
   assert.equal(shortcutTool(key('Escape', 'Escape')), 'select');
   assert.equal(shortcutTool(key('KeyX', 'x')), null);
-  assert.equal(shortcutTool(key('KeyD', 'd')), null);
+  assert.equal(shortcutTool(key('KeyD', 'd')), null);                // not a tool shortcut
+  assert.equal(shortcutTool(key('KeyL', 'ㅣ')), 'line');
+  assert.equal(shortcutTool(key('KeyL', 'l', { metaKey: true })), null);
+  assert.equal(shortcutTool(key('KeyL', 'l', { target: { tagName: 'INPUT' } })), null);
+  assert.equal(shortcutTool(key('KeyL', 'ㅣ', { isComposing: true })), null);
+  assert.equal(shortcutTool(key('KeyL', 'l'), { blocked: true }), null);
   // Ctrl, Cmd or Alt: the browser's or the app's own shortcut (Cmd+C, Cmd+A, Ctrl+R...).
   for (const mod of ['ctrlKey', 'metaKey', 'altKey']) {
     assert.equal(shortcutTool(key('KeyC', 'c', { [mod]: true })), null, mod);

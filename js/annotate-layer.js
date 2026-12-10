@@ -1,4 +1,7 @@
-import { anchorToPoint, divLabelText, leaderLine, pointToAnchor, scopeLabelText, stackLabels } from './annotate.js';
+import {
+  anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, leaderLine, pointToAnchor, scopeLabelText,
+  stackLabels,
+} from './annotate.js';
 import { withUnit } from './format.js';
 import {
   createTextBox, deserialize, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, makeTextBox,
@@ -10,16 +13,17 @@ export const I18N = {
     'annotate.layer': 'Pane annotations',
     'annotate.select': 'Select',
     'annotate.arrow': 'Arrow',
+    'annotate.line': 'Line',
     'annotate.rect': 'Rectangle',
     'annotate.ellipse': 'Circle',
     'annotate.text': 'Text',
     // Tool buttons: tooltip and accessible name with the keyboard shortcut.
     'annotate.selectTitle': 'Select (S or Esc)',
     'annotate.arrowTitle': 'Arrow (A)',
+    'annotate.lineTitle': 'Line (L)',
     'annotate.rectTitle': 'Rectangle (R)',
     'annotate.ellipseTitle': 'Circle (C)',
     'annotate.textTitle': 'Text (T)',
-    'annotate.divlabel': 'Division label',
     'annotate.scopelabel': 'Trace label',
     'annotate.properties': 'Annotation properties',
     'annotate.fontSize': 'Font size',
@@ -30,8 +34,10 @@ export const I18N = {
     'annotate.customColor': 'Custom color',
     'annotate.lineWidth': 'Line width',
     'annotate.fill': 'Fill',
+    'annotate.headsNone': 'No arrow heads',
     'annotate.headsOne': 'One-sided arrow',
     'annotate.headsBoth': 'Double-sided arrow',
+    // Division labels from older sessions still load and can be edited (double-click); no tool makes them.
     'annotate.override': 'Override division label',
     'annotate.undo': 'Undo',
     'annotate.redo': 'Redo',
@@ -46,15 +52,16 @@ export const I18N = {
     'annotate.layer': '파형 창 주석',
     'annotate.select': '선택',
     'annotate.arrow': '화살표',
+    'annotate.line': '선',
     'annotate.rect': '사각형',
     'annotate.ellipse': '원',
     'annotate.text': '텍스트',
     'annotate.selectTitle': '선택 (S 또는 Esc)',
     'annotate.arrowTitle': '화살표 (A)',
+    'annotate.lineTitle': '선 (L)',
     'annotate.rectTitle': '사각형 (R)',
     'annotate.ellipseTitle': '원 (C)',
     'annotate.textTitle': '텍스트 (T)',
-    'annotate.divlabel': '눈금당 단위 표시',
     'annotate.scopelabel': '파형 레이블',
     'annotate.properties': '주석 속성',
     'annotate.fontSize': '글자 크기',
@@ -65,6 +72,7 @@ export const I18N = {
     'annotate.customColor': '사용자 지정 색상',
     'annotate.lineWidth': '선 굵기',
     'annotate.fill': '채우기',
+    'annotate.headsNone': '화살촉 없음',
     'annotate.headsOne': '한쪽 화살표',
     'annotate.headsBoth': '양쪽 화살표',
     'annotate.override': '눈금당 단위 표시 편집',
@@ -92,9 +100,17 @@ const FILL_ALPHA = '1F'; // The nearest 8-bit alpha to 12%.
 const FONT_FAMILY = '"Pretendard Variable", "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
 const labelFont = size => `${size}px ${FONT_FAMILY}`;
 const LABEL_FONT = labelFont(DEFAULT_FONT_SIZE);
-const TOOLS = new Set(['select', 'arrow', 'rect', 'ellipse', 'text', 'divlabel']);
+// 'line' draws an arrow item with heads 'none'. Division labels (kind 'divlabel') are no longer
+// made by a tool, but saved ones still load, draw, move and can be edited.
+const TOOLS = new Set(['select', 'arrow', 'line', 'rect', 'ellipse', 'text']);
+/** Tools that draw an item between two anchors (pointer down to pointer up). */
+const TWO_POINT = new Set(['arrow', 'line', 'rect', 'ellipse']);
+/** Properties bar: the accessible name of each arrow-heads choice. */
+const HEADS_KEYS = { none: 'annotate.headsNone', end: 'annotate.headsOne', both: 'annotate.headsBoth' };
 /** Kinds drawn from two corner anchors with a line width, a colour and an optional fill. */
 const BOXED = new Set(['rect', 'ellipse']);
+/** Smallest side of a selected shape's focus box (px): an arrow's heads with the padding. */
+const MIN_FOCUS = 12;
 const activeLayers = new WeakMap();
 let layerNumber = 0;
 
@@ -207,7 +223,9 @@ function describe(item, panes, measure, valueAt, typeset) {
       const path = item.kind === 'ellipse' ? ellipsePath(box) : rectPath(box);
       return { frames, handles, paths: [{ path, color: item.color, width: item.width, fill: item.fill }] };
     }
-    const heads = [headPath(from, to), item.heads === 'both' ? headPath(to, from) : ''].join(' ');
+    // heads: 'end' (default), 'both', or 'none' (a line).
+    const heads = item.heads === 'none' ? ''
+      : [headPath(from, to), item.heads === 'both' ? headPath(to, from) : ''].filter(Boolean).join(' ');
     return {
       frames, handles, paths: [
         { path: linePath(from, to), color: item.color, width: item.width },
@@ -607,13 +625,15 @@ export function createAnnotationLayer(container, {
       syncProperties = [];
       if (item.kind === 'arrow' || BOXED.has(item.kind)) {
         if (item.kind === 'arrow') {
-          for (const [heads, key] of [['end', 'annotate.headsOne'], ['both', 'annotate.headsBoth']]) {
+          // Lines and arrows are one kind: none / one-sided / double-sided turns one into the other.
+          for (const heads of ARROW_HEADS) {
             const icon = svgElement('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': 'true' });
             icon.append(svgElement('path', {
-              d: `M2 8h12m-4-4 4 4-4 4${heads === 'both' ? 'M6 4 2 8l4 4' : ''}`,
+              d: `M2 8h12${heads === 'none' ? '' : 'm-4-4 4 4-4 4'}${heads === 'both' ? 'M6 4 2 8l4 4' : ''}`,
               fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5,
             }));
-            propertyButton({ key, content: icon, patch: () => ({ heads }), pressed: item => item.heads === heads });
+            propertyButton({ key: HEADS_KEYS[heads], content: icon,
+              patch: item => item.heads === heads ? {} : { heads }, pressed: item => item.heads === heads });
           }
         } else {
           propertyButton({ key: 'annotate.fill',
@@ -650,7 +670,11 @@ export function createAnnotationLayer(container, {
     if (vector) {
       const { x, y, width, height } = vector.getBBox();
       const pad = Math.max(2, ...geometry.paths.map(path => (path.width ?? 0) / 2));
-      bounds = { x: x - pad, y: y - pad, w: width + 2 * pad, h: height + 2 * pad };
+      // At least as tall (wide) as a horizontal (vertical) arrow's, so the focus outline of a
+      // horizontal or vertical line runs around it instead of covering it.
+      const padX = Math.max(pad, (MIN_FOCUS - width) / 2);
+      const padY = Math.max(pad, (MIN_FOCUS - height) / 2);
+      bounds = { x: x - padX, y: y - padY, w: width + 2 * padX, h: height + 2 * padY };
       Object.assign(focus.style, {
         left: `${bounds.x}px`, top: `${bounds.y}px`, width: `${bounds.w}px`, height: `${bounds.h}px`,
       });
@@ -682,7 +706,8 @@ export function createAnnotationLayer(container, {
     properties.hidden = !selection || propertiesDismissed;
     if (!selection) return;
     focus.tabIndex = 0;
-    focus.setAttribute('aria-label', item.box?.text || geometry.label?.text || translate(`annotate.${item.kind}`));
+    const name = item.kind === 'arrow' && item.heads === 'none' ? 'line' : item.kind;
+    focus.setAttribute('aria-label', item.box?.text || geometry.label?.text || translate(`annotate.${name}`));
     if (!properties.hidden) showProperties(item, geometry.frames);
     positionProperties();
   }
@@ -999,7 +1024,7 @@ export function createAnnotationLayer(container, {
     } else {
       const pane = paneUnder(panes, point);
       if (!pane) return;
-      const from = tool === 'arrow' || BOXED.has(tool) ? anchored(point, pane, valueAt) : null;
+      const from = TWO_POINT.has(tool) ? anchored(point, pane, valueAt) : null;
       gesture = { pointer: event.pointerId, start: point, pane: pane.index, tool, from };
       root.setPointerCapture(event.pointerId);
     }
@@ -1008,6 +1033,8 @@ export function createAnnotationLayer(container, {
   }
 
   function updateGesture(event) {
+    // Where the pointer is, for a Shift press or release while it rests (shiftChanged).
+    gesture.client = { clientX: event.clientX, clientY: event.clientY };
     const point = layerPoint(event);
     const { x: dx, y: dy } = shift(point, -gesture.start.x, -gesture.start.y);
     if (!gesture.drag && Math.hypot(dx, dy) < 3) return;
@@ -1027,20 +1054,27 @@ export function createAnnotationLayer(container, {
       }
     } else if (handle) {
       const pane = paneUnder(panes, point) ?? panes.get(item[handle].pane);
-      // Shift keeps an ellipse round while one corner is dragged.
-      const square = item.kind === 'ellipse' && event.shiftKey &&
-        squareCorner(item[handle === 'from' ? 'to' : 'from'], point, panes);
-      if (square) gesture.preview = { ...item, [handle]: square };
+      // Shift keeps an ellipse round while one corner is dragged, and a line or an arrow at a
+      // multiple of 45° while one end is dragged.
+      const fixed = item[handle === 'from' ? 'to' : 'from'];
+      const constrained = event.shiftKey && (item.kind === 'ellipse' ? squareCorner(fixed, point, panes)
+        : item.kind === 'arrow' ? angledAnchor(fixed, point, panes) : null);
+      if (constrained) gesture.preview = { ...item, [handle]: constrained };
       else if (pane) gesture.preview = { ...item, [handle]: anchored(point, pane, valueAt) };
     } else if (item) {
       gesture.preview = moveItem(item, dx, dy, panes);
     } else if (from) {
       const pane = paneUnder(panes, point) ?? panes.get(gesture.pane);
       if (pane && anchorToPoint(from, panes.get(from.pane))) {
-        // Shift while drawing an ellipse: a circle.
-        const to = (creating === 'ellipse' && event.shiftKey && squareCorner(from, point, panes)) ||
-          anchored(point, pane, valueAt);
-        gesture.preview = { kind: creating, from, to, color: COLOR, width: WIDTH };
+        // Shift while drawing: an ellipse becomes a circle, a line or an arrow keeps to 45° steps.
+        const line = creating === 'arrow' || creating === 'line';
+        const constrained = event.shiftKey && (creating === 'ellipse' ? squareCorner(from, point, panes)
+          : line ? angledAnchor(from, point, panes) : null);
+        const to = constrained || anchored(point, pane, valueAt);
+        // The Line tool draws an arrow without heads.
+        gesture.preview = creating === 'line'
+          ? { kind: 'arrow', heads: 'none', from, to, color: COLOR, width: WIDTH }
+          : { kind: creating, from, to, color: COLOR, width: WIDTH };
       }
     }
   }
@@ -1059,31 +1093,36 @@ export function createAnnotationLayer(container, {
     if (gesture.drag) render();
   }
 
+  /**
+   * Shift pressed or released during a drag while the pointer rests: the preview follows at once,
+   * so what is shown is what pointer up commits (45° steps for a line or an arrow, a circle).
+   */
+  function shiftChanged(event) {
+    if (event.key !== 'Shift' || event.repeat || !gesture?.drag || !gesture.client) return;
+    updateGesture({ ...gesture.client, type: event.type, shiftKey: event.shiftKey });
+    render();
+  }
+
   function pointerUp(event) {
     if (gesture?.pointer !== event.pointerId) return;
     event.stopPropagation();
     updateGesture(event);
-    const { preview, drag, pane: index, tool: creating } = gesture;
+    const { preview, drag, pane: index, tool: creating, item: before = null } = gesture;
     cancelGesture();
     if (!preview && !creating) return;
 
-    if (preview?.id) {
+    if (becomesTooSmall(before, preview, paneMap())) {
+      // Both ends on one spot (e.g. dragged out of the pane from its edge): it would draw nothing
+      // and could not be clicked again. A new one is not made; an edited one keeps its old ends.
+      // One that was already that small (both ends on a trace, then zoomed out) can still move.
+    } else if (preview?.id) {
       annotations.update(preview.id, preview);
     } else if (preview) {
       selectedId = annotations.add(preview);
-    } else if (!drag && (creating === 'text' || creating === 'divlabel')) {
+    } else if (!drag && creating === 'text') {
       const pane = paneMap().get(index);
       const point = layerPoint(event);
-      if (pane && contains(pane.rect, point)) {
-        if (creating === 'text') editNewText(anchored(point, pane, valueAt));
-        else {
-          const at = paneAnchor(point, pane);
-          const axis = at.y >= 0.8 ? 'x' : 'y';
-          const trace = axis === 'x' ? null :
-            nearestTrace(point, pane, valueAt)?.anchor.trace ?? Object.keys(pane.traces)[0] ?? null;
-          selectedId = annotations.add({ kind: 'divlabel', pane: index, axis, trace, at, text: null });
-        }
-      }
+      if (pane && contains(pane.rect, point)) editNewText(anchored(point, pane, valueAt));
     }
     render();
   }
@@ -1160,6 +1199,8 @@ export function createAnnotationLayer(container, {
   root.addEventListener('lostpointercapture', pointerCancel);
   root.addEventListener('dblclick', doubleClick);
   doc.addEventListener('keydown', keyDown);
+  doc.addEventListener('keydown', shiftChanged);
+  doc.addEventListener('keyup', shiftChanged);
   doc.fonts?.addEventListener('loadingdone', fontsLoaded);
   const unsubscribe = annotations.subscribe(() => {
     cancelGesture();
@@ -1276,6 +1317,8 @@ export function createAnnotationLayer(container, {
       doc.removeEventListener('pointerup', pointerUp, true);
       doc.removeEventListener('pointercancel', pointerCancel, true);
       doc.removeEventListener('keydown', keyDown);
+      doc.removeEventListener('keydown', shiftChanged);
+      doc.removeEventListener('keyup', shiftChanged);
       doc.fonts?.removeEventListener('loadingdone', fontsLoaded);
       if (activeLayers.get(doc) === root) activeLayers.delete(doc);
       for (const id of textViews.keys()) removeTextView(id);

@@ -7,6 +7,8 @@ const WIDTH = 1.5;
 const HISTORY_LIMIT = 200;
 const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const FILL = /^#[\da-f]{8}$/i;
+/** Arrow heads, in the order the properties bar offers them: none (a line), at the end, at both ends. */
+export const ARROW_HEADS = Object.freeze(['none', 'end', 'both']);
 
 /**
  * @typedef {{space:'data', pane:number, trace:string, t:number, v:number}} DataAnchor
@@ -63,8 +65,10 @@ function normalizeItem(item) {
     const to = normalizeAnchor(item.to);
     requireValue(Number.isFinite(width) && width > 0, 'width must be positive');
     if (kind === 'arrow') {
+      // heads: 'end' (one-sided arrow, the default), 'both' (double-sided) or 'none' (a plain line:
+      // the Line tool draws an arrow without heads, so it can become an arrow and back).
       const { heads = 'end' } = item;
-      requireValue(heads === 'end' || heads === 'both', 'invalid arrow heads');
+      requireValue(ARROW_HEADS.includes(heads), 'invalid arrow heads');
       return { id, kind, from, to, color, width, heads };
     }
     const { fill = null } = item;
@@ -465,10 +469,130 @@ export function importScopeLabels(lss, paneOf, colors) {
   return items;
 }
 
+// ---- Line and arrow geometry (DOM-free) ---------------------------------------------------------
+
+/** Unit steps of the eight directions at multiples of 45° (screen y grows downwards). */
+const DIRECTIONS = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+
+/**
+ * Shift held while a line or an arrow is drawn or one of its ends is dragged: the end point at the
+ * multiple of 45° from `start` nearest to the direction of `point`, as far along that direction as
+ * the pointer is (its projection onto it). Horizontal and vertical results are exact (the other
+ * coordinate is `start`'s); diagonal ones have |dx| = |dy|. `start` itself when the two coincide.
+ * @param {{x:number, y:number}} start  the end that stays
+ * @param {{x:number, y:number}} point  the pointer
+ * @returns {{x:number, y:number}}
+ */
+export function snapAngle(start, point) {
+  const dx = point.x - start.x;
+  const dy = point.y - start.y;
+  if (!dx && !dy) return { x: start.x, y: start.y };
+  const octant = ((Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) % 8) + 8) % 8;
+  const [ux, uy] = DIRECTIONS[octant];
+  if (!uy) return { x: point.x, y: start.y };
+  if (!ux) return { x: start.x, y: point.y };
+  const along = Math.max(0, (dx * ux + dy * uy) / 2);
+  return { x: start.x + along * ux, y: start.y + along * uy };
+}
+
+/**
+ * The point of the segment from `start` to `end` farthest from `start` that is still inside `rect`
+ * (edges included): `end` when it is inside, else where the segment leaves the rectangle. The
+ * direction is kept, so a line snapped to 45° stays at that angle. `start` must lie inside `rect`.
+ * @param {{x:number, y:number}} start
+ * @param {{x:number, y:number}} end
+ * @param {{x:number, y:number, w:number, h:number}} rect
+ * @returns {{x:number, y:number}}
+ */
+export function limitToRect(start, end, rect) {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  let k = 1;
+  if (dx > 0) k = Math.min(k, (rect.x + rect.w - start.x) / dx);
+  if (dx < 0) k = Math.min(k, (rect.x - start.x) / dx);
+  if (dy > 0) k = Math.min(k, (rect.y + rect.h - start.y) / dy);
+  if (dy < 0) k = Math.min(k, (rect.y - start.y) / dy);
+  k = clamp(k, 0, 1);
+  if (k === 1) return { x: end.x, y: end.y };
+  return { x: dx ? start.x + k * dx : end.x, y: dy ? start.y + k * dy : end.y };
+}
+
+const inRect = (rect, point) => point.x >= rect.x && point.x <= rect.x + rect.w &&
+  point.y >= rect.y && point.y <= rect.y + rect.h;
+const paneAt = (panes, point) => [...panes.values()].find(({ rect }) => inRect(rect, point));
+
+/**
+ * Shift held while a line or an arrow is drawn or one of its ends is dragged: the anchor of the
+ * moving end, at a multiple of 45° from `fixed` (snapAngle). It stays where it lands when that is
+ * the pane of `fixed` or the pane under the pointer; anywhere else (between or outside the panes,
+ * or in a third pane the snapped direction crosses) it is cut back along the same direction to the
+ * edge of the pane of `fixed` (limitToRect). Anchored like `fixed`: to its trace when the end's
+ * pane shows that trace, else to the pane (not snapped to a trace), so a horizontal or vertical
+ * line stays so when the view changes. null when `fixed` is not shown, or when the end would have
+ * to be cut back but `fixed` lies outside its pane: the caller then places the end freely.
+ * @param {Anchor} fixed                      the end that stays
+ * @param {{x:number, y:number}} point        the pointer (layer px)
+ * @param {Map<number, PaneInfo>} panes       by pane index
+ * @returns {Anchor|null}
+ */
+export function angledAnchor(fixed, point, panes) {
+  const home = panes.get(fixed.pane);
+  const start = anchorToPoint(fixed, home);
+  if (!start) return null;
+  let end = snapAngle(start, point);
+  let pane = paneAt(panes, end);
+  if (!pane || (pane !== home && pane !== paneAt(panes, point))) {
+    if (!inRect(home.rect, start)) return null;
+    pane = home;
+    end = limitToRect(start, end, home.rect);
+  }
+  const data = fixed.space === 'data' ? pointToAnchor(end, pane, 'data', fixed.trace) : null;
+  if (data) return data;
+  const anchor = pointToAnchor(end, pane, 'pane');
+  return { ...anchor, x: clamp(anchor.x, 0, 1), y: clamp(anchor.y, 0, 1) };
+}
+
+/** Smallest distance (px) between the two ends of an arrow, a line, a rectangle or an ellipse. */
+export const MIN_SPAN = 2;
+
+/**
+ * Whether an item drawn between two anchors (arrow, line, rectangle, ellipse) has both ends, as
+ * shown in `panes`, less than MIN_SPAN px apart: it would draw nothing and could not be clicked
+ * again, so the layer neither makes it nor keeps such an edit. false when an end is not shown (it
+ * cannot be measured) and for items without two ends.
+ * @param {Object} item
+ * @param {Map<number, PaneInfo>} panes  by pane index
+ * @returns {boolean}
+ */
+export function tooSmall(item, panes) {
+  if (!item?.from || !item.to) return false;
+  const from = anchorToPoint(item.from, panes.get(item.from.pane));
+  const to = anchorToPoint(item.to, panes.get(item.to.pane));
+  return !!from && !!to && Math.hypot(to.x - from.x, to.y - from.y) < MIN_SPAN;
+}
+
+/**
+ * Whether the layer refuses a drawn item or an edit: `after` is tooSmall and `before` (the item
+ * before the edit; null for a new one) was not. An item that is already that small (for example
+ * both ends on a trace, then zoomed out in time) can still be moved and its ends dragged.
+ * @param {Object|null} before
+ * @param {Object|null} after
+ * @param {Map<number, PaneInfo>} panes  by pane index
+ * @returns {boolean}
+ */
+export function becomesTooSmall(before, after, panes) {
+  return tooSmall(after, panes) && !tooSmall(before, panes);
+}
+
 // ---- Tool shortcuts ------------------------------------------------------------------------
 
-/** Annotation tool of each shortcut key, by physical key (event.code), so a Korean layout works. */
-export const TOOL_KEYS = Object.freeze({ KeyS: 'select', KeyA: 'arrow', KeyR: 'rect', KeyT: 'text', KeyC: 'ellipse' });
+/**
+ * Annotation tool of each shortcut key, by physical key (event.code), so a Korean layout works.
+ * 'line' is a tool, not an item kind: it draws an 'arrow' item with heads 'none'.
+ */
+export const TOOL_KEYS = Object.freeze({
+  KeyS: 'select', KeyA: 'arrow', KeyL: 'line', KeyR: 'rect', KeyT: 'text', KeyC: 'ellipse',
+});
 
 const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 
@@ -479,9 +603,9 @@ export function isEditableTarget(target) {
 
 /**
  * The annotation tool a key press selects, or null when the key is not a tool shortcut here:
- *   S or Escape -> 'select', A -> 'arrow', R -> 'rect', T -> 'text', C -> 'ellipse'
+ *   S or Escape -> 'select', A -> 'arrow', L -> 'line', R -> 'rect', T -> 'text', C -> 'ellipse'
  * Letters are matched on event.code (KeyS...), so they work while a Korean input source is active
- * (event.key is then 'ㄴ', 'ㅁ', 'ㄱ', 'ㅅ', 'ㅊ'). Ignored: with Ctrl, Cmd or Alt held (Shift alone is
+ * (event.key is then 'ㄴ', 'ㅁ', 'ㅣ', 'ㄱ', 'ㅅ', 'ㅊ'). Ignored: with Ctrl, Cmd or Alt held (Shift alone is
  * fine), while focus is in an input, textarea, select or contenteditable, during IME composition,
  * when `blocked` (a dialog or popover is open, or the Scope tab is not shown), and when an inner
  * handler already used the key (defaultPrevented: Escape first cancels a drag, a text edit, the
@@ -489,7 +613,7 @@ export function isEditableTarget(target) {
  * @param {{key:string, code:string, ctrlKey?:boolean, metaKey?:boolean, altKey?:boolean,
  *          isComposing?:boolean, defaultPrevented?:boolean, target?:Object}} event
  * @param {{blocked?: boolean}} [o]
- * @returns {'select'|'arrow'|'rect'|'text'|'ellipse'|null}
+ * @returns {'select'|'arrow'|'line'|'rect'|'text'|'ellipse'|null}
  */
 export function shortcutTool(event, { blocked = false } = {}) {
   if (blocked || !event || event.defaultPrevented) return null;

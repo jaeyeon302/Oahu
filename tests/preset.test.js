@@ -37,18 +37,25 @@ test('preset: I18N has the same keys in English and Korean, and every issue code
   assert.deepEqual(Object.keys(I18N.ko).sort(), Object.keys(I18N.en).sort());
   for (const k of Object.keys(I18N.en)) assert.ok(I18N.en[k] && I18N.ko[k], k);
   for (const code of ['not-json', 'too-large', 'read-failed', 'not-object', 'no-schema', 'wrong-kind',
-    'newer-version', 'unknown-schema', 'invalid-value']) {
+    'newer-version', 'unknown-schema', 'invalid-value', 'bad-annotations']) {
     assert.ok(I18N.en[`preset.issue.${code}`], code);
   }
 });
 
 test('preset: issueMessage fills variables and translates file kinds', () => {
   const wrong = validatePreset({ schema: 'oahu.session/1' }).errors[0];
-  assert.equal(issueMessage(wrong), 'This is an O‘ahu LNB session file, not a display preset file.');
+  assert.equal(issueMessage(wrong), 'This is an O‘ahu LNB session file, not the expected display preset file.');
   const ko = (key, vars) => I18N.ko[key].replace(/\{(\w+)\}/g, (m, k) => vars?.[k] ?? m);
   assert.equal(issueMessage(wrong, ko), '이 파일은 O‘ahu LNB 세션 파일이며 표시 프리셋 파일이 아닙니다.');
   const bad = validatePreset({ schema: 'oahu.preset/1', language: 'fr' }).warnings[0];
   assert.equal(issueMessage(bad), 'Ignored an invalid value at language.');
+  // Unreadable session annotations: a whole sentence in each language, with no internal
+  // (English) error text in it.
+  for (const tr of [undefined, ko]) {
+    const text = issueMessage({ code: 'bad-annotations' }, tr);
+    assert.ok(!/[{}]|annotate:/.test(text), text);
+  }
+  assert.ok(issueMessage({ code: 'bad-annotations' }, ko).startsWith('이 LNB 세션의 주석을 읽을 수 없어 세션을'));
 });
 
 test('preset: normalizeColor accepts #RGB and #RRGGBB in any case, with or without #', () => {

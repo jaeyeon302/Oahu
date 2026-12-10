@@ -114,7 +114,7 @@ export function createScopeView(container, o) {
     if (el.getAttribute(name) !== value) el.setAttribute(name, value);
   }
 
-  // Annotations (arrows, text, division labels...). The scope's own trace labels
+  // Annotations (arrows, lines, text...). The scope's own trace labels
   // (Setup.lss LabelsText/LabelsPosition) arrive as editable "scopelabel" annotations.
   const annotations = createAnnotations(o.lss ? importScopeLabels(o.lss, state.paneOf, state.color) : []);
   const layer = createAnnotationLayer(container.querySelector('.scope-stage'), {
@@ -890,7 +890,7 @@ export function createScopeView(container, o) {
     /** The scope's own grid from Setup.lss (GridMode), for "Original" in the layout menu. */
     initialGrid: iv.grid,
     annotations,
-    /** Annotation tool: 'select' | 'arrow' | 'rect' | 'ellipse' | 'text' | 'divlabel'. */
+    /** Annotation tool: 'select' | 'arrow' | 'line' | 'rect' | 'ellipse' | 'text'. */
     setTool: (tool) => layer.setTool(tool),
     getTool: () => layer.getTool(),
     render: () => render(),

@@ -16,7 +16,7 @@ import {
   fileFingerprint, presetFileName, sessionFileName, imageFileName, downloadJson, readJsonFile, issueMessage,
 } from './preset.js';
 import { createScopeView, screenColors } from './scope.js';
-import { shortcutTool } from './annotate.js';
+import { createAnnotations, shortcutTool } from './annotate.js';
 import { createMenus, isMenuOpen } from './menu.js';
 import { LAYOUT_PRESETS, parsePreset } from './layout.js';
 import { withUnit } from './format.js';
@@ -54,7 +54,7 @@ const store = createStore({
   blob: null,     // the opened file (or the joined .trc files), read by the scope view
   tab: GPU ? 'scope' : 'traces',  // 'scope' | 'traces' | 'screen'
   screen: { status: 'idle', url: null, error: null },
-  errors: [],     // dismissible banners as {id, key, vars}
+  errors: [],     // dismissible banners as {id, key, vars} or {id, text: (t) => string}
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -425,17 +425,27 @@ async function openJson(file) {
   pendingJson = null;
   if (!file || !scope) return;
   const r = await readJsonFile(file);
-  if (!r.ok) { showError('scope.error', { detail: issueMessage(r.errors?.[0] ?? r, t) }); return; }
+  // Problems with the file itself are shown on their own (not as a waveform error: the plots
+  // are unchanged); each message is a whole sentence in the language of the page.
+  if (!r.ok) { showNotice((tr) => issueMessage(r.errors?.[0] ?? r, tr)); return; }
   const v = kind === 'preset' ? validatePreset(r.value) : validateSession(r.value);
-  if (!v.ok) { showError('scope.error', { detail: issueMessage(v.errors[0], t) }); return; }
+  if (!v.ok) { showNotice((tr) => issueMessage(v.errors[0], tr)); return; }
   if (kind === 'preset') {
     scope.applyState(applyPreset(v.value, scope.state));
     if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
     saveLastPreset(v.value);
     return;
   }
-  const msg = sessionMatchMessage(sessionMatchesFile(v.value, sessionFile), v.value, t);
-  if (msg) showError('scope.error', { detail: msg });
+  // The annotations are checked first (on a scratch copy), so a session that cannot be read
+  // changes nothing, and the reason is shown instead of an unhandled rejection.
+  try {
+    if (v.value.annotations) createAnnotations().load(v.value.annotations);
+  } catch {
+    showNotice((tr) => issueMessage({ code: 'bad-annotations' }, tr));
+    return;
+  }
+  const match = sessionMatchesFile(v.value, sessionFile);
+  if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
   scope.applyState({ ...applySession(v.value, scope.state), alias: v.value.aliases ?? undefined });
   if (v.value.annotations) scope.annotations.load(v.value.annotations);
 }
@@ -447,6 +457,11 @@ let errorSeq = 0;
 
 function showError(key, vars) {
   store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, key, vars }] }));
+}
+
+/** A banner whose whole text comes from `text(t)`, so it follows later language changes. */
+function showNotice(text) {
+  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, text }] }));
 }
 
 function dismissError(id) {
@@ -593,7 +608,7 @@ function renderBanners(s) {
   for (const err of s.errors) {
     const close = el('button', { type: 'button', className: 'button button-quiet', textContent: t('banner.dismiss') });
     close.addEventListener('click', () => dismissError(err.id));
-    const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: t(err.key, err.vars) }), close]);
+    const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: err.text ? err.text(t) : t(err.key, err.vars) }), close]);
     banner.setAttribute('role', 'alert');
     banners.push(banner);
   }
@@ -893,9 +908,9 @@ function bindEvents() {
 }
 
 /**
- * Annotation tool shortcuts on the Scope tab: S or Esc -> Select, A -> Arrow, R -> Rectangle,
- * T -> Text, C -> Circle (annotate.js shortcutTool: physical keys, so a Korean input source works;
- * not in text fields, not with Ctrl/Cmd/Alt). This listener runs last (window, bubbling): Escape
+ * Annotation tool shortcuts on the Scope tab: S or Esc -> Select, A -> Arrow, L -> Line,
+ * R -> Rectangle, T -> Text, C -> Circle (annotate.js shortcutTool: physical keys, so a Korean
+ * input source works; not in text fields, not with Ctrl/Cmd/Alt). This listener runs last (window, bubbling): Escape
  * keeps its inner meanings first. Whatever uses an Escape (a trace box or annotation drag, a text
  * box edit, the properties bar, the trace/Timebase/legend editor, the export dialog, an open file
  * menu) calls preventDefault() or stops it, and only an unused Escape selects the Select tool; a
