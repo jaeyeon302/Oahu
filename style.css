@@ -230,6 +230,10 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 .site-footer a { color: inherit; }
 .site-footer a:hover { color: var(--chrome-fg); }
 .site-footer a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The same credit under the privacy note of the start screen. */
+.credit a { color: inherit; }
+.credit a:hover { color: var(--chrome-fg); }
+.credit a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .empty {
   display: flex;
@@ -250,6 +254,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 }
 .empty p { max-width: 62ch; font-size: 15px; }
 .empty .muted { margin-top: auto; font-size: 13px; }
+.empty .muted + .credit { margin-top: -8px; max-width: none; } /* right under the privacy note */
 
 /* ----- Notebook header ---------------------------------------------------------------------- */
 
