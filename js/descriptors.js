@@ -248,21 +248,24 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  * @param {Object<string, number>} [o.progress]  0..1 for traces that are loading
  * @param {Object<string, {tStart:number, tEnd:number}>} [o.windows]  own time windows of non-channel
  *        traces: such a box shows its own time/div (span / 10) instead of the view's
+ * @param {Object<string, string>} [o.sources]  zoom traces' sources: a zoom trace whose samples are
+ *        not loaded yet takes the unit from its source's Setup.lss entry
  * @returns {DescriptorModel}
  */
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
-  visible = null, progress = {}, windows = {},
+  visible = null, progress = {}, windows = {}, sources = {},
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
   const lssTrace = (name) => (lss?.traces && Object.hasOwn(lss.traces, name) ? lss.traces[name] : null);
 
-  /** Vertical unit: the trace's VERTUNIT, else <trace>.Unit from Setup.lss, else "". */
+  /** Vertical unit: the trace's VERTUNIT, else <trace or its source>.Unit from Setup.lss, else "". */
   function unitOf(name) {
     const fromTrace = text(own(traces, name)?.vUnit);
     if (fromTrace) return fromTrace;
-    const path = lssTrace(name)?.path;
+    const source = own(sources, name);
+    const path = lssTrace(typeof source === 'string' ? source : name)?.path;
     const fromLss = path ? text(get(`${path}.Unit`)) : null;
     return fromLss && fromLss.toLowerCase() !== 'undef' ? fromLss : '';
   }

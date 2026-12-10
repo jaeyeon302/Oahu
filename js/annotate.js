@@ -388,6 +388,55 @@ export function findScopeLabel(items, trace) {
   return labels.find(item => item.id === `scope-label-${trace}`) ?? labels[0] ?? null;
 }
 
+/**
+ * The annotation changes that let a trace go away (a zoom trace is deleted), so nothing points at
+ * it any more and a later trace reusing its name inherits nothing:
+ *   {remove: id}      its scope labels
+ *   {id, patch}       items with a data anchor on it: that anchor becomes a pane anchor where the
+ *                     trace showed it (its window and frame), clamped to the pane; a division label
+ *                     that showed its scale shows no trace's
+ *   {remove: id}      items with a data anchor on it that was not drawn (the trace is off, or in
+ *                     another pane than the anchor's): they were hidden, and nothing could show
+ *                     them again, so a pane anchor must not make them appear
+ * @param {Object[]} items      annotations (annotations.list())
+ * @param {string} trace
+ * @param {{window?:{tStart:number,tEnd:number}|null, frame?:{center:number,perDiv:number}|null,
+ *          pane?:number|null}} [o]
+ *   the trace's time window and vertical frame as drawn (missing: the anchor goes to the middle),
+ *   and the pane that shows it (null: none, it is off; missing: its anchors count as drawn)
+ * @returns {Array<{remove:string}|{id:string, patch:Object}>}
+ */
+export function detachTraceEdits(items, trace, { window = null, frame = null, pane } = {}) {
+  const span = isWindow(window) ? window.tEnd - window.tStart : NaN;
+  const framed = isObject(frame) && Number.isFinite(frame.center) && Number.isFinite(frame.perDiv) && frame.perDiv > 0;
+  const toPane = anchor => {
+    const x = span > 0 ? (anchor.t - window.tStart) / span : 0.5;
+    const y = framed ? 0.5 - (anchor.v - frame.center) / frame.perDiv / 8 : 0.5;
+    return { space: 'pane', pane: anchor.pane, x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
+  };
+  const onTrace = anchor => isObject(anchor) && anchor.space === 'data' && anchor.trace === trace;
+  const drawn = anchor => pane === undefined || (pane !== null && anchor.pane === pane);
+  const out = [];
+  for (const item of items) {
+    if (item.kind === 'scopelabel') {
+      if (item.trace === trace) out.push({ remove: item.id });
+      continue;
+    }
+    if (item.kind === 'divlabel') {
+      if (item.trace === trace) out.push({ id: item.id, patch: { trace: null } });
+      continue;
+    }
+    const keys = ['at', 'from', 'to'].filter(key => onTrace(item[key]));
+    if (!keys.length) continue;
+    if (!keys.every(key => drawn(item[key]))) {
+      out.push({ remove: item.id });
+      continue;
+    }
+    out.push({ id: item.id, patch: Object.fromEntries(keys.map(key => [key, toPane(item[key])])) });
+  }
+  return out;
+}
+
 const LABEL_X = 0.02;      // scope labels stack at the pane's top-left, like importScopeLabels
 const labelY = k => Math.min(1, 0.04 + 0.06 * k);
 

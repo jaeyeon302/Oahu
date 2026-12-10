@@ -4,8 +4,8 @@ import { decodeText, parseLss } from '../js/lnb.js';
 import { lssTimeWindow } from '../js/layout.js';
 import {
   isZoomName, zoomNumber, sortZoomNames, nextZoomName, canOwnWindow, isSecondsUnit, zoomWindow, panWindow,
-  sameWindow, wheelDelta, scrollIntent, windowTargets, paneWindow, ownWindowAfterEdit, isZoomDrag, zoomArea,
-  zoomFromArea, zoomDialogDefaults, lssTraceWindows,
+  sameWindow, wheelDelta, scrollIntent, windowTargets, paneWindow, ownWindowAfterEdit, snapCenter, windowCenter, isZoomDrag, zoomArea,
+  isZoomAreaDrag, zoomFromArea, zoomDialogDefaults, lssTraceWindows, pressAction,
 } from '../js/zoom.js';
 
 const W = (tStart, tEnd) => ({ tStart, tEnd });
@@ -107,6 +107,30 @@ test('trace editor time section: follow, edits, freezing the shown window', () =
     'invalid edit keeps the current window');
 });
 
+test('press on the panes: pan, zoom-area candidate or nothing', () => {
+  const at = { pane: 0 };
+  const mouse = (button, mods = {}) => ({ button, pointerType: 'mouse', ...mods });
+  assert.equal(pressAction(mouse(0), at), 'zoom', 'plain left press in a pane');
+  assert.equal(pressAction(mouse(0, { shiftKey: true }), at), 'zoom', 'Shift does not matter');
+  assert.equal(pressAction({ button: 0, pointerType: 'pen' }, at), 'zoom');
+  assert.equal(pressAction({ button: 0 }, at), 'zoom', 'no pointerType: a mouse');
+  assert.equal(pressAction(mouse(0, { altKey: true }), at), 'pan', 'Alt/Option + left');
+  assert.equal(pressAction(mouse(1), at), 'pan', 'middle button');
+  assert.equal(pressAction(mouse(1), { pane: -1 }), 'pan', 'middle button between panes');
+  assert.equal(pressAction(mouse(0, { altKey: true }), { pane: -1 }), 'pan', 'Alt + left between panes');
+  assert.equal(pressAction({ button: 0, pointerType: 'touch' }, at), 'pan', 'touch keeps one-finger pan');
+  assert.equal(pressAction(mouse(0), { pane: -1 }), null, 'plain left between panes: nothing');
+  assert.equal(pressAction(mouse(0, { ctrlKey: true }), at), null, 'Ctrl + left (macOS context menu)');
+  assert.equal(pressAction(mouse(0, { metaKey: true }), at), null, 'Cmd + left');
+  assert.equal(pressAction(mouse(2), at), null, 'right button');
+  assert.equal(pressAction(mouse(0), { pane: 0, onLegend: true }), null, 'a legend is a control');
+  assert.equal(pressAction(mouse(1), { pane: 0, onLegend: true }), null, 'not panned on a legend either');
+  for (const tool of ['arrow', 'line', 'rect', 'ellipse', 'text']) {
+    assert.equal(pressAction(mouse(0), { pane: 0, tool }), null, `${tool} tool draws instead`);
+  }
+  assert.equal(pressAction(mouse(0), { pane: 2, tool: 'select' }), 'zoom');
+});
+
 test('zoom area: click threshold, clamped to the pane, any direction', () => {
   assert.equal(isZoomDrag({ x: 10, y: 10 }, { x: 13, y: 10 }), false);
   assert.equal(isZoomDrag({ x: 10, y: 10 }, { x: 14, y: 10 }), true);
@@ -119,6 +143,20 @@ test('zoom area: click threshold, clamped to the pane, any direction', () => {
   assert.deepEqual([c.x, c.y, c.w, c.h, c.fx1, c.fy1], [450, 200, 50, 50, 1, 1], 'clamped right and bottom');
   const d = zoomArea(rect, { x: 150, y: 80 }, { x: -50, y: -50 });
   assert.deepEqual([d.x, d.y, d.fx0, d.fy0], [100, 50, 0, 0], 'clamped left and top');
+});
+
+test('zoom area: the click threshold is measured on the clamped area', () => {
+  const rect = { x: 100, y: 50, w: 400, h: 200 };
+  // Pressed 1 px inside the right edge, moved 5 px out: the pointer moved 5 px, the area is 1 px.
+  const edge = zoomArea(rect, { x: 499, y: 100 }, { x: 504, y: 100 });
+  assert.deepEqual([edge.w, edge.h], [1, 0]);
+  assert.equal(isZoomAreaDrag(edge), false, 'near-invisible area: a click');
+  assert.equal(isZoomAreaDrag(zoomArea(rect, { x: 499, y: 52 }, { x: 600, y: 0 })), false, 'corner: 1 x 2 px');
+  assert.equal(isZoomAreaDrag(zoomArea(rect, { x: 496, y: 100 }, { x: 600, y: 100 })), true, '4 px wide');
+  assert.equal(isZoomAreaDrag({ x: 0, y: 0, w: 3, h: 0 }), false);
+  assert.equal(isZoomAreaDrag({ x: 0, y: 0, w: 0, h: 4 }), true, '4 px tall');
+  assert.equal(isZoomAreaDrag({ x: 0, y: 0, w: 3, h: 3 }), true, 'diagonal like isZoomDrag');
+  assert.equal(isZoomAreaDrag({ x: 0, y: 0, w: 1, h: 1 }, 2), false, 'threshold');
 });
 
 test('zoom from area: window from the source window, frame from the value range', () => {
@@ -232,4 +270,32 @@ test('i18n: the R15 strings exist in English and Korean; both dictionaries have 
   assert.ok(/Alt\+드래그/.test(ko['scope.hint']) && /가로 스크롤/.test(ko['scope.hint']));
   assert.equal(ko['trace.follow'], '타임베이스 따르기');
   assert.equal(ko['trace.deleteZoom'], '확대 파형 삭제');
+});
+
+test('windowCenter: the middle of a window, 0 when it is only a rounding error away', () => {
+  assert.equal(windowCenter({ tStart: -0.020000000000000004, tEnd: 0.01999999999999999 }), 0);
+  assert.equal(windowCenter({ tStart: -0.005000000000000007, tEnd: 0.004999999999999993 }), 0);
+  assert.equal(windowCenter({ tStart: 0.001, tEnd: 0.003 }), 0.002);
+  // A real offset, however small next to a wide window, is kept when above a billionth of the span.
+  assert.ok(Math.abs(windowCenter({ tStart: -1 + 1e-8, tEnd: 1 + 1e-8 }) - 1e-8) < 1e-15);
+  assert.equal(windowCenter({ tStart: 1e-15, tEnd: 3e-15 }), 2e-15);
+  // A vertical frame: its 8 divisions are the span.
+  assert.equal(snapCenter(-4.440892098500626e-16, 8 * 1.2), 0);
+  assert.equal(snapCenter(-0.25, 8 * 0.1), -0.25);
+  assert.equal(snapCenter(5e-13, 8 * 1e-6), 5e-13);
+  assert.equal(snapCenter(1, NaN), 1);
+});
+
+test('i18n: the zoom dialog and the toolbar hint (R15 stage 3)', async () => {
+  const { dictionaries } = await import('../js/i18n.js');
+  const { en, ko } = dictionaries;
+  assert.equal(en['scope.hint'], 'Wheel: zoom time · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace · Double-click: reset');
+  assert.equal(ko['scope.hint'], '휠: 시간 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스의 세로 배율 · 더블클릭: 처음 화면');
+  assert.deepEqual([en['zoom.title'], ko['zoom.title']], ['Zoom', '확대']);
+  assert.deepEqual([en['zoom.showIn'], ko['zoom.showIn']], ['Show in', '표시할 칸']);
+  assert.deepEqual([en['zoom.pane'], ko['zoom.pane']], ['Pane {pane}', '{pane}번 Pane']);
+  assert.deepEqual([en['zoom.noneChosen'], ko['zoom.noneChosen']], ['Choose at least one waveform.', '파형을 하나 이상 고르세요.']);
+  for (const k of ['zoom.editTitle', 'zoom.waveforms', 'zoom.ok']) {
+    assert.ok(typeof en[k] === 'string' && en[k].trim() && typeof ko[k] === 'string' && ko[k].trim(), k);
+  }
 });

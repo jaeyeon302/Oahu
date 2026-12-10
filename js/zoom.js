@@ -152,9 +152,55 @@ export function ownWindowAfterEdit({ current, hasOwn = false, follow, perDiv, ce
   return copy; // hasOwn: unchanged; else the shown global window, frozen
 }
 
+/**
+ * A centre as the trace editor shows it: 0 when it is only a rounding error away (less than a
+ * billionth of the span shown), e.g. a zoom area centred in its pane.
+ * @param {number} center
+ * @param {number} span    time window width, or 8 divisions of a vertical frame
+ * @returns {number}
+ */
+export function snapCenter(center, span) {
+  return Math.abs(center) < 1e-9 * Math.abs(span) ? 0 : center;
+}
+
+/** The time at the middle of a window, snapped like snapCenter. */
+export function windowCenter(w) {
+  return snapCenter((w.tStart + w.tEnd) / 2, w.tEnd - w.tStart);
+}
+
+/**
+ * What a pointer press on the panes starts (R15):
+ *   'pan'   middle button; left button with Alt/Option; a touch (one finger)
+ *   'zoom'  left button without Alt/Ctrl/Meta, Select tool, inside a pane: a zoom-area candidate
+ *           (moved isZoomDrag px: the zoom area; less: a click, which does nothing)
+ *   null    anything else: on a legend (a control), another annotation tool, between panes for
+ *           the zoom area, a right press, Ctrl/Meta + press (a context menu on macOS)
+ * Pan works between panes too (on the global view). Annotation items under the pointer take their
+ * own press before it reaches the panes.
+ * @param {{button:number, altKey?:boolean, ctrlKey?:boolean, metaKey?:boolean, pointerType?:string}} e
+ * @param {{tool?:string, pane:number, onLegend?:boolean}} at   pane: index under the pointer, -1 none
+ * @returns {'pan'|'zoom'|null}
+ */
+export function pressAction(e, { tool = 'select', pane, onLegend = false }) {
+  if (onLegend || tool !== 'select') return null;
+  if (e.button === 1 || (e.button === 0 && (e.altKey || e.pointerType === 'touch'))) return 'pan';
+  if (e.button !== 0 || e.ctrlKey || e.metaKey || !(pane >= 0)) return null;
+  return 'zoom';
+}
+
 /** A press moved at least `threshold` px from `a` to `b`: a drag, not a click. */
 export function isZoomDrag(a, b, threshold = 4) {
   return Math.hypot(b.x - a.x, b.y - a.y) >= threshold;
+}
+
+/**
+ * A zoom area (zoomArea, clamped to its pane) that counts as a drag: its diagonal is at least
+ * `threshold` px. A press that moves out of the pane near an edge has a large pointer distance but
+ * an area of a few px or less: still a click.
+ * @param {{x:number, y:number, w:number, h:number}} area
+ */
+export function isZoomAreaDrag(area, threshold = 4) {
+  return isZoomDrag({ x: area.x, y: area.y }, { x: area.x + area.w, y: area.y + area.h }, threshold);
 }
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));

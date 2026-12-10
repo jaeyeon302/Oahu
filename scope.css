@@ -98,3 +98,19 @@
 }
 .legend-font-row button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 .legend-font-row input { width: 56px; text-align: right; }
+
+/* Zoom dialog (js/trace-editor.js openZoomEditor): one check box per waveform of the pane, in a
+   list with thin lines that scrolls when long, then the pane to show the zooms in. */
+.zoom-editor { width: 220px; }
+.zoom-editor .zoom-sources { padding: 4px 0 0; gap: 0; }
+.zoom-editor .zoom-sources legend { margin-left: 8px; }
+.zoom-source-list { max-height: 168px; overflow-y: auto; }
+.trace-editor .zoom-source { padding: 4px 8px; border-top: 1px solid #e6e6e6; min-width: 0; }
+.zoom-swatch { flex: 0 0 auto; width: 10px; height: 10px; border-radius: 0; background: #212121; }
+.zoom-source-name { flex: 0 0 auto; font-weight: 700; }
+.zoom-source-alias { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #707070; }
+.zoom-source-alias svg { max-height: 16px; vertical-align: middle; }
+.zoom-editor select {
+  font: inherit; padding: 3px 4px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121;
+}
+.zoom-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }

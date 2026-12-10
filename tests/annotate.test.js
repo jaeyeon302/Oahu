@@ -1,5 +1,5 @@
 import {
-  anchorToPoint, angledAnchor, ARROW_HEADS, createAnnotations, divLabelText, findScopeLabel, importScopeLabels,
+  anchorToPoint, angledAnchor, ARROW_HEADS, createAnnotations, detachTraceEdits, divLabelText, findScopeLabel, importScopeLabels,
   limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelText, shortcutTool,
   isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall, traceView,
 } from '../js/annotate.js';
@@ -500,6 +500,77 @@ test('data anchors use their trace own time window when it has one (R15), else t
   assert.close(pointToAnchor({ x: 760, y: 420 }, mixed, 'data', 'C1').t, 0.05, 1e-12);
   assert.close(pointToAnchor({ x: 760, y: 420 }, mixed, 'data', 'F2').t, 0.05, 1e-12);
   assert.deepEqual(pointToAnchor({ x: 510, y: 420 }, mixed, 'pane'), paneAt(0.5, 0.5), 'pane anchors: no time');
+});
+
+test('detachTraceEdits: a trace that goes away loses its scope labels; anchors on it become pane anchors', () => {
+  const at = { space: 'pane', pane: 1, x: 0.02, y: 0.04 };
+  const items = [
+    { id: 'scope-label-Zc1', kind: 'scopelabel', pane: 1, trace: 'Zc1', t: 0, text: '', at },
+    { id: 'scope-label-Zc1-2', kind: 'scopelabel', pane: 1, trace: 'Zc1', t: null, text: 'b', at },
+    { id: 'scope-label-C1', kind: 'scopelabel', pane: 0, trace: 'C1', t: 0, text: '', at: { ...at, pane: 0 } },
+    { id: 'a', kind: 'arrow', from: { space: 'data', pane: 1, trace: 'Zc1', t: 0.0025, v: 2 },
+      to: { space: 'data', pane: 1, trace: 'C1', t: 0, v: 0 }, color: '#212121', width: 1.5, heads: 'end' },
+    { id: 'r', kind: 'rect', from: { space: 'data', pane: 1, trace: 'Zc1', t: -1, v: 100 },
+      to: { space: 'data', pane: 1, trace: 'Zc1', t: 1, v: -100 }, color: '#212121', width: 1.5, fill: null },
+    { id: 't', kind: 'text', at: { space: 'data', pane: 1, trace: 'Zc1', t: 0.005, v: 0 }, box: {} },
+    { id: 'd', kind: 'divlabel', pane: 1, axis: 'y', trace: 'Zc1', at, text: null, color: '#212121' },
+    { id: 'zc10', kind: 'arrow', from: { space: 'data', pane: 1, trace: 'Zc10', t: 0, v: 0 },
+      to: at, color: '#212121', width: 1.5, heads: 'end' },
+  ];
+  const window = { tStart: 0, tEnd: 0.01 };
+  const frame = { center: 0, perDiv: 2 };
+  const edits = detachTraceEdits(items, 'Zc1', { window, frame });
+  assert.deepEqual(edits, [
+    { remove: 'scope-label-Zc1' },
+    { remove: 'scope-label-Zc1-2' },
+    { id: 'a', patch: { from: { space: 'pane', pane: 1, x: 0.25, y: 0.375 } } },
+    { id: 'r', patch: { from: { space: 'pane', pane: 1, x: 0, y: 0 }, to: { space: 'pane', pane: 1, x: 1, y: 1 } } },
+    { id: 't', patch: { at: { space: 'pane', pane: 1, x: 0.5, y: 0.5 } } },
+    { id: 'd', patch: { trace: null } },
+  ]);
+  // The edits apply cleanly (pane anchors within 0..1).
+  const list = createAnnotations(items.filter((item) => item.kind !== 'text'));
+  for (const edit of detachTraceEdits(list.list(), 'Zc1', { window, frame })) {
+    if (edit.remove) list.remove(edit.remove);
+    else list.update(edit.id, edit.patch);
+  }
+  assert.equal(list.list().some((item) => item.trace === 'Zc1' || item.from?.trace === 'Zc1' || item.to?.trace === 'Zc1'), false);
+  // Without a window or frame the anchor goes to the middle; nothing on the trace: no edits.
+  assert.deepEqual(detachTraceEdits([items[3]], 'Zc1'), [{ id: 'a', patch: { from: { space: 'pane', pane: 1, x: 0.5, y: 0.5 } } }]);
+  assert.deepEqual(detachTraceEdits(items, 'Zc7', { window, frame }), []);
+  // Drawn in pane 1 (as the anchors say): the same edits.
+  assert.deepEqual(detachTraceEdits(items, 'Zc1', { window, frame, pane: 1 }), edits);
+});
+
+test('detachTraceEdits: items on the trace that were not drawn (trace off, or in another pane) are removed', () => {
+  const on = (pane) => ({ space: 'data', pane, trace: 'Zc1', t: 0.005, v: 0 });
+  const items = [
+    { id: 'scope-label-Zc1', kind: 'scopelabel', pane: 1, trace: 'Zc1', t: 0, text: '', at: { space: 'pane', pane: 1, x: 0, y: 0 } },
+    { id: 'a1', kind: 'arrow', from: on(1), to: { space: 'pane', pane: 1, x: 0, y: 0 }, heads: 'end' },
+    { id: 'a0', kind: 'arrow', from: on(0), to: { space: 'pane', pane: 0, x: 0, y: 0 }, heads: 'end' },
+    { id: 'r', kind: 'rect', from: on(1), to: on(0), fill: null },          // one end not drawn
+    { id: 't0', kind: 'text', at: on(0), box: {} },
+    { id: 'd', kind: 'divlabel', pane: 1, axis: 'y', trace: 'Zc1', at: { space: 'pane', pane: 1, x: 0, y: 0 }, text: null },
+    { id: 'c1', kind: 'arrow', from: { space: 'data', pane: 0, trace: 'C1', t: 0, v: 0 }, to: on(0), heads: 'end' },
+  ];
+  const window = { tStart: 0, tEnd: 0.01 };
+  const frame = { center: 0, perDiv: 2 };
+  const middle = { space: 'pane', pane: 1, x: 0.5, y: 0.5 };
+  // The trace is in pane 1: anchors in pane 0 were not drawn (it was moved there after they were made).
+  assert.deepEqual(detachTraceEdits(items, 'Zc1', { window, frame, pane: 1 }), [
+    { remove: 'scope-label-Zc1' },
+    { id: 'a1', patch: { from: middle } },
+    { remove: 'a0' },
+    { remove: 'r' },
+    { remove: 't0' },
+    { id: 'd', patch: { trace: null } },
+    { remove: 'c1' },
+  ]);
+  // The trace is off: nothing on it was drawn.
+  assert.deepEqual(detachTraceEdits(items, 'Zc1', { window, frame, pane: null }), [
+    { remove: 'scope-label-Zc1' }, { remove: 'a1' }, { remove: 'a0' }, { remove: 'r' }, { remove: 't0' },
+    { id: 'd', patch: { trace: null } }, { remove: 'c1' },
+  ]);
 });
 
 test('anchor mapping handles missing panes and traces', () => {

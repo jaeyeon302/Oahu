@@ -14,14 +14,17 @@ import {
 } from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
-import { createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit } from './annotate.js';
+import {
+  createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit, detachTraceEdits,
+} from './annotate.js';
 import { createHistory } from './history.js';
 import {
-  canOwnWindow, isSecondsUnit, lssTraceWindows, ownWindowAfterEdit, panWindow, paneWindow, sameWindow,
-  scrollIntent, wheelDelta, windowTargets, zoomWindow,
+  canOwnWindow, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName, ownWindowAfterEdit,
+  panWindow, paneWindow, pressAction, sameWindow, scrollIntent, snapCenter, sortZoomNames, wheelDelta, windowCenter,
+  windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea, zoomWindow,
 } from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
-import { openTraceEditor, openTimebaseEditor, openLegendEditor, openEditor } from './trace-editor.js';
+import { openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openEditor } from './trace-editor.js';
 import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow } from './textbox.js';
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
@@ -56,6 +59,8 @@ const FONT_FAMILY = '"Pretendard Variable", "Helvetica Neue", Arial, sans-serif'
 const legendFont = (size) => `${size}px ${FONT_FAMILY}`;
 const zeroFont = (size) => `600 ${size}px ${FONT_FAMILY}`;
 const LEGEND = { pad: 3, inset: 4, alpha: 0.85 };
+/** The zoom area (R15): grey at 85% transparency, no border. */
+const ZOOM_AREA_FILL = 'rgba(128,128,128,0.15)';
 /** Line height of a legend: a formula is scaled down to fit it. */
 const lineHeightOf = (size) => Math.round((size * 4) / 3);
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -88,15 +93,18 @@ export function createScopeView(container, o) {
   const renderer = createPlotRenderer(glCanvas);
   if (!renderer) throw new Error('WebGL2 unavailable');
 
-  const names = o.doc.traces.map((e) => e.filename.replace(/\.trc$/i, ''));
+  // The notebook's traces, in natural order; `names` adds the zoom traces made here (Zc1, Zc2, ...
+  // in numeric order, see syncNames). Only baseNames have data in the notebook.
+  const baseNames = o.doc.traces.map((e) => e.filename.replace(/\.trc$/i, ''));
+  let names = baseNames;
   const entryOf = Object.fromEntries(o.doc.traces.map((e) => [e.filename.replace(/\.trc$/i, ''), e]));
-  const iv = initialView(o.lss, names);
+  const iv = initialView(o.lss, baseNames);
   const state = {
     grid: iv.grid,
     paneOf: { ...iv.paneOf },
     visible: { ...iv.visible },
     labels: iv.labels,
-    color: Object.fromEntries(names.map((n) => [n, o.colors?.[n] ?? defaultColor(n)])),
+    color: Object.fromEntries(baseNames.map((n) => [n, o.colors?.[n] ?? defaultColor(n)])),
     frame: {},              // name -> {center, perDiv}
     data: {},               // name -> TraceData once loaded
     progress: {},           // name -> 0..1 while loading
@@ -107,9 +115,14 @@ export function createScopeView(container, o) {
     // Setup.lss window; absent: homeView).
     window: {},
     homeWindow: {},
+    // Zoom traces made in O‘ahu (R15): Zc name -> {source}, the notebook trace whose samples it
+    // shows (a zoom of a zoom shows its root's). A zoom trace has its own paneOf, visible, color,
+    // alias, frame, window and homeWindow entries but never one in data or progress: it reuses
+    // its source's data, pyramid and tiles (sourceOf, dataOf, progressOf).
+    zoom: {},
     selected: null,
     // Signal names: Setup.lss Alias, else the label; the user can rename (LaTeX $...$ allowed).
-    alias: Object.fromEntries(names.map((n) => [n, o.lss?.traces?.[n]?.alias || o.lss?.traces?.[n]?.label || ''])),
+    alias: Object.fromEntries(baseNames.map((n) => [n, o.lss?.traces?.[n]?.alias || o.lss?.traces?.[n]?.label || ''])),
     dropTarget: -1,         // pane highlighted while a trace box is dragged
     zeroLevels: [],         // panes (indices, ascending) that show their traces' zero levels
     legendCorners: {},      // pane index -> 'tl' | 'tr' | 'bl' | 'br' of its legend (absent: 'tr')
@@ -123,7 +136,7 @@ export function createScopeView(container, o) {
   // <trace>.Zoom.HorZoom/HorPos) get that window in load(), once the trace's header shows that its
   // horizontal unit is seconds (not e.g. an FFT in Hz). Until then (also while it is off) the
   // trace follows the timebase.
-  const lssWindows = lssTraceWindows(o.lss, names, iv.time);
+  const lssWindows = lssTraceWindows(o.lss, baseNames, iv.time);
 
   const store = new TraceStore(o.file, { onUpdate: () => schedule() });
   let disposed = false;
@@ -134,8 +147,8 @@ export function createScopeView(container, o) {
   }
 
   // One undo timeline (Ctrl/⌘+Z, the toolbar's Undo/Redo) for the annotations and the scope's own
-  // undoable commands (a trace's own time window). Not undoable: wheel, pan, double-click,
-  // visibility, pane moves, frames and names.
+  // undoable commands (a trace's own time window, creating and deleting zoom traces). Not
+  // undoable: wheel, pan, double-click, visibility, pane moves, frames and names.
   const history = createHistory();
 
   // Annotations (arrows, lines, text...). The scope's own trace labels
@@ -149,6 +162,20 @@ export function createScopeView(container, o) {
     onChange: () => o.onAnnotationsChange?.(),
     isReserved: (point) => legendAt(point.x, point.y) >= 0, // a legend opens its settings instead
   });
+
+  // ---- zoom traces: names and data ------------------------------------------------------------
+  /** A zoom trace made here (membership by state.zoom: a notebook may hold a real "Zc1.trc"). */
+  const isZoom = (n) => Object.hasOwn(state.zoom, n);
+  /** The notebook trace whose samples trace n shows (itself unless it is a zoom trace). */
+  const sourceOf = (n) => (isZoom(n) ? state.zoom[n].source : n);
+  /** TraceData trace n is drawn from (a zoom trace: its source's), or undefined. */
+  const dataOf = (n) => state.data[sourceOf(n)];
+  /** Loading progress (0..1) of trace n's samples, or undefined. */
+  const progressOf = (n) => state.progress[sourceOf(n)];
+  /** The notebook's traces, then the zoom traces in numeric order. */
+  function syncNames() {
+    names = [...baseNames, ...sortZoomNames(Object.keys(state.zoom))];
+  }
 
   // ---- time windows ---------------------------------------------------------------------------
   /** The trace has its own time window (else it follows state.view). */
@@ -210,6 +237,160 @@ export function createScopeView(container, o) {
     }, before, after);
   }
 
+  // ---- zoom traces: lifecycle -----------------------------------------------------------------
+  // A zoom trace (Zc1, Zc2, ...) shows its source's samples with its own time window, frame,
+  // colour, alias, pane and visibility. Creating the zoom traces of one zoom area is one undo step;
+  // deleting one is one step with the annotation edits that detach it (its labels go, anchors on
+  // it stay where they were as pane anchors, items it did not show go too).
+
+  const copyWindow = (w) => (w ? { tStart: w.tStart, tEnd: w.tEnd } : null);
+  const copyFrameOf = (f) => (f ? { center: f.center, perDiv: f.perDiv } : null);
+
+  /** Everything that makes zoom trace n, to add it back later (addZoom). */
+  function zoomSpec(n) {
+    return {
+      name: n,
+      source: state.zoom[n].source,
+      window: hasOwnWindow(n) ? copyWindow(state.window[n]) : null,
+      home: copyWindow(state.homeWindow[n]),
+      frame: copyFrameOf(state.frame[n]),
+      pane: state.paneOf[n],
+      visible: state.visible[n] !== false,
+      color: state.color[n],
+      alias: state.alias[n],
+    };
+  }
+
+  /**
+   * Add a zoom trace to the state (no redraw; see zoomsChanged). Missing fields come from the
+   * source: pane, colour, alias (its signal name) and frame (filled when the source loads if it
+   * has none yet). A pane beyond the grid becomes the last pane.
+   * @param {{name:string, source:string, window?:Object|null, home?:Object|null, frame?:Object|null,
+   *          pane?:number, visible?:boolean, color?:string, alias?:string}} spec
+   */
+  function addZoom(spec) {
+    const n = spec.name;
+    const source = spec.source;
+    const last = state.grid.rows * state.grid.cols - 1;
+    state.zoom[n] = { source };
+    const pane = Number.isInteger(spec.pane) ? spec.pane : state.paneOf[source] ?? 0;
+    state.paneOf[n] = Math.max(0, Math.min(last, pane));
+    state.visible[n] = spec.visible !== false;
+    state.color[n] = typeof spec.color === 'string' && spec.color ? spec.color : state.color[source];
+    state.alias[n] = typeof spec.alias === 'string' ? spec.alias : aliasOf(source);
+    if (spec.window) state.window[n] = copyWindow(spec.window);
+    else delete state.window[n];
+    if (spec.home) state.homeWindow[n] = copyWindow(spec.home);
+    else delete state.homeWindow[n];
+    const frame = spec.frame ?? state.frame[source];
+    if (frame) state.frame[n] = copyFrameOf(frame);
+    else delete state.frame[n];
+  }
+
+  /** Remove a zoom trace from every map of the state (no redraw; see zoomsChanged). */
+  function dropZoom(n) {
+    for (const map of [state.zoom, state.paneOf, state.visible, state.color, state.alias, state.window,
+      state.homeWindow, state.frame, state.lineWidth]) {
+      if (isObject(map) && Object.hasOwn(map, n)) delete map[n];
+    }
+    if (state.selected === n) state.selected = null;
+  }
+
+  /** Zoom traces in `list` were added or removed: names, editor, loading, strip and panes. */
+  function zoomsChanged(list) {
+    syncNames();
+    // Its editor shows a trace that is gone or came back (undo/redo): close it.
+    if (editorOpen() && editor.kind === 'trace' && list.includes(editor.name)) closeEditor();
+    for (const n of list) if (isZoom(n) && state.visible[n]) load(n);
+    refreshStrip();
+    schedule();
+    for (const n of list) o.onTraceChange?.(n);
+  }
+
+  function addZooms(specs) {
+    for (const spec of specs) addZoom(spec);
+    zoomsChanged(specs.map((spec) => spec.name));
+  }
+
+  function removeZooms(list) {
+    for (const n of list) dropZoom(n);
+    zoomsChanged(list);
+  }
+
+  const isFraction = (v) => Number.isFinite(v) && v >= 0 && v <= 1;
+
+  /**
+   * Make one zoom trace per source from a zoom area (js/zoom.js zoomArea: {w, h, fx0, fx1, fy0,
+   * fy1} over pane `pane`), shown in pane `target` (default: the area's pane), as one undo step.
+   * Each gets the area's time range in its source's window and its value range in the source's
+   * frame (zoomFromArea), the source's colour and signal name, and the lowest free name Zc<k>.
+   * A source that is a zoom trace gives its window, frame, colour and name, but the samples come
+   * from its own source (no chains). Sources that are not traces or have no window yet are
+   * skipped. Returns the new names (none: nothing happened).
+   * @param {{pane?:number, area:Object, sources:string[], target?:number}} o
+   * @returns {string[]}
+   */
+  function createZooms({ pane = 0, area, sources = [], target } = {}) {
+    const ok = isObject(area) && Number.isFinite(area.w) && Number.isFinite(area.h) &&
+      isFraction(area.fx0) && isFraction(area.fx1) && isFraction(area.fy0) && isFraction(area.fy1) &&
+      area.fx0 <= area.fx1 && area.fy0 <= area.fy1;
+    if (!ok || !Array.isArray(sources)) return [];
+    const count = state.grid.rows * state.grid.cols;
+    const inGrid = (p) => Number.isInteger(p) && p >= 0 && p < count;
+    const dest = inGrid(target) ? target : inGrid(pane) ? pane : 0;
+    const taken = [...names];
+    const specs = [];
+    for (const s of new Set(sources)) {
+      if (typeof s !== 'string' || !names.includes(s)) continue;
+      const window = windowOf(s);
+      if (!window) continue;
+      const z = zoomFromArea(area, { window, frame: state.frame[s] ?? null });
+      const name = nextZoomName(taken);
+      taken.push(name);
+      specs.push({
+        name, source: sourceOf(s), window: z.window, home: copyWindow(z.window), frame: z.frame,
+        pane: dest, visible: true, color: state.color[s], alias: aliasOf(s),
+      });
+    }
+    if (!specs.length) return [];
+    const list = specs.map((spec) => spec.name);
+    let shown = specs; // as they are when the step is redone (undo keeps their last state)
+    addZooms(shown);
+    history.push({
+      undo: () => { shown = list.map(zoomSpec); removeZooms(list); },
+      redo: () => addZooms(shown),
+    });
+    return list;
+  }
+
+  /**
+   * Delete zoom trace n with its labels, as one undo step (annotations anchored on it stay where
+   * they were, on the pane; those it did not show, being off or elsewhere, are deleted too); the
+   * focus goes to its source's box. Returns whether it was deleted.
+   */
+  function deleteZoom(n) {
+    if (!isZoom(n)) return false;
+    const source = state.zoom[n].source;
+    history.transaction(() => {
+      // Items on it that were not drawn (it is off, or in another pane) go instead of appearing.
+      const edits = detachTraceEdits(annotations.list(), n, {
+        window: windowOf(n), frame: state.frame[n] ?? null, pane: state.visible[n] ? state.paneOf[n] : null,
+      });
+      for (const edit of edits) {
+        if (edit.remove) annotations.remove(edit.remove);
+        else annotations.update(edit.id, edit.patch);
+      }
+      let spec = zoomSpec(n);
+      removeZooms([n]);
+      history.push({
+        undo: () => addZooms([spec]),
+        redo: () => { spec = zoomSpec(n); removeZooms([n]); },
+      });
+    });
+    strip.focus(source);
+    return true;
+  }
+
   /** Panes as the annotation layer sees them (CSS px inside the stage); legend: stack labels around it. */
   function paneInfos() {
     return rects().map((rect, index) => {
@@ -219,7 +400,7 @@ export function createScopeView(container, o) {
         if (!state.frame[n]) continue;
         // alias: what a label with empty text shows (the channel name); view: the trace's window.
         traces[n] = {
-          ...state.frame[n], unit: state.data[n]?.vUnit || '', color: state.color[n], alias: aliasOf(n),
+          ...state.frame[n], unit: dataOf(n)?.vUnit || '', color: state.color[n], alias: aliasOf(n),
           view: windowOf(n) ?? { tStart: 0, tEnd: 1 },
         };
       }
@@ -238,18 +419,19 @@ export function createScopeView(container, o) {
 
   /** Setup.lss name of a trace: its Alias, else its label text ("" when none). */
   function lssAlias(n) {
-    const lt = o.lss?.traces && Object.hasOwn(o.lss.traces, n) ? o.lss.traces[n] : null;
+    const lt = !isZoom(n) && o.lss?.traces && Object.hasOwn(o.lss.traces, n) ? o.lss.traces[n] : null;
     return lt?.alias || lt?.label || '';
   }
 
   /** Signal name shown in the box: the user's, else (blank) the scope's, as buildDescriptorModel. */
   function aliasOf(n) {
-    return state.alias[n]?.trim() ? state.alias[n] : lssAlias(n);
+    const alias = state.alias[n];
+    return typeof alias === 'string' && alias.trim() ? alias : lssAlias(n);
   }
 
   /** Physical value of a trace at time t (leader lines and snapping); null outside the record. */
   function valueAt(name, time) {
-    const d = state.data[name];
+    const d = dataOf(name);
     if (!d) return null;
     const i = Math.round((time - d.t0) / d.dt);
     if (!(i >= 0 && i < d.count)) return null;
@@ -266,8 +448,10 @@ export function createScopeView(container, o) {
   }
 
   // Load displayed traces first (channels before math, as listed), then nothing else until asked.
-  async function load(name) {
-    if (state.data[name] || state.progress[name] !== undefined) return;
+  // A zoom trace loads its source.
+  async function load(n) {
+    const name = sourceOf(n);
+    if (!Object.hasOwn(entryOf, name) || state.data[name] || state.progress[name] !== undefined) return;
     state.progress[name] = 0;
     refreshStrip();
     try {
@@ -285,6 +469,10 @@ export function createScopeView(container, o) {
       }
       // Keep a frame the user already set in the trace editor.
       state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
+      // Zoom traces of it restored without a frame start with its frame.
+      for (const [z, { source }] of Object.entries(state.zoom)) {
+        if (source === name && !state.frame[z]) state.frame[z] = { ...state.frame[name] };
+      }
       if (!state.view) {
         state.view = { tStart: d.t0, tEnd: d.t0 + d.count * d.dt };
       }
@@ -338,7 +526,7 @@ export function createScopeView(container, o) {
       renderer.drawGrid(r);
       const inPane = names.filter((n) => state.visible[n] && state.paneOf[n] === p);
       for (const n of inPane) {
-        const d = state.data[n];
+        const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
         if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]));
       }
@@ -350,6 +538,14 @@ export function createScopeView(container, o) {
         ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
       }
     });
+    // The zoom area being dragged, or waiting for its dialog: on screen only (render(scale) is the
+    // PNG export's frame, which never shows it).
+    const za = zoomShown && rs[zoomShown.pane];
+    if (za && pixelRatio === undefined) {
+      ctx.fillStyle = ZOOM_AREA_FILL;
+      ctx.fillRect(za.x + zoomShown.fx0 * za.w, za.y + zoomShown.fy0 * za.h,
+        (zoomShown.fx1 - zoomShown.fx0) * za.w, (zoomShown.fy1 - zoomShown.fy0) * za.h);
+    }
     syncLegendButtons();
     layer.render();                      // after the legends: stacked labels step around them
   }
@@ -504,8 +700,8 @@ export function createScopeView(container, o) {
     }
     for (const n of inPane) {
       const f = state.frame[n];
-      const pr = state.progress[n];
-      const value = pr !== undefined ? `${Math.round(pr * 100)}%` : f ? formatPerDiv(f.perDiv, state.data[n]?.vUnit || '') : '';
+      const pr = progressOf(n);
+      const value = pr !== undefined ? `${Math.round(pr * 100)}%` : f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '';
       const runs = labelRuns(displayName(n), state.color[n], dpr, size);
       if (value) runs.push({ type: 'text', value: ` ${value}` });
       lines.push({ color: state.color[n], runs });
@@ -742,7 +938,7 @@ export function createScopeView(container, o) {
     onTimebase: (el) => editTimebase(el),
   });
   let suppressClick = false;
-  let editor = null; // the popover this view opened (trace or timebase editor)
+  let editor = null; // the popover this view opened (trace, timebase, legend or zoom editor)
   const editorOpen = () => editor !== null && openEditor() === editor;
   /** Close this view's popover without moving the focus (language change, drag, dispose). */
   function closeEditor() {
@@ -750,11 +946,21 @@ export function createScopeView(container, o) {
     editor = null;
   }
 
+  /** A map of the notebook's traces with the zoom traces added (each its source's entry). */
+  function withZooms(map) {
+    const out = { ...map };
+    for (const [z, { source }] of Object.entries(state.zoom)) {
+      if (Object.hasOwn(map, source)) out[z] = map[source];
+    }
+    return out;
+  }
+
   function stripModel() {
     return buildDescriptorModel({
-      names, lss: o.lss, visible: state.visible, traces: state.data, frames: state.frame,
+      names, lss: o.lss, visible: state.visible, traces: withZooms(state.data), frames: state.frame,
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
-      progress: state.progress, windows: state.window,
+      progress: withZooms(state.progress), windows: state.window,
+      sources: Object.fromEntries(Object.entries(state.zoom).map(([z, { source }]) => [z, source])),
     });
   }
 
@@ -787,14 +993,14 @@ export function createScopeView(container, o) {
       anchor: box.getBoundingClientRect(),
       anchorElement: box,
       name: n,
-      unit: state.data[n]?.vUnit || '',
+      unit: dataOf(n)?.vUnit || '',
       alias: state.alias[n],
       perDiv: frame.perDiv,
-      center: frame.center,
+      center: snapCenter(frame.center, 8 * frame.perDiv),
       label: { on: Boolean(label && !label.hidden), text: label?.text ?? '', box: label?.boxed === true },
       time: shownWindow ? {
         perDiv: (shownWindow.tEnd - shownWindow.tStart) / 10,
-        center: (shownWindow.tStart + shownWindow.tEnd) / 2,
+        center: windowCenter(shownWindow),
         follow: shownFollow,
       } : undefined,
       nameFallback: lssAlias(n) || n,
@@ -817,6 +1023,8 @@ export function createScopeView(container, o) {
         schedule();
         o.onTraceChange?.(n);
       },
+      // A zoom trace can be deleted (one undo step with its labels; the focus goes to its source).
+      onDelete: isZoom(n) ? () => deleteZoom(n) : undefined,
       onClose: () => strip.focus(n),
     });
   }
@@ -983,44 +1191,141 @@ export function createScopeView(container, o) {
     schedule();
   }, { passive: false });
 
-  // Pan: Alt/Option + left drag or middle drag (touch: one finger), on the windows the wheel would
-  // change there. R15 stage 1: a plain left drag still pans too (stage 3 makes it the zoom area).
-  let drag = null;
-  const isPanPress = (e) => e.button === 1 || (e.button === 0 && (e.altKey || e.pointerType === 'touch'));
+  // Presses on the panes (zoom.js pressAction):
+  //   pan        Alt/Option + left drag, middle drag, one finger (touch): the windows the wheel would
+  //              change there follow the pointer
+  //   zoom area  a plain left drag (Select tool) inside a pane: a grey box clamped to that pane;
+  //              an area under 4 px (isZoomAreaDrag, on the clamped box) is a click and does
+  //              nothing; Escape, pointercancel or a lost capture cancel it; on release the zoom
+  //              dialog opens (openZoom)
+  let drag = null; // {kind: 'pan', id, x, w, view, own} | {kind: 'zoom', id, pane, start, area}
+  let zoomShown = null; // the zoom area drawn ({pane, fx0, fx1, fy0, fy1, ...}): dragged or in its dialog
   // A middle press must not start the browser's autoscroll (Windows) or paste (Linux).
   overlay.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
   overlay.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
+  /** A pointer event in CSS px of the stage (also outside it while the pointer is captured). */
+  function stagePoint(e) {
+    const box = overlay.getBoundingClientRect();
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  }
   overlay.addEventListener('pointerdown', (e) => {
-    if (!state.view || drag || legendAt(e.offsetX, e.offsetY) >= 0) return; // a legend is not panned
-    if (!isPanPress(e) && e.button !== 0) return;
-    if (isPanPress(e)) e.preventDefault();
-    const p = paneAt(e.offsetX, e.offsetY);
-    const r = rects()[Math.max(0, p)];
-    const targets = targetsAt(p);
-    drag = {
-      id: e.pointerId,
-      x: e.clientX,
-      w: r.w,
-      view: targets.global ? { ...state.view } : null,
-      own: Object.fromEntries(targets.own.map((n) => [n, { ...state.window[n] }])),
-    };
+    if (!state.view || drag) return;
+    const at = stagePoint(e);
+    const p = paneAt(at.x, at.y);
+    const action = pressAction(e, { tool: layer.getTool(), pane: p, onLegend: legendAt(at.x, at.y) >= 0 });
+    if (!action) return;
+    if (action === 'pan') {
+      e.preventDefault();
+      const r = rects()[Math.max(0, p)];
+      const targets = targetsAt(p);
+      drag = {
+        kind: 'pan',
+        id: e.pointerId,
+        x: e.clientX,
+        w: r.w,
+        view: targets.global ? { ...state.view } : null,
+        own: Object.fromEntries(targets.own.map((n) => [n, { ...state.window[n] }])),
+      };
+    } else {
+      // Where the focus goes back when the dialog is cancelled (pressing the canvas blurs it).
+      drag = { kind: 'zoom', id: e.pointerId, pane: p, start: at, area: null, focus: document.activeElement };
+    }
     overlay.setPointerCapture(e.pointerId);
   });
   overlay.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.id) return;
+    if (drag.kind === 'zoom') {
+      const r = rects()[drag.pane];
+      if (!r) return;
+      const area = zoomArea(r, drag.start, stagePoint(e));
+      if (!drag.area && !isZoomAreaDrag(area)) return; // a click so far
+      drag.area = area;
+      zoomShown = { pane: drag.pane, ...area };
+      schedule();
+      return;
+    }
     const fraction = -(e.clientX - drag.x) / drag.w;
     if (drag.view) state.view = panWindow(drag.view, fraction);
     for (const [n, w] of Object.entries(drag.own)) if (hasOwnWindow(n)) state.window[n] = panWindow(w, fraction);
     schedule();
   });
-  const endDrag = (e) => { if (drag && e.pointerId === drag.id) drag = null; };
-  overlay.addEventListener('pointerup', endDrag);
-  overlay.addEventListener('pointercancel', endDrag);
-  overlay.addEventListener('lostpointercapture', endDrag);
+  /** End the press: 'up' (released; a zoom area opens its dialog) or 'cancel' (nothing happens). */
+  function endDrag(how) {
+    const d = drag;
+    drag = null;
+    if (d?.kind !== 'zoom') return;
+    if (overlay.hasPointerCapture?.(d.id)) overlay.releasePointerCapture(d.id);
+    // (Dragged back under 4 px: a click.)
+    if (how === 'up' && d.area && isZoomAreaDrag(d.area)) openZoom(d.pane, d.area, d.focus);
+    else if (zoomShown) { zoomShown = null; schedule(); }
+  }
+  overlay.addEventListener('pointerup', (e) => { if (drag && e.pointerId === drag.id) endDrag('up'); });
+  overlay.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.id) endDrag('cancel'); });
+  overlay.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.id) endDrag('cancel'); });
+  // Escape while a zoom area is dragged cancels it, and only that: the capture phase on the
+  // document comes first, and the key goes no further (no Select tool, no deselection). A press
+  // that is still a click (no area drawn) is dropped too, but the key goes on as usual.
+  const zoomEscape = (e) => {
+    if (e.key !== 'Escape' || drag?.kind !== 'zoom') return;
+    if (drag.area) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    endDrag('cancel');
+  };
+  document.addEventListener('keydown', zoomEscape, true);
+
+  let lastZoomRequest = null; // the last OK of the zoom dialog (headless checks)
+
+  /**
+   * The zoom dialog for an area dragged on pane p: the pane's visible traces with data, the pane
+   * to show the zooms in. The area stays drawn while it is open. OK: createZooms, the first new
+   * box gets the focus; Cancel, Escape, a press outside: the focus goes back to `focus`. A pane
+   * without a loaded trace opens nothing.
+   */
+  function openZoom(p, area, focus) {
+    const inPane = paneTraces(p).filter((n) => dataOf(n));
+    const back = () => { if (focus?.isConnected && focus !== document.body) focus.focus({ preventScroll: true }); };
+    // A press outside on content that takes no focus moves it to <body> after the close: once more.
+    const backAfterPress = () => {
+      back();
+      setTimeout(() => { if (!document.activeElement || document.activeElement === document.body) back(); }, 0);
+    };
+    if (!inPane.length) { zoomShown = null; schedule(); return; }
+    const paneCount = state.grid.rows * state.grid.cols;
+    const defaults = zoomDialogDefaults({
+      inPane, selected: state.selected, paneCount, sourcePane: p,
+      occupied: names.filter((n) => state.visible[n]).map((n) => state.paneOf[n]),
+    });
+    zoomShown = { pane: p, ...area };
+    schedule();
+    const box = overlay.getBoundingClientRect();
+    const left = box.left + area.x, top = box.top + area.y;
+    editor = openZoomEditor({
+      container,
+      anchor: { left, top, right: left + area.w, bottom: top + area.h },
+      traces: inPane.map((n) => ({ name: n, label: aliasOf(n), color: state.color[n] })),
+      checked: defaults.checked,
+      paneCount,
+      target: defaults.target,
+      t,
+      onApply: ({ sources, target }) => {
+        lastZoomRequest = { pane: p, area: { ...area }, sources: [...sources], target };
+        const made = createZooms({ pane: p, area: { ...area }, sources, target });
+        if (made?.length && strip.itemOf(made[0])) strip.focus(made[0]);
+        else back();
+      },
+      onClose: backAfterPress,
+      onClosed: () => { zoomShown = null; schedule(); },
+    });
+  }
+
   // Double-click: the windows the wheel would change there go back home (global: homeView; own:
   // the trace's home window, else homeView). Not undoable.
   overlay.addEventListener('dblclick', (e) => {
     if (legendAt(e.offsetX, e.offsetY) >= 0) return; // (the legend's button normally takes it)
+    // The second press of a double-click dragged a zoom area: its dialog is open, keep the view.
+    if (zoomShown || (editorOpen() && editor.kind === 'zoom')) return;
     const targets = targetsAt(paneAt(e.offsetX, e.offsetY));
     if (targets.global && state.homeView) state.view = { ...state.homeView };
     for (const n of targets.own) {
@@ -1095,7 +1400,8 @@ export function createScopeView(container, o) {
     initialGrid: iv.grid,
     annotations,
     /**
-     * The undo timeline shared by the annotations and the scope's commands (own time windows):
+     * The undo timeline shared by the annotations and the scope's commands (own time windows, zoom
+     * traces made and deleted):
      * undo(), redo(), canUndo(), canRedo(), clear(), subscribe(fn), transaction(fn), push(step).
      */
     history,
@@ -1105,6 +1411,17 @@ export function createScopeView(container, o) {
     paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
     /** Set (null: drop) the own time window of a non-channel trace, as one undo step. */
     setOwnWindow: (n, w) => setOwnWindow(n, w),
+    /** Every trace with a box: the notebook's, then the zoom traces (Zc1, Zc2, ...). A copy. */
+    traceNames: () => [...names],
+    /** The notebook trace whose samples trace n shows (itself unless n is a zoom trace). */
+    sourceOf: (n) => sourceOf(n),
+    /**
+     * Zoom traces from a zoom area ({w, h, fx0, fx1, fy0, fy1}, js/zoom.js zoomArea) over pane
+     * `pane`, one per source, shown in pane `target`; one undo step. Returns the new names.
+     */
+    createZooms: (spec) => createZooms(spec),
+    /** Delete zoom trace n (with its labels) as one undo step; false when n is no zoom trace. */
+    deleteZoom: (n) => deleteZoom(n),
     /** Annotation tool: 'select' | 'arrow' | 'line' | 'rect' | 'ellipse' | 'text'. */
     setTool: (tool) => layer.setTool(tool),
     getTool: () => layer.getTool(),
@@ -1115,6 +1432,8 @@ export function createScopeView(container, o) {
      * exist keep their zero-level setting and legend corner and arrangement.
      */
     setGrid(grid) {
+      // The zoom dialog lists the panes, and its area belongs to one: it closes.
+      if (editorOpen() && editor.kind === 'zoom') closeEditor();
       state.grid = grid;
       state.paneOf = reassignPanes(state.paneOf, grid.rows * grid.cols);
       keepZeroLevels();
@@ -1125,18 +1444,38 @@ export function createScopeView(container, o) {
     /** Show or hide a trace (loads it on first show). */
     setVisible: (name, on) => setVisible(name, on),
     /**
-     * Apply a saved state patch (session/preset): grid, panes, visibility, colours, frames, view,
-     * aliases, zero levels and legend corners and arrangements (kept only for panes the grid has),
-     * legend font size. An open editor is closed first (its edits were of the state before).
+     * Apply a saved state patch (session/preset, preset.js applySession/applyPreset): grid, panes,
+     * visibility, colours, frames, view, aliases, zero levels and legend corners and arrangements
+     * (kept only for panes the grid has), legend font size; then (R15 sessions) the own time
+     * windows (`window`: authoritative for the notebook's non-channel traces) and last the zoom
+     * traces (`zooms`: the current ones are dropped, these added; a missing frame comes from the
+     * source when it loads). An open editor is closed first (its edits were of the state before).
+     * Not an undo step: the caller clears the undo timeline after a session.
      */
     applyState(patch) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      // window and zooms (R15 sessions) are applied once per-trace windows and Zc traces exist
-      // in this view (R15 stages 1-2); until then they are ignored, never stored as state keys.
-      const { alias, window: _window, zooms: _zooms, ...rest } = patch;
+      const { alias, window: windows, zooms, ...rest } = patch;
       Object.assign(state, rest);
-      if (alias) Object.assign(state.alias, alias);
+      if (isObject(alias)) {
+        for (const [n, a] of Object.entries(alias)) if (typeof a === 'string') state.alias[n] = a;
+      }
+      if (isObject(windows)) {
+        for (const n of Object.keys(state.window)) if (!isZoom(n)) delete state.window[n];
+        for (const [n, w] of Object.entries(windows)) {
+          if (canOwnWindow(n) && names.includes(n) && w) state.window[n] = copyWindow(w);
+        }
+      }
+      if (Array.isArray(zooms)) {
+        for (const n of Object.keys(state.zoom)) dropZoom(n);
+        const real = new Set(baseNames.map((n) => n.toLowerCase()));
+        for (const spec of zooms) {
+          if (Object.hasOwn(entryOf, spec?.source) && isZoomName(spec.name) &&
+            !real.has(spec.name.toLowerCase()) && !isZoom(spec.name)) addZoom(spec);
+        }
+        syncNames();
+      }
+      if (state.selected !== null && !names.includes(state.selected)) state.selected = null;
       keepZeroLevels();
       keepLegendSettings();
       for (const n of names) if (state.visible[n]) load(n);
@@ -1155,6 +1494,13 @@ export function createScopeView(container, o) {
     /** Each pane's legend as last drawn: {x, y, w, h} in CSS px in the stage, or null. */
     legendBounds: () => legendBounds.map((b) => b && { ...b }),
     /**
+     * What the zoom dialog's last OK asked for: {pane, area (zoom.js zoomArea: px and pane
+     * fractions), sources, target}, or null (headless checks).
+     */
+    get lastZoomRequest() {
+      return lastZoomRequest && structuredClone(lastZoomRequest);
+    },
+    /**
      * Redraw everything, e.g. after the language changed (the strip's texts are translated). An
      * open editor is closed: it was written in the previous language.
      */
@@ -1167,6 +1513,7 @@ export function createScopeView(container, o) {
     dispose() {
       disposed = true;
       document.fonts?.removeEventListener('loadingdone', onFonts);
+      document.removeEventListener('keydown', zoomEscape, true);
       closeEditor();
       strip.dispose();
       layer.dispose();

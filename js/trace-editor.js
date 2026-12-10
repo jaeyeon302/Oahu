@@ -9,8 +9,12 @@
 //   openLegendEditor()    a pane's legend: its corner, its arrangement (one row, two rows, one
 //                         column), the pane's zero-level markers, and the font size of every
 //                         legend. Opened by clicking the legend.
+//   openZoomEditor()      a zoom area dragged on a pane (R15): the waveforms to zoom and the pane
+//                         to show them in.
 // Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing. Only one popover
 // is open at a time.
+
+import { parseMath, inlineSvgNow } from './textbox.js';
 
 /** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
 const SI = { p: 1e-12, n: 1e-9, u: 1e-6, 'µ': 1e-6, m: 1e-3, k: 1e3, K: 1e3, M: 1e6, G: 1e9 };
@@ -61,7 +65,7 @@ export function formatSINumber(v) {
 
 let open = null; // the open popover, if any
 
-/** The open popover: {kind: 'trace'|'timebase'|'legend', name?, pane?, close, focus}; null when none is open. */
+/** The open popover: {kind: 'trace'|'timebase'|'legend'|'zoom', name?, pane?, close, focus}; null when none is open. */
 export function openEditor() {
   return open;
 }
@@ -515,5 +519,131 @@ export function openLegendEditor(o) {
     o.onClosed?.();
   };
   const handle = mountPopover({ ...o, onClosed }, form, radio, { kind: 'legend', pane: o.pane });
+  return handle;
+}
+
+/**
+ * A signal name as nodes: text, and its $..$ formulas as the SVGs MathJax already made for the
+ * pane legends (a formula not typeset yet, or one that cannot render, stays raw "$..$" text).
+ */
+function signalNameNodes(doc, text) {
+  const segments = text.includes('$') ? parseMath(text) : [{ type: 'text', value: text }];
+  return segments.map((seg) => {
+    if (seg.type === 'text') return doc.createTextNode(seg.value);
+    const svg = inlineSvgNow(seg.value);
+    if (!svg) return doc.createTextNode(seg.type === 'display' ? `$$${seg.value}$$` : `$${seg.value}$`);
+    const node = svg.cloneNode(true);
+    node.setAttribute('aria-hidden', 'true');
+    node.setAttribute('focusable', 'false');
+    return node;
+  });
+}
+
+/**
+ * The zoom dialog (R15), opened when a zoom area was dragged on a pane: which of the pane's
+ * waveforms to zoom (a check box each, in its colour) and the pane to show the zoom traces in.
+ * OK with nothing ticked shows an inline error instead. OK / Enter reports the choice; Cancel,
+ * Escape or a press outside changes nothing. The class "trace-editor" keeps the app's keyboard
+ * shortcuts out while it is open, like the other popovers.
+ * @param {Object} o
+ * @param {HTMLElement} o.container
+ * @param {DOMRect} o.anchor                  the zoom area (viewport coordinates)
+ * @param {{name:string, label?:string, color?:string}[]} o.traces  the pane's traces (label: its
+ *        signal name, shown after the trace name when it differs)
+ * @param {string[]} o.checked                traces ticked at first
+ * @param {number} o.paneCount
+ * @param {number} o.target                   pane chosen at first (0-based, shown 1-based)
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(v:{sources:string[], target:number}) => void} o.onApply  sources in o.traces order
+ * @param {() => void} [o.onClose]   closed without OK (Cancel, Escape, a press outside): focus back
+ * @param {() => void} [o.onClosed]  whenever it closes
+ * @returns {{kind:'zoom', close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ */
+export function openZoomEditor(o) {
+  const doc = o.container.ownerDocument;
+  const form = doc.createElement('form');
+  form.className = 'trace-editor zoom-editor';
+  form.noValidate = true;
+  form.setAttribute('role', 'dialog');
+  form.setAttribute('aria-label', o.t('zoom.editTitle'));
+  form.innerHTML = `
+    <p class="trace-editor-title" data-k="zoom.title"></p>
+    <fieldset class="zoom-sources">
+      <legend data-k="zoom.waveforms"></legend>
+      <div class="zoom-source-list"></div>
+    </fieldset>
+    <label><span data-k="zoom.showIn"></span><select name="target"></select></label>
+    <p class="trace-editor-error" role="alert" hidden></p>
+    <div class="trace-editor-actions">
+      <button type="button" data-act="cancel"></button>
+      <button type="submit" class="primary" data-act="apply"></button>
+    </div>`;
+  for (const node of form.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
+  form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
+  form.querySelector('[data-act="apply"]').textContent = o.t('zoom.ok');
+
+  const list = form.querySelector('.zoom-source-list');
+  const checked = new Set(o.checked);
+  const boxes = o.traces.map(({ name, label, color }) => {
+    const row = doc.createElement('label');
+    row.className = 'trace-editor-check zoom-source';
+    const box = doc.createElement('input');
+    box.type = 'checkbox';
+    box.name = 'source';
+    box.value = name;
+    box.checked = checked.has(name);
+    const swatch = doc.createElement('span');
+    swatch.className = 'zoom-swatch';
+    swatch.setAttribute('aria-hidden', 'true');
+    if (color) swatch.style.background = color;
+    const text = doc.createElement('span');
+    text.className = 'zoom-source-name';
+    text.textContent = name;
+    row.append(box, swatch, text);
+    const alias = typeof label === 'string' ? label.replace(/[\r\n\t]+/g, ' ').trim() : '';
+    if (alias && alias !== name) {
+      const extra = doc.createElement('span');
+      extra.className = 'zoom-source-alias';
+      extra.title = alias;
+      extra.append(...signalNameNodes(doc, alias));
+      row.append(extra);
+    }
+    list.append(row);
+    return box;
+  });
+
+  const select = form.querySelector('select[name="target"]');
+  for (let p = 0; p < o.paneCount; p++) {
+    const option = doc.createElement('option');
+    option.value = String(p);
+    option.textContent = o.t('zoom.pane', { pane: p + 1 });
+    select.append(option);
+  }
+  select.value = String(o.target >= 0 && o.target < o.paneCount ? o.target : 0);
+  // Enter on the closed list applies, as in a text field (an open list takes its own keys).
+  select.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+  });
+
+  const error = form.querySelector('.trace-editor-error');
+  list.addEventListener('change', () => {
+    if (boxes.some((b) => b.checked)) error.hidden = true;
+  });
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const sources = boxes.filter((b) => b.checked).map((b) => b.value);
+    if (!sources.length) {
+      error.textContent = o.t('zoom.noneChosen');
+      error.hidden = false;
+      boxes[0]?.focus();
+      return;
+    }
+    handle.close({ restoreFocus: false });
+    o.onApply({ sources, target: Number(select.value) });
+  });
+
+  const first = boxes.find((b) => b.checked) ?? boxes[0] ?? select;
+  const handle = mountPopover(o, form, first, { kind: 'zoom' });
   return handle;
 }

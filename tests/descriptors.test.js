@@ -162,6 +162,17 @@ test('descriptors: a non-channel trace with its own time window shows its own T/
   assert.equal(m.timebase.perDiv, '5.00\u202fms/div', 'the Timebase box keeps the global view');
 });
 
+test('descriptors: a zoom trace whose source is not loaded yet takes the unit from the source\'s Setup.lss entry', () => {
+  const model = (patch) => quadModel({
+    names: ['C3', 'Zc1'], traces: {}, frames: { Zc1: { center: 0, perDiv: 0.5 } },
+    windows: { Zc1: { tStart: 0, tEnd: 2e-5 } }, selected: null, ...patch,
+  });
+  assert.deepEqual(model({ sources: { Zc1: 'C3' } }).traces[1].body, ['500\u202fmV', '2\u202fµs']);
+  // Without its source the name alone has no Setup.lss entry; a loaded unit always wins.
+  assert.deepEqual(model({}).traces[1].body, ['500\u202fm', '2\u202fµs']);
+  assert.deepEqual(model({ sources: { Zc1: 'C3' }, traces: { Zc1: amps } }).traces[1].body, ['500\u202fmA', '2\u202fµs']);
+});
+
 test('descriptors: HD, Timebase and Trigger of a SetMaximumMemory notebook', () => {
   const m = quadModel();
   assert.deepEqual(m.hd, { title: 'HD', body: '12\u202fBits' });

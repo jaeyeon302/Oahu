@@ -23,7 +23,8 @@
 //   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
 //   not listed follows the global view ({} = all follow). aliases: {name: string}.
 //   zooms: the zoom traces made in O‘ahu (R15), [{name: "Zc1", source, window, home, visible,
-//   frame?, pane?, color?, alias?}]; they appear in no other per-trace map. Sessions saved before
+//   frame?, pane?, color?, alias?, follow?}]; they appear in no other per-trace map. follow: true
+//   for one that follows the global view (window is then the view it showed when saved). Sessions saved before
 //   R15 have none of the three (null after validation: keep what the app has).
 //
 // validatePreset/validateSession never throw on user data. They return
@@ -36,6 +37,7 @@
 
 import { fromFile } from './lnb.js';
 import { parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE } from './layout.js';
+import { isZoomName, canOwnWindow, zoomNumber } from './zoom.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
 export const SESSION_SCHEMA = 'oahu.session/1';
@@ -134,10 +136,6 @@ function isTraceName(name) {
   return typeof name === 'string' && /^[^\x00-\x1f\x7f]{1,64}$/.test(name) && name !== '__proto__';
 }
 
-// same rule as isZoomName in js/zoom.js (R15 stage 1); replace with the import when merged
-const isZoomName = (n) => typeof n === 'string' && /^Zc[1-9]\d*$/.test(n);
-// Channels C1–C16 always follow the global view (canOwnWindow in js/zoom.js, R15 stage 1).
-const isChannelName = (n) => /^C\d+$/.test(n);
 
 /** Zoom traces (R15) in a scope state: their names are the keys of state.zoom. */
 const isZoomOf = (state) => (n) => Object.hasOwn(state?.zoom ?? {}, n);
@@ -394,7 +392,7 @@ const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visibl
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
 export const MAX_ALIAS_LENGTH = 1000;
-const ZOOM_KEYS = ['name', 'source', 'window', 'home', 'frame', 'pane', 'visible', 'color', 'alias'];
+const ZOOM_KEYS = ['name', 'source', 'window', 'home', 'frame', 'pane', 'visible', 'color', 'alias', 'follow'];
 const FILE_KEYS = ['name', 'size', 'fingerprint'];
 
 function fileOf(v, optional) {
@@ -453,9 +451,10 @@ const optionalMap = (path, v, { optional, warn }, of) =>
 
 /**
  * The zooms list of a session: at most MAX_SESSION_ZOOMS entries with a unique Zc name, a source
- * that is a trace name but not a Zc name, and a valid window. An entry missing one of those is
- * dropped with a warning; a bad optional field is dropped alone (home falls back to window,
- * visible to true). null when not an array.
+ * that is a trace name, and a valid window. An entry missing one of those is dropped with a
+ * warning; a bad optional field is dropped alone (home falls back to window, visible to true,
+ * follow to false). null when not an array. A source named like a zoom trace may be a notebook
+ * trace (a real "Zc1"): applySession keeps only sources that are the file's own traces.
  */
 function zoomsOf(v, { warn, optional }) {
   if (!Array.isArray(v)) return null;
@@ -467,7 +466,7 @@ function zoomsOf(v, { warn, optional }) {
     if (!isObject(z)) return warn(path, z);
     const window = viewOf(z.window);
     if (!isZoomName(z.name) || taken.has(z.name)) return warn(`${path}.name`, z.name);
-    if (!isTraceName(z.source) || isZoomName(z.source)) return warn(`${path}.source`, z.source);
+    if (!isTraceName(z.source)) return warn(`${path}.source`, z.source);
     if (!window) return warn(`${path}.window`, z.window);
     taken.add(z.name);
     const entry = {
@@ -481,10 +480,12 @@ function zoomsOf(v, { warn, optional }) {
     const pane = optional(`${path}.pane`, z.pane, paneIndexOf);
     const color = optional(`${path}.color`, z.color, normalizeColor);
     const alias = optional(`${path}.alias`, z.alias, aliasOf);
+    const follow = optional(`${path}.follow`, z.follow, (x) => (typeof x === 'boolean' ? x : null));
     if (frame) entry.frame = frame;
     if (pane !== null) entry.pane = pane;
     if (color) entry.color = color;
     if (alias !== null) entry.alias = alias;
+    if (follow) entry.follow = true;
     out.push({ ...entry, ...extras(z, ZOOM_KEYS) });
   });
   return out;
@@ -557,7 +558,11 @@ export function sessionFromState(state, o = {}) {
   for (const [n, w] of Object.entries(real(state.window))) {
     if (w) windows[n] = windowCopy(w);
   }
-  const zooms = Object.entries(state.zoom ?? {}).map(([n, z]) => {
+  // In numeric order (Zc2 before Zc10), whatever order they were made in.
+  const zoomEntries = Object.entries(state.zoom ?? {}).sort(([a], [b]) => zoomNumber(a) - zoomNumber(b));
+  const zooms = zoomEntries.map(([n, z]) => {
+    // One that follows the global view saves the view it shows, and follow: true.
+    const follow = !state.window?.[n];
     const window = windowCopy(state.window?.[n] ?? state.view);
     const entry = {
       name: n,
@@ -571,6 +576,7 @@ export function sessionFromState(state, o = {}) {
     if (Number.isInteger(state.paneOf?.[n])) entry.pane = state.paneOf[n];
     if (state.color?.[n]) entry.color = state.color[n];
     if (typeof state.alias?.[n] === 'string') entry.alias = state.alias[n];
+    if (follow) entry.follow = true;
     return entry;
   });
   return validateSession({
@@ -611,7 +617,8 @@ export function sessionFromState(state, o = {}) {
  *           current zoom traces' windows are kept when the session has no zooms
  *   zooms   zoom traces that replace the current ones: the session's entries whose source is a
  *           trace of the file and whose name is not (case-insensitively) one of the file's own
- *           trace names, panes moved into the grid like paneOf
+ *           trace names, panes moved into the grid like paneOf; one that follows the global
+ *           view (follow) has window null, like a zoom trace without its own window in the scope
  * With zooms, no map of the patch (paneOf, visible, color, lineWidth, frame, alias, window) has
  * entries of the current zoom traces, so a restored zoom trace that reuses a name (Zc1) never
  * meets its old values. The scope applies zooms last: after the maps and window replace the
@@ -639,7 +646,7 @@ export function applySession(session, state) {
   if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };
   if (session.windows) {
     const zoomWindows = Object.entries(kept(state.window)).filter(([n]) => isZoom(n));
-    const own = Object.entries(inFile(session.windows)).filter(([n]) => !isChannelName(n));
+    const own = Object.entries(inFile(session.windows)).filter(([n]) => canOwnWindow(n)); // channels follow the global view
     patch.window = Object.fromEntries([...zoomWindows, ...own].map(([n, w]) => [n, { tStart: w.tStart, tEnd: w.tEnd }]));
   }
   if (session.zooms) {
@@ -647,7 +654,7 @@ export function applySession(session, state) {
     const zooms = session.zooms.filter((z) => real.has(z.source) && !lower.has(z.name.toLowerCase()));
     const moved = panes(Object.fromEntries(zooms.filter((z) => Object.hasOwn(z, 'pane')).map((z) => [z.name, z.pane])));
     patch.zooms = zooms.map((z) => {
-      const out = { ...z, window: { ...z.window }, home: { ...z.home } };
+      const out = { ...z, window: z.follow ? null : { ...z.window }, home: { ...z.home } };
       if (z.frame) out.frame = { ...z.frame };
       if (Object.hasOwn(moved, z.name)) out.pane = moved[z.name];
       return out;
