@@ -1,7 +1,8 @@
 // The oscilloscope view: panes laid out like the scope screen, GPU-drawn traces, a legend inside
-// each pane (time/div and the traces' signal names with $..$ math and scales; a click on it sets its
-// corner, its arrangement, the pane's zero-level markers and the legends' font size), and the MAUI-style descriptor
-// strip (descriptors.js draws it; this module wires what its boxes do).
+// each pane (time/div and the traces' signal names with $..$ math and scales; a click on it sets the
+// pane's type (Time, XY, 3D and their axes), its corner, its arrangement, the pane's zero-level
+// markers and the legends' font size), XY and 3D panes (xypane.js, xyzpane.js), zoom traces, and the
+// MAUI-style descriptor strip (descriptors.js draws it; this module wires what its boxes do).
 // Wires lnb.js/layout.js/trace-store.js/plot.js/view.js/descriptors.js.
 
 import { createPlotRenderer, hexToRgba } from './plot.js';
@@ -23,7 +24,7 @@ import {
 import { readTrcHeader } from './trc.js';
 import { createHistory } from './history.js';
 import {
-  boxDropAction, canOwnWindow, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName,
+  boxDropAction, canOwnWindow, horizontalUnit, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName,
   ownWindowAfterEdit, panWindow, paneWindow, pressAction, sameWindow, scrollIntent, snapCenter, sortZoomNames,
   staleLssWindows, traceCopySpec, wheelDelta, windowCenter, windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea,
   zoomWindow,
@@ -192,8 +193,9 @@ export function createScopeView(container, o) {
   }
 
   // One undo timeline (Ctrl/⌘+Z, the toolbar's Undo/Redo) for the annotations and the scope's own
-  // undoable commands (a trace's own time window, creating and deleting zoom traces). Not
-  // undoable: wheel, pan, double-click, visibility, pane moves, frames and names.
+  // undoable commands (a trace's own time window, trace colours, creating, copying and deleting
+  // zoom traces). Not undoable: wheel, pan, double-click, visibility, pane moves, pane types,
+  // frames, names, line widths and modes.
   const history = createHistory();
 
   // Annotations (arrows, lines, text...). The scope's own trace labels
@@ -252,7 +254,10 @@ export function createScopeView(container, o) {
     return paneWindow(inPane, windowOf, state.view);
   }
 
-  /** Windows a wheel turn, a pan or a double-click at pane p acts on (between panes: the global view). */
+  /**
+   * Windows a wheel turn, a pan or a double-click at pane p acts on (between panes: the global view;
+   * over a 3D pane they act on its camera instead: onPanes, xyz.wheel, xyz.reset).
+   */
   function targetsAt(p) {
     return p >= 0 ? windowTargets(windowTraces(p), hasOwnWindow) : { global: true, own: [] };
   }
@@ -634,11 +639,15 @@ export function createScopeView(container, o) {
    * The horizontal unit of notebook trace `name` is known: when it is not seconds, the trace and
    * its zoom traces (copies made before) lose a window and a home window equal to its Setup.lss
    * window (dropStaleLssWindows). A window an edit or a zoom area gave is not that one, and stays.
+   * Their boxes and legends show their horizontal scale in that unit then (zoom.js horizontalUnit).
    */
   function settleUnit(name, unit) {
     if (typeof unit !== 'string' || Object.hasOwn(hUnit, name)) return;
     hUnit[name] = unit;
-    if (dropStaleLssWindows(name)) { refreshStrip(); schedule(); }
+    if (isSecondsUnit(unit)) return;
+    dropStaleLssWindows(name);
+    refreshStrip();
+    schedule();
   }
 
   /**
@@ -902,7 +911,8 @@ export function createScopeView(container, o) {
     })) : [];
     const view = special ? null : paneView(p, inPane); // the window of the pane's first trace (own or global)
     if (view) {
-      lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((view.tEnd - view.tStart) / 10, 'S') }] });
+      const unit = inPane.length ? horizontalUnit(unitOf(inPane[0])) : 's'; // that trace's (an FFT: Hz)
+      lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((view.tEnd - view.tStart) / 10, unit) }] });
     }
     for (const n of inPane) {
       const f = state.frame[n];
@@ -1016,7 +1026,12 @@ export function createScopeView(container, o) {
         t, pane: p, entry: xy.kindOf(p),
         // A <select> cannot typeset $..$: a signal name with a formula is left out of the option.
         traces: names.map((n) => ({ name: n, text: displayName(n) === n || displayName(n).includes('$') ? n : `${n} · ${displayName(n)}` })),
-        candidates: [...paneTraces(p), ...names.filter((n) => state.visible[n]), ...names],
+        // The pane's own time traces (kept while it is XY or 3D), the traces that are on, the rest.
+        candidates: [
+          ...names.filter((n) => state.visible[n] && state.paneOf[n] === p),
+          ...names.filter((n) => state.visible[n]),
+          ...names,
+        ],
       }),
       t,
       onApply: ({ corner: next, arrangement, zeroLevels, fontSize, paneType }) => {
@@ -1184,6 +1199,7 @@ export function createScopeView(container, o) {
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
       progress: withZooms(state.progress), windows: state.window,
       sources: Object.fromEntries(Object.entries(state.zoom).map(([z, { source }]) => [z, source])),
+      hUnits: Object.fromEntries(names.map((n) => [n, horizontalUnit(unitOf(n))])),
     });
   }
 
@@ -1497,7 +1513,7 @@ export function createScopeView(container, o) {
     const rs = rects();
     const at = stagePoint(e);
     const p = paneAt(at.x, at.y);
-    if (xyz.isXYZ(p)) { xyz.wheel(p, e); return; } // forwarded from its legend: the 3D view zooms
+    if (xyz.isXYZ(p)) { xyz.wheel(p, e); return; } // from its legend or a drawing surface: the 3D view zooms
     const r = rs[p >= 0 ? p : 0];
     const f = Math.min(1, Math.max(0, (at.x - r.x) / r.w));
     const intent = scrollIntent(e);
@@ -1528,7 +1544,8 @@ export function createScopeView(container, o) {
 
   // Presses on the panes (zoom.js pressAction):
   //   pan        Alt/Option + left drag or middle drag (any annotation tool), one finger (touch,
-  //              Select tool): the windows the wheel would change there follow the pointer
+  //              Select tool): the windows the wheel would change there follow the pointer (none
+  //              over a 3D pane: its own view turns, dollies or pans its camera)
   //   zoom area  a plain left drag (Select tool) inside a pane: a grey box clamped to that pane;
   //              an area under 4 px (isZoomAreaDrag, on the clamped box) is a click and does
   //              nothing; Escape, pointercancel or a lost capture cancel it; on release the zoom
@@ -1545,9 +1562,11 @@ export function createScopeView(container, o) {
     if (!state.view || drag || !onPanes(e)) return;
     const at = stagePoint(e);
     const p = paneAt(at.x, at.y);
-    const action = pressAction(e, { tool: layer.getTool(), pane: p, onLegend: legendAt(at.x, at.y) >= 0 });
+    const action = pressAction(e, {
+      tool: layer.getTool(), pane: p, onLegend: legendAt(at.x, at.y) >= 0, on3D: xyz.isXYZ(p),
+    });
     if (!action) return;
-    // An XY or 3D pane has no zoom area (its traces are drawn against each other, not time).
+    // An XY pane has no zoom area (its traces are drawn against each other, not time).
     if (action === 'zoom' && !isTimePane(state.paneKind, p)) return;
     if (action === 'pan') {
       e.preventDefault();
@@ -1659,7 +1678,8 @@ export function createScopeView(container, o) {
   }
 
   // Double-click: the windows the wheel would change there go back home (global: homeView; own:
-  // the trace's home window, else homeView). Not undoable.
+  // the trace's home window, else homeView); over a 3D pane its camera does instead.
+  // Not undoable.
   // With a drawing tool too (its clicks make nothing, except the Text tool's: there the second
   // click lands in the new text).
   stage.addEventListener('dblclick', (e) => {
@@ -1669,7 +1689,12 @@ export function createScopeView(container, o) {
     if (legendAt(at.x, at.y) >= 0) return; // (the legend's button normally takes it)
     // The second press of a double-click dragged a zoom area: its dialog is open, keep the view.
     if (zoomShown || (editorOpen() && editor.kind === 'zoom')) return;
-    const targets = targetsAt(paneAt(at.x, at.y));
+    const p = paneAt(at.x, at.y);
+    if (xyz.isXYZ(p)) {
+      xyz.reset(p); // through a drawing tool's surface (on the view itself, onPanes left it to the view)
+      return;
+    }
+    const targets = targetsAt(p);
     if (targets.global && state.homeView) state.view = { ...state.homeView };
     for (const n of targets.own) {
       const home = state.homeWindow[n] ?? state.homeView;

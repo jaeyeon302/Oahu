@@ -347,7 +347,7 @@ async function syncScope(s) {
       keysEnabled: scopeOwnsKeys,
       onMemory: () => addNote(doc, { key: 'note.memory' }),
     });
-    // Undo/Redo follow the scope's one timeline (annotations and own time windows).
+    // Undo/Redo follow the scope's one timeline (annotations, own time windows, colours, zoom traces).
     scope.history.subscribe(renderAnnotateTools);
     applyLastPreset(doc);
     syncLayoutSelect();
@@ -498,9 +498,13 @@ async function saveImage() {
 // ---- sessions and presets -------------------------------------------------------------------
 let sessionFile = null;  // {name, size, fingerprint} of the open notebook
 let pendingJson = null;  // 'session' | 'preset' while the file picker is open
+// The session last opened on this notebook (validated): saving again keeps the fields this
+// version does not know (a newer version's), as validateSession keeps them on opening.
+let openedSession = null;
 
 async function rememberFile(s) {
   sessionFile = null;
+  openedSession = null; // a new notebook: a session opened on the last one is not its base
   if (s.kind === 'lnb' && s.blob) {
     sessionFile = { name: s.file.names[0], size: s.blob.size, fingerprint: await fileFingerprint(s.blob) };
   }
@@ -510,6 +514,7 @@ function saveSession() {
   if (!scope) return;
   const session = sessionFromState(scope.state, {
     file: sessionFile, annotations: scope.annotations.serialize(), plot3d: scope.plot3d.serialize(),
+    base: openedSession, // only its unknown fields: every known one is written from the state
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
 }
@@ -559,6 +564,7 @@ async function openJson(file) {
   syncLayoutSelect();
   if (v.value.annotations) scope.annotations.load(v.value.annotations);
   scope.history.clear(); // a restored session starts a new undo timeline
+  openedSession = v.value;
 }
 
 // ---------------------------------------------------------------------------------------------

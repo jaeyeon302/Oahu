@@ -709,6 +709,31 @@ test('preset: session unknown fields survive and the base keeps them when saving
   assert.equal(again.file, null);
 });
 
+test('preset: saving again with the opened session as base adds its unknown fields and nothing else', () => {
+  // main.js saveSession passes the whole session opened on this notebook as base: every field this
+  // version knows must come from the state (and the save's own file, annotations, cameras), even
+  // when the opened session holds another value or the state writes none (lineModes).
+  const w = (tStart, tEnd) => ({ tStart, tEnd });
+  const opened = validateSession(roundTrip({
+    schema: 'oahu.session/1', createdWith: 'oahu 9.9.9', file: { name: 'other.lnb', size: 5, fingerprint: FP },
+    grid: { rows: 2, cols: 2 }, paneOf: { C1: 3 }, visible: { C1: false }, colors: { C1: '#123456' },
+    lineWidths: { C1: 3 }, lineModes: { C1: 'dots' }, frames: { C1: { center: 9, perDiv: 9 } }, view: w(1, 2),
+    zeroLevels: [1], legendCorners: { 0: 'bl' }, legendArrangements: { 0: '2xN' }, legendFontSize: 20,
+    annotations: { schema: 'oahu.annotations/1', items: [] }, plot3d: CAMERA, windows: { F1: w(3, 4) },
+    zooms: [{ name: 'Zc1', source: 'C1', window: w(0, 1) }], aliases: { C1: 'old name' }, panes: { 1: { kind: 'xy' } },
+    cursors: [{ t: 1e-3 }], futureFlag: true,
+  })).value;
+  const plainState = { ...scopeState(), window: {}, zoom: {}, paneKind: {} };
+  const o = { file: { name: 'run.lnb', size: 10, fingerprint: FP }, annotations: NOTES, plot3d: null };
+  const plain = sessionFromState(plainState, o);
+  for (const k of Object.keys(plain)) assert.ok(Object.hasOwn(opened, k), `the opened session has ${k}`);
+  assert.ok(Object.hasOwn(opened, 'lineModes') && !Object.hasOwn(plain, 'lineModes'), 'a field the state writes none of');
+  const again = sessionFromState(plainState, { ...o, base: opened });
+  assert.deepEqual(again, { ...plain, cursors: [{ t: 1e-3 }], futureFlag: true });
+  // Without an opened session (a new notebook) nothing is added.
+  assert.deepEqual(sessionFromState(plainState, { ...o, base: null }), plain);
+});
+
 test('preset: a partial or damaged session keeps what is usable', () => {
   const r = validateSession({
     schema: 'oahu.session/1',

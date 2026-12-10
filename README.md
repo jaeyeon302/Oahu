@@ -34,49 +34,134 @@ parts, missing trigger times) appear at the top of the notebook.
 
 - **Layout** (Scope tab toolbar) switches between the scope's original grid (for example
   "Original (Quattro)") and 1 × 1, 2 × 1, 3 × 1, 4 × 1, 8 × 1, 2 × 2, 2 × 3, 4 × 2 and 4 × 4
-  (rows × columns). Traces on panes that disappear gather in the last pane.
-- To move a trace to another pane, drag its box in the descriptor strip onto that pane.
+  (rows × columns). Traces on panes that disappear gather in the last pane. A grid that is not
+  one of these (an LNB session or display preset can bring one, for example 4 × 3) shows as one
+  more choice.
+- To move a trace to another pane, drag its box in the descriptor strip onto that pane (a Time
+  pane; an XY or 3D pane takes a box only on an axis slot).
+- **Pane type**: a pane shows time traces (**Time**, the default), Y against X (**XY**) or a 3D
+  line (**3D**). Choose it in the pane's legend settings (click the legend); see
+  [XY and 3D panes](#xy-and-3d-panes).
 
-<!-- TODO(merge): XY and 3D panes (layout choices, what they show, how to pick the traces). -->
+### XY and 3D panes
+
+Click a pane's legend and choose **XY** or **3D** under **Pane type**, with a trace for each axis
+(**None** leaves an axis empty). Choosing the type fills in its empty axes: first with the pane's
+own traces that are on, then with the other traces that are on, then with the rest of the
+notebook's traces (zoom traces included). A new 3D pane takes three traces; only a notebook with
+fewer than three traces gets time on X and its traces on Y and Z. The pane's time traces stay
+assigned to it and show again when you choose **Time**.
+
+- To put a trace on an axis, drag its box from the descriptor strip onto that axis's slot: X at the
+  bottom and Y at the left edge of an XY pane, X, Y and Z side by side at the bottom of a 3D pane.
+  The slots show while a box is dragged, and dashed for an axis that has no trace yet. `Esc`
+  cancels the drag. Zoom traces work as axes too, and the traces on the axes need not be on.
+- **XY**: Y against X, in the Y trace's color, on the X trace's scale across the 10 divisions and
+  the Y trace's across the 8. It shows the time window of the X trace (its own, or the timebase
+  window), where both records have samples; Y is interpolated at X's sample times. The legend
+  shows the time/div and `X <name> <scale> · Y <name> <scale>`, with a note when the plot is
+  approximate (raw samples not read yet), when the traces have no common time range, or when it
+  is decimated (above 262,144 points, 1 in n X samples). Point at the curve to read the X, Y and
+  time of the nearest point. The curve has the Y trace's line width, and is drawn as dots when the
+  Y trace is set to **Dots** or **Draw dots instead of a line** (in the same settings) is on.
+- In an XY pane the wheel, pans and double-click change the X trace's time window: its own, or
+  the timebase window when X follows it (which moves the time panes that follow it too).
+  `Shift`+wheel scales X and Y (with no trace selected). There is no zoom area and no zero levels.
+- **3D**: X, Y and Z are each a trace or **Time** (time on one axis at most), drawn as one line in
+  the color of the Z trace (else Y's, else X's). It shows the time window of its first trace (in
+  X, Y, Z order), at most 1,000,000 points; the other traces are interpolated at its sample times.
+  After a wheel turn or pan in the time panes, the 3D line follows once the window stops changing.
+- In a 3D pane, drag to rotate, use the wheel or a middle-drag to zoom, right-drag or
+  `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
+  finger rotates, two fingers zoom and pan, a double-tap goes back). These move only the 3D view,
+  not the time window; with a drawing tool, the wheel and double-click still act on the 3D view.
+  Point at the line to read the values of the nearest point. The buttons at
+  its top: **XY**, **XZ**, **YZ** and **ISO** views, **Perspective** (off: orthographic), **Dots**,
+  **1:1** (the same scale on all three axes, when they share a unit) and **All** (instead of the
+  time window, the whole time range that all its traces cover; of a sequence trace, its first
+  segment).
+- Of a sequence (segmented) trace, XY and 3D panes use the first segment only; the legend says so.
+- 3D panes use three.js, which is loaded the first time a 3D pane opens.
+- Pane types stay with their panes when the layout changes; a pane that disappears gets its type
+  back when a later layout has it again. Traces that a smaller layout gathers onto its last pane go
+  to its last time pane instead when that pane is XY or 3D; with no time pane left, the last pane
+  becomes a time pane again. LNB sessions keep them with each 3D pane's view, and the
+  PNG image shows them. Display presets do not keep them.
 
 ### Time and zoom
 
-These gestures work over the panes while the **Select** tool is active (`S` or `Esc`):
+These gestures work over the time panes. The wheel, pans and double-click work with every
+annotation tool; a plain drag draws a zoom area with the **Select** tool (`S` or `Esc`) and an
+annotation with the others.
 
 | Gesture | Action |
 |---|---|
 | Mouse wheel | Zoom time about the pointer. |
 | Sideways scroll (two-finger swipe, tilt wheel) | Pan. |
-| Drag, `Alt`/`Option`+drag, or middle-button drag (touch: one finger) | Pan. |
+| `Alt`/`Option`+drag or middle-button drag (touch, **Select** tool: one finger) | Pan. |
+| Drag (**Select** tool) | Draw a zoom area, which makes [zoom traces](#zoom-traces). |
 | Double-click | Go back to the time window the notebook opened with. |
 | `Shift`+wheel | Vertical scale of the selected trace; with no trace selected, of every trace in the pane under the pointer. |
-
-<!-- TODO(merge): R15 stage 3. A plain left drag draws a zoom area and makes a zoom trace (Zc1, Zc2, ...);
-     panning keeps Alt/Option+drag, middle-button drag and sideways scroll. Update the table above. -->
 
 - **Timebase**: click the Timebase box in the descriptor strip to type the time/div and the center
   time (the time at the middle of the screen).
 - **Own time windows**: every trace except the channels (C1 to C16) can have its own time window.
   Click the trace's box and, under **Time**, clear **Follow the timebase** and type its Time/div and
-  Center time. Math, memory and zoom traces that the scope showed zoomed (Setup.lss
-  `Zoom.HorZoom` and `Zoom.HorPos`) open with that window.
+  Center time (typing clears the check box by itself; clearing it without typing keeps the window
+  shown now). Tick **Follow the timebase** again to go back to the timebase window. A trace whose
+  horizontal axis is not time (for example an FFT, in Hz) has no **Time** section; its box and its
+  pane's legend show the horizontal scale per division in that unit.
+- Math, memory and zoom traces that the scope showed zoomed (Setup.lss `Zoom.HorZoom` and
+  `Zoom.HorPos`) open with that window, unless their horizontal axis is not time.
 - The wheel, pans and double-click act on the pane under the pointer: on the timebase window when the
   pane shows a trace that follows it (this moves every such trace, in every pane), and on the own
-  window of each trace in that pane that has one. A double-click sends an own window back to its
-  Setup.lss zoom, or else to the timebase window the notebook opened with.
-- Setting or clearing an own window can be undone (**Undo**, `Ctrl+Z` / `⌘Z`). Wheel, pan,
-  double-click, on/off, scales, names, pane moves and the layout are not undo steps.
+  window of each trace in that pane that has one. A double-click sends an own window back to where
+  it started (its Setup.lss zoom, or the zoom area of a zoom trace), or else to the timebase window
+  the notebook opened with.
+- Setting or clearing an own window is an undo step; wheel, pan and double-click are not (see
+  [Undo and redo](#undo-and-redo)).
 
-<!-- TODO(merge): R15 stage 2. Zoom traces (Zc): how one is made, its box and editor (Delete zoom),
-     its source trace, and that sessions keep them. Recheck the undo sentence above (are making and
-     deleting a zoom trace undo steps?). Sessions write own time windows, but scope.applyState still
-     ignores patch.window (and patch.zooms); once stage 2 restores them, add "and own time windows"
-     to the LNB session row (Saving) and to checklist row 11. -->
+### Zoom traces
+
+Zoom traces (`Zc1`, `Zc2`, …) show part of another trace in a time pane of your choice, with their
+own time window and scale. (The scope's own zoom traces are Z1 to Z8; a `Zc` name the notebook
+already uses is skipped.)
+
+1. With the **Select** tool, drag across a time pane. A gray zoom area follows the pointer, kept
+   inside the pane; `Esc` cancels it, and a drag of less than 4 px is a click.
+2. On release the **Zoom** dialog opens (over a pane that shows no trace, nothing happens). Under
+   **Waveforms**, tick the traces of that pane to zoom (at first the selected trace if it is in the
+   pane, else the first one). **Show in** is the time pane for the zoom traces (at first the first
+   time pane that shows no trace, else the same pane); XY and 3D panes are listed but cannot be
+   chosen.
+3. **OK** (`Enter`) makes one zoom trace per ticked trace, each with the lowest free number.
+   **Cancel**, `Esc` or a click outside makes nothing.
+
+Each zoom trace shows its source's samples: the area's time range becomes its own time window
+(time/div: the area's width / 10) and the area's value range its scale (unit/div: the height / 8).
+An area narrower than 4 px keeps the source's time window, one lower than 8 px its scale. It takes
+the source's color, line width, drawing mode and signal name. A zoom of a zoom trace shows the
+original trace's samples.
+
+- Its box follows the notebook's traces in the descriptor strip, in number order, and the first new
+  box gets the focus. It works like any other box: click it to edit it (its own time window under
+  **Time** included), move it, turn it off, drop it on an XY or 3D axis.
+- **Delete zoom** in its editor deletes it with its labels; annotations attached to it stay where
+  they are, attached to the pane. The focus goes to its source's box.
+- **Copy a trace**: hold `Alt` (`Option` on a Mac) as you drop a trace box onto a time pane. The
+  trace stays where it is, and a copy shows in that pane too: a zoom trace with the trace's time
+  window, scale, color, line width, drawing mode and signal name (without one, the trace's name; a
+  trace that follows the timebase gives a copy that follows it too). While `Alt` is down, the pane
+  outline is dashed and the box shows "+ Copy".
+- Making the zoom traces of one area, a copy, and deleting a zoom trace are one undo step each.
+- LNB sessions keep the zoom traces. Display presets and **Save ▾ ▸ Data (.mat, .dat, original
+  files)…** leave them out (it exports the notebook's own traces).
 
 ### Descriptor strip
 
 The strip under the panes looks like the one on the scope: one box per trace (name, signal name,
-scale and offset or time/div), then the **HD** (resolution), **Timebase** and **Trigger** boxes.
+scale and offset or time/div), the zoom traces after the notebook's own, then the **HD**
+(resolution), **Timebase** and **Trigger** boxes.
 
 - **Click** a trace box (or press `Enter` or `F2` on it) to select the trace and edit it. The box of
   the selected trace is wider, and `Shift`+wheel acts on that trace until you click an empty part of
@@ -86,14 +171,24 @@ scale and offset or time/div), then the **HD** (resolution), **Timebase** and **
   - **Label**: show a label on the waveform, with or without a box, and its text (empty: the signal
     name).
   - **Time** (not for channels): see [own time windows](#time-and-zoom).
-  - `Enter` or **Apply** applies; `Esc` or **Cancel** changes nothing.
+  - **Color**: swatches of the scope's channel colors (**Channels**, C1 to C8; **Channels, dark**,
+    C9 to C16) and function colors (**Functions**, F1 to F12), the last 8 colors you applied
+    (**Recent**), **Custom** (the browser's color chooser) and **Hex code** (3 or 6 hex digits).
+    The arrow keys, `Home` and `End` move between the swatches and `Space` or `Enter` picks one.
+    The trace shows the color while you choose; scope labels drawn in the trace's color follow it
+    when you apply.
+  - **Line**: the line width in px (1 to 16; − and + or the arrow keys step by 0.5) and
+    **Line** or **Dots** (a dot per sample; zoomed out, per pixel column).
+  - **Delete zoom** (zoom traces only): see [Zoom traces](#zoom-traces).
+  - `Enter` or **Apply** applies; `Esc`, **Cancel** or a click outside changes nothing, the color
+    included.
 - The **power button** on a box turns the trace on or off. A trace that is off is not drawn, and its
   box is faded.
-- **Drag** a box onto a pane to move the trace there (a trace that is off is turned on), or onto
-  another box to copy its scale and center to that trace. `Esc` cancels the drag.
-
-<!-- TODO(merge): track C. Trace color picker in the trace editor. -->
-<!-- TODO(merge): line width and dot mode of a trace, if they ship with the color picker. -->
+- **Drag** a box onto a time pane to move the trace there (a trace that is off is turned on), or
+  onto another box to copy its scale and center to that trace. With `Alt` (`Option` on a Mac) held
+  as you drop it on a time pane, a copy of the trace shows there instead
+  ([Zoom traces](#zoom-traces)). Dropped on an axis slot of an XY or 3D pane, the trace goes on
+  that axis; elsewhere on those panes a drop does nothing. `Esc` cancels the drag.
 
 ### Legends and zero levels
 
@@ -102,9 +197,10 @@ scale. Click the legend to set:
 
 | Setting | Choices |
 |---|---|
+| Pane type | Time, XY or 3D, with the traces on the axes ([XY and 3D panes](#xy-and-3d-panes)) |
 | Position | Top left, top right, bottom left, bottom right |
 | Arrangement | 1 × N (one row), 2 × N/2 (two rows), N × 1 (one column) |
-| Show zero levels | Marks the zero level of each trace in this pane |
+| Show zero levels | Marks the zero level of each trace in this pane (time panes) |
 | Font size | In px, for the legends of all panes |
 
 ### Annotations
@@ -131,38 +227,51 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   of their pane. A box around a label is off unless turned on (trace editor, or the label's
   properties bar).
 - Division labels saved by older versions still load; double-click one to edit it. No tool makes them.
-- **Undo** and **Redo** (toolbar, `Ctrl+Z` / `⌘Z`, `Ctrl+Shift+Z` / `⌘⇧Z`, `Ctrl+Y`) share one
-  history with the own time windows.
+- Annotation changes can be undone: see [Undo and redo](#undo-and-redo).
+
+### Undo and redo
+
+**Undo** and **Redo** (Scope tab toolbar, `Ctrl+Z` / `⌘Z`, `Ctrl+Shift+Z` / `⌘⇧Z`, `Ctrl+Y`) step
+through one history of up to 200 steps. The keys work on the Scope tab when no text field has the
+focus and no menu, dialog or editor is open. Undo steps are:
+
+- annotation changes (add, move, change, delete);
+- an **Apply** in the trace editor: its color, own time window and label change together, as one
+  step;
+- making the zoom traces of a zoom area, copying a trace with `Alt`/`Option`, and **Delete zoom**;
+- the trace colors a display preset changes (Undo right after **Open ▾ ▸ Display preset…** puts
+  back the colors only).
+
+Not undo steps: wheel, pan, double-click, the Timebase box, on/off, scales and centers, signal
+names, line widths and drawing modes, pane moves, pane types and axes, legend settings and the
+layout. Opening a notebook or an LNB session starts a new history.
 
 ### Saving
 
 | Save ▾ | What you get |
 |---|---|
-| **LNB session…** | `<notebook>.oahu.json` (`oahu.oahu.json` for `.trc` files, without the file name and fingerprint): how this notebook is arranged. Layout, pane and on/off of each trace, scales and centers, signal names, the timebase window, legends, zero levels and annotations. Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names and says so. |
-| **Display preset…** | `<title>.preset.json`: the look, for any notebook. Trace colors and line widths, the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size and the language. Open it with **Open ▾ ▸ Display preset…**. |
+| **LNB session…** | `<notebook>.oahu.json` (`oahu.oahu.json` for `.trc` files, without the file name and fingerprint): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own time windows, zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels and annotations. Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
+| **Display preset…** | `<title>.preset.json`: the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size and the language. Open it with **Open ▾ ▸ Display preset…**. |
 | **Data (.mat, .dat, original files)…** | The export dialog (below). |
-| **Image (PNG, 2×)** | What the Scope tab shows (panes with annotations, legends and zero levels, and the descriptor strip) at twice the screen resolution, named after the notebook. |
+| **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |
 
-<!-- TODO(merge): R15 stage 2. Own time windows are written to the session but restored only after
-     stage 2 (scope.applyState ignores patch.window); then add "and own time windows" to the LNB
-     session row. -->
-<!-- TODO(merge): track D. The last saved or opened display preset is applied when a notebook opens. -->
+When a notebook opens, the last display preset you saved or opened is applied to it as its Scope
+tab first shows (so not without WebGL 2), and a note at the top of the notebook says so. Undo does
+not take it back.
 
 The export dialog:
 
 | Option | Choices |
 |---|---|
-| Traces | The traces that are on, or were turned on since the notebook opened (turn a trace on to add it), with their point and segment counts |
+| Traces | The notebook's traces that are on or were shown since the notebook opened (turn a trace on to add it; a zoom trace or an XY or 3D axis adds the trace it shows), with their point and segment counts. The traces that are on are ticked. |
 | Range | Current view (the timebase window, or each trace's own window) or the full record |
 | Format | MATLAB `.mat` (all traces in one file); `.dat` with time and amplitude (the scope's MATLAB format); `.dat` with amplitude only; the notebook's original files (`.trc`, `.lss`, `.png`) |
 | File name | Title and number, as the scope names its files (`C1--Trace--00000.dat`) |
 
 Several files are saved as one ZIP. The dialog shows the size first and warns when an export is
 larger than 1 GiB. One trace's range may hold at most 256 MiB of samples; for more, choose
-Current view and zoom in.
-
-<!-- TODO(merge): track D memory budget. Recheck the Traces row and the 256 MiB limit if the budget
-     work changes which traces stay loaded or the limit. -->
+Current view and zoom in. The export reads the samples from the file, so a notebook too large to
+keep in memory (see the limits under [Supported files](#supported-files)) exports the same way.
 
 ### Language
 
@@ -172,11 +281,11 @@ remembers the choice.
 ### Requirements
 
 A current desktop version of Chrome or Edge (93+), Firefox (114+) or Safari (16.4+). Waveform plots
-need WebGL 2 (GPU acceleration). Without it, the app says so, lists these browsers and opens
-notebooks on the Traces tab; every **Save ▾** item and **Open ▾ ▸ LNB session…** and
-**Display preset…** are unavailable.
-
-<!-- TODO(merge): track D. What the Scope tab does without WebGL 2; recheck the unavailable items. -->
+need WebGL 2 (GPU acceleration). Without it, the app says so and lists these browsers, and
+notebooks open on the Traces tab; the Scope tab shows the same message instead of the waveforms,
+with its tools and Layout disabled. **Save ▾ ▸ Data (.mat, .dat, original files)…** still works:
+it first reads all the notebook's traces, then offers the full record of each. The other
+**Save ▾** items and **Open ▾ ▸ LNB session…** and **Display preset…** are unavailable.
 
 ## Privacy
 
@@ -185,10 +294,11 @@ notebooks on the Traces tab; every **Save ▾** item and **Open ▾ ▸ LNB sess
 - The published site loads Google Tag Manager to count page views. The page title is always
   "O‘ahu", and O‘ahu sends nothing about your files to it: no file names, no data.
 - Run locally (`localhost` or `127.0.0.1`), the page loads no analytics.
-- Fonts and libraries (Pretendard, MathJax for math, fflate for ZIP files) come from the jsDelivr CDN.
-  These requests carry nothing from your files.
-- The browser's local storage keeps only your language and the last display preset you saved or
-  opened.
+- Fonts and libraries (Pretendard, MathJax for math, fflate for ZIP files, three.js for 3D panes,
+  only once a 3D pane opens) come from the jsDelivr CDN. These requests carry nothing from your
+  files.
+- The browser's local storage keeps only your language, the last display preset you saved or
+  opened, and the last 8 trace colors you applied.
 - A saved LNB session contains the notebook's file name, size and a fingerprint (a hash of its first
   and last bytes), so that O‘ahu can tell whether the session belongs to the open file. Keep that in
   mind before sharing a session file.
@@ -201,6 +311,11 @@ notebooks on the Traces tab; every **Save ▾** item and **Open ▾ ▸ LNB sess
 | Legacy LabNotebook (ZIP archive) | Not yet. If the archive holds `.lnb` files, extract them and open those. |
 | Waveform `.trc` | One file or several at once. WAVEDESC templates `LECROY_2_2`, `LECROY_2_3` and `LECROY_2_4`; 8- or 16-bit samples; either byte order; sequence (segmented) records. |
 | `.oahu.json`, `.preset.json` | O‘ahu's own LNB sessions and display presets. |
+
+Sequence (segmented) records are drawn like the scope's Overlay display: every segment on one
+trigger-relative time axis, from its own trigger time, never joined to the next segment. With more
+than 64 segments in view, they are drawn as one band from the lowest to the highest segment at each
+time. Trace labels point at the first segment, in acquisition order, that has a point at their time.
 
 Known to work: notebooks saved by WaveRunner 8108HD and 8038HD oscilloscopes (MAUI firmware 9.9 and
 10.4) and the vendor's example notebooks from an MDA810A motor drive analyzer. Other MAUI
@@ -215,11 +330,14 @@ Limits:
   imaginary part, extrema floor, peak-detect pairs) is ignored. The trace's Warnings say so.
 - In a sequence record, a segment without a valid trigger time starts at the record's start time
   (`HORIZ_OFFSET`). The trace's Warnings (Traces tab) say so, and in a notebook also a note at the top.
-- The Scope tab does not yet show the segments of a sequence record apart.
-- XY grid modes are shown as their YT panes.
-
-<!-- TODO(merge): track E. Sequence segment display; drop the "not yet" line above. -->
-<!-- TODO(merge): XY and 3D panes; drop the "XY grid modes" line above. -->
+- Notebooks saved in an XY grid mode (XY, XYSingle, XYDual) open with their YT panes: O‘ahu does not
+  know which `Setup.lss` keys name the X and Y traces. Choose the traces with **Pane type** instead
+  ([XY and 3D panes](#xy-and-3d-panes)).
+- O‘ahu aims to keep the samples and min/max summaries it holds within about 512 MiB of memory,
+  plus up to 128 MiB of samples read from the file again. When a notebook needs more, a note at
+  the top says so: some traces then keep only their summaries, and zoomed-in views of them read
+  their samples from the file again, so they take a moment to draw. The summaries are always kept
+  (for very large notebooks with fewer levels), so such a notebook can still use more memory.
 
 ## Manual checklist
 
@@ -232,20 +350,21 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | 2 | Change **Layout** to 1 × 1, then to 4 × 4, then back to Original. | The panes change; traces from panes that disappeared are in the last pane. |
 | 3 | Drag a trace box onto another pane; drag one box onto another. | The trace moves; the second trace gets the first one's scale and center. |
 | 4 | Click a box: signal name `$i_{a}$`, scale `500m`, Apply. | Box, legend and waveform update; the name is shown as math. |
-| 5 | Wheel, drag, `Alt`+drag, middle-drag, sideways scroll, double-click; edit the Timebase box. | Time zooms, pans and resets; the Timebase box follows. |
+| 5 | Wheel, `Alt`+drag, middle-drag, sideways scroll, double-click; edit the Timebase box. | Time zooms, pans and resets; the Timebase box follows. |
 | 6 | Give a math trace its own time window; Undo, Redo. | Only that trace changes; Undo and Redo switch it back and forth. |
-| 7 | Annotate: arrow, line, rectangle, circle, text with `$…$` and Korean; move, change properties, delete; Undo, Redo. | Each step works and undoes. Korean input is not cut off. |
-| 8 | Click a legend: corner, arrangement, zero levels, font size. | The legend moves and changes; zero levels appear. |
-| 9 | Save ▾ ▸ Image. | The PNG matches the screen, strip included. |
-| 10 | Save ▾ ▸ Data: `.mat`, `.dat`, original files; current view and full record. | The files open in MATLAB or SciPy; several files come as one ZIP. A trace range over 256 MiB of samples asks for Current view instead. |
-| 11 | Save ▾ ▸ LNB session; reload, open the notebook, Open ▾ ▸ LNB session. | Layout, scales, names, the timebase window and annotations come back. |
-| 12 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. | Colors, layout, legend font size and language are applied. |
-| 13 | Switch to 한국어; reload. | The menus, tabs, editors and dialogs are in Korean (instrument terms such as Timebase stay as on the scope); the choice is kept. |
-| 14 | Open several `.trc` files at once. | They open together as one notebook. |
-
-<!-- TODO(merge): R15 stage 3. Row 5: a plain drag now draws a zoom area (Zc); add a row for making
-     and deleting a zoom trace. R15 stage 2: row 11 also gets "own time windows". Track D Layout
-     select sync: row 12 also checks that the Layout menu shows the new layout. -->
+| 7 | Drag across a pane; in the Zoom dialog tick two waveforms, choose an empty pane, OK; Undo, Redo; click a Zc box, **Delete zoom**. | Zc boxes appear and the pane shows the area's time and value range; Undo removes both, Redo brings them back; Delete zoom removes the trace and its labels. |
+| 8 | Hold `Alt` (`Option`) and drop a trace box on another pane. | Dashed outline and "+ Copy" while `Alt` is down; a Zc copy with the same window, scale and color shows there, and the trace stays where it was. |
+| 9 | Click a box: choose a color, line width `3`, Dots; Apply; Undo. | The trace shows the color while you choose, then is drawn as dots in it; Undo puts back the color only. |
+| 10 | Click a legend: Pane type XY; in another pane, 3D. Drop trace boxes on their axis slots; in the 3D pane drag, wheel, the view buttons, double-click. | The XY pane plots Y against X with a read-out under the pointer; the 3D pane loads, rotates, zooms (one step per wheel step), turns to each view and back to ISO, and the time panes do not move. |
+| 11 | Open a notebook or `.trc` with a sequence (segmented) record; wheel in and out. | Each segment starts at its own trigger time on one time axis and is not joined to the next; with more than 64 segments in view they show as one band. |
+| 12 | Annotate: arrow, line, rectangle, circle, text with `$…$` and Korean; move, change properties, delete; Undo, Redo. | Each step works and undoes. Korean input is not cut off. |
+| 13 | Click a legend: corner, arrangement, zero levels, font size. | The legend moves and changes; zero levels appear. |
+| 14 | Save ▾ ▸ Image (PNG, 2×). | The PNG matches the screen, XY and 3D panes and strip included (without the 3D view buttons, the read-outs and empty axis slots). |
+| 15 | Save ▾ ▸ Data (.mat, .dat, original files)…: `.mat`, `.dat`, original files; current view and full record. | The files open in MATLAB or SciPy; several files come as one ZIP. A trace range over 256 MiB of samples asks for Current view instead. |
+| 16 | Save ▾ ▸ LNB session; reload, open the notebook, Open ▾ ▸ LNB session. | Layout, scales, names, the timebase window, own time windows, zoom traces, XY and 3D panes and annotations come back. |
+| 17 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. Then open a third notebook. | Colors, line widths, layout, legend font size and language are applied, and the Layout menu shows the new layout. The third notebook opens with the preset applied and a note that says so. |
+| 18 | Switch to 한국어; reload. | The menus, tabs, editors and dialogs are in Korean (instrument terms such as Timebase stay as on the scope); the choice is kept. |
+| 19 | Open several `.trc` files at once. | They open together as one notebook. |
 
 ## Development
 
@@ -310,7 +429,7 @@ The directory is plain 7-bit ASCII XML (no BOM, no UTF-16):
 
 ```xml
 <XPCFDir><XPCFEntry index="0" filename="C1.trc" filepath="D:\...\C1.trc" type="2" attributes="1"
-  dataOffset="0" dataSize="20000361" lastWriteTime="134118975767050167"/>...</XPCFDir>
+  dataOffset="0" dataSize="1000359" lastWriteTime="133800000000000000"/>...</XPCFDir>
 ```
 
 - A stored file starts at absolute offset `80 + dataOffset` and is `dataSize` bytes long.

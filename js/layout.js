@@ -65,7 +65,8 @@ export function parsePreset(name) {
 
 /**
  * Grid shape for a MAUI GridMode. "Auto" (and unknown modes) use one grid per distinct UseGrid
- * value, stacked. XY modes are mapped to their YT part for now (XY panes come later).
+ * value, stacked. XY modes are mapped to their YT part: which Setup.lss keys name the X and Y
+ * traces is not known (panes.js TODO(GridMode XY)); the user sets XY panes up with "Pane type".
  */
 export function gridForMode(mode, usedGrids = 1) {
   const key = String(mode || '').toLowerCase().replace(/^xy/, '');

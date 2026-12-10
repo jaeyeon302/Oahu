@@ -525,6 +525,8 @@ export function createXYZPanes(o) {
      * view. The copy does not bubble: back on the stage it would be forwarded here again.
      */
     wheel: (p, e) => views.get(p)?.canvas.dispatchEvent(new (doc.defaultView.WheelEvent)('wheel', wheelInit(e))),
+    /** A double-click over 3D pane p that did not reach its view: its camera goes back (plot3d.js reset). */
+    reset: (p) => views.get(p)?.plot?.reset(),
     legend,
     drawOverlay,
     sync,

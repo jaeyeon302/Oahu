@@ -162,6 +162,29 @@ test('descriptors: a non-channel trace with its own time window shows its own T/
   assert.equal(m.timebase.perDiv, '5.00\u202fms/div', 'the Timebase box keeps the global view');
 });
 
+test('descriptors: a trace whose horizontal unit is not seconds (an FFT in Hz) shows its scale in that unit', () => {
+  const m = quadModel({
+    names: ['C3', 'F1', 'F2', 'F3', 'Zc1'],
+    windows: { F2: { tStart: 0, tEnd: 1000 }, Zc1: { tStart: 0, tEnd: 2e-5 } },
+    frames: { F1: { center: 0, perDiv: 10 }, F2: { center: 0, perDiv: 20 }, F3: { center: 0, perDiv: 10 },
+      Zc1: { center: 0, perDiv: 20 } },
+    traces: { F1: amps, F2: { ...amps, vUnit: 'dB' }, F3: { ...amps, vUnit: 'dB' }, Zc1: { ...amps, vUnit: 'dB' } },
+    // As scope.js gives them (zoom.js horizontalUnit): F1 in seconds, F2 and F3 in Hz, the zoom
+    // trace Zc1 its source's; C3 a channel (always the timebase's).
+    hUnits: { C3: 'Hz', F1: 's', F2: 'Hz', F3: 'Hz', Zc1: 'Hz' },
+  });
+  const [c3, f1, f2, f3, zc1] = m.traces;
+  assert.deepEqual(c3.body, ['5.00\u202fV', '-7.5\u202fV'], 'a channel: V/div and offset');
+  assert.deepEqual(f1.body, ['10.0\u202fA', '5\u202fms']);
+  assert.deepEqual(f2.body, ['20.0\u202fdB', '100\u202fHz'], 'its own window, in Hz');
+  assert.deepEqual(f3.body, ['10.0\u202fdB/div', '5.00\u202fmHz/div'], 'selected; follows the view: its numbers in Hz');
+  assert.deepEqual(zc1.body, ['20.0\u202fdB', '2\u202fµHz']);
+  assert.equal(m.timebase.perDiv, '5.00\u202fms/div', 'the Timebase box stays in seconds');
+  // Without hUnits (unit not known yet) every box shows seconds, as before.
+  assert.deepEqual(quadModel({ names: ['F2'], windows: { F2: { tStart: 0, tEnd: 1000 } }, selected: null,
+    frames: { F2: { center: 0, perDiv: 20 } }, traces: { F2: amps } }).traces[0].body, ['20.0\u202fA', '100\u202fs']);
+});
+
 test('descriptors: a zoom trace whose source is not loaded yet takes the unit from the source\'s Setup.lss entry', () => {
   const model = (patch) => quadModel({
     names: ['C3', 'Zc1'], traces: {}, frames: { Zc1: { center: 0, perDiv: 0.5 } },

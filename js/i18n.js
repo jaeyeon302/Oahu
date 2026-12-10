@@ -220,7 +220,7 @@ export const dictionaries = {
     'zoom.editTitle': '확대: 확대할 파형 고르기',
     'zoom.title': '확대',
     'zoom.waveforms': '파형',
-    'zoom.showIn': '표시할 칸',
+    'zoom.showIn': '표시할 Pane',
     'zoom.pane': '{pane}번 Pane',
     'zoom.ok': '확인',
     'zoom.noneChosen': '파형을 하나 이상 고르세요.',

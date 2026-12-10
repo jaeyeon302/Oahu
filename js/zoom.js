@@ -51,6 +51,18 @@ export function isSecondsUnit(unit) {
   return typeof unit === 'string' && unit.trim().toLowerCase() === 's';
 }
 
+/**
+ * Unit a trace's horizontal scale is shown in (its box, its pane's legend): "s" while its
+ * horizontal unit (TRC HORUNIT) is not known yet or is seconds, else that unit (an FFT: "Hz").
+ * The scope draws every trace against the numbers of its time window, so a trace in Hz shows
+ * span / 10 Hz per division; the trace editor has no time fields for it (no time axis).
+ * @param {string|undefined} unit
+ * @returns {string}
+ */
+export function horizontalUnit(unit) {
+  return typeof unit !== 'string' || isSecondsUnit(unit) ? 's' : unit.trim();
+}
+
 const isWindow = (w) => w !== null && typeof w === 'object' && Number.isFinite(w.tStart) &&
   Number.isFinite(w.tEnd) && w.tEnd > w.tStart;
 
@@ -178,15 +190,17 @@ export function windowCenter(w) {
  *           (moved isZoomDrag px: the zoom area; less: a click, which does nothing)
  *   null    anything else: on a legend (a control), a plain press with a drawing tool (it draws),
  *           between panes for the zoom area, a right press, Ctrl/Meta + press (a context menu on
- *           macOS)
+ *           macOS), any press on a 3D pane (its wheel changes no time window, so no pan either:
+ *           with the Select tool its own view turns, dollies or pans its camera)
  * Pan works between panes too (on the global view). Annotation items under the pointer take their
  * own left press (without Alt) before it reaches the panes.
  * @param {{button:number, altKey?:boolean, ctrlKey?:boolean, metaKey?:boolean, pointerType?:string}} e
- * @param {{tool?:string, pane:number, onLegend?:boolean}} at   pane: index under the pointer, -1 none
+ * @param {{tool?:string, pane:number, onLegend?:boolean, on3D?:boolean}} at   pane: index under the
+ *        pointer, -1 none; on3D: that pane is a 3D pane
  * @returns {'pan'|'zoom'|null}
  */
-export function pressAction(e, { tool = 'select', pane, onLegend = false }) {
-  if (onLegend) return null;
+export function pressAction(e, { tool = 'select', pane, onLegend = false, on3D = false }) {
+  if (onLegend || on3D) return null;
   if (e.button === 1 || (e.button === 0 && e.altKey)) return 'pan';
   if (tool !== 'select') return null; // a plain press draws
   if (e.button === 0 && e.pointerType === 'touch') return 'pan';

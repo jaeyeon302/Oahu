@@ -1,6 +1,6 @@
 // One undo timeline for the scope view (DOM-free): annotation edits (annotate.js) and the scope's
-// own undoable commands (a trace's own time window, later the zoom traces) push steps here, so
-// Ctrl/⌘+Z always undoes the most recent action of either kind first.
+// own undoable commands (a trace's own time window, trace colours, the zoom traces) push steps
+// here, so Ctrl/⌘+Z always undoes the most recent action of either kind first.
 //
 // A step is a change that is already applied: {undo(), redo()}. Pushing one clears the redo list.
 // Steps pushed while a step is being undone or redone are ignored (the replay re-applies state; it

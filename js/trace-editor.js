@@ -2,16 +2,18 @@
 //   openTraceEditor()     one trace: its signal name (LaTeX $...$ allowed), vertical scale per
 //                         division, the value at the vertical center of the pane, the label that
 //                         follows the waveform (on/off, its box, its text; empty text shows the
-//                         channel name), for non-channel traces its own time window (Time/div,
-//                         Center time, or "Follow the timebase"), its colour (js/color-picker.js) and how
-//                         it is drawn (line width, line or dots). Opened by clicking a trace box.
+//                         signal name, else the trace name), for non-channel traces its own time
+//                         window (Time/div, Center time, or "Follow the timebase"), its colour
+//                         (js/color-picker.js) and how it is drawn (line width, line or dots); for a
+//                         zoom trace a "Delete zoom" button. Opened by clicking a trace box.
 //   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
 //                         the screen. Opened by clicking the Timebase box.
-//   openLegendEditor()    a pane's legend: its corner, its arrangement (one row, two rows, one
+//   openLegendEditor()    a pane's legend: the pane's type (Time, XY, 3D and their axes; xypane.js
+//                         paneTypeSection), its corner, its arrangement (one row, two rows, one
 //                         column), the pane's zero-level markers, and the font size of every
 //                         legend. Opened by clicking the legend.
-//   openZoomEditor()      a zoom area dragged on a pane (R15): the waveforms to zoom and the pane
-//                         to show them in.
+//   openZoomEditor()      a zoom area dragged on a pane (R15): the waveforms to zoom and the time
+//                         pane to show them in (XY and 3D panes are listed but cannot be chosen).
 // Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing. Only one popover
 // is open at a time.
 

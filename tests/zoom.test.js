@@ -1,9 +1,10 @@
 import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
-import { lssTimeWindow } from '../js/layout.js';
+import { initialView, lssTimeWindow } from '../js/layout.js';
+import { buildDescriptorModel } from '../js/descriptors.js';
 import {
-  isZoomName, zoomNumber, sortZoomNames, nextZoomName, canOwnWindow, isSecondsUnit, zoomWindow, panWindow,
+  isZoomName, zoomNumber, sortZoomNames, nextZoomName, canOwnWindow, isSecondsUnit, horizontalUnit, zoomWindow, panWindow,
   sameWindow, wheelDelta, scrollIntent, windowTargets, paneWindow, ownWindowAfterEdit, snapCenter, windowCenter, isZoomDrag, zoomArea,
   isZoomAreaDrag, zoomFromArea, zoomDialogDefaults, lssTraceWindows, pressAction,
 } from '../js/zoom.js';
@@ -35,6 +36,13 @@ test('own windows: every trace but the channels; seconds unit', () => {
   assert.equal(canOwnWindow(undefined), false);
   for (const u of ['S', 's', ' s ']) assert.equal(isSecondsUnit(u), true, u);
   for (const u of ['Hz', '', 'ms', 'V', null]) assert.equal(isSecondsUnit(u), false, String(u));
+});
+
+test('horizontal unit shown: seconds while unknown or seconds, else the trace\'s own', () => {
+  for (const u of [undefined, null, 'S', 's', ' s ']) assert.equal(horizontalUnit(u), 's', String(u));
+  assert.equal(horizontalUnit('Hz'), 'Hz');
+  assert.equal(horizontalUnit(' Hz '), 'Hz', 'trimmed');
+  assert.equal(horizontalUnit(''), '', 'blank: a bare number, not seconds');
 });
 
 test('window math: zoom about a fraction, minimum span, pan, same', () => {
@@ -135,6 +143,19 @@ test('press on the panes: pan, zoom-area candidate or nothing', () => {
     assert.equal(pressAction(mouse(1), { pane: 0, tool, onLegend: true }), null, `${tool}: not on a legend`);
   }
   assert.equal(pressAction(mouse(0), { pane: 2, tool: 'select' }), 'zoom');
+});
+
+test('press on a 3D pane: no pan and no zoom area with any tool (its own view takes the presses)', () => {
+  const mouse = (button, mods = {}) => ({ button, pointerType: 'mouse', ...mods });
+  for (const tool of ['select', 'arrow', 'line', 'rect', 'ellipse', 'text']) {
+    const at = { pane: 3, tool, on3D: true };
+    assert.equal(pressAction(mouse(0, { altKey: true }), at), null, `${tool}: Alt/Option + left`);
+    assert.equal(pressAction(mouse(1), at), null, `${tool}: middle button`);
+    assert.equal(pressAction(mouse(0), at), null, `${tool}: plain left`);
+    assert.equal(pressAction({ button: 0, pointerType: 'touch' }, at), null, `${tool}: a finger`);
+    // The other panes keep their pan.
+    assert.equal(pressAction(mouse(0, { altKey: true }), { pane: 0, tool, on3D: false }), 'pan', `${tool}: a time pane`);
+  }
 });
 
 test('zoom area: click threshold, clamped to the pane, any direction', () => {
@@ -242,6 +263,26 @@ test('Setup.lss own windows: skipped when trivial, invalid, or without a base wi
   assert.deepEqual(lssTraceWindows(lss(['F1.Zoom.HorZoom = 5']), ['F2'], base), {}, 'only the given names');
 });
 
+test('Setup.lss own windows: a trace that is off has its window too, and its box shows it before it is on', () => {
+  // scope.js seeds state.window from lssTraceWindows for every notebook trace when the view opens,
+  // shown or not, so the box of a function that is off shows its own T/div, not the timebase's,
+  // before it is turned on and loaded (stripModel: no data, no frame yet).
+  const setup = lss(['F2.Zoom.HorZoom = 5', 'F2.Zoom.HorPos = 0.1'],
+    { C1: {}, F1: {}, F2: { view: false, useGrid: 'YT2' } });
+  const names = ['C1', 'F1', 'F2'];
+  const iv = initialView(setup, names);
+  assert.deepEqual(iv.visible, { C1: true, F1: true, F2: false });
+  const windows = lssTraceWindows(setup, names, iv.time);
+  assert.deepEqual(Object.keys(windows), ['F2'], 'the window of a trace that is off');
+  assert.close((windows.F2.tEnd - windows.F2.tStart) / 10, 0.001, 1e-15);
+  const m = buildDescriptorModel({ names, lss: setup, visible: iv.visible, view: iv.time, windows });
+  const [, f1, f2] = m.traces;
+  assert.equal(f2.off, true);
+  assert.deepEqual(f2.body, ['—', '1\u202fms'], 'its own 1 ms/div while off, not 5 ms');
+  assert.deepEqual(f1.body, ['—', '5\u202fms'], 'a function without a window follows the timebase');
+  assert.equal(m.timebase.perDiv, '5.00\u202fms/div');
+});
+
 test('Setup.lss own windows: memory and zoom objects too', () => {
   const setup = parseLss(decodeText(buildLss({
     extra: [
@@ -298,7 +339,7 @@ test('i18n: the zoom dialog and the toolbar hint (R15 stage 3)', async () => {
   assert.equal(en['scope.hint'], 'Wheel: zoom time · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace · Double-click: reset');
   assert.equal(ko['scope.hint'], '휠: 시간 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스의 세로 배율 · 더블클릭: 처음 화면');
   assert.deepEqual([en['zoom.title'], ko['zoom.title']], ['Zoom', '확대']);
-  assert.deepEqual([en['zoom.showIn'], ko['zoom.showIn']], ['Show in', '표시할 칸']);
+  assert.deepEqual([en['zoom.showIn'], ko['zoom.showIn']], ['Show in', '표시할 Pane']);
   assert.deepEqual([en['zoom.pane'], ko['zoom.pane']], ['Pane {pane}', '{pane}번 Pane']);
   assert.deepEqual([en['zoom.noneChosen'], ko['zoom.noneChosen']], ['Choose at least one waveform.', '파형을 하나 이상 고르세요.']);
   for (const k of ['zoom.editTitle', 'zoom.waveforms', 'zoom.ok']) {

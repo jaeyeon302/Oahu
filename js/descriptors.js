@@ -253,11 +253,13 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  *        traces: such a box shows its own time/div (span / 10) instead of the view's
  * @param {Object<string, string>} [o.sources]  zoom traces' sources: a zoom trace whose samples are
  *        not loaded yet takes the unit from its source's Setup.lss entry
+ * @param {Object<string, string>} [o.hUnits]  unit the box of a non-channel trace shows its
+ *        horizontal per-division value in (zoom.js horizontalUnit: an FFT's "Hz"); missing: "s"
  * @returns {DescriptorModel}
  */
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
-  visible = null, progress = {}, windows = {}, sources = {},
+  visible = null, progress = {}, windows = {}, sources = {}, hUnits = {},
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -299,9 +301,11 @@ export function buildDescriptorModel({
       const ownWindow = own(windows, name);
       const ownSpan = ownWindow ? ownWindow.tEnd - ownWindow.tStart : NaN;
       const tPerDiv = ownSpan > 0 && Number.isFinite(ownSpan) ? ownSpan / 10 : timePerDiv;
+      // Its horizontal unit: seconds, or its own when it is known to be another (an FFT in Hz).
+      const hUnit = typeof own(hUnits, name) === 'string' ? own(hUnits, name) : 's';
       body = isSelected
-        ? [perDivText(perDiv ?? NaN, unit), perDivText(tPerDiv ?? NaN, 's')]
-        : [formatSI(perDiv ?? NaN, unit), formatSI(tPerDiv ?? NaN, 's', { trim: true })];
+        ? [perDivText(perDiv ?? NaN, unit), perDivText(tPerDiv ?? NaN, hUnit)]
+        : [formatSI(perDiv ?? NaN, unit), formatSI(tPerDiv ?? NaN, hUnit, { trim: true })];
     }
     // While the samples load, the body shows how far (the old strip did the same).
     const p = finite(own(progress, name));
