@@ -24,6 +24,7 @@ export const I18N = {
     'xy.noOverlap': 'No common time range',
     'xy.decimated': 'Decimated: 1 in {n} samples',
     'xy.loadFailed': 'Trace {name} could not be read',
+    'xy.firstSegment': '{name}: segment 1 of {count} only',
     'xy.points': 'Draw dots instead of a line',
     'xy.unassigned': 'XY: click here to choose X and Y, or drop traces on the axes',
     'xy.slot': '{axis}: {name}',
@@ -43,6 +44,7 @@ export const I18N = {
     'xy.noOverlap': '겹치는 시간 구간 없음',
     'xy.decimated': '샘플 {n}개 중 1개만 표시',
     'xy.loadFailed': '{name} 트레이스를 읽지 못함',
+    'xy.firstSegment': '{name}: 세그먼트 {count}개 중 1번만 사용',
     'xy.points': '선 대신 점으로 그리기',
     'xy.unassigned': 'XY: 여기를 눌러 X와 Y를 고르거나 축에 트레이스를 놓으세요',
     'xy.slot': '{axis}: {name}',
@@ -129,7 +131,9 @@ function clip(x0, y0, x1, y1) {
  * @param {{center:number, perDiv:number}} frameX  value at the pane's horizontal centre, units per division (10 divisions)
  * @param {{center:number, perDiv:number}} frameY  value at the pane's vertical centre, units per division (8 divisions)
  * @param {number[]} color  rgba 0..1
- * @param {{dots?: number}} [o]  dots > 0: unconnected dots this many CSS px wide instead of a line
+ * @param {{dots?: number, style?: {width:number, mode:string}}} [o]  dots > 0: unconnected dots this
+ *        many CSS px wide instead of a line; style: the line's (line-style.js lineStyleOf; omitted:
+ *        the 1 px hairline)
  */
 export function drawXY(renderer, rect, pair, frameX, frameY, color, o = {}) {
   const n = Math.min(pair.xs.length, pair.ys.length);
@@ -144,7 +148,8 @@ export function drawXY(renderer, rect, pair, frameX, frameY, color, o = {}) {
   let runStart = 0;
   const flush = () => {
     if (len > runStart) {
-      renderer.drawRaw(rect, xsOut.subarray(runStart, len), codesOut.subarray(runStart, len), len - runStart, XY_SCALE, color);
+      renderer.drawRaw(rect, xsOut.subarray(runStart, len), codesOut.subarray(runStart, len), len - runStart, XY_SCALE, color,
+        o.style ? { width: o.style.width, mode: 'line' } : null);
     }
     runStart = len;
   };
@@ -197,4 +202,17 @@ function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots) {
  */
 export function xyCaption(t, x, y) {
   return t('xy.caption', { x: x.name, xDiv: formatPerDiv(x.perDiv, x.unit), y: y.name, yDiv: formatPerDiv(y.perDiv, y.unit) });
+}
+
+/**
+ * Legend note of an XY or 3D pane for a sequence trace on one of its axes: the pairs use its first
+ * segment only (align.js alignedSeries / xyPairs, segment 0), e.g. "C4: segment 1 of 80 only".
+ * null for a single sweep or a trace not loaded.
+ * @param {(key:string, vars?:Object) => string} t
+ * @param {string} name   the trace (as the other notes name it)
+ * @param {Object} [data] its TraceData (segment count: segmentCount or header.segmentCount)
+ */
+export function firstSegmentNote(t, name, data) {
+  const count = data?.segmentCount ?? data?.header?.segmentCount ?? 1;
+  return count > 1 ? t('xy.firstSegment', { name, count }) : null;
 }

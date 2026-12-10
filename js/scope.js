@@ -34,7 +34,9 @@ import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImage
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
 } from './descriptors.js';
-import { isTimePane, keepPaneKinds, setPaneKind, assignAxis } from './panes.js';
+import {
+  isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane,
+} from './panes.js';
 import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
 
@@ -147,17 +149,19 @@ export function createScopeView(container, o) {
   const legendBounds = [];
 
   // XY panes (xypane.js): pairs, drawing, legend lines, axis slots, read-out. A zoom trace on an
-  // axis reads its source's samples (dataOf); one that is deleted leaves its axis unassigned (an
-  // unknown name), so undo puts it back.
+  // axis reads its source's samples (dataOf); deleting it empties its axes (deleteZoom: a new zoom
+  // trace that reuses the name is not plotted there), and undo puts it back on them.
   const xy = createXYPanes({
     renderer, ctx, state, t, windowOf, displayName, load, font: legendFont,
     traceData: (n) => dataOf(n),
+    progressOf: (n) => progressOf(n),
     names: () => names,
   });
   // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
   const xyz = createXYZPanes({
     overlay, ctx, state, t, windowOf, displayName, load, schedule, font: legendFont,
     traceData: (n) => dataOf(n),
+    progressOf: (n) => progressOf(n),
     names: () => names,
   });
   let xyDrop = null;        // while a box is dragged: {pane, axis} of the XY/3D axis slot under it (pane -1: none)
@@ -383,6 +387,10 @@ export function createScopeView(container, o) {
   function addZoomsStep(specs) {
     const list = specs.map((spec) => spec.name);
     let shown = specs; // as they are when the step is redone (undo keeps their last state)
+    // An XY or 3D axis may still name a zoom trace that is gone (its creation was undone): a new
+    // zoom trace that reuses the name must not show up there.
+    const kinds = keepPaneTraces(state.paneKind, (m) => names.includes(m));
+    if (kinds !== state.paneKind) { state.paneKind = kinds; xy.clear(); }
     addZooms(shown);
     history.push({
       undo: () => { shown = list.map(zoomSpec); removeZooms(list); },
@@ -416,7 +424,9 @@ export function createScopeView(container, o) {
       isFraction(area.fx0) && isFraction(area.fx1) && isFraction(area.fy0) && isFraction(area.fy1) &&
       area.fx0 <= area.fx1 && area.fy0 <= area.fy1;
     if (!ok || !Array.isArray(sources)) return [];
-    const dest = inGrid(target) ? target : inGrid(pane) ? pane : 0;
+    // (Not an XY or 3D pane: it draws no time traces.)
+    const timePane = (q) => inGrid(q) && isTimePane(state.paneKind, q);
+    const dest = timePane(target) ? target : timePane(pane) ? pane : 0;
     const taken = takenNames();
     const specs = [];
     for (const s of new Set(sources)) {
@@ -466,14 +476,16 @@ export function createScopeView(container, o) {
 
   /**
    * Delete zoom trace n with its labels, as one undo step (annotations anchored on it become pane
-   * anchors where its window and frame put them; see detachTraceEdits); the focus goes to its
-   * source's box. Returns whether it was deleted.
+   * anchors where its window and frame put them; see detachTraceEdits); the XY and 3D axes that
+   * plot it become empty (undo puts it back on those still empty); the focus goes to its source's
+   * box. Returns whether it was deleted.
    */
   function deleteZoom(n) {
     if (!isZoom(n)) return false;
     const source = state.zoom[n].source;
     let spec = null;
     let before = null; // the annotations before they were detached from it
+    let axes = [];     // [pane, axis] that plotted it
     // Done, and redone, from the state of that moment (its window, frame and pane may change after
     // an undo without an undo step): the annotation edits are worked out each time.
     history.perform({
@@ -484,10 +496,18 @@ export function createScopeView(container, o) {
           else annotations.update(edit.id, edit.patch);
         }
         spec = zoomSpec(n);
+        axes = Object.entries(state.paneKind ?? {}).flatMap(([p, e]) =>
+          (PANE_AXES[e?.kind] ?? []).filter((a) => e[a] === n).map((a) => [Number(p), a]));
+        state.paneKind = keepPaneTraces(state.paneKind, (m) => m !== n);
+        if (axes.length) xy.clear();
         removeZooms([n]);
       },
       undo: () => {
         addZooms([spec]);
+        for (const [p, a] of axes) {
+          if (paneKindOf(state.paneKind, p)[a] === null) state.paneKind = assignAxis(state.paneKind, p, a, n);
+        }
+        if (axes.length) xy.clear();
         annotations.replace(before);
       },
     });
@@ -1460,9 +1480,11 @@ export function createScopeView(container, o) {
   // annotation tool other than Select the layer's drawing surface lies over the canvas, and its
   // wheel turns, double-clicks and the presses it leaves (middle button, Alt/Option + left) come up
   // from there. Not from a control on the stage: a legend's button (it forwards its wheel turns to
-  // the canvas), the properties bar, a text or label being edited.
+  // the canvas), the properties bar, a text or label being edited. Nor from a 3D pane's view
+  // (xyzpane.js host): its canvas takes its own wheel, drags and double-click (plot3d.js), which
+  // must not also zoom, pan or reset the time panes' windows.
   const onPanes = (e) => e.target instanceof Element &&
-    !e.target.closest('button, input, textarea, select, .oahu-annotation-properties');
+    !e.target.closest('button, input, textarea, select, .oahu-annotation-properties, .scope-3d');
   /** A pointer event in CSS px of the stage (also outside it while the pointer is captured). */
   function stagePoint(e) {
     const box = overlay.getBoundingClientRect();
@@ -1513,9 +1535,11 @@ export function createScopeView(container, o) {
   //              dialog opens (openZoom)
   let drag = null; // {kind: 'pan', id, x, w, view, own} | {kind: 'zoom', id, pane, start, area}
   let zoomShown = null; // the zoom area drawn ({pane, fx0, fx1, fy0, fy1, ...}): dragged or in its dialog
-  // A middle press must not start the browser's autoscroll (Windows) or paste (Linux).
-  stage.addEventListener('mousedown', (e) => { if (e.button === 1 && onPanes(e)) e.preventDefault(); });
-  stage.addEventListener('auxclick', (e) => { if (e.button === 1 && onPanes(e)) e.preventDefault(); });
+  // A middle press must not start the browser's autoscroll (Windows) or paste (Linux), on a 3D
+  // view's canvas either (its middle drag dollies the camera).
+  const stageMiddlePress = (e) => e.button === 1 && (onPanes(e) || e.target.classList?.contains('scope-3d-plot'));
+  stage.addEventListener('mousedown', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
+  stage.addEventListener('auxclick', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
   // (The drag's moves and release come to the overlay, which captures the pointer.)
   stage.addEventListener('pointerdown', (e) => {
     if (!state.view || drag || !onPanes(e)) return;
@@ -1604,9 +1628,11 @@ export function createScopeView(container, o) {
     };
     if (!inPane.length) { zoomShown = null; schedule(); return; }
     const paneCount = state.grid.rows * state.grid.cols;
+    // XY and 3D panes draw no time traces: never the default, and not offered.
+    const notTime = Array.from({ length: paneCount }, (_, q) => q).filter((q) => !isTimePane(state.paneKind, q));
     const defaults = zoomDialogDefaults({
       inPane, selected: state.selected, paneCount, sourcePane: p,
-      occupied: names.filter((n) => state.visible[n]).map((n) => state.paneOf[n]),
+      occupied: [...names.filter((n) => state.visible[n]).map((n) => state.paneOf[n]), ...notTime],
     });
     zoomShown = { pane: p, ...area };
     schedule();
@@ -1618,6 +1644,7 @@ export function createScopeView(container, o) {
       traces: inPane.map((n) => ({ name: n, label: aliasOf(n), color: state.color[n] })),
       checked: defaults.checked,
       paneCount,
+      disabledPanes: Object.fromEntries(notTime.map((q) => [q, t(`pane.kind.${paneKindOf(state.paneKind, q).kind}`)])),
       target: defaults.target,
       t,
       onApply: ({ sources, target }) => {
@@ -1767,15 +1794,18 @@ export function createScopeView(container, o) {
     render: () => render(),
     exportCanvas,
     /**
-     * Change the pane grid; traces on panes that disappear move to the last pane. Panes that still
-     * exist keep their zero-level setting and legend corner and arrangement.
+     * Change the pane grid; traces on panes that disappear move to the last pane (to the last time
+     * pane when that one is an XY or 3D pane: panes.js gatherOnTimePane). Panes that still exist
+     * keep their zero-level setting and legend corner and arrangement.
      */
     setGrid(grid) {
       // The zoom dialog lists the panes, and its area belongs to one: it closes.
       if (editorOpen() && editor.kind === 'zoom') closeEditor();
       state.grid = grid;
-      state.paneOf = reassignPanes(state.paneOf, grid.rows * grid.cols);
-      state.paneKind = keepPaneKinds(state.paneKind, grid.rows * grid.cols, paneKindsAside);
+      const count = grid.rows * grid.cols;
+      // Traces of the panes that are gone: onto the last pane, or the last time pane before it.
+      ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(state.paneOf,
+        reassignPanes(state.paneOf, count), keepPaneKinds(state.paneKind, count, paneKindsAside), count));
       xy.clear();
       keepZeroLevels();
       keepLegendSettings();
@@ -1798,6 +1828,7 @@ export function createScopeView(container, o) {
       closeEditor();
       const { alias, window: windows, zooms, ...rest } = patch;
       const colors = state.color;
+      const paneOfBefore = state.paneOf;
       if (rest.paneKind) paneKindsAside = {};   // a session's panes replace the set-aside ones
       Object.assign(state, rest);
       // Changed colours (a preset's) as one undo step, so the scope labels follow them: a colour
@@ -1829,6 +1860,11 @@ export function createScopeView(container, o) {
       keepZeroLevels();
       keepLegendSettings();
       state.paneKind = keepPaneKinds(state.paneKind, state.grid.rows * state.grid.cols, paneKindsAside);
+      // A preset's layout (its paneOf is the current one, reassigned; a session brings its own panes).
+      if (rest.grid && rest.paneOf && !rest.paneKind) {
+        ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(paneOfBefore, state.paneOf,
+          state.paneKind, state.grid.rows * state.grid.cols));
+      }
       xy.clear();
       for (const n of names) if (state.visible[n]) load(n);
       refreshStrip();

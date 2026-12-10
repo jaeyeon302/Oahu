@@ -15,10 +15,12 @@
 // (once per trace until the pane's entry changes: a trace that cannot be read is named in the
 // legend, not retried every frame). Above XY_MAX_POINTS pairs every stride-th X sample is kept and
 // the legend says so; entry.mode 'points' draws dots instead of a line (no chords between the
-// kept samples).
+// kept samples). The curve takes the Y trace's line width and mode (line-style.js lineStyleOf):
+// dots when the trace is drawn as dots or the pane's entry.mode is 'points'. A sequence trace on
+// an axis gives its first segment only (align.js), and the legend says so.
 
 import { xyPairs } from './align.js';
-import { drawXY, xyCaption } from './xyview.js';
+import { drawXY, xyCaption, firstSegmentNote } from './xyview.js';
 import { formatPerDiv } from './view.js';
 import { UNIT_SPACE } from './format.js';
 import {
@@ -26,11 +28,10 @@ import {
   defaultXYAxes, defaultXYZAxes, createLoadGate,
 } from './panes.js';
 import { hexToRgba } from './plot.js';
+import { lineStyleOf, dotSize } from './line-style.js';
 
 /** Most XY pairs drawn per pane (X samples are decimated above this). */
 export const XY_MAX_POINTS = 262144;
-/** Dot size of an XY pane drawn as dots (CSS px). */
-const DOT = 2;
 const DROP = '#178BE9';      // drop-target blue, as the pane outline while a box is dragged
 const MUTED = '#707070';
 
@@ -40,6 +41,8 @@ const MUTED = '#707070';
  * @param {CanvasRenderingContext2D} o.ctx     the overlay (CSS px transform set by the scope)
  * @param {Object} o.state                     scope state (paneKind, frame, color, progress)
  * @param {(n:string) => Object|undefined} o.traceData   loaded TraceData of a trace
+ * @param {(n:string) => (number|undefined)} [o.progressOf]  loading progress of a trace (a zoom
+ *        trace: its source's); default state.progress[n]
  * @param {(n:string) => ({tStart:number,tEnd:number}|null)} o.windowOf
  * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
  * @param {(n:string) => void} o.load           start loading a trace (no-op when loading/loaded)
@@ -52,6 +55,8 @@ export function createXYPanes(o) {
   const cache = new Map();   // pane -> {dx, dy, tStart, tEnd, pair}
   let hover = null;          // {pane, index}
   const gate = createLoadGate((n) => o.load(n));
+  // Loading progress of a trace (a zoom trace: its source's), undefined when it is not loading.
+  const progressOf = o.progressOf ?? ((n) => state.progress?.[n]);
 
   const kindOf = (p) => paneKindOf(state.paneKind, p);
   const isXY = (p) => kindOf(p).kind === 'xy';
@@ -87,7 +92,11 @@ export function createXYPanes(o) {
     const { x, y } = axes(p);
     const fx = x && state.frame[x], fy = y && state.frame[y];
     if (!pair || !fx || !fy) return;
-    drawXY(o.renderer, rect, pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots: kindOf(p).mode === 'points' ? DOT : 0 });
+    // As the Y trace is drawn in the time panes (line-style.js): its width, and dots when it is
+    // drawn as dots or the pane's "Draw dots" is on (the trace's dot size, 2 px at width 1).
+    const style = lineStyleOf(state, y);
+    const dots = kindOf(p).mode === 'points' || style.mode === 'dots' ? dotSize(style.width) : 0;
+    drawXY(o.renderer, rect, pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots, style });
   }
 
   /**
@@ -111,8 +120,12 @@ export function createXYPanes(o) {
       });
     }
     const note = (text) => lines.push({ text, color: MUTED, math: false });
-    const failed = [x, y].find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), state.progress?.[n] !== undefined));
+    const failed = [x, y].find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     if (failed) { note(o.t('xy.loadFailed', { name: failed })); return lines; }
+    for (const n of new Set([x, y])) {
+      const seq = firstSegmentNote(o.t, n, o.traceData(n));
+      if (seq) note(seq);
+    }
     const pair = cache.get(p)?.pair;
     if (pair && pair.xs.length === 0) note(o.t('xy.noOverlap'));
     else if (pair?.approximate) note(o.t('xy.approximate'));

@@ -94,7 +94,8 @@ export const isTimePane = (map, p) => paneKindOf(map, p).kind === 'yt';
 /**
  * The map after a layout change to `paneCount` panes. Panes that still exist keep their kind (time
  * panes included: layout.js reassignPanes moves the traces of the panes that are gone onto the last
- * pane, which must stay a time pane then, or they would all be hidden). The kinds of the panes
+ * pane, which must stay a time pane then, or they would all be hidden; when the last pane is an XY
+ * or 3D pane, gatherOnTimePane moves them on). The kinds of the panes
  * that are gone are set aside in `aside` (pane index -> entry, mutated) and come back when a later
  * layout has those panes again (new panes: no trace is on them). Without `aside` they are dropped.
  * @param {Object} map
@@ -122,6 +123,35 @@ export function keepPaneKinds(map, paneCount, aside = null) {
     }
   }
   return out;
+}
+
+/**
+ * After a layout change to `paneCount` panes: the traces that layout.js reassignPanes moved onto
+ * the last pane, when that pane is an XY or 3D pane (it draws no time traces, so they would all be
+ * hidden), go to the last time pane instead; when no pane is a time pane, the last pane becomes
+ * one (its kind is dropped, not set aside: it holds the traces now).
+ * @param {Object<string, number>} before  trace -> pane before the change
+ * @param {Object<string, number>} after   reassignPanes(before, paneCount)
+ * @param {Object} kinds                   the pane kinds after the change (keepPaneKinds)
+ * @param {number} paneCount
+ * @returns {{paneOf: Object<string, number>, paneKind: Object}}  `after` and `kinds` themselves
+ *          when nothing changes
+ */
+export function gatherOnTimePane(before, after, kinds, paneCount) {
+  const last = paneCount - 1;
+  const moved = Object.keys(after ?? {}).filter((n) => after[n] === last &&
+    isObject(before) && Object.hasOwn(before, n) && before[n] > last);
+  if (!moved.length || isTimePane(kinds, last)) return { paneOf: after, paneKind: kinds };
+  let to = last - 1;
+  while (to >= 0 && !isTimePane(kinds, to)) to--;
+  if (to < 0) {
+    const paneKind = { ...kinds };
+    delete paneKind[last];
+    return { paneOf: after, paneKind };
+  }
+  const paneOf = { ...after };
+  for (const n of moved) paneOf[n] = to;
+  return { paneOf, paneKind: kinds };
 }
 
 /**

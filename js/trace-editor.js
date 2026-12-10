@@ -243,8 +243,10 @@ export function openTraceEditor(o) {
     <fieldset class="trace-editor-time">
       <legend data-k="trace.time"></legend>
       <label class="trace-editor-check"><input name="follow" type="checkbox"><span data-k="trace.follow"></span></label>
-      <label><span data-k="timebase.perDiv"></span><input name="timePerDiv" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
-      <label><span data-k="timebase.center"></span><input name="timeCenter" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+      <div class="trace-editor-time-row">
+        <label><span data-k="timebase.perDiv"></span><input name="timePerDiv" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+        <label><span data-k="timebase.center"></span><input name="timeCenter" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+      </div>
     </fieldset>
     <fieldset class="trace-editor-color"><legend></legend></fieldset>
     <p class="trace-editor-hint"></p>
@@ -680,6 +682,8 @@ function signalNameNodes(doc, text) {
  *        signal name, shown after the trace name when it differs)
  * @param {string[]} o.checked                traces ticked at first
  * @param {number} o.paneCount
+ * @param {Object<number, string>} [o.disabledPanes]  panes that cannot show the zooms (XY, 3D):
+ *        pane -> its kind's name, shown after the pane's and the choice disabled
  * @param {number} o.target                   pane chosen at first (0-based, shown 1-based)
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{sources:string[], target:number}) => void} o.onApply  sources in o.traces order
@@ -745,6 +749,11 @@ export function openZoomEditor(o) {
     const option = doc.createElement('option');
     option.value = String(p);
     option.textContent = o.t('zoom.pane', { pane: p + 1 });
+    const kind = o.disabledPanes?.[p];
+    if (typeof kind === 'string') {
+      option.disabled = true;
+      option.textContent += ` (${kind})`;
+    }
     select.append(option);
   }
   select.value = String(o.target >= 0 && o.target < o.paneCount ? o.target : 0);

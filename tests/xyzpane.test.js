@@ -2,7 +2,7 @@ import { test, assert } from './harness.js';
 import {
   TIME_AXIS, paneKindsOf, keepPaneTraces, setPaneKind, assignAxis, defaultXYZAxes, xyzPlan, xyzSlots, slotAt, camerasOf,
 } from '../js/panes.js';
-import { xyzData, XYZ_MAX_POINTS, I18N } from '../js/xyzpane.js';
+import { xyzData, XYZ_MAX_POINTS, I18N, wheelInit } from '../js/xyzpane.js';
 import { I18N as PLOT3D_I18N } from '../js/plot3d.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
 
@@ -140,4 +140,19 @@ test('xyz: strings exist in English and Korean with the same placeholders', () =
     const ph = (str) => (str.match(/\{\w+\}/g) ?? []).sort().join();
     for (const k of keys) assert.equal(ph(table.ko[k]), ph(table.en[k]), k);
   }
+});
+
+test('xyz: a wheel turn forwarded to the 3D canvas keeps its amounts and keys and does not bubble', () => {
+  const e = {
+    bubbles: true, cancelable: true, composed: true, deltaX: 0, deltaY: -50, deltaZ: 0, deltaMode: 0,
+    clientX: 120, clientY: 80, screenX: 200, screenY: 300, button: 0, buttons: 0,
+    ctrlKey: false, shiftKey: true, altKey: false, metaKey: false, target: {},
+  };
+  const init = wheelInit(e);
+  assert.equal(init.bubbles, false, 'back on the stage it would be forwarded again, without end');
+  assert.equal(init.cancelable, true);
+  assert.equal(init.deltaY, -50);
+  assert.equal(init.clientX, 120);
+  assert.equal(init.shiftKey, true);
+  assert.ok(!Object.hasOwn(init, 'target'));
 });

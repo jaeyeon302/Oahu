@@ -20,6 +20,7 @@
 // toolbar's "All", entry.range 'all': the whole range the traces cover) are kept,
 // the others are interpolated linearly there, inside the range all of them cover. At most
 // XYZ_MAX_POINTS points (plot3d.js decimateXYZ would keep extremes beyond its 1 M vertices).
+// A sequence trace gives its first segment only (align.js); the legend says so.
 // A new window (the time panes are zoomed or panned) is applied once it has stopped changing for
 // SETTLE ms, so the time panes stay fluid.
 //
@@ -29,6 +30,7 @@
 import { alignedSeries, overlapWindow } from './align.js';
 import { createPlot3D } from './plot3d.js';
 import { formatPerDiv } from './view.js';
+import { firstSegmentNote } from './xyview.js';
 import { PANE_AXES, TIME_AXIS, paneKindOf, setPaneKind, xyzPlan, xyzSlots, slotAt, camerasOf, createLoadGate } from './panes.js';
 
 /** Most aligned points per 3D pane. */
@@ -131,6 +133,20 @@ export function xyzData(plan, dataOf, window, o = {}) {
   return out;
 }
 
+/**
+ * WheelEventInit of the copy of wheel event `e` that a 3D view's canvas gets (createXYZPanes
+ * wheel): the amounts, position and modifier keys of `e`; it does not bubble (the scope's stage
+ * would forward it to the canvas again, without end) and can be cancelled (OrbitControls).
+ */
+export function wheelInit(e) {
+  const init = { bubbles: false, cancelable: true, composed: false };
+  for (const k of ['deltaX', 'deltaY', 'deltaZ', 'deltaMode', 'clientX', 'clientY', 'screenX', 'screenY',
+    'button', 'buttons', 'ctrlKey', 'shiftKey', 'altKey', 'metaKey']) {
+    if (e[k] !== undefined) init[k] = e[k];
+  }
+  return init;
+}
+
 // The app's one THREE.WebGLRenderer for every 3D pane (plot3d.js section 5), made on first use.
 let shared = null;
 function sharedRenderer() {
@@ -148,6 +164,8 @@ function sharedRenderer() {
  * @param {CanvasRenderingContext2D} o.ctx     its context (CSS px transform set by the scope)
  * @param {Object} o.state                     scope state (paneKind, color, legendCorners, progress)
  * @param {(n:string) => Object|undefined} o.traceData
+ * @param {(n:string) => (number|undefined)} [o.progressOf]  loading progress of a trace (a zoom
+ *        trace: its source's); default state.progress[n]
  * @param {(n:string) => ({tStart:number,tEnd:number}|null)} o.windowOf
  * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
  * @param {(n:string) => void} o.load
@@ -162,6 +180,8 @@ export function createXYZPanes(o) {
   const views = new Map();         // pane -> view
   const cameras = new WeakMap();   // kind entry -> camera of a pane that has no view now
   const gate = createLoadGate((n) => o.load(n));   // each trace asked for once per pane entry
+  // Loading progress of a trace (a zoom trace: its source's), undefined when it is not loading.
+  const progressOf = o.progressOf ?? ((n) => state.progress?.[n]);
   let language = null;
 
   const kindOf = (p) => paneKindOf(state.paneKind, p);
@@ -407,13 +427,19 @@ export function createXYZPanes(o) {
     if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, 'S'), color: TEXT, math: false });
     const name = (a) => (plan.axes[a] === TIME_AXIS ? o.t('xyz.time') : o.displayName(plan.axes[a]));
     lines.push({ text: o.t('xyz.caption', { x: name('x'), y: name('y'), z: name('z') }), color: colorOf(plan), math: true });
-    const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), state.progress?.[n] !== undefined));
+    const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     const note = failed ? o.t('xy.loadFailed', { name: failed })
       : view?.error ? o.t('xyz.failed', { detail: String(view.error?.message ?? view.error) })
       : !view?.plot ? o.t('xyz.loading')
         : view.status === 'empty' ? o.t('xy.noOverlap')
           : view.status === 'approximate' ? o.t('xy.approximate') : null;
     if (note) lines.push({ text: note, color: MUTED, math: false });
+    if (!failed) {
+      for (const n of new Set(plan.traces)) {
+        const seq = firstSegmentNote(o.t, n, o.traceData(n));
+        if (seq) lines.push({ text: seq, color: MUTED, math: false });
+      }
+    }
     return lines;
   }
 
@@ -494,8 +520,11 @@ export function createXYZPanes(o) {
     },
     /** Axis slot of 3D pane p at (px, py), or null. */
     slotAt: (p, rect, px, py) => (isXYZ(p) ? slotAt(rect, px, py, 'xyz') : null),
-    /** A wheel turn that reached the scope's overlay over a 3D pane (e.g. on its legend): zoom the view. */
-    wheel: (p, e) => views.get(p)?.canvas.dispatchEvent(new (doc.defaultView.WheelEvent)('wheel', e)),
+    /**
+     * A wheel turn that reached the scope's overlay over a 3D pane (e.g. on its legend): zoom the
+     * view. The copy does not bubble: back on the stage it would be forwarded here again.
+     */
+    wheel: (p, e) => views.get(p)?.canvas.dispatchEvent(new (doc.defaultView.WheelEvent)('wheel', wheelInit(e))),
     legend,
     drawOverlay,
     sync,

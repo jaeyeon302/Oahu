@@ -9,7 +9,8 @@
 // hairline the app always drew (gl.LINE_STRIP, the fast path); wider lines and dots are quads
 // (two triangles per segment or dot) of width x devicePixelRatio device pixels, since WebGL2 does
 // not draw lines wider than 1 px. Any pane that draws traces (time panes, XY panes) passes
-// lineStyleOf(state, name) as the last argument of renderer.drawRaw / drawEnvelope.
+// lineStyleOf(state, name) as the last argument of renderer.drawRaw / drawEnvelope (an XY pane:
+// its Y trace's, xypane.js). 3D panes draw with their own toolbar's line or dots (plot3d.js).
 
 /** Line widths (CSS px) a preset, a session or the trace editor accepts. */
 export const LINE_WIDTH_RANGE = { min: 0.25, max: 16 };

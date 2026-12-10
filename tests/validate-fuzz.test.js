@@ -178,8 +178,9 @@ const STRINGS = ['', ' ', 'C1', ' C1 ', 'c1', 'C2', 'TP01', 'Z9', '전압', 'a\u
   'run 12.lnb', 'a'.repeat(64).toUpperCase(), 'Zc1', 'Zc2', 'Zc10', 'zc1', 'ZC1', 'Zc0', 'Zc01', '1xN', '2xN',
   'Nx1', '1xn'];
 
+// (Also the pane kinds of a session's panes: 'yt' is no stored kind, 'XY' none at all.)
 const KINDS = ['arrow', 'rect', 'ellipse', 'text', 'divlabel', 'scopelabel', 'line', 'circle', 'Arrow', '',
-  'unknown', 'toString', '__proto__', 'constructor', 7, null];
+  'unknown', 'toString', '__proto__', 'constructor', 7, null, 'xy', 'xyz', 'yt', 'XY'];
 
 /** Keys a mutation may add: prototype names, trace and pane names, and every known field name. */
 const KEYS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', 'polluted', 'C1', 'C2', 'F1',
@@ -189,7 +190,8 @@ const KEYS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty
   'view', 'tStart', 'tEnd', 'zeroLevels', 'legendCorners', 'annotations', 'plot3d', 'aliases', 'items', 'id', 'kind',
   'from', 'to', 'at', 'box', 'space', 'pane', 'trace', 't', 'v', 'width', 'heads', 'fill', 'axis', 'text',
   'fontSize', 'hidden', 'boxed', 'stacked', 'dash', 'unit', 'legendArrangements', 'windows', 'zooms', 'source',
-  'window', 'home', 'frame', 'alias', 'Zc1', 'Zc2', 'zc2', 'C16', 'C17', 'k'.repeat(200)];
+  'window', 'home', 'frame', 'alias', 'Zc1', 'Zc2', 'zc2', 'C16', 'C17', 'k'.repeat(200), 'panes', 'z', 'mode',
+  'range'];
 
 const PRESET_SCHEMAS = ['oahu.preset/1', ' oahu.preset/1 ', 'oahu.preset/01', 'oahu.preset/2', 'oahu.preset/0',
   'oahu.preset/99999999999999999999', 'OAHU.preset/1', 'oahu.Preset/1', 'oahu.preset/1x', 'oahu.preset/-1',
@@ -306,6 +308,15 @@ const BOUNDARIES = {
     { schema: 'oahu.annotations/1', items: {} }, { schema: 'oahu.annotations/1', items: [] },
     { schema: 'oahu.annotations/1', items: [null] }],
   plot3d: [null, 0, [], {}],
+  // Pane kinds (session panes, and their entries): time on an XY axis or twice, unknown kinds and
+  // modes, indices past the 256 panes, prototype names.
+  panes: [null, {}, [], 'xy', { kind: 'xy', x: 'C1', y: 't' }, { kind: 'xyz', x: 't', y: 't', z: 'C1' },
+    { kind: 'xyz', x: 'C1', y: 'C2', z: 'F1', range: 'all', note: 'newer' }, { kind: 'xy', x: 'Zc1', y: 'C2', mode: 'dots' },
+    { kind: 'xy', x: '__proto__', y: 'toString' }, { kind: 'polar' }, { kind: 'yt', x: 'C1' },
+    { 256: { kind: 'xy', x: 'C1', y: 'C2' } }, { '007': { kind: 'xy', x: 'C1', y: 'C2' } },
+    { constructor: { kind: 'xy', x: 'C1', y: 'C2' } }],
+  range: ['view', 'all', 'All', '', null],
+  z: ['C1', 't', 'T', '', 'Zc1', null, 0],
   items: [null, {}, '', [], [null], [{}], [[]]],
   box: [null, {}, { schema: 'oahu.textbox/1' }, { schema: 'oahu.textbox/1', id: 'b', x: 0, y: 0 }],
   at: [null, {}, [], { space: 'pane', pane: 0 }, { space: 'data', pane: 0, trace: 'C1' }],
@@ -500,6 +511,7 @@ const SESSION_DOCS = [
     zeroLevels: [0, 2], legendCorners: { 0: 'tl', 2: 'br' }, legendFontSize: 15, annotations: annotationDoc(),
     plot3d: clone(CAMERA), aliases: { C1: 'V_{in}' }, legendArrangements: { 0: '2xN', 3: '1xN' },
     lineModes: { C1: 'dots', F1: 'line' },
+    panes: { 1: { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' }, 3: { kind: 'xyz', x: 't', y: 'C1', z: 'F1', range: 'all' } },
   }),
   // R15: own windows, zoom traces and aliases (some entries bad, one from a newer version, one that
   // follows the global view).
@@ -521,6 +533,7 @@ const SESSION_DOCS = [
       { name: 'Zc5', source: 'F1', window: { tStart: -1e-3, tEnd: 1e-3 }, follow: true, pane: 3 },
     ],
     legendArrangements: { 0: 'Nx1', 1: '2xN', 255: '1xN' },
+    panes: { 0: { kind: 'xy', x: 'Zc1', y: 'C1' }, 2: { kind: 'xyz', x: 'Zc3', y: 'zc2', z: 't' } },
   }),
   () => ({ schema: 'oahu.session/1', grid: { rows: 2, cols: 2, kinds: ['yt', 'xyz'] }, cursors: [1, 2],
     file: { name: 'a.lnb', size: 10, fingerprint: FP, mtime: 5 }, view: { tStart: 0, tEnd: 1e-6, unit: 's' } }),
@@ -574,12 +587,14 @@ function zoomState() {
     grid: { rows: 2, cols: 2 }, paneOf: { C1: 0, C2: 1, F1: 2, zc2: 3, Zc1: 1, Zc4: -1 },
     visible: { C1: true, C2: false, F1: true, zc2: true, Zc1: true, Zc4: false }, labels: {},
     color: { C1: '#00dbdb', C2: '#cccc00', F1: '#ff0080', zc2: '#336699', Zc1: '#ff9122', Zc4: '#5c5bff' },
-    lineWidth: { C1: 2, Zc1: 3 }, frame: { C1: { center: 0, perDiv: 1 }, Zc1: { center: 0.25, perDiv: 0.1 } },
+    lineWidth: { C1: 2, Zc1: 3 }, lineMode: { C1: 'dots', Zc1: 'dots' },
+    frame: { C1: { center: 0, perDiv: 1 }, Zc1: { center: 0.25, perDiv: 0.1 } },
     data: {}, progress: {}, view: w(-1e-3, 1e-3), homeView: null,
     window: { F1: w(0, 1e-4), Zc1: w(1e-4, 2e-4), Zc4: w(-2e-4, 0) }, homeWindow: { F1: w(0, 1e-4), Zc1: w(0, 3e-4) },
     zoom: { Zc1: { source: 'C1' }, Zc4: { source: 'F1' } }, selected: null,
     alias: { C1: 'Vin', C2: '', F1: '$\\alpha$', zc2: '', Zc1: 'Vin zoom', Zc4: '' }, dropTarget: -1,
     zeroLevels: [0], legendCorners: { 1: 'bl' }, legendArrangements: { 0: '2xN' }, legendFontSize: 12,
+    paneKind: { 3: { kind: 'xy', x: 'C1', y: 'Zc1' } },
   };
 }
 
@@ -825,7 +840,29 @@ function checkSessionValue(v) {
     () => `legendFontSize ${brief(v.legendFontSize)}`);
   expect(v.annotations !== undefined && v.plot3d !== undefined, code, 'annotations or plot3d undefined');
   if (v.legendArrangements !== null) checkCorners(v.legendArrangements, panes, code, 'legendArrangements', LEGEND_ARRANGEMENTS);
+  expect(v.panes === null || paneKindsOk(v.panes, panes, isTraceName), code, () => `panes ${brief(v.panes)}`);
   checkR15Value(v, code);
+}
+
+/**
+ * Pane kinds as panes.js paneKindsOf keeps them: {pane: {kind: 'xy'|'xyz', x, y[, z]...}} for
+ * panes below `count`, each axis null, a name `isName` accepts, or (3D only, once) time; an XY
+ * pane's mode 'line' or 'points', a 3D pane's range 'view' or 'all'; no "__proto__" anywhere.
+ */
+function paneKindsOk(map, count, isName) {
+  if (!plainObject(map)) return false;
+  return Object.entries(map).every(([k, e]) => {
+    if (!/^\d+$/.test(k) || String(Number(k)) !== k || !(Number(k) < count)) return false;
+    if (!plainObject(e) || !['xy', 'xyz'].includes(e.kind)) return false;
+    let time = 0;
+    for (const a of e.kind === 'xy' ? ['x', 'y'] : ['x', 'y', 'z']) {
+      if (e[a] === 't' && e.kind === 'xyz') time++;
+      else if (e[a] !== null && !isName(e[a])) return false;
+    }
+    return time <= 1 && (e.kind === 'xyz' || !Object.hasOwn(e, 'z')) &&
+      (!Object.hasOwn(e, 'mode') || (e.kind === 'xy' && ['line', 'points'].includes(e.mode))) &&
+      (!Object.hasOwn(e, 'range') || (e.kind === 'xyz' && ['view', 'all'].includes(e.range)));
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -873,8 +910,8 @@ function checkPresetPatch(patch, preset, state) {
   checkPatchMap(patch.lineWidth, state, 'lineWidth', code, (w, n) => (zoom(n) ? w === state.lineWidth?.[n]
     : isLineWidth(w) && w === (Object.hasOwn(state.color, n) && preset.traces[n]?.lineWidth || state.lineWidth?.[n])));
   if (Object.hasOwn(patch, 'lineMode')) {
-    checkPatchMap(patch.lineMode, state, 'lineMode', code, (m, n) => LINE_MODES?.includes(m) &&
-      m === (Object.hasOwn(state.color, n) && preset.traces[n]?.mode || state.lineMode?.[n]));
+    checkPatchMap(patch.lineMode, state, 'lineMode', code, (m, n) => (zoom(n) ? m === state.lineMode?.[n]
+      : LINE_MODES?.includes(m) && m === (Object.hasOwn(state.color, n) && preset.traces[n]?.mode || state.lineMode?.[n])));
   }
   const font = Object.hasOwn(patch, 'legendFontSize');
   expect(font === Object.hasOwn(preset, 'legendFontSize') && (!font || patch.legendFontSize === preset.legendFontSize),
@@ -902,7 +939,14 @@ function checkSessionPatch(patch, session, state) {
   checkPatchMap(patch.color, state, 'color', code, (c) => typeof c === 'string' && HEX.test(c));
   checkPatchMap(patch.lineWidth, state, 'lineWidth', code, isLineWidth);
   if (Object.hasOwn(patch, 'lineMode')) checkPatchMap(patch.lineMode, state, 'lineMode', code, (m) => LINE_MODES?.includes(m));
-  expect(!Object.hasOwn(patch, 'paneKind') || plainObject(patch.paneKind), code, () => `paneKind ${brief(patch.paneKind)}`);
+  expect(Object.hasOwn(patch, 'paneKind') === !!session.panes, code, 'paneKind without session panes or the other way');
+  if (patch.paneKind) {
+    // Panes of the grid; axes: the file's traces or the zoom traces there will be (else null).
+    const zoomNames = session.zooms ? (patch.zooms ?? []).map((z) => z.name) : Object.keys(state.zoom ?? {});
+    const known = new Set([...realNames(state), ...zoomNames]);
+    expect(paneKindsOk(patch.paneKind, Math.min(count, 256), (n) => known.has(n)), code,
+      () => `paneKind ${brief(patch.paneKind)} for ${count} panes`);
+  }
   // A frame in the state is {center, perDiv}: scope.js spreads it into objects that already have
   // a name (zero-level markers) and a unit, colour and alias (pane info for the annotations).
   checkPatchMap(patch.frame, state, 'frame', `${code}-frame`, (fr) => plainObject(fr) &&
@@ -1184,6 +1228,8 @@ function checkSession(input, rng, stats) {
     const arrangements = v.legendArrangements &&
       Object.fromEntries(Object.entries(v.legendArrangements).filter(([p]) => Number(p) < count));
     if (arrangements && json(saved.legendArrangements) !== json(arrangements)) throw lost('legendArrangements');
+    if (patch.paneKind && json(saved.panes) !== json(patch.paneKind)) throw lost('panes');
+    if (Object.keys(patch.paneKind ?? {}).length) stats.panePatches++;
     checkR15RoundTrip(v, patch, saved, state, next, lost);
     stats.applied++;
   }
@@ -1437,7 +1483,8 @@ const protoNames = () => [Object.prototype, Array.prototype, Function.prototype,
 function fuzz(target, check) {
   const seed = SEEDS[target];
   const stats = FUZZ_STATS[target] = { seed, inputs: 0, accepted: 0, refused: 0, warnings: 0, applied: 0,
-    annotations: 0, loaded: 0, refusedLoads: 0, zoomPatches: 0, windowPatches: 0, aliasPatches: 0, known: {} };
+    annotations: 0, loaded: 0, refusedLoads: 0, zoomPatches: 0, windowPatches: 0, aliasPatches: 0, panePatches: 0,
+    known: {} };
   const protos = protoNames();
   const run = (label, rebuild, input, rng) => {
     stats.inputs++;
@@ -1475,8 +1522,8 @@ test(`validate-fuzz: sessions: ${ITERATIONS} seeded inputs through validate, app
   const stats = fuzz('session', checkSession);
   assert.ok(stats.accepted > ITERATIONS / 2 && stats.refused > 50 && stats.annotations > 100,
     `too few accepted or refused: ${json(stats)}`);
-  assert.ok(stats.zoomPatches > 300 && stats.windowPatches > 300 && stats.aliasPatches > 300,
-    `too few patches with zoom traces, own windows or aliases: ${json(stats)}`);
+  assert.ok(stats.zoomPatches > 300 && stats.windowPatches > 300 && stats.aliasPatches > 300 && stats.panePatches > 300,
+    `too few patches with zoom traces, own windows, aliases or pane kinds: ${json(stats)}`);
 });
 
 test(`validate-fuzz: annotation lists: ${ITERATIONS} seeded inputs through load, save and load`, () => {

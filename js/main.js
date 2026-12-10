@@ -175,7 +175,10 @@ async function readTraceFiles(files) {
     ? { status: 'ready', info: r.value, error: null, expanded }
     : { status: 'error', info: null, error: messageOf(r.reason), expanded }));
   const file = { names: sorted.map((f) => f.name), size: offset };
-  return { file, kind: 'trc', blob, doc, setup: null, record: null, notes: [], traces };
+  // As readTraceInfos does for a notebook's traces: segments drawn from HORIZ_OFFSET are named.
+  const notes = results.flatMap((r, i) => (r.status === 'fulfilled' && r.value.triggerFallback
+    ? [{ key: 'note.triggerFallback', vars: { name: traceName(entries[i]) } }] : []));
+  return { file, kind: 'trc', blob, doc, setup: null, record: null, notes, traces };
 }
 
 let openSeq = 0; // only the most recent open may update the store
@@ -683,8 +686,7 @@ function render(s, prev) {
     $('scope-root').replaceChildren(gpuMessage());
     document.querySelector('.scope-hint').hidden = true;
   }
-  // Notes also change after the notebook is shown (trigger-time notes from readTraceInfos).
-  if (langChanged || s.doc !== prev.doc || s.notes !== prev.notes) {
+  if (langChanged || s.doc !== prev.doc) {
     // The tab title stays the app's name: analytics (index.html) reports page titles, and file
     // names must not leave the browser.
     document.title = 'O‘ahu';

@@ -137,6 +137,9 @@
 }
 .zoom-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
 
+/* Trace editor "Time" section: Time/div and Center time side by side. */
+.trace-editor-time-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+.trace-editor-time-row input { min-width: 0; }
 /* Trace editor "Line" section (js/trace-editor.js lineSection): width stepper and Line / Dots in one
    row (it wraps rather than widening the popover when a translation is longer). */
 .trace-editor-line-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }

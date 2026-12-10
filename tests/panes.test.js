@@ -1,10 +1,12 @@
 import { test, assert } from './harness.js';
 import {
   PANE_KINDS, SELECTABLE_PANE_KINDS, paneKindsOf, paneKindOf, isTimePane, keepPaneKinds, setPaneKind, assignAxis,
-  keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate,
+  keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate, gatherOnTimePane,
 } from '../js/panes.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
 import { I18N as XY_I18N } from '../js/xyview.js';
+import { createXYPanes } from '../js/xypane.js';
+import { reassignPanes } from '../js/layout.js';
 
 const roundTrip = (v) => JSON.parse(JSON.stringify(v));
 const XY = (x, y) => ({ kind: 'xy', x, y });
@@ -79,6 +81,78 @@ test('panes: 2 x 2 -> 1 x 1 -> 2 x 2 keeps pane 0 a time pane and brings the XY 
   keepPaneKinds({ 1: xy }, 1, again);
   assert.deepEqual(keepPaneKinds({ 1: XY('F1', 'F2') }, 2, again), { 1: XY('F1', 'F2') });
   assert.deepEqual(again, {});
+});
+
+test('panes: traces a smaller layout moves onto an XY or 3D last pane go to a time pane', () => {
+  const layout = (paneOf, kinds, count) =>
+    gatherOnTimePane(paneOf, reassignPanes(paneOf, count), keepPaneKinds(kinds, count, {}), count);
+  const before = { C1: 0, C2: 1, C3: 2, C4: 3, F1: -1 };
+  // 2 x 2 -> 2 x 1 with pane 1 XY: C3 and C4 join C1 on pane 0, the last time pane.
+  const a = layout(before, { 1: XY('C1', 'C2') }, 2);
+  assert.deepEqual(a.paneOf, { C1: 0, C2: 1, C3: 0, C4: 0, F1: -1 });
+  assert.deepEqual(a.paneKind, { 1: XY('C1', 'C2') });
+  // 1 x 1 with pane 0 XY: no time pane is left, so pane 0 becomes one and shows every trace.
+  const b = layout(before, { 0: XY('C1', 'C2'), 3: { kind: 'xyz', x: 't', y: 'C1', z: 'C2' } }, 1);
+  assert.deepEqual(b.paneOf, { C1: 0, C2: 0, C3: 0, C4: 0, F1: -1 });
+  assert.deepEqual(b.paneKind, {});
+  // A last pane that is a time pane takes them, as before; nothing moved: the maps themselves.
+  const kinds = { 0: XY('C1', 'C2') };
+  const c = layout(before, kinds, 2);
+  assert.deepEqual(c.paneOf, { C1: 0, C2: 1, C3: 1, C4: 1, F1: -1 });
+  const after = reassignPanes({ C1: 0, C2: 1 }, 2);
+  const same = gatherOnTimePane({ C1: 0, C2: 1 }, after, kinds, 2);
+  assert.equal(same.paneOf, after);
+  assert.equal(same.paneKind, kinds);
+  // Only traces that came from the panes that are gone move (one already on the XY pane stays).
+  const d = layout({ C1: 1, C2: 2 }, { 1: XY('C1', 'C2') }, 2);
+  assert.deepEqual(d.paneOf, { C1: 1, C2: 0 });
+});
+
+test('panes: XY legend and drawing: zoom traces load through their source, sequences say so, the Y style is used', () => {
+  const t = (key, vars) => `${key}${vars ? ` ${JSON.stringify(vars)}` : ''}`;
+  const sine = { count: 4, dt: 1, t0: 0, gain: 1, offset: 0, vUnit: 'V', pyramid: null, rawRange: (a, b) => new Int16Array(b - a) };
+  const seq = { ...sine, count: 8, segmentCount: 2, header: { segmentCount: 2 }, segments: null };
+  const state = {
+    paneKind: { 0: XY('C1', 'Zc1'), 1: XY('C1', 'C4') },
+    frame: { C1: { center: 0, perDiv: 1 }, Zc1: { center: 0, perDiv: 1 }, C4: { center: 0, perDiv: 1 } },
+    color: { C1: '#FF0000', Zc1: '#00FF00', C4: '#0000FF' },
+    lineWidth: { C4: 3 }, lineMode: {},
+    progress: { C2: 0.4 },
+  };
+  const data = { C1: sine };
+  const loads = [];
+  const calls = [];
+  const renderer = { drawRaw: (rect, xs, raw, count, scale, color, style) => calls.push({ count, style }) };
+  const xy = createXYPanes({
+    renderer, ctx: null, state, t, font: () => '12px sans-serif',
+    windowOf: () => ({ tStart: 0, tEnd: 3 }),
+    displayName: (n) => n,
+    load: (n) => loads.push(n),
+    names: () => ['C1', 'C2', 'C4', 'Zc1'],
+    traceData: (n) => data[n === 'Zc1' ? 'C2' : n],
+    progressOf: (n) => state.progress[n === 'Zc1' ? 'C2' : n],
+  });
+  const rect = { x: 0, y: 0, w: 100, h: 80 };
+  xy.draw(0, rect);
+  assert.deepEqual(loads, ['Zc1'], 'the zoom trace is asked for');
+  assert.ok(!xy.legend(0).some((l) => l.text.startsWith('xy.loadFailed')), 'its source is loading: no "could not be read"');
+  delete state.progress.C2;
+  assert.ok(xy.legend(0).some((l) => l.text.startsWith('xy.loadFailed')), 'loading ended without data: named');
+  data.C4 = seq;
+  xy.draw(1, rect);
+  assert.ok(xy.legend(1).some((l) => l.text === 'xy.firstSegment {"name":"C4","count":2}'), 'only segment 1 of the sequence');
+  assert.ok(calls.length > 0);
+  assert.deepEqual(calls.at(-1).style, { width: 3, mode: 'line' }, 'the Y trace width');
+  state.lineMode.C4 = 'dots';
+  xy.clear();
+  xy.draw(1, rect);
+  assert.deepEqual(calls.at(-1).style, { width: 3, mode: 'dots' }, 'the Y trace drawn as dots: its dot size (width + 1)');
+  state.lineMode.C4 = 'line';
+  state.lineWidth = {};
+  state.paneKind[1] = { ...XY('C1', 'C4'), mode: 'points' };
+  xy.clear();
+  xy.draw(1, rect);
+  assert.deepEqual(calls.at(-1).style, { width: 1, mode: 'dots' }, 'the pane option: 2 px dots of a 1 px trace');
 });
 
 test('panes: an XY pane may draw dots; 3D keeps time on one axis only', () => {
