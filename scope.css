@@ -1,7 +1,8 @@
 /* Oscilloscope view (js/scope.js). White plots, MAUI-like descriptor strip. */
 .panel-scope { display: flex; flex-direction: column; gap: 8px; }
-.scope-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.scope-hint { margin: 0; font-size: 12px; }
+/* Hint on the left; the annotation tools right-aligned, next to the Layout control. */
+.scope-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 16px; }
+.scope-hint { margin: 0 auto 0 0; font-size: 12px; }
 .scope-actions { display: flex; align-items: center; gap: 12px; }
 .annotate-tools { display: flex; flex-wrap: wrap; gap: 4px; }
 .annotate-tools .tool { font: inherit; font-size: 12px; padding: 4px 8px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
