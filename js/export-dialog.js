@@ -82,7 +82,7 @@ export const I18N = {
     'export.title': '내보내기',
     'export.traces': '트레이스',
     'export.points': '{points}점',
-    'export.segments': '{segments}개 구간, {points}점',
+    'export.segments': '{segments}개 세그먼트, {points}점',
     'export.range': '범위',
     'export.range.view': '현재 화면, {start}부터 {end}까지',
     'export.range.viewEach': '현재 화면 (트레이스별 시간 창)',

@@ -1,7 +1,7 @@
 import { test, assert } from './harness.js';
 import {
   I18N, issueMessage, normalizeColor, validatePreset, presetFromState, applyPreset,
-  saveLastPreset, loadLastPreset, PRESET_STORAGE_KEY, validateSession, sessionFromState,
+  saveLastPreset, loadLastPreset, presetApplies, PRESET_STORAGE_KEY, validateSession, sessionFromState,
   applySession, sessionMatchesFile, sessionMatchMessage, sha256, fileFingerprint, FINGERPRINT_EDGE, readJsonFile,
   presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE, LEGEND_ARRANGEMENTS,
 } from '../js/preset.js';
@@ -871,4 +871,16 @@ test('preset: download file names follow name.preset.json and name.oahu.json', (
 test('preset: downloadJson refuses to run without a page (jsc)', () => {
   if (typeof document !== 'undefined') return;   // in a browser it would start a real download
   assert.throws(() => downloadJson({}, 'x.json'), /browser page/);
+});
+
+test('preset: a stored preset whose fields all fail validation applies nothing', () => {
+  const state = { color: { C1: '#ffff00', C2: '#ff00ff' }, lineWidth: {} };
+  const broken = validatePreset({ schema: 'oahu.preset/1', language: 'xx', defaultLayout: '99x99', traces: 5 }).value;
+  assert.equal(presetApplies(broken, state), false);
+  // Traces of another file only: nothing to apply here either.
+  const other = validatePreset({ schema: 'oahu.preset/1', traces: { F9: { color: '#00ff00' } } }).value;
+  assert.equal(presetApplies(other, state), false);
+  assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1', traces: { C2: { lineWidth: 2 } } }).value, state), true);
+  assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1', defaultLayout: '2x2' }).value, state), true);
+  assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1', legendFontSize: 14 }).value, state), true);
 });

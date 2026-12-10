@@ -44,6 +44,18 @@ export function paneForGrid(mode, grid, index) {
 /** Oahu layout presets offered in the UI, named rows x cols. */
 export const LAYOUT_PRESETS = ['1x1', '2x1', '3x1', '4x1', '8x1', '2x2', '2x3', '4x2', '4x4'];
 
+/**
+ * Value of the Layout menu for the scope's grid: `current` when it already stands for this grid
+ * ("original" = the scope's own grid `initialGrid`), else "original" for the scope's own grid,
+ * else "RxC" (a preset name, or a grid from an LNB session that no preset has).
+ */
+export function layoutChoice(grid, initialGrid, current) {
+  const name = `${grid.rows}x${grid.cols}`;
+  const isInitial = Boolean(initialGrid) && initialGrid.rows === grid.rows && initialGrid.cols === grid.cols;
+  if (current === 'original' ? isInitial : current === name) return current;
+  return isInitial ? 'original' : name;
+}
+
 /** "4x2" -> {rows: 4, cols: 2}. */
 export function parsePreset(name) {
   const m = /^(\d+)x(\d+)$/.exec(name);
@@ -102,10 +114,17 @@ export function reassignPanes(paneOf, paneCount) {
 
 /**
  * Time window shown by MAUI: 10 divisions of HorScale, starting HorOffsetOrigin divisions left
- * of the trigger, shifted by HorOffset (all from Setup.lss).
+ * of the trigger, shifted by HorOffset (all from Setup.lss; property paths in any case).
  */
 export function lssTimeWindow(values) {
-  const get = (k) => values[`XStreamDSO.Acquisition.Horizontal.${k}`];
+  const prefix = 'xstreamdso.acquisition.horizontal.';
+  const horizontal = new Map();
+  for (const [key, value] of Object.entries(values ?? {})) {
+    const folded = key.toLowerCase();
+    const name = folded.slice(prefix.length);
+    if (folded.startsWith(prefix) && !horizontal.has(name)) horizontal.set(name, value);
+  }
+  const get = (k) => horizontal.get(k.toLowerCase());
   const scale = Number(get('HorScale'));
   if (!(scale > 0)) return null;
   const origin = Number(get('HorOffsetOrigin') ?? 5);

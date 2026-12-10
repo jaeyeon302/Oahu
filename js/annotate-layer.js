@@ -18,6 +18,7 @@ export const I18N = {
     'annotate.ellipse': 'Circle',
     'annotate.text': 'Text',
     // Tool buttons: tooltip and accessible name with the keyboard shortcut.
+    'annotate.toolbar': 'Annotation tools',
     'annotate.selectTitle': 'Select (S or Esc)',
     'annotate.arrowTitle': 'Arrow (A)',
     'annotate.lineTitle': 'Line (L)',
@@ -49,13 +50,14 @@ export const I18N = {
     'annotate.demo': 'Scope annotations',
   },
   ko: {
-    'annotate.layer': '파형 창 주석',
+    'annotate.layer': 'Pane 주석',
     'annotate.select': '선택',
     'annotate.arrow': '화살표',
     'annotate.line': '선',
     'annotate.rect': '사각형',
     'annotate.ellipse': '원',
     'annotate.text': '텍스트',
+    'annotate.toolbar': '주석 도구',
     'annotate.selectTitle': '선택 (S 또는 Esc)',
     'annotate.arrowTitle': '화살표 (A)',
     'annotate.lineTitle': '선 (L)',
@@ -428,9 +430,13 @@ function moveItem(item, dx, dy, panes) {
  * @param {Object} o
  * @param {(point:{x:number,y:number}) => boolean} [o.isReserved]  points (container px) that belong
  *        to the host, e.g. the scope's pane legends: no annotation gesture starts there
+ * @param {() => boolean} [o.keysEnabled]  false while the host's keys belong elsewhere (another
+ *        tab, a popover or menu): no Delete, Undo/Redo or Escape. The layer itself also ignores
+ *        keys while its container is not shown or a <dialog> it is not in is open.
  */
 export function createAnnotationLayer(container, {
   annotations, getPanes, valueAt = () => null, t = key => I18N.en[key] ?? key, onChange, isReserved,
+  keysEnabled = () => true,
 }) {
   const doc = container.ownerDocument;
   const view = doc.defaultView;
@@ -1141,8 +1147,14 @@ export function createAnnotationLayer(container, {
     if (item?.kind === 'divlabel') editOverride(item);
   }
 
+  /** Keys reach this layer only while it is on screen and nothing above it (a dialog) owns them. */
+  function ownsKeys() {
+    if (!container.isConnected || !container.getClientRects().length || !keysEnabled()) return false;
+    return ![...doc.querySelectorAll('dialog[open]')].some(dialog => !dialog.contains(container));
+  }
+
   function keyDown(event) {
-    if (activeLayers.get(doc) !== root || event.defaultPrevented) return;
+    if (activeLayers.get(doc) !== root || event.defaultPrevented || !ownsKeys()) return;
     const key = event.key.toLowerCase();
     const barEscape = key === 'escape' && properties.contains(event.target) &&
       !event.isComposing && event.keyCode !== 229;

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trace color picker</title>
+  <link rel="stylesheet" href="../style.css">
+  <style>
+    main { max-width: 54rem; margin: 32px auto; padding: 0 16px; }
+    .demo-header, .panel-header, .preview-value {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .demo-header { margin-bottom: 16px; padding-bottom: 10px; border-bottom: 1px solid var(--chrome-rule); }
+    h1 { font-size: 20px; }
+    h2 { font-size: 13px; }
+    .demo-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 20px; align-items: start; }
+    .trace-panel { border: 1px solid var(--chrome-rule); }
+    .panel-header { background: var(--chrome-hover); padding: 8px 12px; }
+    .panel-header .button { padding: 3px 6px; }
+    #picker { padding: 10px 12px; border-top: 1px solid var(--chrome-line); }
+    .preview-value { justify-content: flex-start; margin: 6px 0 8px; }
+    .preview-chip { width: 16px; height: 16px; border: 1px solid var(--chrome-line); }
+    canvas { display: block; width: 100%; height: auto; border: 1px solid var(--chrome-line); }
+    .events { margin-top: 16px; }
+    .event-log {
+      height: 10rem; overflow-y: auto; margin-top: 6px; padding: 6px 8px;
+      border: 1px solid var(--chrome-line); font: 12px/1.5 var(--font-mono);
+      font-variant-numeric: tabular-nums; list-style: none;
+    }
+    .event-log li { display: grid; grid-template-columns: 8ch 1fr; }
+    .preview-value code { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    @media (max-width: 530px) {
+      .demo-layout { grid-template-columns: minmax(0, 1fr); }
+      .trace-panel { width: min(100%, 240px); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="demo-header">
+      <h1 data-text="title">Trace color picker</h1>
+      <div class="lang">
+        <button type="button" lang="en" data-lang="en" aria-pressed="true">EN</button>
+        <button type="button" lang="ko" data-lang="ko" aria-pressed="false">KO</button>
+      </div>
+    </header>
+    <div class="demo-layout">
+      <section class="trace-panel" aria-labelledby="trace-name">
+        <header class="panel-header">
+          <h2 id="trace-name">C1</h2>
+          <button class="button" id="toggle" type="button" aria-controls="picker" aria-expanded="true">Close picker</button>
+        </header>
+        <div id="picker"></div>
+      </section>
+      <div>
+        <section aria-labelledby="preview-title">
+          <h2 id="preview-title" data-text="preview">Trace preview</h2>
+          <p class="preview-value"><span class="preview-chip" aria-hidden="true"></span><code id="value"></code></p>
+          <canvas id="wave" width="640" height="140" role="img" aria-label="Synthetic waveform"></canvas>
+        </section>
+        <section class="events" aria-labelledby="events-title">
+          <h2 id="events-title" data-text="events">Event log</h2>
+          <ul class="event-log" id="log" tabindex="0" aria-labelledby="events-title"></ul>
+        </section>
+      </div>
+    </div>
+  </main>
+  <script type="module">
+    import { createColorPicker } from '../js/color-picker.js';
+    import { defaultColor } from '../js/colors.js';
+
+    const strings = {
+      en: {
+        title: 'Trace color picker', preview: 'Trace preview', events: 'Event log',
+        wave: 'Synthetic waveform', open: 'Edit color', close: 'Close picker',
+      },
+      ko: {
+        title: '트레이스 색 선택', preview: '트레이스 미리보기', events: '이벤트 기록',
+        wave: '합성 파형', open: '색 편집', close: '색 선택 닫기',
+      },
+    };
+    const mount = document.querySelector('#picker');
+    const toggle = document.querySelector('#toggle');
+    const chip = document.querySelector('.preview-chip');
+    const value = document.querySelector('#value');
+    const wave = document.querySelector('#wave');
+    const log = document.querySelector('#log');
+    const ctx = wave.getContext('2d');
+    const languages = document.querySelectorAll('[data-lang]');
+    let lang = 'en';
+    let color = defaultColor('C1');
+    let recent = ['#30629A', '#54475D'];
+    let picker;
+
+    function paint(hex) {
+      chip.style.backgroundColor = hex;
+      value.textContent = hex;
+      const { width, height } = wave;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, width, height);
+      ctx.beginPath();
+      ctx.moveTo(12, height / 2);
+      for (let x = 13; x <= width - 12; x++) {
+        const phase = 2 * Math.PI * 4 * (x - 12) / (width - 24);
+        ctx.lineTo(x, height / 2 - 31 * Math.sin(phase) - 8 * Math.sin(phase * 3));
+      }
+      ctx.strokeStyle = hex;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    function record(event, hex) {
+      paint(hex);
+      const item = document.createElement('li');
+      const type = document.createElement('span');
+      const code = document.createElement('code');
+      type.textContent = event;
+      code.textContent = hex;
+      item.append(type, code);
+      log.prepend(item);
+      if (log.children.length > 30) log.lastElementChild.remove();
+    }
+
+    function updateToggle() {
+      toggle.textContent = picker ? strings[lang].close : strings[lang].open;
+      toggle.setAttribute('aria-expanded', String(Boolean(picker)));
+    }
+
+    function openPicker() {
+      picker = createColorPicker({
+        value: color, lang, recent,
+        onInput: hex => record('input', hex),
+        onChange: hex => {
+          color = hex;
+          recent = [hex, ...recent.filter(previous => previous !== hex)].slice(0, 8);
+          record('change', hex);
+        },
+      });
+      mount.hidden = false;
+      mount.append(picker.element);
+      updateToggle();
+    }
+
+    function closePicker() {
+      picker.destroy();
+      picker = undefined;
+      mount.hidden = true;
+      paint(color);
+      updateToggle();
+      toggle.focus();
+    }
+
+    toggle.addEventListener('click', () => {
+      if (picker) closePicker();
+      else {
+        openPicker();
+        picker.focus();
+      }
+    });
+    mount.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) closePicker();
+    });
+
+    for (const button of languages) {
+      button.addEventListener('click', () => {
+        lang = button.dataset.lang;
+        document.documentElement.lang = lang;
+        document.title = strings[lang].title;
+        for (const node of document.querySelectorAll('[data-text]')) node.textContent = strings[lang][node.dataset.text];
+        for (const option of languages) option.setAttribute('aria-pressed', String(option === button));
+        wave.setAttribute('aria-label', strings[lang].wave);
+        picker?.setLang(lang);
+        updateToggle();
+      });
+    }
+
+    openPicker();
+    paint(color);
+  </script>
+</body>
+</html>

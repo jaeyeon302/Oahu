@@ -305,6 +305,12 @@ test('descriptors: missing data shows dashes, 8 bits and no HD title', () => {
   assert.deepEqual(buildDescriptorModel().traces, []);
 });
 
+test('descriptors: without Setup.lss, a sequence trace shows the points of one segment', () => {
+  const seq = { vUnit: 'V', count: 6 * 40000, dt: 1e-9, segments: { sequence: true, S: 6, P: 40000 }, header: {} };
+  const m = buildDescriptorModel({ names: ['C1'], traces: { C1: seq } });
+  assert.equal(m.timebase.points, '40\u202fkS');
+});
+
 test('descriptors: without Setup.lss, record and bits come from the traces', () => {
   const ch = (bits, dt = 1e-9) => ({ vUnit: 'V', count: 1e6, dt, header: { nominalBits: bits, header: { TIMEBASE_PER_DIV: 1e-4 } } });
   const m = buildDescriptorModel({ names: ['C1', 'C2'], traces: { C1: ch(8), C2: ch(12), C3: ch(12) } });

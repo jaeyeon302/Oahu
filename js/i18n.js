@@ -28,12 +28,15 @@ export const dictionaries = {
     'status.opening': 'Opening {name}…',
     'status.readingHeaders': 'Reading trace headers: {done} of {total}',
     'status.readingScreen': 'Reading the screen image…',
+    'status.readingData': 'Reading traces to save: {done} of {total}',
 
     'nb.singleTrace': 'Single waveform file (.trc)',
     'nb.traceFiles': '{count} waveform files (.trc)',
     'note.raw': '{text}',
     'note.setupFailed': 'Setup.lss could not be read: {detail}',
     'note.recordFailed': 'XPortRecord.xml could not be read: {detail}',
+    'note.lastPreset': 'Your last display preset was applied.',
+    'note.memory': 'This notebook is too large to keep all its samples in memory. Some samples are read from the file again when you zoom in, so those views can take a moment to draw.',
     'note.triggerFallback': '{name}: some segments have no valid trigger time, so they are shown from the record’s start time (HORIZ_OFFSET).',
 
     'tab.scope': 'Scope',
@@ -178,12 +181,15 @@ export const dictionaries = {
     'status.opening': '{name} 여는 중…',
     'status.readingHeaders': '트레이스 헤더 읽는 중: {total}개 중 {done}개',
     'status.readingScreen': '화면 이미지 읽는 중…',
+    'status.readingData': '저장할 트레이스 읽는 중: {total}개 중 {done}개',
 
     'nb.singleTrace': '단일 파형 파일(.trc)',
     'nb.traceFiles': '파형 파일(.trc) {count}개',
     'note.raw': '{text}',
     'note.setupFailed': 'Setup.lss 파일을 읽지 못했습니다: {detail}',
     'note.recordFailed': 'XPortRecord.xml 파일을 읽지 못했습니다: {detail}',
+    'note.lastPreset': '마지막으로 쓴 표시 프리셋을 적용했습니다.',
+    'note.memory': '이 노트북은 너무 커서 모든 샘플을 메모리에 둘 수 없습니다. 확대할 때 일부 샘플을 파일에서 다시 읽으므로 그 화면은 조금 늦게 그려질 수 있습니다.',
     'note.triggerFallback': '{name}: 일부 세그먼트의 트리거 시각이 없거나 잘못되어 기록 시작 시각(HORIZ_OFFSET)부터 표시합니다.',
 
     'tab.scope': '파형',
@@ -316,6 +322,15 @@ function storedLanguage() {
 }
 
 let current = storedLanguage();
+
+/** A language was chosen on this computer (stored), not only the default. */
+export function hasStoredLanguage() {
+  try {
+    return Boolean(dictionaries[globalThis.localStorage?.getItem(STORAGE_KEY)]);
+  } catch {
+    return false;
+  }
+}
 
 /** 'en' or 'ko'. */
 export function getLanguage() {

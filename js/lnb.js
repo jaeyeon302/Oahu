@@ -354,13 +354,20 @@ function parseLssValue(raw) {
 
 // Object paths of the standard trace objects. C9..C16 of an OscilloSYNC-linked second scope live
 // under RemoteSlaveDSO; every other trace kind has its own collection.
+// Matched regardless of case (VBScript); findTraces writes the path in this standard spelling.
 const STANDARD_TRACE_PATH =
-  /^XStreamDSO\.(?:Acquisition\.C|RemoteSlaveDSO\.C|Math\.F|Zoom\.Z|Memory\.M)\d+$/;
+  /^XStreamDSO\.(?:Acquisition\.C|RemoteSlaveDSO\.C|Math\.F|Zoom\.Z|Memory\.M)\d+$/i;
+const TRACE_COLLECTIONS = {
+  acquisition: 'Acquisition', remoteslavedso: 'RemoteSlaveDSO', math: 'Math', zoom: 'Zoom', memory: 'Memory',
+};
 
-/** @returns {import('./types.js').LssTrace & {path: string, alias: string, useLandscape: string}} */
-function lssTrace(values, path) {
+/**
+ * @param {(path: string) => *} read  value of a property path, regardless of case
+ * @returns {import('./types.js').LssTrace & {path: string, alias: string, useLandscape: string}}
+ */
+function lssTrace(read, path) {
   const get = (prop, type, fallback) => {
-    const v = values[`${path}.${prop}`];
+    const v = read(`${path}.${prop}`);
     return typeof v === type ? v : fallback;
   };
   return {
@@ -370,7 +377,7 @@ function lssTrace(values, path) {
     viewLabels: get('ViewLabels', 'boolean', false),
     verScale: get('VerScale', 'number', null),
     verOffset: get('VerOffset', 'number', null),
-    path, // full object path: every other property is values[`${path}.<Property>`]
+    path, // full object path: every other property is values[`${path}.<Property>`] (any case)
     alias: get('Alias', 'string', ''), // user-given display name ("" when unset)
     useLandscape: get('UseLandscape', 'string', ''), // Q-Scape tab: "", "MainLandscape", "Tab1"...
   };
@@ -380,20 +387,37 @@ function lssTrace(values, path) {
  * Trace objects keyed by their short name. Standard objects (see STANDARD_TRACE_PATH) come first;
  * any other object with a Boolean View and a string UseGrid is a trace too (e.g. the MDA analysis
  * traces XStreamDSO.Motor.Detailed.TP01 or ...ACInput.ACInSync, which LNBs store as TP01.trc and
- * ACInSync.trc). When two objects share a short name the standard one, then the earlier one, wins.
+ * ACInSync.trc). When two objects share a short name (regardless of case) the standard one, then
+ * the earlier one, wins. Standard objects get their standard spelling ("XStreamDSO.Acquisition.C1"
+ * for "xstreamdso.acquisition.c1"); other objects keep the spelling they first appear with.
  * The map has no prototype: names come from the file, so traces[name] must never find an inherited
  * member ("constructor", "toString") and a "__proto__" object must not replace the prototype.
  */
-function findTraces(values) {
-  const objects = new Set();
-  for (const key of Object.keys(values)) objects.add(key.slice(0, key.lastIndexOf('.')));
-  const standard = [...objects].filter((p) => STANDARD_TRACE_PATH.test(p));
-  const other = [...objects].filter((p) => !STANDARD_TRACE_PATH.test(p) &&
-    typeof values[`${p}.View`] === 'boolean' && typeof values[`${p}.UseGrid`] === 'string');
+function findTraces(values, read) {
+  const objects = new Map(); // lower-case path -> first spelling
+  for (const key of Object.keys(values)) {
+    const path = key.slice(0, key.lastIndexOf('.'));
+    const folded = path.toLowerCase();
+    if (!objects.has(folded)) objects.set(folded, path);
+  }
+  const standard = [];
+  const other = [];
+  for (const path of objects.values()) {
+    if (STANDARD_TRACE_PATH.test(path)) {
+      const [, collection, trace] = path.split('.');
+      standard.push(`XStreamDSO.${TRACE_COLLECTIONS[collection.toLowerCase()]}.${trace.toUpperCase()}`);
+    } else if (typeof read(`${path}.View`) === 'boolean' && typeof read(`${path}.UseGrid`) === 'string') {
+      other.push(path);
+    }
+  }
   const traces = Object.create(null);
+  const seen = new Set();
   for (const path of [...standard, ...other]) {
     const name = path.slice(path.lastIndexOf('.') + 1);
-    if (!Object.hasOwn(traces, name)) traces[name] = lssTrace(values, path);
+    const folded = name.toLowerCase();
+    if (seen.has(folded)) continue;
+    seen.add(folded);
+    traces[name] = lssTrace(read, path);
   }
   return traces;
 }
@@ -403,14 +427,20 @@ function findTraces(values) {
  * path, with "Set Alias = Parent.Child" aliases (and chains of them) resolved in file order. Values
  * are strings, numbers (exponents allowed), booleans, &h hex numbers (as unsigned integers) and
  * RGB(r,g,b) colours (as "#rrggbb" strings). Comments, On Error, CreateObject, method calls
- * (WebEditor.AddProcessor ..., RecallSetupLocker.Unlock) and any other syntax are skipped. A
- * property assigned twice keeps its last value. The serial number in the header comment is never
+ * (WebEditor.AddProcessor ..., RecallSetupLocker.Unlock) and any other syntax are skipped. Paths
+ * are case-insensitive (VBScript): a property keeps the spelling of its first assignment, and one
+ * assigned twice, in any case, keeps its last value. The serial number in the header comment is never
  * stored. `traces` is a prototype-free object (see findTraces).
  * @param {string} text
  * @returns {import('./types.js').LssSetup}
  */
 export function parseLss(text) {
   const values = {};
+  const propertyKeys = new Map(); // lower-case path -> its spelling in values
+  const read = (path) => {
+    const key = propertyKeys.get(path.toLowerCase());
+    return key === undefined ? undefined : values[key];
+  };
   const aliases = new Map(); // lower-case name -> full path (VBScript names are case-insensitive)
   const resolve = (name) => aliases.get(name.toLowerCase()) ?? name;
   let model = '';
@@ -438,18 +468,23 @@ export function parseLss(text) {
       m = /^([a-z_]\w*)((?:\.[a-z_]\w*)+)\s*=\s*(.*)$/i.exec(statement);
       if (m) {
         const value = parseLssValue(m[3]);
-        if (value !== undefined) values[resolve(m[1]) + m[2]] = value;
+        if (value === undefined) continue;
+        const path = resolve(m[1]) + m[2];
+        const folded = path.toLowerCase();
+        const key = propertyKeys.get(folded) ?? path;
+        propertyKeys.set(folded, key);
+        values[key] = value;
       }
     }
   }
 
-  const gridMode = values['XStreamDSO.Display.GridMode'];
+  const gridMode = read('XStreamDSO.Display.GridMode');
   return {
     values,
     model,
     firmware,
     gridMode: typeof gridMode === 'string' ? gridMode : '',
-    traces: findTraces(values),
+    traces: findTraces(values, read),
   };
 }
 

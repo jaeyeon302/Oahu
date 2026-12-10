@@ -178,42 +178,32 @@ test('xport edge: FILETIME conversion preserves whole milliseconds at both epoch
   }
 });
 
-// Not registered: the fix (REPORT of Codex task 07) also changes lssTimeWindow in js/layout.js and
-// importScopeLabels in js/annotate.js, so it is applied after R15. Call KNOWN_FAILURES[i].fn() to check.
-export const KNOWN_FAILURES = [
-  {
-    name: 'lss edge: dotted identifiers are case insensitive and mixed-case reassignment keeps the last value',
-    why: 'Visual Basic Scripting Edition treats identifier case as insignificant even after the root or alias.',
-    expected: 'Mixed-case paths update the grid, standard channels, horizontal window, and the selected trace label.',
-    actual: 'GridMode stays Single, the original C1 visibility stays true, and differently cased assignments have separate keys.',
-    fn() {
-      const lss = parseLss(setup({ traces: { C1: {} } }, [
-        'xstreamdso.disPLAY.griDMODE = "Quad"',
-        'c1.vIeW = False',
-        'xstreamdso.acquisition.c1.verscale = 2.5',
-        'C1.VERSCALE = 4',
-        'xstreamdso.remoteslavedso.c9.VIEW = True',
-        'Set Other = XStreamDSO.Math.C1',
-        'Other.LabelsPosition = 5',
-        'Other.View = True',
-        'Other.UseGrid = "YT1"',
-        'c1.VIEWLABELS = True',
-        'c1.labelstext = "Mixed case"',
-        'c1.labelsposition = 0.5',
-        'Acquisition.HORIZONTAL.horscale = 0.25',
-        'Acquisition.Horizontal.HorOffset = 1',
-      ]));
-      assert.equal(lss.gridMode, 'Quad');
-      assert.deepEqual(Object.keys(lss.traces), ['C1', 'C9']);
-      assert.equal(lss.traces.C1.view, false);
-      assert.equal(lss.traces.C1.verScale, 4);
-      assert.equal(lss.traces.C9.path, 'XStreamDSO.RemoteSlaveDSO.C9');
-      assert.equal(lss.traces.C9.view, true);
-      assert.equal(importScopeLabels(lss, { C1: 0 }, {})[0].t, 0.5);
-      assert.deepEqual(lssTimeWindow(lss.values), { tStart: -2.25, tEnd: 0.25, perDiv: 0.25 });
-      const matches = Object.keys(lss.values).filter((path) => path.toLowerCase() === 'xstreamdso.acquisition.c1.verscale');
-      assert.equal(matches.length, 1);
-      assert.equal(lss.values[matches[0]], 4);
-    },
-  },
-];
+test('lss edge: dotted identifiers are case insensitive and mixed-case reassignment keeps the last value', () => {
+  const lss = parseLss(setup({ traces: { C1: {} } }, [
+    'xstreamdso.disPLAY.griDMODE = "Quad"',
+    'c1.vIeW = False',
+    'xstreamdso.acquisition.c1.verscale = 2.5',
+    'C1.VERSCALE = 4',
+    'xstreamdso.remoteslavedso.c9.VIEW = True',
+    'Set Other = XStreamDSO.Math.C1',
+    'Other.LabelsPosition = 5',
+    'Other.View = True',
+    'Other.UseGrid = "YT1"',
+    'c1.VIEWLABELS = True',
+    'c1.labelstext = "Mixed case"',
+    'c1.labelsposition = 0.5',
+    'Acquisition.HORIZONTAL.horscale = 0.25',
+    'Acquisition.Horizontal.HorOffset = 1',
+  ]));
+  assert.equal(lss.gridMode, 'Quad');
+  assert.deepEqual(Object.keys(lss.traces), ['C1', 'C9']);
+  assert.equal(lss.traces.C1.view, false);
+  assert.equal(lss.traces.C1.verScale, 4);
+  assert.equal(lss.traces.C9.path, 'XStreamDSO.RemoteSlaveDSO.C9');
+  assert.equal(lss.traces.C9.view, true);
+  assert.equal(importScopeLabels(lss, { C1: 0 }, {})[0].t, 0.5);
+  assert.deepEqual(lssTimeWindow(lss.values), { tStart: -2.25, tEnd: 0.25, perDiv: 0.25 });
+  const matches = Object.keys(lss.values).filter((path) => path.toLowerCase() === 'xstreamdso.acquisition.c1.verscale');
+  assert.equal(matches.length, 1);
+  assert.equal(lss.values[matches[0]], 4);
+});

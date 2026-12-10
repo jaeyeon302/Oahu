@@ -26,6 +26,8 @@ import './lss-edge.test.js';
 import './lnb-writer.test.js';
 import './history.test.js';
 import './zoom.test.js';
+import './segments.test.js';
+import './color-picker.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

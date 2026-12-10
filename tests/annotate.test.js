@@ -1,6 +1,6 @@
 import {
   anchorToPoint, angledAnchor, ARROW_HEADS, createAnnotations, detachTraceEdits, divLabelText, findScopeLabel, importScopeLabels,
-  limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelText, shortcutTool,
+  limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelRecolor, scopeLabelText, shortcutTool,
   isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall, traceView,
 } from '../js/annotate.js';
 import { I18N } from '../js/annotate-layer.js';
@@ -863,4 +863,23 @@ test('tool shortcuts: S/Esc, A, L, R, T, C by physical key, also with a Korean i
   assert.equal(shortcutTool(key('Escape', 'Escape'), { blocked: true }), null);
   // An inner handler used the Escape (drag cancelled, properties bar closed...): not Select.
   assert.equal(shortcutTool(key('Escape', 'Escape', { defaultPrevented: true })), null);
+});
+
+test('scope labels follow a trace colour change unless given another colour', () => {
+  const label = (id, trace, color, extra = {}) => ({ id, kind: 'scopelabel', trace, color, ...extra });
+  const items = [
+    label('scope-label-C1', 'C1', '#00dbdb'),
+    label('scope-label-C1-2', 'C1', '#00DBDB', { hidden: true }),
+    label('scope-label-C2', 'C2', '#123456'),       // recoloured by the user: kept
+    label('scope-label-C3', 'C3', '#FF0000'),       // C3 unchanged
+    { id: 'a1', kind: 'arrow', trace: 'C1', color: '#00DBDB' },
+  ];
+  const before = { C1: '#00DBDB', C2: '#E0BA00', C3: '#FF0000' };
+  assert.deepEqual(scopeLabelRecolor(items, before, { C1: '#1D966B', C2: '#000000' }), [
+    { id: 'scope-label-C1', patch: { color: '#1D966B' } },
+    { id: 'scope-label-C1-2', patch: { color: '#1D966B' } },
+  ]);
+  assert.deepEqual(scopeLabelRecolor(items, before, {}), []);
+  assert.deepEqual(scopeLabelRecolor(items, before, { C1: '#00dbdb' }), []);
+  assert.deepEqual(scopeLabelRecolor(items, {}, { C1: '#1D966B' }), []);
 });

@@ -349,7 +349,8 @@ export function buildDescriptorModel({
     if (recorded < rate * 0.99) rate = recorded;
     points = rate * 10 * horScale;
   } else if (loaded.length) {
-    points = loaded[0].count;
+    // A sequence trace holds S segments; the record is one segment.
+    points = loaded[0].segments?.sequence ? loaded[0].segments.P : loaded[0].count;
     rate = 1 / loaded[0].dt;
   }
   const scale = horScale ?? headerTimebase(loaded[0]);

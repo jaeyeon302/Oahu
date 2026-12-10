@@ -5,7 +5,7 @@ import {
   gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, initialView,
   lssTimeWindow, headerVerticalFrame, niceStep, LAYOUT_PRESETS, copyFrame, horizontalDelay, timebaseView,
   zeroLevelMarkers, legendBox, legendLayout, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
-  LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
+  LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT, layoutChoice,
 } from '../js/layout.js';
 
 test('layout: MAUI grid modes (Quattro is 2x2, Quad is 4 stacked)', () => {
@@ -341,4 +341,18 @@ test('layout: a larger legend font never shows more items than a smaller one', (
       }
     }
   }
+});
+
+test('layout: the Layout menu follows the grid a preset or session set', () => {
+  const quattro = { rows: 2, cols: 2 };
+  // The scope's own grid is "original", unless the menu already names the same grid.
+  assert.equal(layoutChoice(quattro, quattro, '4x1'), 'original');
+  assert.equal(layoutChoice(quattro, quattro, 'original'), 'original');
+  assert.equal(layoutChoice(quattro, quattro, '2x2'), '2x2');
+  // Another grid: its preset name, also when "original" was shown before.
+  assert.equal(layoutChoice({ rows: 4, cols: 1 }, quattro, 'original'), '4x1');
+  assert.equal(layoutChoice({ rows: 4, cols: 1 }, quattro, '2x2'), '4x1');
+  // A session grid that no preset has keeps its "RxC" name (main.js adds an entry for it).
+  assert.equal(layoutChoice({ rows: 3, cols: 3 }, quattro, 'original'), '3x3');
+  assert.equal(layoutChoice({ rows: 1, cols: 1 }, null, ''), '1x1');
 });

@@ -2,24 +2,57 @@
 //
 // Memory policy (file and trace sizes are unbounded):
 // - Every loaded trace keeps its min/max pyramid (about 29% of the raw size with all levels;
-//   very large traces drop level 1 to stay near 4%).
-// - Raw codes stay resident only while the total stays under `rawBudget` bytes.
+//   very large traces drop level 1 to stay near 4%). A sequence trace also keeps its overlay
+//   (segments.js: 4 bytes per point of one segment, at most 16 MB, plus its pyramid), counted
+//   with the pyramids once built.
+// - Pyramids and resident raw codes together stay under `rawBudget` bytes where they can (see
+//   planLoad): a trace drops its lowest pyramid levels when its pyramid would not fit, and keeps
+//   raw codes only when they fit too. `onMemory` fires once when a trace's raw codes are not kept
+//   or the pyramids alone exceed the budget.
 // - Other traces fetch raw codes on demand in 1 M-sample tiles (File.slice), kept in an LRU
 //   cache; `onUpdate` fires when a requested tile arrives so the view can redraw.
 
+import { pyramidBytes } from './lod.js';
+import { parseTrcHeader } from './trc.js';
+
 const TILE = 1 << 20;
+const HEAD_BYTES = 1 << 16; // as trace.worker.js: the header of most traces
+const MiB = 2 ** 20;
+/** Highest lowest-kept pyramid level a trace drops to (level 3: 1/512 of the samples). */
+export const MAX_KEEP_FROM = 3;
+
+/**
+ * How to load a trace whose samples take `size` bytes, `sampleBytes` each (2 for 16-bit codes, 1
+ * for 8-bit; read from its header), when `used` bytes (pyramids and resident raw codes) are taken
+ * of `budget`. Its pyramid keeps levels from keepFrom up: 1, or 2 above 256 MiB, raised (up to
+ * MAX_KEEP_FROM) while the pyramid would not fit; raw codes are kept only when they fit as well.
+ * @returns {{keepFrom:number, keepRaw:boolean, pyramid:number, raw:number, overBudget:boolean}}
+ *          pyramid and raw: bytes to reserve; overBudget: the pyramid alone does not fit
+ */
+export function planLoad(size, used, budget, sampleBytes = 1) {
+  const count = Math.floor(size / sampleBytes);
+  let keepFrom = size > 256 * MiB ? 2 : 1;
+  while (keepFrom < MAX_KEEP_FROM && used + pyramidBytes(count, keepFrom) > budget) keepFrom++;
+  const pyramid = pyramidBytes(count, keepFrom);
+  const keepRaw = used + pyramid + size <= budget;
+  return { keepFrom, keepRaw, pyramid, raw: keepRaw ? size : 0, overBudget: used + pyramid > budget };
+}
 
 export class TraceStore {
   /**
    * @param {Blob} file  The .lnb (or .trc) file.
-   * @param {{rawBudget?: number, tileBudget?: number, onUpdate?: () => void}} [o]
+   * @param {{rawBudget?: number, tileBudget?: number, onUpdate?: () => void,
+   *          onMemory?: () => void}} [o]  rawBudget: bytes for pyramids and resident raw codes
    */
   constructor(file, o = {}) {
     this.file = file;
     this.rawBudget = o.rawBudget ?? 512 * 2 ** 20;
     this.tileBudget = o.tileBudget ?? 128 * 2 ** 20;
     this.onUpdate = o.onUpdate ?? (() => {});
-    this.rawUsed = 0;
+    this.onMemory = o.onMemory ?? (() => {});
+    this.memoryWarned = false;
+    this.rawUsed = 0;       // bytes of resident raw codes (reserved)
+    this.pyramidUsed = 0;   // bytes of kept pyramid levels (reserved, then as built)
     this.tiles = new Map();     // key "name:tile" -> typed array (Map order = LRU order)
     this.tileBytes = 0;
     this.pendingTiles = new Set();
@@ -48,21 +81,56 @@ export class TraceStore {
    */
   load(entry, name, onProgress) {
     if (this.traces.has(name)) return this.traces.get(name);
-    const estimatedRaw = entry.size;
-    const keepRaw = this.rawUsed + estimatedRaw <= this.rawBudget;
-    if (keepRaw) this.rawUsed += estimatedRaw;
-    const keepFrom = estimatedRaw > 256 * 2 ** 20 ? 2 : 1;
-    const id = this.nextId++;
-    const p = new Promise((resolve, reject) => {
-      this.jobs.set(id, { resolve, reject, onProgress });
-      this.worker.postMessage({ id, file: this.file, offset: entry.offset, size: entry.size, name, keepRaw, keepFrom });
-    }).then(({ header, pyramid, raw }) => this._traceData(name, entry, header, pyramid, raw));
-    p.catch(() => { if (keepRaw) this.rawUsed -= estimatedRaw; this.traces.delete(name); });
+    // Plan from the header: the sample width decides the pyramid's size (16-bit codes: half as
+    // many samples as bytes). Loads started together plan one after another as headers arrive.
+    let plan = null;
+    let pyramidBytes = 0; // reserved once planned, the real size once built
+    const p = this._header(entry, name).then((h) => {
+      const sampleBytes = h.word ? 2 : 1;
+      plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes);
+      const { keepRaw, keepFrom } = plan;
+      this.rawUsed += plan.raw;
+      pyramidBytes = plan.pyramid;
+      this.pyramidUsed += pyramidBytes;
+      if ((!keepRaw || plan.overBudget) && !this.memoryWarned) {
+        this.memoryWarned = true;
+        this.onMemory();
+      }
+      const id = this.nextId++;
+      return new Promise((resolve, reject) => {
+        this.jobs.set(id, { resolve, reject, onProgress });
+        this.worker.postMessage({ id, file: this.file, offset: entry.offset, size: entry.size, name, keepRaw, keepFrom });
+      });
+    }).then(({ header, pyramid, raw, segments, overlay }) => {
+      const bytes = (pyr) => (pyr?.levels ?? []).reduce((sum, level) => sum + (level?.byteLength ?? 0), 0);
+      const built = bytes(pyramid) + bytes(overlay);
+      this.pyramidUsed += built - pyramidBytes;
+      pyramidBytes = built;
+      return this._traceData(name, entry, header, pyramid, raw, segments, overlay);
+    });
+    p.catch(() => {
+      if (plan) {
+        this.rawUsed -= plan.raw;
+        this.pyramidUsed -= pyramidBytes;
+      }
+      this.traces.delete(name);
+    });
     this.traces.set(name, p);
     return p;
   }
 
-  _traceData(name, entry, h, pyramid, raw) {
+  /** The trace's header (as the worker reads it), for planning its memory. */
+  async _header(entry, name) {
+    const read = async (n) => new Uint8Array(await this.file.slice(entry.offset, entry.offset + Math.min(entry.size, n)).arrayBuffer());
+    try {
+      return parseTrcHeader(await read(HEAD_BYTES), entry.size, { name });
+    } catch (e) {
+      if (!e.needBytes) throw e; // very long user text / trigger-time block
+      return parseTrcHeader(await read(e.needBytes), entry.size, { name });
+    }
+  }
+
+  _traceData(name, entry, h, pyramid, raw, segments = null, overlay = null) {
     const store = this;
     return {
       name,
@@ -75,7 +143,13 @@ export class TraceStore {
       vUnit: h.vUnit,
       hUnit: h.hUnit,
       pyramid,
+      segments,   // sequence traces: segment starts (segments.js segmentTable), else null
+      overlay,    // sequence traces: pyramid of all segments overlaid (view.js draws it), else null
       resident: !!raw,
+      // Not resident: raw comes from the tile cache. view.js reads at most `limit` tiles of
+      // `size` samples per frame from one trace (a quarter of the cache), so tiles fetched for a
+      // frame are not evicted by the same frame and refetched forever.
+      rawTiles: raw ? null : { size: TILE, limit: Math.max(4, Math.floor(store.tileBudget / (TILE * (h.word ? 2 : 1)) / 4)) },
       rawRange(start, end) {
         if (raw) return raw.subarray(start, end);
         return store._tileRange(name, entry, h, start, end);

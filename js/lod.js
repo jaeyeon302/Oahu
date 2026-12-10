@@ -14,23 +14,37 @@ export function pairCount(count, level, factor = LOD_FACTOR) {
   return Math.ceil(count / factor ** level);
 }
 
+/**
+ * Bytes of the pyramid levels from `keepFrom` up for `count` samples (Int16 pairs), counting
+ * every level down to one pair: an upper bound of what PyramidBuilder keeps.
+ */
+export function pyramidBytes(count, keepFrom = 1, factor = LOD_FACTOR) {
+  let bytes = 0;
+  for (let k = Math.max(1, keepFrom); ; k++) {
+    const pairs = pairCount(count, k, factor);
+    bytes += 4 * pairs;
+    if (pairs <= 1) return bytes;
+  }
+}
+
 export class PyramidBuilder {
   /**
    * @param {number} count     Total number of samples that will be pushed.
    * @param {object} [o]
    * @param {number} [o.factor=8]
    * @param {number} [o.keepFrom=1]  Lowest level to keep in memory (levels below are only used
-   *                                 to build higher ones). Use 2 or 3 for very large traces.
+   *                                 to build higher ones). Use 2 or 3 for very large traces. At
+   *                                 most the top level: that one is always kept.
    * @param {number} [o.topPairs=1024] Stop adding levels once a level has at most this many pairs.
    */
   constructor(count, o = {}) {
     this.count = count;
     this.factor = o.factor ?? LOD_FACTOR;
-    this.keepFrom = Math.max(1, o.keepFrom ?? 1);
     const topPairs = o.topPairs ?? 1024;
     // Decide the levels up front so every level can be filled while streaming.
     this.levelCount = 1;
     while (pairCount(count, this.levelCount, this.factor) > topPairs) this.levelCount++;
+    this.keepFrom = Math.min(Math.max(1, o.keepFrom ?? 1), this.levelCount);
     this.levels = [];       // levels[k] = Int16Array of pairs (undefined when not kept), k >= 1
     this.cursor = [];       // next pair index per level
     this.acc = [];          // running [min, max, filled] per level

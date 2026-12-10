@@ -349,6 +349,16 @@ export function applyPreset(preset, state, o = {}) {
   return patch;
 }
 
+/**
+ * Whether `preset` changes anything in `state` when applied: a layout, a legend font size, or a
+ * colour or line width for a trace in this file.
+ */
+export function presetApplies(preset, state) {
+  if (preset.defaultLayout || legendFontSizeOf(preset.legendFontSize) !== null) return true;
+  return Object.entries(preset.traces ?? {}).some(([n, entry]) =>
+    Object.hasOwn(state.color ?? {}, n) && Boolean(entry?.color || entry?.lineWidth));
+}
+
 /** localStorage, or null where it is missing (jsc) or blocked (privacy settings throw on access). */
 function storageOf(storage) {
   try {

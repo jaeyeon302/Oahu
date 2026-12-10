@@ -1,5 +1,6 @@
 import { test, assert } from './harness.js';
-import { PyramidBuilder, buildPyramid, pairCount, chooseLevel, columnEnvelope } from '../js/lod.js';
+import { PyramidBuilder, buildPyramid, pairCount, pyramidBytes, chooseLevel, columnEnvelope } from '../js/lod.js';
+import { planLoad, MAX_KEEP_FROM } from '../js/trace-store.js';
 
 // Deterministic pseudo-random int16 samples (no Math.random so failures reproduce).
 function samples(n, seed = 1) {
@@ -92,4 +93,63 @@ test('lod: empty columns outside the data are marked min > max', () => {
   const env = columnEnvelope(pyr, 1, 900, 1100, 10);
   assert.ok(env[2 * 9] > env[2 * 9 + 1]);
   assert.ok(env[0] <= env[1]);
+});
+
+test('lod: pyramidBytes bounds what the builder keeps', () => {
+  for (const [count, keepFrom] of [[1, 1], [1000, 1], [100_000, 1], [100_000, 2], [3_000_000, 3]]) {
+    const built = new PyramidBuilder(count, { keepFrom }).levels.reduce((sum, l) => sum + (l?.byteLength ?? 0), 0);
+    assert.ok(pyramidBytes(count, keepFrom) >= built, `${count} samples from level ${keepFrom}`);
+  }
+  assert.equal(pyramidBytes(64, 1), 4 * (8 + 1));
+  assert.equal(pyramidBytes(64, 2), 4);
+  // keepFrom never drops the top level.
+  assert.equal(new PyramidBuilder(100, { keepFrom: 5 }).keepFrom, 1);
+  assert.ok(new PyramidBuilder(100, { keepFrom: 5 }).levels[1]);
+});
+
+test('trace store: pyramids count towards the memory budget', () => {
+  const MiB = 2 ** 20;
+  // Room for all: raw codes kept, every pyramid level.
+  assert.deepEqual(planLoad(MiB, 0, 512 * MiB), { keepFrom: 1, keepRaw: true, pyramid: pyramidBytes(MiB, 1), raw: MiB, overBudget: false });
+  // Raw codes no longer fit: only the pyramid is reserved.
+  const p = planLoad(100 * MiB, 450 * MiB, 512 * MiB);
+  assert.equal(p.keepRaw, false);
+  assert.equal(p.raw, 0);
+  assert.equal(p.keepFrom, 1);
+  // The pyramid does not fit either: its lowest levels are dropped first.
+  const q = planLoad(100 * MiB, 500 * MiB, 512 * MiB);
+  assert.equal(q.keepFrom, 2);
+  assert.equal(q.overBudget, false);
+  // Even the leanest pyramid does not fit: over budget, at MAX_KEEP_FROM.
+  const r = planLoad(100 * MiB, 512 * MiB, 512 * MiB);
+  assert.equal(r.keepFrom, MAX_KEEP_FROM);
+  assert.equal(r.overBudget, true);
+  // Very large traces start from level 2.
+  assert.equal(planLoad(300 * MiB, 0, 4096 * MiB).keepFrom, 2);
+});
+
+test('trace store: 16-bit traces reserve the pyramid of their real sample count', () => {
+  const MiB = 2 ** 20;
+  // Eight 16-bit traces of 42.5 MiB loaded together (as the scope does): pyramids plus raw codes
+  // fit 512 MiB, so every trace keeps its raw codes and the reservation matches what is built.
+  const size = 42.5 * MiB;
+  const built = new PyramidBuilder(size / 2).levels.reduce((sum, l) => sum + (l?.byteLength ?? 0), 0);
+  let used = 0;
+  for (let i = 0; i < 8; i++) {
+    const plan = planLoad(size, used, 512 * MiB, 2);
+    assert.equal(plan.keepRaw, true, `trace ${i + 1}`);
+    assert.equal(plan.overBudget, false);
+    assert.ok(plan.pyramid >= built && plan.pyramid < built * 1.01, `reserved ${plan.pyramid}, built ${built}`);
+    used += plan.pyramid + plan.raw;
+  }
+  assert.ok(used <= 512 * MiB);
+  // Counted as 1-byte samples, the same traces would not all keep their raw codes.
+  used = 0;
+  const keep = [];
+  for (let i = 0; i < 8; i++) {
+    const plan = planLoad(size, used, 512 * MiB);
+    keep.push(plan.keepRaw);
+    used += plan.pyramid + plan.raw;
+  }
+  assert.equal(keep.includes(false), true);
 });

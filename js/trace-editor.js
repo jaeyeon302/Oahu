@@ -2,8 +2,9 @@
 //   openTraceEditor()     one trace: its signal name (LaTeX $...$ allowed), vertical scale per
 //                         division, the value at the vertical center of the pane, the label that
 //                         follows the waveform (on/off, its box, its text; empty text shows the
-//                         channel name) and, for non-channel traces, its own time window (Time/div,
-//                         Center time, or "Follow the timebase"). Opened by clicking a trace box.
+//                         channel name), for non-channel traces its own time window (Time/div,
+//                         Center time, or "Follow the timebase"), and its colour (js/color-picker.js).
+//                         Opened by clicking a trace box.
 //   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
 //                         the screen. Opened by clicking the Timebase box.
 //   openLegendEditor()    a pane's legend: its corner, its arrangement (one row, two rows, one
@@ -15,6 +16,9 @@
 // is open at a time.
 
 import { parseMath, inlineSvgNow } from './textbox.js';
+import {
+  createColorPicker, I18N as COLOR_I18N, normalizeHex, addRecentColor, loadRecentColors, saveRecentColors,
+} from './color-picker.js';
 
 /** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
 const SI = { p: 1e-12, n: 1e-9, u: 1e-6, 'µ': 1e-6, m: 1e-3, k: 1e3, K: 1e3, M: 1e6, G: 1e9 };
@@ -189,13 +193,21 @@ function showError(form, input, message) {
  *        s at its middle) and whether it follows the timebase (no own window); omit for channels
  *        (they always follow) to hide the time section. Typing in a time field unticks "Follow the
  *        timebase"; the time fields are checked only when it is unticked
+ * @param {string} [o.color]  the trace colour '#RRGGBB': shows the colour picker (palette, recent
+ *        colours from localStorage 'oahu.recentColors', custom). The choice is a draft: shown on the
+ *        trace through o.onColorPreview, applied with the other fields, dropped by Cancel
+ * @param {(hex:string|null) => void} [o.onColorPreview]  show the trace in this colour for now;
+ *        null: the popover closed, show its own colour again (before onApply, on every close)
+ * @param {'en'|'ko'} [o.lang]  the picker's language (default: the page's lang attribute)
  * @param {() => void} [o.onDelete]  shows a "Delete zoom" button (zoom traces): closes the popover
  *        and calls this
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{alias:string, perDiv:number, center:number, frameEdited:boolean,
  *            label?:{on:boolean, text:string, box:boolean},
- *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean}}) => void} o.onApply
- *        frameEdited: the scale or center field was changed; time (when o.time was given):
+ *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean},
+ *            color?:string}) => void} o.onApply
+ *        frameEdited: the scale or center field was changed; color: only when another colour was
+ *        chosen (it is then also the newest recent colour); time (when o.time was given):
  *        edited = a time field was changed (perDiv/center are NaN when they do not parse and
  *        follow is ticked)
  * @param {() => void} [o.onClose]        called when the popover closes (to return the focus)
@@ -225,6 +237,7 @@ export function openTraceEditor(o) {
       <label><span data-k="timebase.perDiv"></span><input name="timePerDiv" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
       <label><span data-k="timebase.center"></span><input name="timeCenter" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
     </fieldset>
+    <fieldset class="trace-editor-color"><legend></legend></fieldset>
     <p class="trace-editor-hint"></p>
     <p class="trace-editor-error" role="alert" hidden></p>
     <div class="trace-editor-actions">
@@ -273,6 +286,21 @@ export function openTraceEditor(o) {
   }
   const shownTime = { perDiv: form.timePerDiv.value, center: form.timeCenter.value };
 
+  // Colour: a draft, shown on the trace while the popover is open; Apply keeps it, every other
+  // way of closing shows the trace's own colour again (onClosed).
+  const colorSet = form.querySelector('.trace-editor-color');
+  const color = normalizeHex(o.color);
+  colorSet.hidden = !color;
+  let picker = null;
+  let previewing = false;
+  if (color) {
+    const lang = (o.lang ?? doc.documentElement.lang) === 'ko' ? 'ko' : 'en';
+    colorSet.querySelector('legend').textContent = COLOR_I18N[lang].color;
+    const preview = (hex) => { previewing = true; o.onColorPreview?.(hex); };
+    picker = createColorPicker({ value: color, lang, recent: loadRecentColors(), onInput: preview, onChange: preview });
+    colorSet.append(picker.element);
+  }
+
   const remove = form.querySelector('[data-act="delete"]');
   if (o.onDelete) {
     remove.hidden = false;
@@ -285,6 +313,7 @@ export function openTraceEditor(o) {
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
+    if (picker && !picker.commit()) return; // an invalid hex code: the picker marks and focuses it
     const perDiv = fieldValue(form.perDiv.value, shown.perDiv, o.perDiv);
     const center = fieldValue(form.center.value, shown.center, o.center);
     if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('trace.invalidScale')); return; }
@@ -306,13 +335,27 @@ export function openTraceEditor(o) {
       ? { on: form.labelOn.checked, text: form.labelText.value.trim(), box: form.labelBox.checked }
       : undefined;
     const frameEdited = form.perDiv.value !== shown.perDiv || form.center.value !== shown.center;
+    const nextColor = picker && picker.value !== color ? picker.value : null;
     handle.close();
+    if (nextColor) saveRecentColors(addRecentColor(loadRecentColors(), nextColor));
     o.onApply({
       alias: form.alias.value.trim(), perDiv, center, frameEdited, ...(label ? { label } : {}), ...(time ? { time } : {}),
+      ...(nextColor ? { color: nextColor } : {}),
     });
   });
 
-  const handle = mountPopover(o, form, form.perDiv, { kind: 'trace', name: o.name });
+  const onClosed = () => {
+    picker?.destroy();
+    if (previewing) { previewing = false; o.onColorPreview?.(null); }
+    o.onClosed?.();
+  };
+  const handle = mountPopover({ ...o, onClosed }, form, form.perDiv, { kind: 'trace', name: o.name });
+  // The focus leaving it (Tab, a menu reached by keyboard) closes it like a press outside: a draft
+  // colour must not stay on the trace for a session, an image or an undo made meanwhile.
+  form.addEventListener('focusout', (e) => {
+    const to = e.relatedTarget;
+    if (to && !form.contains(to) && !o.anchorElement?.contains(to)) handle.close({ restoreFocus: false });
+  });
   return handle;
 }
 

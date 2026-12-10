@@ -5,7 +5,8 @@
 // Wires lnb.js/layout.js/trace-store.js/plot.js/view.js/descriptors.js.
 
 import { createPlotRenderer, hexToRgba } from './plot.js';
-import { drawTrace, formatPerDiv } from './view.js';
+import { drawTrace, formatPerDiv, sampleIndexAt, traceExtent } from './view.js';
+import { withinOneSegment } from './segments.js';
 import { TraceStore } from './trace-store.js';
 import {
   initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, copyFrame, timebaseView,
@@ -15,7 +16,7 @@ import {
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
 import {
-  createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit, detachTraceEdits,
+  createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit, scopeLabelRecolor, detachTraceEdits,
 } from './annotate.js';
 import { createHistory } from './history.js';
 import {
@@ -75,6 +76,8 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
  * @param {Object<string,string>} [o.colors]  recovered colours by trace name
  * @param {(key:string, vars?:Object) => string} [o.t]  i18n
  * @param {(msg:string) => void} [o.onStatus]
+ * @param {() => boolean} [o.keysEnabled]  false while the annotation keys belong elsewhere
+ * @param {() => void} [o.onMemory]  once: the traces do not all fit the memory budget (TraceStore)
  * @returns {{setGrid:(g:{rows:number,cols:number})=>void, render:()=>void, dispose:()=>void,
  *            state:Object, renderer:Object}}
  */
@@ -138,7 +141,7 @@ export function createScopeView(container, o) {
   // trace follows the timebase.
   const lssWindows = lssTraceWindows(o.lss, baseNames, iv.time);
 
-  const store = new TraceStore(o.file, { onUpdate: () => schedule() });
+  const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory });
   let disposed = false;
 
   /** Set an attribute only when it changes (the view redraws every frame while panning). */
@@ -161,6 +164,7 @@ export function createScopeView(container, o) {
     t,
     onChange: () => o.onAnnotationsChange?.(),
     isReserved: (point) => legendAt(point.x, point.y) >= 0, // a legend opens its settings instead
+    keysEnabled: o.keysEnabled, // the host: Scope tab shown, no popover or menu open
   });
 
   // ---- zoom traces: names and data ------------------------------------------------------------
@@ -391,6 +395,29 @@ export function createScopeView(container, o) {
     return true;
   }
 
+  /**
+   * Trace colours ({name: '#RRGGBB'}) as one undo step; the scope labels that showed a trace's old
+   * colour follow it (scopeLabelRecolor). Unchanged colours record nothing. `current`: the colours
+   * before (default: state.color; applyState has already replaced that map).
+   */
+  function setColors(next, current = state.color) {
+    const before = {}, after = {};
+    for (const [n, c] of Object.entries(next ?? {})) {
+      if (c && current[n] !== c) { before[n] = current[n]; after[n] = c; }
+    }
+    if (!Object.keys(after).length) return;
+    history.transaction(() => {
+      record((colors) => {
+        // A draft colour shown on one of these traces ends here (undo/redo with its editor open):
+        // closing the editor must not put back the colour this step replaces.
+        if (colorPreview && Object.hasOwn(colors, colorPreview.n)) colorPreview = null;
+        Object.assign(state.color, colors);
+        for (const n of Object.keys(colors)) traceChanged(n);
+      }, before, after);
+      for (const { id, patch } of scopeLabelRecolor(annotations.list(), before, after)) annotations.update(id, patch);
+    });
+  }
+
   /** Panes as the annotation layer sees them (CSS px inside the stage); legend: stack labels around it. */
   function paneInfos() {
     return rects().map((rect, index) => {
@@ -433,15 +460,17 @@ export function createScopeView(container, o) {
   function valueAt(name, time) {
     const d = dataOf(name);
     if (!d) return null;
-    const i = Math.round((time - d.t0) / d.dt);
-    if (!(i >= 0 && i < d.count)) return null;
+    const i = sampleIndexAt(d, time); // a sequence trace: the first segment with a point there
+    if (i < 0) return null;
     const raw = d.rawRange(i, i + 1);
     if (raw) return d.gain * raw[0] - d.offset;
     // Raw not resident: middle of the finest kept min/max block.
     for (let k = 1; k <= d.pyramid.levelCount; k++) {
       const lv = d.pyramid.levels[k];
       if (!lv) continue;
-      const p = Math.floor(i / d.pyramid.factor ** k);
+      const block = d.pyramid.factor ** k, p = Math.floor(i / block);
+      // A sequence trace: no value from a block that mixes two segments.
+      if (!withinOneSegment(d.segments, p * block, Math.min((p + 1) * block, d.count))) return null;
       return d.gain * (lv[2 * p] + lv[2 * p + 1]) / 2 - d.offset;
     }
     return null;
@@ -474,7 +503,7 @@ export function createScopeView(container, o) {
         if (source === name && !state.frame[z]) state.frame[z] = { ...state.frame[name] };
       }
       if (!state.view) {
-        state.view = { tStart: d.t0, tEnd: d.t0 + d.count * d.dt };
+        state.view = traceExtent(d); // a sequence trace: all segments overlaid
       }
       state.homeView ??= { ...state.view };
     } catch (err) {
@@ -939,6 +968,7 @@ export function createScopeView(container, o) {
   });
   let suppressClick = false;
   let editor = null; // the popover this view opened (trace, timebase, legend or zoom editor)
+  let colorPreview = null; // {n, color}: the trace editor shows trace n in a draft colour; color: its own
   const editorOpen = () => editor !== null && openEditor() === editor;
   /** Close this view's popover without moving the focus (language change, drag, dispose). */
   function closeEditor() {
@@ -979,6 +1009,26 @@ export function createScopeView(container, o) {
     if (n) editTrace(n);
   }
 
+  /**
+   * The trace editor's draft colour on trace n (null: its own again). Not undoable. Its own colour
+   * comes back only while the trace still shows the draft (a recorded change or a removed trace
+   * replaced it otherwise).
+   */
+  function previewColor(n, hex) {
+    if (hex) {
+      colorPreview ??= { n, color: state.color[n] };
+      colorPreview.shown = state.color[n] = hex;
+    } else {
+      if (!colorPreview) return;
+      const { color, shown } = colorPreview;
+      colorPreview = null;
+      if (!Object.hasOwn(state.color, n) || state.color[n] !== shown) return;
+      state.color[n] = color;
+    }
+    refreshStrip();
+    schedule();
+  }
+
   function editTrace(n) {
     const box = strip.itemOf(n);
     if (!box) return;
@@ -1004,15 +1054,19 @@ export function createScopeView(container, o) {
         follow: shownFollow,
       } : undefined,
       nameFallback: lssAlias(n) || n,
+      color: state.color[n],
+      onColorPreview: (hex) => previewColor(n, hex),
       t,
-      onApply: ({ alias, perDiv, center, frameEdited, label: next, time }) => {
+      onApply: ({ alias, perDiv, center, frameEdited, label: next, time, color }) => {
         state.alias[n] = alias;
         // A trace that was never loaded has no frame yet: the placeholder 1/div around 0 is kept
         // only when typed in, so the header frame is used when the trace is turned on.
         if (known || frameEdited) state.frame[n] = { center, perDiv };
-        // One Apply = one undo step: the time window and the label change together. The window
-        // first, so a new label's leader lands inside it.
+        // One Apply = one undo step: the colour (with the labels that follow it), the time window
+        // and the label change together. The colour first, so a new label gets it; the window
+        // before the label, so a new label's leader lands inside it.
         history.transaction(() => {
+          if (color) setColors({ [n]: color });
           // Time section left as shown: no window change (load() may have set one meanwhile).
           if (time && (time.edited || time.follow !== shownFollow)) {
             setOwnWindow(n, ownWindowAfterEdit({ current: windowOf(n), hasOwn: hasOwnWindow(n), ...time }));
@@ -1456,7 +1510,12 @@ export function createScopeView(container, o) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
       const { alias, window: windows, zooms, ...rest } = patch;
+      const colors = state.color;
       Object.assign(state, rest);
+      // Changed colours (a preset's) as one undo step, so the scope labels follow them: a colour
+      // change is undoable wherever it comes from (as in the trace editor); the preset's other
+      // display settings are not, so undo right after a preset reverts its colours only.
+      if (rest.color) setColors(rest.color, colors);
       if (isObject(alias)) {
         for (const [n, a] of Object.entries(alias)) if (typeof a === 'string') state.alias[n] = a;
       }

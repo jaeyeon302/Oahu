@@ -5,20 +5,21 @@
 import { fromFile, openLnb, readEntry, readText, parseLss, parseXPortRecord, filetimeToDate } from './lnb.js';
 import { parseTrcHeader } from './trc.js';
 import { createStore } from './state.js';
-import { t, getLanguage, setLanguage, applyI18n, dictionaries } from './i18n.js';
+import { t, getLanguage, setLanguage, hasStoredLanguage, applyI18n, dictionaries } from './i18n.js';
 import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
 import { I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob } from './export-dialog.js';
 import { I18N as XY_I18N } from './xyview.js';
 import { I18N as DESCRIPTORS_I18N } from './descriptors.js';
 import {
-  I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset,
+  I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset, loadLastPreset, presetApplies,
   sessionFromState, applySession, validateSession, sessionMatchesFile, sessionMatchMessage,
   fileFingerprint, presetFileName, sessionFileName, imageFileName, downloadJson, readJsonFile, issueMessage,
 } from './preset.js';
 import { createScopeView, screenColors } from './scope.js';
 import { createAnnotations, shortcutTool } from './annotate.js';
 import { createMenus, isMenuOpen } from './menu.js';
-import { LAYOUT_PRESETS, parsePreset } from './layout.js';
+import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
+import { TraceStore } from './trace-store.js';
 import { withUnit } from './format.js';
 
 const $ = (id) => document.getElementById(id);
@@ -40,6 +41,14 @@ for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, PRESET_I18N, DESCRIPTO
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
 
+// The last display preset (Save or Open ▸ Display preset) applies again on the next visit: its
+// language now, unless a language was chosen on this computer (i18n.js keeps the latest choice,
+// which is never older than the preset), and its look when a notebook opens (applyLastPreset).
+{
+  const language = loadLastPreset()?.language;
+  if (language && !hasStoredLanguage()) setLanguage(language);
+}
+
 const store = createStore({
   lang: getLanguage(),
   gpu: GPU,
@@ -49,9 +58,10 @@ const store = createStore({
   doc: null,      // LnbDocument; loose .trc files are shown as one (see readTraceFiles)
   setup: null,    // LssSetup | null
   record: null,   // XPortRecord | null
-  notes: [],      // document warnings as {key, vars}
+  notes: [],      // document warnings as {key, vars, dismissible?}
   traces: [],     // TraceState[]
   blob: null,     // the opened file (or the joined .trc files), read by the scope view
+  reading: null,  // {done, total} while Save ▸ Data reads the traces without a scope view
   tab: GPU ? 'scope' : 'traces',  // 'scope' | 'traces' | 'screen'
   screen: { status: 'idle', url: null, error: null },
   errors: [],     // dismissible banners as {id, key, vars} or {id, text: (t) => string}
@@ -177,6 +187,7 @@ async function openFile(files) {
     if (seq !== openSeq) return;
     releaseScreen();
     disposeScope();
+    disposeDataStore();
     const tab = store.get().gpu ? 'scope' : 'traces';
     store.set({ ...opened, opening: null, tab, screen: { status: 'idle', url: null, error: null } });
     const pending = opened.traces.flatMap((tr, i) => (tr.status === 'loading' ? [i] : []));
@@ -319,6 +330,7 @@ function disposeScope() {
   scope = null;
   scopeDoc = null;
   syncFileMenus();
+  renderAnnotateTools(); // disabled until the next scope view (never without WebGL 2)
 }
 
 async function syncScope(s) {
@@ -332,9 +344,13 @@ async function syncScope(s) {
       file: s.blob, doc, lss: s.setup, colors, t,
       onStatus: (detail) => showError('scope.error', { detail }),
       onAnnotationsChange: renderAnnotateTools,
+      keysEnabled: scopeOwnsKeys,
+      onMemory: () => addNote(doc, { key: 'note.memory' }),
     });
     // Undo/Redo follow the scope's one timeline (annotations and own time windows).
     scope.history.subscribe(renderAnnotateTools);
+    applyLastPreset(doc);
+    syncLayoutSelect();
     renderAnnotateTools();
     syncFileMenus();
     rememberFile(s);
@@ -343,17 +359,57 @@ async function syncScope(s) {
   }
 }
 
-/** Layout menu: the scope's own grid first ("Original (Quattro)"), then the Oahu presets. */
-let layoutDoc = null; // keep the user's choice when only the language changes
+/**
+ * The last display preset (localStorage), applied to a new scope view as Open ▸ Display preset
+ * applies one (its language applied at startup), with a note that says so. A stored preset that
+ * cannot be read or applied is ignored.
+ */
+function applyLastPreset(doc) {
+  const preset = loadLastPreset();
+  if (!preset || !presetApplies(preset, scope.state)) return;
+  try {
+    scope.applyState(applyPreset(preset, scope.state));
+  } catch {
+    return;
+  }
+  // Its colours are an undo step (applyState); a notebook still opens with nothing to undo.
+  scope.history.clear();
+  syncLayoutSelect();
+  addNote(doc, { key: 'note.lastPreset' });
+}
 
+/** A dismissible note {key, vars?} about notebook `doc`, once (a note with its key is not repeated). */
+function addNote(doc, { key, vars = {} }) {
+  store.set((s) => (s.doc !== doc || s.notes.some((n) => n.key === key) ? {}
+    : { notes: [...s.notes, { key, vars, dismissible: true }] }));
+}
+
+/** Layout menu: the scope's own grid first ("Original (Quattro)"), then the Oahu presets. */
 function renderLayoutOptions(s) {
-  const keep = s.doc === layoutDoc ? $('scope-layout').value : 'original';
-  layoutDoc = s.doc;
+  const keep = $('scope-layout').value;
   const mode = s.setup?.gridMode || 'Auto';
   const options = [el('option', { value: 'original', textContent: t('scope.layoutOriginal', { mode }) })];
   for (const p of LAYOUT_PRESETS) options.push(el('option', { value: p, textContent: p.replace('x', ' × ') }));
   $('scope-layout').replaceChildren(...options);
-  $('scope-layout').value = keep || 'original';
+  syncLayoutSelect(keep);
+}
+
+/**
+ * The Layout menu shows the scope's grid, also after a display preset or an LNB session changed
+ * it; a grid that is no preset (from a session) gets its own entry.
+ */
+function syncLayoutSelect(current = $('scope-layout').value) {
+  const select = $('scope-layout');
+  select.querySelector('[data-grid]')?.remove();
+  select.disabled = !scope;
+  if (!scope) { select.value = 'original'; return; }
+  const value = layoutChoice(scope.state.grid, scope.initialGrid, current);
+  if (value !== 'original' && !LAYOUT_PRESETS.includes(value)) {
+    const option = el('option', { value, textContent: value.replace('x', ' × ') });
+    option.dataset.grid = '';
+    select.append(option);
+  }
+  select.value = value;
 }
 
 function changeLayout(value) {
@@ -365,19 +421,61 @@ function changeLayout(value) {
 function renderAnnotateTools() {
   const tool = scope?.getTool() ?? 'select';
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
-    b.setAttribute('aria-pressed', String(b.dataset.tool === tool));
+    b.setAttribute('aria-pressed', String(Boolean(scope) && b.dataset.tool === tool));
     b.disabled = !scope;
   }
   $('annotate-undo').disabled = !scope?.history.canUndo();
   $('annotate-redo').disabled = !scope?.history.canRedo();
 }
 
-/** Save ▸ Data: the export dialog (.mat, .dat, original files) for the loaded traces. */
-function openExport() {
-  if (!scope) return;
+/**
+ * Save ▸ Data: the export dialog (.mat, .dat, original files) for the traces the scope loaded;
+ * without a scope view (no WebGL 2, or its tab not shown yet) for all the notebook's traces.
+ */
+async function openExport() {
   const s = store.get();
-  const traces = Object.values(scope.state.data);
-  openExportDialog({ doc: s.doc, traces, scopeState: scope.state, store: { file: s.blob }, t });
+  if (scope) {
+    const traces = Object.values(scope.state.data);
+    openExportDialog({ doc: s.doc, traces, scopeState: scope.state, store: { file: s.blob }, t });
+    return;
+  }
+  if (!s.doc || !s.blob || s.reading) return;
+  const traces = await readAllTraces(s.doc, s.blob);
+  if (store.get().doc !== s.doc || scope || !traces.length) return;
+  openExportDialog({ doc: s.doc, traces, store: { file: s.blob }, t });
+}
+
+// Traces read for Save ▸ Data when there is no scope view: one TraceStore per notebook.
+let dataStore = null; // {doc, store}
+
+function disposeDataStore() {
+  dataStore?.store.dispose();
+  dataStore = null;
+  if (store.get().reading) store.set({ reading: null });
+}
+
+/** All traces of the notebook, read once (in list order); a trace that cannot be read is left out. */
+async function readAllTraces(doc, blob) {
+  if (dataStore?.doc !== doc) {
+    disposeDataStore();
+    // No onMemory: note.memory is about zooming in, which needs the scope view.
+    dataStore = { doc, store: new TraceStore(blob) };
+  }
+  const traceStore = dataStore.store;
+  const total = doc.traces.length;
+  const traces = [];
+  store.set({ reading: { done: 0, total } });
+  for (const [i, e] of doc.traces.entries()) {
+    if (dataStore?.store !== traceStore) return []; // another file opened meanwhile
+    try {
+      traces.push(await traceStore.load({ offset: e.offset, size: e.size }, e.filename.replace(/\.trc$/i, '')));
+    } catch (err) {
+      if (dataStore?.store === traceStore) showError('error.trace', { detail: messageOf(err) });
+    }
+    if (dataStore?.store === traceStore) store.set({ reading: { done: i + 1, total } });
+  }
+  if (dataStore?.store === traceStore) store.set({ reading: null });
+  return traces;
 }
 
 /**
@@ -441,6 +539,7 @@ async function openJson(file) {
   if (!v.ok) { showNotice((tr) => issueMessage(v.errors[0], tr)); return; }
   if (kind === 'preset') {
     scope.applyState(applyPreset(v.value, scope.state));
+    syncLayoutSelect();
     if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
     saveLastPreset(v.value);
     return;
@@ -456,6 +555,7 @@ async function openJson(file) {
   const match = sessionMatchesFile(v.value, sessionFile);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
   scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
+  syncLayoutSelect();
   if (v.value.annotations) scope.annotations.load(v.value.annotations);
   scope.history.clear(); // a restored session starts a new undo timeline
 }
@@ -572,7 +672,7 @@ function render(s, prev) {
     for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === s.lang));
   }
   setText($('status'), statusText(s));
-  if (langChanged || s.errors !== prev.errors || s.gpu !== prev.gpu) renderBanners(s);
+  if (langChanged || s.errors !== prev.errors || s.gpu !== prev.gpu || Boolean(s.doc) !== Boolean(prev.doc)) renderBanners(s);
 
   $('empty-state').hidden = Boolean(s.doc);
   $('notebook').hidden = !s.doc;
@@ -580,12 +680,18 @@ function render(s, prev) {
   if (!s.doc) return;
 
   if (s.doc !== prev.doc) buildTraceRows(s.doc);
+  // No WebGL 2: the Scope tab shows why instead of plots (its tools and Layout stay disabled).
+  if (!s.gpu && (langChanged || s.doc !== prev.doc)) {
+    $('scope-root').replaceChildren(gpuMessage());
+    document.querySelector('.scope-hint').hidden = true;
+  }
   if (langChanged || s.doc !== prev.doc) {
     // The tab title stays the app's name: analytics (index.html) reports page titles, and file
     // names must not leave the browser.
     document.title = 'O‘ahu';
     renderNotebookHeader(s);
   }
+  if (langChanged || s.doc !== prev.doc || s.notes !== prev.notes) renderNotes(s);
   renderTabs(s);
   syncScope(s);
   if (langChanged) scope?.refresh(); // the scope stays; its strip and labels are translated in place
@@ -604,20 +710,25 @@ function statusText(s) {
     return t('status.readingHeaders', { done, total: s.traces.length });
   }
   if (s.screen.status === 'loading') return t('status.readingScreen');
+  if (s.reading) return t('status.readingData', s.reading);
   return '';
+}
+
+/** Why the waveforms cannot be drawn (no WebGL 2): a banner, and the Scope tab's content. */
+function gpuMessage() {
+  return el('section', { className: 'banner banner-error' }, [
+    el('p', { className: 'banner-title', textContent: t('gpu.title') }),
+    el('p', { textContent: t('gpu.body') }),
+    el('p', { textContent: t('gpu.browsers') }),
+    el('ul', { className: 'browser-list' }, SUPPORTED_BROWSERS.map(([browser, version]) =>
+      el('li', { textContent: t('gpu.minVersion', { browser, version }) }))),
+  ]);
 }
 
 function renderBanners(s) {
   const banners = [];
-  if (!s.gpu) {
-    banners.push(el('section', { className: 'banner banner-error' }, [
-      el('p', { className: 'banner-title', textContent: t('gpu.title') }),
-      el('p', { textContent: t('gpu.body') }),
-      el('p', { textContent: t('gpu.browsers') }),
-      el('ul', { className: 'browser-list' }, SUPPORTED_BROWSERS.map(([browser, version]) =>
-        el('li', { textContent: t('gpu.minVersion', { browser, version }) }))),
-    ]));
-  }
+  // With a notebook open, the Scope tab shows the message instead (the other tabs need no GPU).
+  if (!s.gpu && !s.doc) banners.push(gpuMessage());
   for (const err of s.errors) {
     const close = el('button', { type: 'button', className: 'button button-quiet', textContent: t('banner.dismiss') });
     close.addEventListener('click', () => dismissError(err.id));
@@ -647,8 +758,19 @@ function renderNotebookHeader(s) {
   ].filter(Boolean);
   $('nb-footer').textContent = footer.join('  ·  ');
   renderLayoutOptions(s);
+}
 
-  $('nb-notes').replaceChildren(...s.notes.map((n) => el('li', { textContent: t(n.key, n.vars) })));
+/** Notes about the notebook; a dismissible one (the last display preset was applied) has Close. */
+function renderNotes(s) {
+  $('nb-notes').replaceChildren(...s.notes.map((n) => {
+    const item = el('li', {}, [t(n.key, n.vars)]);
+    if (n.dismissible) {
+      const close = el('button', { type: 'button', className: 'button button-quiet nb-note-close', textContent: t('banner.dismiss') });
+      close.addEventListener('click', () => store.set((st) => ({ notes: st.notes.filter((x) => x !== n) })));
+      item.append(' ', close);
+    }
+    return item;
+  }));
   $('nb-notes').hidden = !s.notes.length;
 }
 
@@ -805,11 +927,13 @@ function renderScreenCaption() {
 const IS_MAC = /mac|iphone|ipad/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
 let menus = null;
 
-/** Menu items that need an open notebook (its scope view): LNB session, display preset, data, image. */
+/** Menu items that need the scope view are disabled without one; Save ▸ Data needs a notebook. */
 function syncFileMenus() {
+  const { doc, reading } = store.get();
   for (const item of document.querySelectorAll('.menu-list [data-action]')) {
-    const needsScope = item.dataset.action !== 'open-file';
-    item.setAttribute('aria-disabled', String(needsScope && !scope));
+    const { action } = item.dataset;
+    const enabled = action === 'open-file' || Boolean(scope) || (action === 'save-data' && Boolean(doc) && !reading);
+    item.setAttribute('aria-disabled', String(!enabled));
   }
 }
 
@@ -931,16 +1055,23 @@ function bindEvents() {
  * menu is open (menu.js isMenuOpen; its own keys never get here).
  */
 function toolShortcut(e) {
-  if (!scope || store.get().tab !== 'scope' || $('notebook').hidden || isMenuOpen()) return;
-  // A dialog (export) or a popover (trace, Timebase or legend editor) is open: keys belong to it.
-  const blocked = Boolean(document.querySelector('dialog[open], .trace-editor'));
-  const tool = shortcutTool(e, { blocked });
+  const tool = shortcutTool(e, { blocked: !scopeOwnsKeys() });
   if (!tool) return;
   e.preventDefault();
   if (scope.getTool() !== tool) {
     scope.setTool(tool);
     renderAnnotateTools();
   }
+}
+
+/**
+ * The Scope tab's keys (tool shortcuts, annotation Delete and Undo/Redo) work only while the
+ * Scope tab is shown and no file menu, dialog (export) or popover (trace, Timebase or legend
+ * editor) is open: otherwise the keys belong to it, or the selection they would act on is hidden.
+ */
+function scopeOwnsKeys() {
+  if (!scope || store.get().tab !== 'scope' || $('notebook').hidden || isMenuOpen()) return false;
+  return !document.querySelector('dialog[open], .trace-editor');
 }
 
 /** Landing: "O‘ahu / LeCroy Labnote Viewer" for about 1.3 s, then fade into the app. */
@@ -963,5 +1094,6 @@ function dismissLanding() {
 
 dismissLanding();
 bindEvents();
+renderAnnotateTools();
 store.subscribe(render);
 render(store.get(), {});

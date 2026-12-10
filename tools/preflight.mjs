@@ -6,7 +6,8 @@
 // 3. Checks every relative import/src/href with exact case (GitHub Pages is case-sensitive,
 //    macOS usually is not, so a wrong case works locally and breaks after publishing).
 // 4. Unless --quick: opens the app in headless Chrome/Edge, drops a synthetic notebook on it,
-//    waits for the traces, checks for console errors and saves a screenshot.
+//    waits for the traces and for the start screen's overlay to go, checks for console errors and
+//    saves a screenshot.
 // Exit code 0 when everything passes.
 
 import { spawnSync, spawn } from 'node:child_process';
@@ -119,7 +120,8 @@ async function smoke() {
     const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
     const png = join(tmpdir(), `oahu-preflight-${Date.now()}.png`);
     writeFileSync(png, Buffer.from(shot.data, 'base64'));
-    note(v.ready === true, `browser smoke test (${browser.split('/').pop()}): ${v.ready ? `traces drawn in ${v.ms} ms` : `not ready: ${JSON.stringify(v).slice(0, 200)}`}`);
+    const ok = v.ready === true && v.landing === false;
+    note(ok, `browser smoke test (${browser.split('/').pop()}): ${ok ? `traces drawn in ${v.ms} ms` : v.ready ? `start screen overlay (#landing) still shown after 5 s: ${JSON.stringify(v).slice(0, 200)}` : `not ready: ${JSON.stringify(v).slice(0, 200)}`}`);
     note(!errors.length, `browser console${errors.length ? `: ${errors.slice(0, 3).join(' | ')}` : ': no errors'}`);
     console.log(`     screenshot: ${png}`);
     cdp.close();
@@ -150,11 +152,15 @@ const SMOKE_SCRIPT = `(async () => {
     const boxes = [...document.querySelectorAll('.scope-strip .oahu-desc-box')];
     const busy = boxes.some((d) => /%/.test(d.textContent));
     if (canvas && canvas.width > 0 && boxes.length === 2 && !busy) {
-      return { ready: true, ms: Math.round(performance.now() - start) };
+      const ms = Math.round(performance.now() - start);
+      // The start screen's overlay (#landing) fades out by itself; the screenshot must show the app.
+      const until = performance.now() + 5000;
+      while (document.getElementById('landing') && performance.now() < until) await new Promise((r) => setTimeout(r, 100));
+      return { ready: true, ms, landing: Boolean(document.getElementById('landing')) };
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  return { ready: false, banners: [...document.querySelectorAll('.banner')].map((b) => b.textContent.slice(0, 100)) };
+  return { ready: false, landing: Boolean(document.getElementById('landing')), banners: [...document.querySelectorAll('.banner')].map((b) => b.textContent.slice(0, 100)) };
 })()`;
 
 function serve(root) {

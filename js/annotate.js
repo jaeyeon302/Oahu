@@ -494,6 +494,22 @@ export function scopeLabelEdit(items, {
   };
 }
 
+/**
+ * The scope labels that follow a trace colour change: `before` and `after` map trace names to
+ * their old and new colours; a label of such a trace that shows the old colour (any case) takes the
+ * new one, with its leader and dots. A label given another colour keeps it.
+ * @param {Object[]} items                annotations.list()
+ * @param {Object<string,string>} before
+ * @param {Object<string,string>} after
+ * @returns {{id:string, patch:{color:string}}[]}
+ */
+export function scopeLabelRecolor(items, before, after) {
+  const same = (a, b) => isString(a) && isString(b) && a.toUpperCase() === b.toUpperCase();
+  return items.filter(item => item.kind === 'scopelabel' && isString(own(after, item.trace)) &&
+    same(item.color, own(before, item.trace)) && !same(item.color, own(after, item.trace)))
+    .map(item => ({ id: item.id, patch: { color: after[item.trace] } }));
+}
+
 export function parseLabelsPosition(value) {
   if (Number.isFinite(value)) return { t: value, rest: '' };
   if (typeof value !== 'string') return null;
@@ -507,12 +523,13 @@ export function parseLabelsPosition(value) {
 
 export function importScopeLabels(lss, paneOf, colors) {
   const values = lss?.values ?? {};
-  const positions = new Map();
+  const positions = new Map(); // lower-case short trace name -> first LabelsPosition
+  const byPath = new Map();    // lower-case property path -> LabelsPosition (paths in any case)
   for (const [key, value] of Object.entries(values)) {
     const match = /(?:^|\.)([^.]+)\.LabelsPosition$/i.exec(key);
-    if (match && !positions.has(match[1].toLowerCase())) {
-      positions.set(match[1].toLowerCase(), value);
-    }
+    if (!match) continue;
+    if (!byPath.has(key.toLowerCase())) byPath.set(key.toLowerCase(), value);
+    if (!positions.has(match[1].toLowerCase())) positions.set(match[1].toLowerCase(), value);
   }
   const counts = new Map();
   const items = [];
@@ -523,7 +540,7 @@ export function importScopeLabels(lss, paneOf, colors) {
       const pane = own(paneOf, trace);
       if ((info.viewLabels === true) !== shown || !isString(info.label) || !isPane(pane)) continue;
       // Prefer the path chosen by parseLss when two objects share a short trace name.
-      const value = own(values, `${info.path}.LabelsPosition`) ?? positions.get(trace.toLowerCase());
+      const value = byPath.get(`${info.path}.LabelsPosition`.toLowerCase()) ?? positions.get(trace.toLowerCase());
       const k = counts.get(pane) ?? 0;
       counts.set(pane, k + 1);
       items.push({

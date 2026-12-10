@@ -266,6 +266,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   list-style: none;
   border-left: 2px solid var(--chrome-rule);
 }
+.nb-notes .nb-note-close { padding: 0 4px; font-size: 12px; }
 
 /* ----- Tabs --------------------------------------------------------------------------------- */
 
