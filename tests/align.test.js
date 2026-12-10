@@ -366,3 +366,21 @@ test('xyview: caption and I18N keys', () => {
   assert.equal(xyCaption(t, { name: 'C1', perDiv: 0.5, unit: 'V' }, { name: 'C2', perDiv: 2, unit: 'A' }), 'X C1 500\u202fmV/div · Y C2 2\u202fA/div');
   assert.deepEqual(Object.keys(I18N.ko).sort(), Object.keys(I18N.en).sort());
 });
+
+test('xyview: dots mode draws the in-box points unconnected in one call', () => {
+  const calls = [];
+  const r = { drawRaw: (rect, xs, raw, count, scale, color, dots) => calls.push({ count, dots, codes: Array.from(raw).slice(0, count) }) };
+  const unit = { center: 0, perDiv: 1 };
+  drawXY(r, { x: 0, y: 0, w: 10, h: 8 }, { xs: [0, 100, NaN, 1, -2], ys: [0, 0, 1, 2, -3] }, unit, unit, [0, 0, 0, 1], { dots: 2 });
+  assert.equal(calls.length, 1, 'one draw call, no break at NaN or far points');
+  assert.deepEqual(calls[0].dots, { width: 1, mode: 'dots' }, 'a dot of 2 px: the dot mode of a 1 px line');
+  assert.deepEqual(calls[0].codes, [0, 8000, -12000], 'far and non-finite points left out');
+});
+
+test('align: xyPairs reports its decimation stride', () => {
+  const x = trace({ count: 1000, dt: 1, t0: 0 });
+  assert.equal(xyPairs(x, x, ALL, 1000).stride, 1);
+  const p = xyPairs(x, x, ALL, 100);
+  assert.equal(p.stride, 10);
+  assert.equal(p.xs.length, 100);
+});

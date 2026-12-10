@@ -316,6 +316,7 @@ test('preset: sessionFromState and validateSession round-trip', () => {
     windows: null,
     zooms: null,
     aliases: {},
+    panes: null,
   });
   assert.deepEqual(validateSession(roundTrip(s)), { ok: true, errors: [], warnings: [], value: s });
 });

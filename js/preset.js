@@ -32,6 +32,9 @@
 //   frame?, pane?, color?, alias?, lineWidth?, mode?, follow?}]; they appear in no other per-trace map.
 //   follow: true for one that follows the global view (window is then the view it showed when saved). Sessions saved before
 //   R15 have none of the three (null after validation: keep what the app has).
+//   panes: {pane index: {kind: "xy", x, y}} the panes that are not time panes (panes.js; "xyz"
+//   with z is kept for the 3D panes); x, y, z are trace names or null. Unknown kinds are dropped
+//   with a warning. Not in presets: like the legend corners, it belongs to one notebook.
 //
 // validatePreset/validateSession never throw on user data. They return
 //   { ok, errors, warnings, value }
@@ -48,6 +51,7 @@ import { isZoomName, canOwnWindow, zoomNumber } from './zoom.js';
 import {
   DEFAULT_LINE_WIDTH, DEFAULT_LINE_MODE, LINE_WIDTH_RANGE, LINE_MODES, lineWidthOf, lineModeOf,
 } from './line-style.js';
+import { paneKindsOf, keepPaneKinds, keepPaneTraces, MAX_PANES } from './panes.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
 export const SESSION_SCHEMA = 'oahu.session/1';
@@ -442,7 +446,7 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'annotations', 'plot3d', 'windows', 'zooms', 'aliases'];
+  'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
@@ -590,6 +594,7 @@ export function validateSession(obj) {
     windows: optionalMap('windows', obj.windows, w, viewOf),
     zooms: optional('zooms', obj.zooms, (v) => zoomsOf(v, w)),
     aliases: optionalMap('aliases', obj.aliases, w, aliasOf),
+    panes: optional('panes', obj.panes, (v) => paneKindsOf(v, { warn, isName: isTraceName })),
     ...extras(obj, SESSION_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -669,6 +674,7 @@ export function sessionFromState(state, o = {}) {
     windows: isObject(state.window) ? windows : null,
     zooms: isObject(state.zoom) ? zooms : null,
     aliases: real(state.alias),
+    panes: isObject(state.paneKind) ? state.paneKind : null,
   }).value;
 }
 
@@ -691,6 +697,8 @@ export function sessionFromState(state, o = {}) {
  *           trace of the file and whose name is not (case-insensitively) one of the file's own
  *           trace names, panes moved into the grid like paneOf; one that follows the global
  *           view (follow) has window null, like a zoom trace without its own window in the scope
+ *   paneKind  the session's panes (kinds of panes the grid has, moved like paneOf; axes naming
+ *           no trace of the file or zoom trace become null); without panes, the current kinds stay
  * With zooms, no map of the patch (paneOf, visible, color, lineWidth, lineMode, frame, alias, window) has
  * entries of the current zoom traces, so a restored zoom trace that reuses a name (Zc1) never
  * meets its old values. The scope applies zooms last: after the maps and window replace the
@@ -760,6 +768,14 @@ export function applySession(session, state) {
       Object.entries(session.legendArrangements).filter(([p]) => Number(p) < count));
   }
   if (session.legendFontSize) patch.legendFontSize = session.legendFontSize;
+  // Pane kinds of panes the grid has (moved like paneOf); an axis naming a trace that is neither
+  // the file's nor a zoom trace of the session (or of the state, without zooms) has none.
+  if (session.panes) {
+    const zoomNames = session.zooms ? (patch.zooms ?? []).map((z) => z.name) : Object.keys(state.zoom ?? {});
+    const has = new Set([...realNames, ...zoomNames]);
+    const kinds = keepPaneTraces(keepPaneKinds(session.panes, Math.min(count, MAX_PANES)), (n) => has.has(n));
+    patch.paneKind = Object.fromEntries(Object.entries(kinds).map(([p, e]) => [p, { ...e }]));
+  }
   return patch;
 }
 

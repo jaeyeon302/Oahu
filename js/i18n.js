@@ -88,7 +88,7 @@ export const dictionaries = {
     'scope.layoutOriginal': 'Original ({mode})',
     'scope.zeroLevels': 'Show zero levels',
     // Pane legends (time/div and the traces' scales, inside each pane) and their popover.
-    'legend.button': 'Legend of pane {pane}: position, arrangement, zero levels, font size',
+    'legend.button': 'Legend of pane {pane}: pane type, position, arrangement, zero levels, font size',
     'legend.editTitle': 'Legend of pane {pane}',
     'legend.title': 'Pane {pane} legend',
     'legend.position': 'Position',
@@ -247,7 +247,7 @@ export const dictionaries = {
     'timebase.invalidCenter': '시간을 입력하세요. 예: 0, 60m, -1.5u',
     'scope.layoutOriginal': '원래 배치 ({mode})',
     'scope.zeroLevels': '0 위치 표시',
-    'legend.button': '{pane}번 Pane 범례: 위치, 배치, 0 위치 표시, 글자 크기',
+    'legend.button': '{pane}번 Pane 범례: Pane 종류, 위치, 배치, 0 위치 표시, 글자 크기',
     'legend.editTitle': '{pane}번 Pane 범례',
     'legend.title': '{pane}번 Pane 범례',
     'legend.position': '위치',

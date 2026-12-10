@@ -749,7 +749,11 @@ export async function createPlot3D({
     context.textBaseline = 'middle';
     context.strokeStyle = EDGE_COLOR;
     context.lineWidth = 1;
+    // Tick label boxes of the axes drawn so far: two axes whose end ticks meet at a box corner
+    // label it once (their labels would print over each other, e.g. "6" and "6" as "66").
+    const placed = [];
     for (let axis = 0; axis < 3; axis++) {
+      const mine = [];
       const candidates = edges[axis].map(([start, end]) => {
         const a = project(start, w, h);
         const b = project(end, w, h);
@@ -781,8 +785,13 @@ export async function createPlot3D({
         tickExtent = Math.max(tickExtent, half);
         context.moveTo(tick.x, tick.y);
         context.lineTo(tick.x + 4 * nx, tick.y + 4 * ny);
-        context.fillText(label, tick.x + (8 + half) * nx, tick.y + (8 + half) * ny);
+        const lx = tick.x + (8 + half) * nx, ly = tick.y + (8 + half) * ny;
+        const lw = context.measureText(label).width / 2;
+        const box = [lx - lw, ly - 6, lx + lw, ly + 6];
+        if (!placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) context.fillText(label, lx, ly);
+        mine.push(box);
       }
+      placed.push(...mine);
       context.stroke();
       const unit = info.displayUnit;
       const title = translate(unit ? 'axisUnit' : 'axis', { label: info.label, unit });

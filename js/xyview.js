@@ -22,11 +22,39 @@ export const I18N = {
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': 'Approximate: raw samples not loaded',
     'xy.noOverlap': 'No common time range',
+    'xy.decimated': 'Decimated: 1 in {n} samples',
+    'xy.loadFailed': 'Trace {name} could not be read',
+    'xy.points': 'Draw dots instead of a line',
+    'xy.unassigned': 'XY: click here to choose X and Y, or drop traces on the axes',
+    'xy.slot': '{axis}: {name}',
+    'xy.slotEmpty': '{axis}: drop a trace here',
+    'xy.readout': 'X {x} · Y {y} · t {t}',
+    'pane.type': 'Pane type',
+    'pane.kind.yt': 'Time',
+    'pane.kind.xy': 'XY',
+    'pane.kind.xyz': '3D',
+    'pane.axis': '{axis} trace',
+    'pane.none': 'None',
+    'pane.button': 'Legend of pane {pane}: pane type, position, arrangement, font size',
   },
   ko: {
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': '근삿값: 원시 샘플을 아직 읽지 않음',
     'xy.noOverlap': '겹치는 시간 구간 없음',
+    'xy.decimated': '샘플 {n}개 중 1개만 표시',
+    'xy.loadFailed': '{name} 트레이스를 읽지 못함',
+    'xy.points': '선 대신 점으로 그리기',
+    'xy.unassigned': 'XY: 여기를 눌러 X와 Y를 고르거나 축에 트레이스를 놓으세요',
+    'xy.slot': '{axis}: {name}',
+    'xy.slotEmpty': '{axis}: 트레이스를 놓으세요',
+    'xy.readout': 'X {x} · Y {y} · t {t}',
+    'pane.type': 'Pane 종류',
+    'pane.kind.yt': '시간',
+    'pane.kind.xy': 'XY',
+    'pane.kind.xyz': '3D',
+    'pane.axis': '{axis} 트레이스',
+    'pane.none': '없음',
+    'pane.button': '{pane}번 Pane 범례: Pane 종류, 위치, 배치, 글자 크기',
   },
 };
 
@@ -101,10 +129,12 @@ function clip(x0, y0, x1, y1) {
  * @param {{center:number, perDiv:number}} frameX  value at the pane's horizontal centre, units per division (10 divisions)
  * @param {{center:number, perDiv:number}} frameY  value at the pane's vertical centre, units per division (8 divisions)
  * @param {number[]} color  rgba 0..1
+ * @param {{dots?: number}} [o]  dots > 0: unconnected dots this many CSS px wide instead of a line
  */
-export function drawXY(renderer, rect, pair, frameX, frameY, color) {
+export function drawXY(renderer, rect, pair, frameX, frameY, color, o = {}) {
   const n = Math.min(pair.xs.length, pair.ys.length);
   if (n === 0 || !(frameX.perDiv > 0) || !(frameY.perDiv > 0)) return;
+  if (o.dots > 0) { drawDots(renderer, rect, pair, n, frameX, frameY, color, o.dots); return; }
   // Per input point at most: entry point, two bridge corners, exit or end point.
   if (xsOut.length < 4 * n) {
     xsOut = new Float32Array(4 * n);
@@ -140,6 +170,23 @@ export function drawXY(renderer, rect, pair, frameX, frameY, color) {
     py = Y;
   }
   flush();
+}
+
+/** The points of drawXY inside the clipping box, as dots (no segments, so nothing to clip). */
+function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots) {
+  if (xsOut.length < n) {
+    xsOut = new Float32Array(n);
+    codesOut = new Int16Array(n);
+  }
+  len = 0;
+  for (let i = 0; i < n; i++) {
+    const X = (pair.xs[i] - frameX.center) / frameX.perDiv;
+    const Y = (pair.ys[i] - frameY.center) / frameY.perDiv;
+    if (Math.abs(X) <= BOX_X && Math.abs(Y) <= BOX_Y) emit(X, Y);   // false for NaN
+  }
+  // Dots of `dots` CSS px: the dot mode of a trace line (line-style.js dotSize = width + 1).
+  if (len) renderer.drawRaw(rect, xsOut.subarray(0, len), codesOut.subarray(0, len), len, XY_SCALE, color,
+    { width: Math.max(0.25, dots - 1), mode: 'dots' });
 }
 
 /**

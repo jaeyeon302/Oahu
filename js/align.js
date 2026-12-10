@@ -216,9 +216,10 @@ export function alignedSeries(master, others, window, maxPoints, opts = {}) {
  * @param {TimeWindow|null} window  as alignedSeries
  * @param {number} maxPoints
  * @param {AlignOptions} [opts]  opts.segment indexes [x, y]
- * @returns {{xs: Float64Array, ys: Float64Array, t: Float64Array, approximate: boolean}}
+ * @returns {{xs: Float64Array, ys: Float64Array, t: Float64Array, approximate: boolean, stride: number}}
+ *          stride: every stride-th X sample is kept (1: all of them)
  */
 export function xyPairs(xTrace, yTrace, window, maxPoints, opts = {}) {
   const s = alignedSeries(xTrace, [yTrace], window, maxPoints, opts);
-  return { xs: s.values[0], ys: s.values[1], t: s.t, approximate: s.approximate };
+  return { xs: s.values[0], ys: s.values[1], t: s.t, approximate: s.approximate, stride: s.stride };
 }

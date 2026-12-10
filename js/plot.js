@@ -30,9 +30,11 @@ uniform float u_gain;
 uniform float u_offset;
 uniform float u_center;
 uniform float u_halfSpan;
+uniform float u_pointSize;
 void main() {
   float v = u_gain * a_raw - u_offset;
   gl_Position = vec4(a_x * 2.0 - 1.0, (v - u_center) / u_halfSpan, 0.0, 1.0);
+  gl_PointSize = u_pointSize;
 }`;
 
 const VS_GRID = `#version 300 es
@@ -189,7 +191,7 @@ export function createPlotRenderer(canvas, opts = {}) {
   if (!gl) return null;
 
   const traceProg = program(gl, VS_TRACE, FS_COLOR);
-  const traceU = uniforms(gl, traceProg, ['u_gain', 'u_offset', 'u_center', 'u_halfSpan', 'u_color']);
+  const traceU = uniforms(gl, traceProg, ['u_gain', 'u_offset', 'u_center', 'u_halfSpan', 'u_color', 'u_pointSize']);
   const quadProg = program(gl, VS_QUAD, FS_COLOR);
   const quadU = uniforms(gl, quadProg, ['u_gain', 'u_offset', 'u_center', 'u_halfSpan', 'u_color', 'u_size', 'u_width', 'u_dots']);
   const gridProg = program(gl, VS_GRID, FS_COLOR);
@@ -272,6 +274,7 @@ export function createPlotRenderer(canvas, opts = {}) {
     gl.uniform1f(traceU.u_center, scale.center);
     gl.uniform1f(traceU.u_halfSpan, 4 * scale.perDiv); // 8 vertical divisions
     gl.uniform4fv(traceU.u_color, color);
+    gl.uniform1f(traceU.u_pointSize, Math.max(1, Math.round(dpr)));
   }
 
   /**

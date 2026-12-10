@@ -134,3 +134,29 @@
 .trace-editor-line .legend-font-row input { width: 40px; padding: 4px; }
 .trace-editor-line .legend-arrangement span { padding: 4px 6px; }
 .trace-editor-unit { align-self: center; color: #707070; }
+
+/* Pane type in the legend settings (js/xypane.js paneTypeSection): Time / XY / 3D segmented
+   buttons (the arrangement look), then the X and Y traces of an XY pane. */
+.legend-editor .pane-type { padding: 4px 8px 8px; }
+.trace-editor .pane-kind.disabled span { color: #a0a0a0; }
+.trace-editor .pane-kind.disabled, .pane-kind.disabled input { cursor: default; }
+.pane-axes { display: grid; gap: 4px; }
+.pane-axes[hidden], .trace-editor .trace-editor-check[hidden] { display: none; }
+.trace-editor .pane-axes label { grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 6px; }
+.trace-editor select { font: inherit; min-width: 0; padding: 3px 4px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121; }
+.trace-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
+.trace-editor .pane-axes label[hidden] { display: none; }
+
+/* 3D panes (js/xyzpane.js): a white host over the pane rect holding the plot3d.js canvas, a copy
+   of the overlay's legend (no pointer events) and the view toolbar. */
+.scope-3d { position: absolute; overflow: hidden; background: #fff; }
+.scope-3d-plot { cursor: grab; }
+.scope-3d-plot:active { cursor: grabbing; }
+.scope-3d-cap { pointer-events: none; }
+.scope-3d-bar { position: absolute; left: 4px; top: 4px; display: flex; flex-wrap: wrap; gap: 2px; max-width: calc(100% - 8px); }
+.scope-3d-bar[data-corner="tr"] { left: auto; right: 4px; justify-content: flex-end; }
+.scope-3d-bar button { font: inherit; font-size: 11px; line-height: 14px; padding: 2px 6px; border: 1px solid #e6e6e6; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
+.scope-3d-bar button[data-option="perspective"], .scope-3d-bar button[data-option="range"] { margin-left: 6px; }
+.scope-3d-bar button[aria-pressed="true"] { background: #212121; border-color: #212121; color: #fff; }
+.scope-3d-bar button:disabled { color: #a0a0a0; cursor: default; }
+.scope-3d-bar button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }

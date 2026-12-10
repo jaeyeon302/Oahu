@@ -26,6 +26,16 @@
         integrity="sha384-uR1wgObmx89ZQ4VVXHdzjbDJZ1PvBK01K+E3GebmaBKdZ87qRJvBWPoPbzWeEd5T" crossorigin="anonymous">
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./scope.css">
+  <!-- three.js for the 3D panes (js/xyzpane.js, js/plot3d.js): fetched only when the first 3D pane
+       opens, from these pinned URLs with subresource integrity. Must come before any module script. -->
+  <script type="importmap">{"imports":{
+    "three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"},
+   "integrity":{
+    "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js":"sha384-T/E3B9AvPtLn5PKD7aTSFqizQcA4kHDfU0lub7u0fvM4w9BMGcSb3yI7r5LqMAMn",
+    "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.core.js":"sha384-drH6BueSlcvoXCwAqWkNJvXwu2Ax3mnGOmZnIXaomedIw+uXSP9Bf/XIUINgLUW+",
+    "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/controls/OrbitControls.js":"sha384-ZVBN/wmVxgX0mUGjFJXakzzdZrAF4g4aHfKyusbjoF0WsVXSoGpeM/qRaVnXtaFo"}}
+  </script>
   <script type="module" src="./js/main.js"></script>
 </head>
 <body>

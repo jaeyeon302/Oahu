@@ -9,6 +9,8 @@ import { t, getLanguage, setLanguage, hasStoredLanguage, applyI18n, dictionaries
 import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
 import { I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob } from './export-dialog.js';
 import { I18N as XY_I18N } from './xyview.js';
+import { I18N as XYZ_I18N } from './xyzpane.js';
+import { I18N as PLOT3D_I18N } from './plot3d.js';
 import { I18N as DESCRIPTORS_I18N } from './descriptors.js';
 import {
   I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset, loadLastPreset, presetApplies,
@@ -37,7 +39,7 @@ const GPU = hasWebGL2();
 
 // Feature modules ship their own strings (annotate.*, export.*, descriptors.*, trace.on/off...);
 // serve them through the app's t().
-for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, PRESET_I18N, DESCRIPTORS_I18N]) {
+for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
 
@@ -504,7 +506,7 @@ async function rememberFile(s) {
 function saveSession() {
   if (!scope) return;
   const session = sessionFromState(scope.state, {
-    file: sessionFile, annotations: scope.annotations.serialize(),
+    file: sessionFile, annotations: scope.annotations.serialize(), plot3d: scope.plot3d.serialize(),
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
 }
@@ -550,6 +552,7 @@ async function openJson(file) {
   const match = sessionMatchesFile(v.value, sessionFile);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
   scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
+  scope.plot3d.load(v.value.plot3d);                     // 3D cameras, after the pane kinds
   syncLayoutSelect();
   if (v.value.annotations) scope.annotations.load(v.value.annotations);
   scope.history.clear(); // a restored session starts a new undo timeline

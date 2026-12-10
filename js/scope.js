@@ -33,6 +33,9 @@ import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImage
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
 } from './descriptors.js';
+import { isTimePane, keepPaneKinds, setPaneKind, assignAxis } from './panes.js';
+import { createXYPanes, paneTypeSection } from './xypane.js';
+import { createXYZPanes } from './xyzpane.js';
 
 /**
  * Trace colours as shown on the scope, recovered from the notebook's ScreenDump.png.
@@ -138,9 +141,28 @@ export function createScopeView(container, o) {
     legendCorners: {},      // pane index -> 'tl' | 'tr' | 'bl' | 'br' of its legend (absent: 'tr')
     legendArrangements: {}, // pane index -> '1xN' | '2xN' | 'Nx1' of its legend (absent: 'Nx1')
     legendFontSize: LEGEND_FONT_SIZE, // px, every pane legend and the zero-level names
+    paneKind: {},           // pane index -> {kind: 'xy', x, y} (panes.js); absent: a time pane
   };
   /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
   const legendBounds = [];
+
+  // XY panes (xypane.js): pairs, drawing, legend lines, axis slots, read-out. A zoom trace on an
+  // axis reads its source's samples (dataOf); one that is deleted leaves its axis unassigned (an
+  // unknown name), so undo puts it back.
+  const xy = createXYPanes({
+    renderer, ctx, state, t, windowOf, displayName, load, font: legendFont,
+    traceData: (n) => dataOf(n),
+    names: () => names,
+  });
+  // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
+  const xyz = createXYZPanes({
+    overlay, ctx, state, t, windowOf, displayName, load, schedule, font: legendFont,
+    traceData: (n) => dataOf(n),
+    names: () => names,
+  });
+  let xyDrop = null;        // while a box is dragged: {pane, axis} of the XY/3D axis slot under it (pane -1: none)
+  let paneKindsAside = {};  // kinds of panes a smaller layout dropped, back when they return (panes.js keepPaneKinds)
+  let exporting = false;    // render() for the PNG: no hints, no read-out
 
   // Math, memory and zoom traces the scope showed with their own horizontal zoom (Setup.lss
   // <trace>.Zoom.HorZoom/HorPos) open with that window, also while they are off (their box shows
@@ -208,19 +230,26 @@ export function createScopeView(container, o) {
     return (hasOwnWindow(n) ? state.window[n] : null) ?? state.view;
   }
 
-  /** Visible traces of pane p, in names order. */
+  /** Visible traces of pane p, in names order (none in an XY pane: it plots its X and Y instead). */
   function paneTraces(p) {
+    if (!isTimePane(state.paneKind, p)) return [];
     return names.filter((n) => state.visible[n] && state.paneOf[n] === p);
   }
 
+  /** Traces whose time window pane p shows: its time traces; an XY pane: its X trace; 3D: its master. */
+  function windowTraces(p) {
+    if (isTimePane(state.paneKind, p)) return paneTraces(p);
+    return xy.isXY(p) ? xy.windowTraces(p) : xyz.windowTraces(p);
+  }
+
   /** A pane's time window (legend time/div, annotation pane view): that of its first visible trace. */
-  function paneView(p, inPane = paneTraces(p)) {
+  function paneView(p, inPane = windowTraces(p)) {
     return paneWindow(inPane, windowOf, state.view);
   }
 
   /** Windows a wheel turn, a pan or a double-click at pane p acts on (between panes: the global view). */
   function targetsAt(p) {
-    return p >= 0 ? windowTargets(paneTraces(p), hasOwnWindow) : { global: true, own: [] };
+    return p >= 0 ? windowTargets(windowTraces(p), hasOwnWindow) : { global: true, own: [] };
   }
 
   /**
@@ -672,7 +701,8 @@ export function createScopeView(container, o) {
     legendBounds.length = rs.length;
     rs.forEach((r, p) => {
       renderer.drawGrid(r);
-      const inPane = names.filter((n) => state.visible[n] && state.paneOf[n] === p);
+      const inPane = paneTraces(p);
+      if (xy.isXY(p)) xy.draw(p, r);     // an XY pane: Y against X instead of time traces
       for (const n of inPane) {
         const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
@@ -680,6 +710,9 @@ export function createScopeView(container, o) {
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
+      const slots = { dragging: xyDrop !== null, hot: xyDrop?.pane === p ? xyDrop.axis : null, exporting, size: legendSize() };
+      if (xy.isXY(p)) xy.drawOverlay(p, r, slots);
+      else if (xyz.isXYZ(p)) xyz.drawOverlay(p, r, slots);
       if (state.dropTarget === p) {      // drop target while a trace box is dragged; dashed: a copy
         ctx.strokeStyle = '#178BE9';
         ctx.lineWidth = 2;
@@ -696,6 +729,7 @@ export function createScopeView(container, o) {
       ctx.fillRect(za.x + zoomShown.fx0 * za.w, za.y + zoomShown.fy0 * za.h,
         (zoomShown.fx1 - zoomShown.fx0) * za.w, (zoomShown.fy1 - zoomShown.fy0) * za.h);
     }
+    xyz.sync(rs, dpr, exporting);        // 3D views over their panes, with the legends just drawn
     syncLegendButtons();
     layer.render();                      // after the legends: stacked labels step around them
   }
@@ -843,8 +877,12 @@ export function createScopeView(container, o) {
     const size = legendSize();
     const lineHeight = lineHeightOf(size);
     ctx.font = legendFont(size);
-    const lines = [];
-    const view = paneView(p, inPane); // the window of the pane's first trace (own or global)
+    // An XY or 3D pane (no time traces): its time/div, caption and notes from xypane.js / xyzpane.js.
+    const special = xy.isXY(p) ? xy.legend(p) : xyz.isXYZ(p) ? xyz.legend(p) : null;
+    const lines = special ? special.map((l) => ({
+      color: l.color, runs: l.math ? labelRuns(l.text, l.color, dpr, size) : [{ type: 'text', value: l.text }],
+    })) : [];
+    const view = special ? null : paneView(p, inPane); // the window of the pane's first trace (own or global)
     if (view) {
       lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((view.tEnd - view.tStart) / 10, 'S') }] });
     }
@@ -913,7 +951,7 @@ export function createScopeView(container, o) {
       const box = legendBounds[p];
       if (b.hidden !== !box) b.hidden = !box;
       if (!box) return;
-      const label = t('legend.button', { pane: p + 1 });
+      const label = t(isTimePane(state.paneKind, p) ? 'legend.button' : 'pane.button', { pane: p + 1 });
       setAttr(b, 'aria-label', label);
       setAttr(b, 'title', label);
       for (const [key, value] of [['left', box.x], ['top', box.y], ['width', box.w], ['height', box.h]]) {
@@ -956,8 +994,15 @@ export function createScopeView(container, o) {
       zeroLevels: state.zeroLevels.includes(p),
       fontSize: state.legendFontSize,
       fontRange: LEGEND_FONT_RANGE,
+      paneType: paneTypeSection(document, {
+        t, pane: p, entry: xy.kindOf(p),
+        // A <select> cannot typeset $..$: a signal name with a formula is left out of the option.
+        traces: names.map((n) => ({ name: n, text: displayName(n) === n || displayName(n).includes('$') ? n : `${n} · ${displayName(n)}` })),
+        candidates: [...paneTraces(p), ...names.filter((n) => state.visible[n]), ...names],
+      }),
       t,
-      onApply: ({ corner: next, arrangement, zeroLevels, fontSize }) => {
+      onApply: ({ corner: next, arrangement, zeroLevels, fontSize, paneType }) => {
+        if (paneType) setPaneType(p, paneType);
         if (next === 'tr') delete state.legendCorners[p];
         else state.legendCorners[p] = next;
         legendPreview = null;
@@ -978,6 +1023,14 @@ export function createScopeView(container, o) {
       },
     });
     button.setAttribute('aria-expanded', 'true');
+  }
+
+  /** Pane p becomes a time pane ({kind: 'yt'}), XY ({kind: 'xy', x, y}) or 3D ({kind: 'xyz', x, y, z}). Not undoable. */
+  function setPaneType(p, entry) {
+    if (!(p >= 0 && p < state.grid.rows * state.grid.cols)) return;
+    state.paneKind = setPaneKind(state.paneKind, p, entry);
+    xy.clear();
+    schedule();
   }
 
   /** Keep the legend corners and arrangements of the panes that still exist (layout change, session). */
@@ -1282,8 +1335,16 @@ export function createScopeView(container, o) {
       const box = over && over !== n ? over : null;  // its own box: no target
       if (box !== boxTarget) { boxTarget = box; strip.setDropTarget(box); }
       const r = stage.getBoundingClientRect();
-      const pane = over ? -1 : paneAt(ev.clientX - r.left, ev.clientY - r.top);
-      if (pane !== state.dropTarget) { state.dropTarget = pane; schedule(); }
+      const px = ev.clientX - r.left, py = ev.clientY - r.top;
+      const at = over ? -1 : paneAt(px, py);
+      // An XY or 3D pane takes a box on an axis slot (the trace goes on that axis), not as a pane.
+      const axis = at >= 0 ? xy.slotAt(at, rects()[at], px, py) ?? xyz.slotAt(at, rects()[at], px, py) : null;
+      const pane = at >= 0 && isTimePane(state.paneKind, at) ? at : -1;
+      if (pane !== state.dropTarget || axis !== xyDrop?.axis || (axis && at !== xyDrop.pane)) {
+        state.dropTarget = pane;
+        xyDrop = { pane: axis ? at : -1, axis };
+        schedule();
+      }
       showIntent();
     };
     // The click that ends a drag must not open the editor (or, released over another box, clear
@@ -1299,7 +1360,9 @@ export function createScopeView(container, o) {
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('keyup', key, true);
       const drop = how === 'drop' ? action() : null;
+      const slot = xyDrop;
       state.dropTarget = -1;
+      xyDrop = null;
       dropCopy = false;
       strip.setDropTarget(null);
       if (ghost) {
@@ -1314,6 +1377,10 @@ export function createScopeView(container, o) {
         else if (drop?.kind === 'copy') {
           const made = copyTrace(n, drop.pane);
           if (made) strip.focus(made, { reveal: true });
+        } else if (how === 'drop' && slot?.axis) {
+          // An XY or 3D pane's axis slot: the trace goes on that axis.
+          state.paneKind = assignAxis(state.paneKind, slot.pane, slot.axis, n);
+          o.onTraceChange?.(n);
         }
       }
       schedule();
@@ -1410,6 +1477,7 @@ export function createScopeView(container, o) {
     const rs = rects();
     const at = stagePoint(e);
     const p = paneAt(at.x, at.y);
+    if (xyz.isXYZ(p)) { xyz.wheel(p, e); return; } // forwarded from its legend: the 3D view zooms
     const r = rs[p >= 0 ? p : 0];
     const f = Math.min(1, Math.max(0, (at.x - r.x) / r.w));
     const intent = scrollIntent(e);
@@ -1418,9 +1486,10 @@ export function createScopeView(container, o) {
       // cursor. macOS (Safari in particular) turns Shift + vertical wheel into a horizontal scroll,
       // so the amount may arrive in deltaX instead of deltaY.
       const delta = e.deltaY || e.deltaX;
+      const xyAxes = xy.isXY(p) ? Object.values(xy.axes(p)).filter((n) => n && state.frame[n]) : null;
       const names = state.selected && state.frame[state.selected]
         ? [state.selected]
-        : Object.keys(state.frame).filter((n) => state.visible[n] && state.paneOf[n] === (p >= 0 ? p : 0));
+        : xyAxes ?? Object.keys(state.frame).filter((n) => state.visible[n] && state.paneOf[n] === (p >= 0 ? p : 0));
       for (const n of names) {
         const fr = state.frame[n];
         state.frame[n] = { ...fr, perDiv: fr.perDiv * Math.exp(delta * 0.002) };
@@ -1456,6 +1525,8 @@ export function createScopeView(container, o) {
     const p = paneAt(at.x, at.y);
     const action = pressAction(e, { tool: layer.getTool(), pane: p, onLegend: legendAt(at.x, at.y) >= 0 });
     if (!action) return;
+    // An XY or 3D pane has no zoom area (its traces are drawn against each other, not time).
+    if (action === 'zoom' && !isTimePane(state.paneKind, p)) return;
     if (action === 'pan') {
       e.preventDefault();
       const r = rects()[Math.max(0, p)];
@@ -1582,6 +1653,14 @@ export function createScopeView(container, o) {
     schedule();
   });
 
+  // XY read-out: the drawn point nearest the pointer in an XY pane (no button down).
+  overlay.addEventListener('pointermove', (e) => {
+    if (e.buttons) return;
+    const p = paneAt(e.offsetX, e.offsetY);
+    if (xy.hoverAt(p, rects()[p], e.offsetX, e.offsetY)) schedule();
+  });
+  overlay.addEventListener('pointerleave', () => { if (xy.hoverAt(-1)) schedule(); });
+
   // The stage, not only the view: it shrinks when the strip grows (e.g. its scroll bar appears).
   const ro = new ResizeObserver(() => schedule());
   ro.observe(container);
@@ -1603,7 +1682,9 @@ export function createScopeView(container, o) {
     const model = stripModel();
     const preview = [legendPreview, fontPreview];
     legendPreview = fontPreview = null; // the image shows applied settings only
+    exporting = true;                   // no XY hints or read-out in the image
     render(scale);
+    exporting = false;
     [legendPreview, fontPreview] = preview;
     const width = glCanvas.clientWidth;
     const panesHeight = glCanvas.height / scale; // CSS px of the panes, as drawn
@@ -1615,6 +1696,7 @@ export function createScopeView(container, o) {
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, out.width, out.height);
     g.drawImage(glCanvas, 0, 0);    // same task as the draw: no preserveDrawingBuffer needed
+    xyz.drawTo(g, rects(), scale);  // 3D panes at their current cameras, under the legends
     g.drawImage(overlay, 0, 0);
     render();                       // back to the screen resolution
     await layer.drawToCanvas(g, scale);
@@ -1626,9 +1708,14 @@ export function createScopeView(container, o) {
   async function prepareLegends(scale) {
     const jobs = [];
     const size = state.legendFontSize;
-    for (const n of names) {
-      if (!state.visible[n] || !(state.paneOf[n] >= 0)) continue;
-      const color = state.color[n];
+    // Time panes: each visible trace's name in its colour; XY panes: X and Y names in the Y colour.
+    const shown = names.filter((n) => state.visible[n] && state.paneOf[n] >= 0).map((n) => [n, state.color[n]]);
+    for (let p = 0; p < state.grid.rows * state.grid.cols; p++) {
+      const { x, y } = xy.isXY(p) ? xy.axes(p) : {};
+      if (x && y) shown.push([x, state.color[y]], [y, state.color[y]]);
+      shown.push(...xyz.legendNames(p));  // 3D: its traces in the trajectory's colour
+    }
+    for (const [n, color] of shown) {
       for (const seg of parseMath(displayName(n))) {
         if (seg.type === 'text') continue;
         jobs.push(inlineSvg(seg.value).then((svg) => {
@@ -1690,6 +1777,8 @@ export function createScopeView(container, o) {
       if (editorOpen() && editor.kind === 'zoom') closeEditor();
       state.grid = grid;
       state.paneOf = reassignPanes(state.paneOf, grid.rows * grid.cols);
+      state.paneKind = keepPaneKinds(state.paneKind, grid.rows * grid.cols, paneKindsAside);
+      xy.clear();
       keepZeroLevels();
       keepLegendSettings();
       refreshStrip();
@@ -1711,6 +1800,7 @@ export function createScopeView(container, o) {
       closeEditor();
       const { alias, window: windows, zooms, ...rest } = patch;
       const colors = state.color;
+      if (rest.paneKind) paneKindsAside = {};   // a session's panes replace the set-aside ones
       Object.assign(state, rest);
       // Changed colours (a preset's) as one undo step, so the scope labels follow them: a colour
       // change is undoable wherever it comes from (as in the trace editor); the preset's other
@@ -1738,14 +1828,25 @@ export function createScopeView(container, o) {
       if (state.selected !== null && !names.includes(state.selected)) state.selected = null;
       keepZeroLevels();
       keepLegendSettings();
+      state.paneKind = keepPaneKinds(state.paneKind, state.grid.rows * state.grid.cols, paneKindsAside);
+      xy.clear();
       for (const n of names) if (state.visible[n]) load(n);
       refreshStrip();
       schedule();
     },
     /** Open the editor for a trace (name, scale, center, label). */
     editTrace: (name) => editTrace(name),
-    /** Open the settings of pane p's legend (corner, arrangement, zero levels, font size). */
+    /** Open the settings of pane p's legend (pane type, corner, arrangement, zero levels, font size). */
     editLegend: (p) => editLegend(p),
+    /** Kind of pane p (a copy): {kind: 'yt'}, {kind: 'xy', x, y} or {kind: 'xyz', x, y, z} (panes.js). */
+    paneKind: (p) => ({ ...xy.kindOf(p) }),
+    /** Make pane p a time, XY or 3D pane (see paneKind; 3D axes may be 't', time). Not undoable. */
+    setPaneKind: (p, entry) => setPaneType(p, entry),
+    /**
+     * Cameras of the 3D panes, the session field plot3d: serialize() -> {pane: state} or null;
+     * load(plot3d) after applyState(applySession(...)) (bad entries are ignored).
+     */
+    plot3d: { serialize: () => xyz.serialize(), load: (v) => xyz.load(v) },
     /**
      * Pane whose legend is at (x, y), CSS px in the stage (.scope-stage), or -1. A gesture on the
      * panes (e.g. a zoom-area drag) must not start there: the legend is a control.
@@ -1779,6 +1880,7 @@ export function createScopeView(container, o) {
       layer.dispose();
       ro.disconnect();
       store.dispose();
+      xyz.dispose();
       renderer.dispose();
       container.textContent = '';
     },

@@ -514,7 +514,9 @@ const ARRANGEMENTS = [['1xN', '1 × N'], ['2xN', '2 × N/2'], ['Nx1', 'N × 1']]
  * @param {number} o.fontSize                px
  * @param {{min:number, max:number}} o.fontRange
  * @param {(key:string, vars?:Object) => string} o.t
- * @param {(v:{corner:string, arrangement:string, zeroLevels:boolean, fontSize:number}) => void} o.onApply
+ * @param {{element:HTMLElement, value:() => Object}} [o.paneType]  the pane's type section (xypane.js
+ *        paneTypeSection), shown first; its value() is reported as paneType
+ * @param {(v:{corner:string, arrangement:string, zeroLevels:boolean, fontSize:number, paneType?:Object}) => void} o.onApply
  * @param {() => void} [o.onClose]
  * @param {() => void} [o.onClosed]
  * @returns {{kind:'legend', pane:number, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
@@ -559,13 +561,14 @@ export function openLegendEditor(o) {
       <button type="submit" class="primary" data-act="apply"></button>
     </div>`;
   form.querySelector('.trace-editor-title').textContent = o.t('legend.title', { pane: o.pane + 1 });
+  if (o.paneType) form.querySelector('.trace-editor-title').after(o.paneType.element); // Time / XY / 3D
   for (const node of form.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
   for (const label of form.querySelectorAll('.legend-corner')) {
     const name = o.t(`legend.${label.dataset.corner}`);
     label.title = name;
     label.querySelector('input').setAttribute('aria-label', name);
   }
-  for (const label of form.querySelectorAll('.legend-arrangement')) {
+  for (const label of form.querySelectorAll('.legend-arrangement[data-arrangement]')) { // not the pane kinds
     const name = o.t(`legend.${label.dataset.arrangement}`);
     label.title = name;
     label.querySelector('input').setAttribute('aria-label', name);
@@ -622,7 +625,10 @@ export function openLegendEditor(o) {
     const nextArrangement = form.querySelector('input[name="arrangement"]:checked')?.value ?? arrangement;
     applied = true;
     handle.close();
-    o.onApply({ corner: next, arrangement: nextArrangement, zeroLevels: form.zeroLevels.checked, fontSize });
+    o.onApply({
+      corner: next, arrangement: nextArrangement, zeroLevels: form.zeroLevels.checked, fontSize,
+      ...(o.paneType ? { paneType: o.paneType.value() } : {}),
+    });
   });
 
   // Closed without Apply (Cancel, Escape, a press outside): the legend goes back to how it was.

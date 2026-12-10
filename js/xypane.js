@@ -1,0 +1,363 @@
+// XY panes of the scope view (plan 2-3, 4-5): a pane whose kind (panes.js) is 'xy' plots trace Y
+// against trace X instead of time traces. This module keeps the scope's side small: it pairs the
+// samples (align.js xyPairs: equal time axes pair sample for sample, otherwise Y is interpolated at
+// X's instants inside the range both records cover), draws them on the shared renderer
+// (xyview.js drawXY, in the Y trace's colour, on the 10 x 8 grid the scope draws first), gives the
+// legend its lines (time/div, the xyCaption, the approximate / no-overlap notes), draws the axis
+// slots descriptors are dropped on and the read-out of the point under the pointer, and builds the
+// "Pane type" section of the legend settings.
+//
+// Time window: the X trace's (its own window, else the global view). X is the master whose sample
+// instants are plotted, and its window is what the wheel and pan change in the pane; alignedSeries
+// clips it to the range both traces cover. Scale: the traces' frames (perDiv and center of X across
+// the 10 horizontal divisions, of Y across the 8 vertical ones).
+// The X and Y traces are drawn whether or not they are on in the time panes, and loaded on demand
+// (once per trace until the pane's entry changes: a trace that cannot be read is named in the
+// legend, not retried every frame). Above XY_MAX_POINTS pairs every stride-th X sample is kept and
+// the legend says so; entry.mode 'points' draws dots instead of a line (no chords between the
+// kept samples).
+
+import { xyPairs } from './align.js';
+import { drawXY, xyCaption } from './xyview.js';
+import { formatPerDiv } from './view.js';
+import { UNIT_SPACE } from './format.js';
+import {
+  PANE_KINDS, SELECTABLE_PANE_KINDS, PANE_AXES, TIME_AXIS, paneKindOf, xySlots, slotAt, nearestPoint, xyToPane, formatValue,
+  defaultXYAxes, defaultXYZAxes, createLoadGate,
+} from './panes.js';
+import { hexToRgba } from './plot.js';
+
+/** Most XY pairs drawn per pane (X samples are decimated above this). */
+export const XY_MAX_POINTS = 262144;
+/** Dot size of an XY pane drawn as dots (CSS px). */
+const DOT = 2;
+const DROP = '#178BE9';      // drop-target blue, as the pane outline while a box is dragged
+const MUTED = '#707070';
+
+/**
+ * @param {Object} o
+ * @param {Object} o.renderer                  plot.js renderer
+ * @param {CanvasRenderingContext2D} o.ctx     the overlay (CSS px transform set by the scope)
+ * @param {Object} o.state                     scope state (paneKind, frame, color, progress)
+ * @param {(n:string) => Object|undefined} o.traceData   loaded TraceData of a trace
+ * @param {(n:string) => ({tStart:number,tEnd:number}|null)} o.windowOf
+ * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
+ * @param {(n:string) => void} o.load           start loading a trace (no-op when loading/loaded)
+ * @param {() => string[]} o.names              every trace name
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(size:number) => string} o.font      overlay font of a size
+ */
+export function createXYPanes(o) {
+  const { ctx, state } = o;
+  const cache = new Map();   // pane -> {dx, dy, tStart, tEnd, pair}
+  let hover = null;          // {pane, index}
+  const gate = createLoadGate((n) => o.load(n));
+
+  const kindOf = (p) => paneKindOf(state.paneKind, p);
+  const isXY = (p) => kindOf(p).kind === 'xy';
+  const known = (n) => typeof n === 'string' && o.names().includes(n);
+
+  /** X and Y names of an XY pane (null when unassigned or not a trace of the notebook). */
+  function axes(p) {
+    const e = kindOf(p);
+    return { x: known(e.x) ? e.x : null, y: known(e.y) ? e.y : null };
+  }
+
+  /** The pane's pairs for this frame, or null (traces missing, unloaded, or unreadable). */
+  function pairsOf(p) {
+    const { x, y } = axes(p);
+    if (!x || !y) { cache.delete(p); return null; }
+    const dx = o.traceData(x), dy = o.traceData(y);
+    gate.need(p, kindOf(p), x, Boolean(dx));
+    gate.need(p, kindOf(p), y, Boolean(dy));
+    const w = o.windowOf(x);
+    if (!dx || !dy || !w) { cache.delete(p); return null; }
+    const hit = cache.get(p);
+    if (hit && hit.dx === dx && hit.dy === dy && hit.tStart === w.tStart && hit.tEnd === w.tEnd &&
+        hit.pair && !hit.pair.approximate) return hit.pair;
+    let pair = null;
+    try { pair = xyPairs(dx, dy, w, XY_MAX_POINTS); } catch { pair = null; }
+    cache.set(p, { dx, dy, tStart: w.tStart, tEnd: w.tEnd, pair });
+    return pair;
+  }
+
+  /** Draw the XY curve of pane p (the grid is drawn by the scope). */
+  function draw(p, rect) {
+    const pair = pairsOf(p);
+    const { x, y } = axes(p);
+    const fx = x && state.frame[x], fy = y && state.frame[y];
+    if (!pair || !fx || !fy) return;
+    drawXY(o.renderer, rect, pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots: kindOf(p).mode === 'points' ? DOT : 0 });
+  }
+
+  /**
+   * Legend lines of an XY pane: [{text, color, math}] (math: may hold $..$). The X window's
+   * time/div, the caption in the Y colour, and a note when the pairs are approximate or empty.
+   */
+  function legend(p) {
+    const { x, y } = axes(p);
+    if (!x || !y) return [{ text: o.t('xy.unassigned'), color: MUTED, math: false }];
+    const lines = [];
+    const w = o.windowOf(x);
+    if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, 'S'), color: '#212121', math: false });
+    const fx = state.frame[x], fy = state.frame[y];
+    if (fx && fy) {
+      const unit = (n) => o.traceData(n)?.vUnit || '';
+      lines.push({
+        text: xyCaption(o.t, { name: o.displayName(x), perDiv: fx.perDiv, unit: unit(x) },
+          { name: o.displayName(y), perDiv: fy.perDiv, unit: unit(y) }),
+        color: state.color[y] ?? '#212121',
+        math: true,
+      });
+    }
+    const note = (text) => lines.push({ text, color: MUTED, math: false });
+    const failed = [x, y].find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), state.progress?.[n] !== undefined));
+    if (failed) { note(o.t('xy.loadFailed', { name: failed })); return lines; }
+    const pair = cache.get(p)?.pair;
+    if (pair && pair.xs.length === 0) note(o.t('xy.noOverlap'));
+    else if (pair?.approximate) note(o.t('xy.approximate'));
+    // Every stride-th X sample only: a line joins samples far apart in time (dots do not).
+    if (pair?.stride > 1 && pair.xs.length) note(o.t('xy.decimated', { n: pair.stride }));
+    return lines;
+  }
+
+  /**
+   * Overlay of pane p after its legend: the axis slots (while a descriptor is dragged, or for an
+   * axis without a trace unless `exporting`) and the read-out of the hovered point.
+   * @param {Object} v
+   * @param {boolean} v.dragging    a descriptor box is being dragged
+   * @param {'x'|'y'|null} v.hot    slot under the dragged box in this pane
+   * @param {boolean} v.exporting   drawing the PNG: no hints, no read-out
+   * @param {number} v.size         legend font size (px)
+   */
+  function drawOverlay(p, rect, v) {
+    const { x, y } = axes(p);
+    const names = { x, y };
+    const slots = xySlots(rect);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+    ctx.font = o.font(Math.min(v.size, 12));
+    ctx.textBaseline = 'middle';
+    for (const axis of ['x', 'y']) {
+      if (!v.dragging && (names[axis] || v.exporting)) continue;
+      const b = slots[axis];
+      const hot = v.dragging && v.hot === axis;
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.globalAlpha = 1;
+      if (hot) {
+        ctx.fillStyle = 'rgba(23, 139, 233, 0.12)';
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+      }
+      ctx.strokeStyle = v.dragging ? DROP : '#B0B0B0';
+      ctx.lineWidth = hot ? 2 : 1;
+      ctx.setLineDash(v.dragging ? [] : [3, 2]);
+      ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
+      ctx.setLineDash([]);
+      const label = names[axis]
+        ? o.t('xy.slot', { axis: axis.toUpperCase(), name: names[axis] })
+        : o.t('xy.slotEmpty', { axis: axis.toUpperCase() });
+      ctx.fillStyle = names[axis] ? (state.color[names[axis]] ?? '#212121') : MUTED;
+      ctx.fillText(fit(label, b.w - 8), b.x + 4, b.y + b.h / 2);
+    }
+    if (!v.exporting && hover?.pane === p) drawReadout(p, rect, v.size);
+    ctx.restore();
+  }
+
+  function fit(text, max) {
+    if (ctx.measureText(text).width <= max) return text;
+    const chars = Array.from(text);
+    while (chars.length && ctx.measureText(`${chars.join('')}…`).width > max) chars.pop();
+    return chars.length ? `${chars.join('')}…` : '';
+  }
+
+  function drawReadout(p, rect, size) {
+    const pair = cache.get(p)?.pair;
+    const { x, y } = axes(p);
+    const fx = x && state.frame[x], fy = y && state.frame[y];
+    if (!pair || !fx || !fy || !(hover.index < pair.xs.length)) return;
+    const i = hover.index;
+    const { px, py } = xyToPane(rect, fx, fy, pair.xs[i], pair.ys[i]);
+    ctx.strokeStyle = '#212121';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(px, py, 3.5, 0, 2 * Math.PI);
+    ctx.stroke();
+    const unit = (n) => o.traceData(n)?.vUnit || '';
+    const text = o.t('xy.readout', {
+      x: formatValue(pair.xs[i], unit(x), UNIT_SPACE), y: formatValue(pair.ys[i], unit(y), UNIT_SPACE),
+      t: formatValue(pair.t[i], 's', UNIT_SPACE),
+    });
+    ctx.font = o.font(Math.min(size, 12));
+    const w = ctx.measureText(text).width + 8;
+    const h = Math.min(size, 12) + 8;
+    let bx = px + 8, by = py - h - 6;
+    if (bx + w > rect.x + rect.w) bx = px - 8 - w;
+    if (by < rect.y) by = py + 6;
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(bx, by, w, h);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#E6E6E6';
+    ctx.strokeRect(bx + 0.5, by + 0.5, w - 1, h - 1);
+    ctx.fillStyle = '#212121';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, bx + 4, by + h / 2);
+  }
+
+  /**
+   * Pointer at (px, py) over pane p (-1: none): the nearest drawn point becomes the read-out.
+   * @returns {boolean} the read-out changed (redraw)
+   */
+  function hoverAt(p, rect, px, py) {
+    let next = null;
+    if (p >= 0 && rect && isXY(p)) {
+      const pair = cache.get(p)?.pair;
+      const { x, y } = axes(p);
+      const fx = x && state.frame[x], fy = y && state.frame[y];
+      const i = pair && fx && fy ? nearestPoint(pair, rect, fx, fy, px, py) : -1;
+      if (i >= 0) next = { pane: p, index: i };
+    }
+    const changed = (hover?.pane ?? -1) !== (next?.pane ?? -1) || (hover?.index ?? -1) !== (next?.index ?? -1);
+    hover = next;
+    return changed;
+  }
+
+  return {
+    kindOf,
+    isXY,
+    axes,
+    draw,
+    legend,
+    drawOverlay,
+    hoverAt,
+    /** Axis slot of XY pane p at (px, py), or null. */
+    slotAt: (p, rect, px, py) => (isXY(p) ? slotAt(rect, px, py) : null),
+    /** Traces whose time window an XY pane shows and its wheel/pan/double-click change: [X]. */
+    windowTraces: (p) => { const { x } = axes(p); return x ? [x] : []; },
+    /** Forget cached pairs and load requests (traces or panes changed). */
+    clear: () => { cache.clear(); hover = null; gate.reset(); },
+  };
+}
+
+/**
+ * "Pane type" section of a pane's legend settings: Time / XY / 3D, the X and Y traces of an XY
+ * pane and whether it draws dots, the X, Y and Z of a 3D pane (a trace or Time; time on one axis
+ * at most). openLegendEditor
+ * places `element` at the top of its form and reports value() with its Apply. The zero-level
+ * option of the form is hidden while the pane is not a time pane (XY and 3D have no zero levels).
+ * @param {Document} doc
+ * @param {Object} o
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {number} o.pane
+ * @param {{kind:string, x?:string|null, y?:string|null, z?:string|null}} o.entry   the pane's kind now
+ * @param {{name:string, text:string}[]} o.traces       choices for the axes
+ * @param {string[]} o.candidates                         traces for the defaults, best first
+ *        (an axis left empty takes defaultXYAxes / defaultXYZAxes when the kind is chosen)
+ * @returns {{element: HTMLElement, value: () => {kind:string, x?:string|null, y?:string|null, z?:string|null, mode?:'points'}}}
+ */
+export function paneTypeSection(doc, o) {
+  const id = `pane-type-${o.pane}`;
+  const el = doc.createElement('fieldset');
+  el.className = 'pane-type';
+  el.innerHTML = `
+    <legend data-k="pane.type"></legend>
+    <div class="legend-arrangement-row">${PANE_KINDS.map((k) => `
+      <label class="legend-arrangement pane-kind" data-kind="${k}"><input type="radio" name="paneKind" value="${k}"><span></span></label>`).join('')}
+    </div>
+    <div class="pane-axes">${PANE_AXES.xyz.map((axis) => `
+      <label for="${id}-${axis}" data-axis="${axis}"><span>${axis.toUpperCase()}</span><select id="${id}-${axis}" name="pane-${axis}"></select></label>`).join('')}
+    </div>
+    <label class="trace-editor-check pane-dots"><input name="paneDots" type="checkbox"><span></span></label>`;
+  el.querySelector('legend').textContent = o.t('pane.type');
+  const dots = el.querySelector('input[name="paneDots"]');
+  dots.nextElementSibling.textContent = o.t('xy.points');
+  dots.checked = o.entry.kind === 'xy' && o.entry.mode === 'points';
+  for (const label of el.querySelectorAll('.pane-kind')) {
+    const k = label.dataset.kind;
+    label.querySelector('span').textContent = o.t(`pane.kind.${k}`);
+    if (!SELECTABLE_PANE_KINDS.includes(k)) {
+      label.querySelector('input').disabled = true;
+      label.classList.add('disabled');
+    }
+  }
+  const defaults = { xy: defaultXYAxes(o.candidates ?? []), xyz: defaultXYZAxes(o.candidates ?? []) };
+  const selects = {};
+  const timeOptions = {};   // the "Time" choice of each select, present while 3D is chosen
+  for (const axis of PANE_AXES.xyz) {
+    const select = el.querySelector(`select[name="pane-${axis}"]`);
+    select.setAttribute('aria-label', o.t('pane.axis', { axis: axis.toUpperCase() }));
+    const none = doc.createElement('option');
+    none.value = '';
+    none.textContent = o.t('pane.none');
+    select.append(none);
+    for (const tr of o.traces) {
+      const option = doc.createElement('option');
+      option.value = tr.name;
+      option.textContent = tr.text;
+      select.append(option);
+    }
+    const time = doc.createElement('option');
+    time.value = TIME_AXIS;
+    time.textContent = o.t('xyz.time');
+    timeOptions[axis] = time;
+    selects[axis] = select;
+  }
+  const axesRow = el.querySelector('.pane-axes');
+  const zRow = axesRow.querySelector('[data-axis="z"]');
+  const current = () => el.querySelector('input[name="paneKind"]:checked')?.value ?? 'yt';
+  /** Rows and the Time choices for kind k. */
+  const showAxes = (k) => {
+    axesRow.hidden = k === 'yt';
+    zRow.hidden = k !== 'xyz';
+    dots.closest('label').hidden = k !== 'xy';   // a 3D pane has its own Dots button
+    for (const axis of PANE_AXES.xyz) {
+      const select = selects[axis], time = timeOptions[axis];
+      if (k === 'xyz' && !time.parentNode) select.insertBefore(time, select.options[1] ?? null);
+      if (k !== 'xyz' && time.parentNode) {
+        if (select.value === TIME_AXIS) select.value = '';
+        time.remove();
+      }
+    }
+  };
+  const kind = SELECTABLE_PANE_KINDS.includes(o.entry.kind) ? o.entry.kind : 'yt';
+  el.querySelector(`input[name="paneKind"][value="${kind}"]`).checked = true;
+  showAxes(kind);
+  for (const axis of PANE_AXES[kind]) {
+    const v = o.entry[axis];
+    selects[axis].value = [...selects[axis].options].some((op) => op.value === v) ? v : '';
+  }
+  const sync = () => {
+    const k = current();
+    showAxes(k);
+    // XY and 3D panes have no zero levels: hide that option of the legend settings meanwhile.
+    const zero = el.closest('form')?.querySelector('input[name="zeroLevels"]')?.closest('label');
+    if (zero) zero.hidden = k !== 'yt';
+    if (k !== 'yt') {
+      for (const axis of PANE_AXES[k]) if (!selects[axis].value && defaults[k][axis]) selects[axis].value = defaults[k][axis];
+    }
+  };
+  el.addEventListener('change', (e) => {
+    if (e.target.name === 'paneKind') sync();
+    // Time on one axis only: choosing it for one clears it on the others.
+    else if (e.target.value === TIME_AXIS) {
+      for (const axis of PANE_AXES.xyz) if (selects[axis] !== e.target && selects[axis].value === TIME_AXIS) selects[axis].value = '';
+    }
+  });
+  // The form is attached after this returns: sync once it is.
+  queueMicrotask(sync);
+  return {
+    element: el,
+    value: () => {
+      const k = current();
+      const out = { kind: k };
+      for (const axis of PANE_AXES[k] ?? []) out[axis] = selects[axis].value || null;
+      if (k === 'xy' && dots.checked) out.mode = 'points';
+      if (k === 'xyz' && o.entry.kind === 'xyz' && o.entry.range === 'all') out.range = 'all';   // the 3D toolbar's
+      return out;
+    },
+  };
+}

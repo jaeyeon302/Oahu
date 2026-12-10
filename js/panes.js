@@ -1,0 +1,361 @@
+// Pane kinds (plan 2-2, 2-3, 4-5): each pane of the layout shows time traces ('yt', the default),
+// an XY plot ('xy': trace X against trace Y) or a 3D plot ('xyz': X, Y and Z each a trace or time).
+// DOM-free (runs in JavaScriptCore for tests).
+//
+// Scope state: state.paneKind = {paneIndex: {kind, x, y[, z][, mode]}}; a pane not listed is a time
+// pane. x, y, z are trace names, TIME_AXIS ('t', 3D panes only, on one axis at most) or null while
+// the axis has nothing yet. mode: 'points' for an XY pane drawn as dots (absent: a line).
+// range: 'all' for a 3D pane showing the whole common record (absent: the time panes' window).
+// LNB sessions keep the map as `panes` (preset.js) and the 3D cameras as `plot3d`
+// ({paneIndex: plot3d.js getState()}); display presets keep neither (like the legend corners,
+// they belong to one notebook).
+//
+// TODO(GridMode XY): MAUI's Display.GridMode values XY, XYSingle and XYDual show XY grids, but the
+// parsed Setup.lss has no known key that says which traces feed X and Y (no manufacturer document
+// lists them and no synthetic or public sample has them). Those modes open as their YT part
+// (layout.js gridForMode) until a sample shows the source keys; then initialView can fill paneKind.
+
+/** Pane kinds; 'yt' is the default and never stored. */
+export const PANE_KINDS = ['yt', 'xy', 'xyz'];
+/** Kinds the pane settings offer. */
+export const SELECTABLE_PANE_KINDS = ['yt', 'xy', 'xyz'];
+/** Axis value of a 3D pane that plots time instead of a trace. */
+export const TIME_AXIS = 't';
+/** Axes of each kind, in order. */
+export const PANE_AXES = { yt: [], xy: ['x', 'y'], xyz: ['x', 'y', 'z'] };
+/** How an XY pane draws its pairs (entry.mode; absent: 'line'). */
+export const XY_MODES = ['line', 'points'];
+/** Time range of a 3D pane (entry.range; absent: 'view', the window of its master trace). */
+export const XYZ_RANGES = ['view', 'all'];
+/** Largest pane index + 1 a map may hold (preset.js MAX_GRID squared). */
+export const MAX_PANES = 256;
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const TIME = Object.freeze({ kind: 'yt' });
+
+/**
+ * Validated copy of a pane-kind map (state.paneKind, a session's `panes`). Entries with a bad pane
+ * index or an unknown kind are dropped, an axis that is not a trace name becomes null; each
+ * reports warn(path, value). 'yt' entries are dropped silently (the default). Unknown fields of
+ * an entry are kept (newer versions). null when `v` is not an object.
+ * @param {*} v
+ * @param {Object} [o]
+ * @param {(path:string, value:*) => void} [o.warn]
+ * @param {(name:*) => boolean} [o.isName]  accepted trace names (default: non-empty strings)
+ * @param {string} [o.path='panes']         path prefix of the warnings
+ * @returns {Object<number, {kind:string, x:string|null, y:string|null, z?:string|null}>|null}
+ */
+export function paneKindsOf(v, o = {}) {
+  if (!isObject(v)) return null;
+  const warn = o.warn ?? (() => {});
+  const isName = o.isName ?? ((n) => typeof n === 'string' && n !== '');
+  const path = o.path ?? 'panes';
+  const out = {};
+  for (const [k, e] of Object.entries(v)) {
+    const p = /^\d{1,3}$/.test(k) ? Number(k) : NaN;
+    if (!(p < MAX_PANES)) { warn(`${path}.${k}`, e); continue; }
+    if (!isObject(e) || !PANE_KINDS.includes(e.kind)) { warn(`${path}.${k}.kind`, isObject(e) ? e.kind : e); continue; }
+    if (e.kind === 'yt') continue;
+    const entry = {};
+    for (const [key, value] of Object.entries(e)) {
+      if (key !== '__proto__' && !['kind', 'x', 'y', 'z'].includes(key)) entry[key] = value;
+    }
+    entry.kind = e.kind;
+    let time = false;   // time on one axis only (plot3d.js): a second one has nothing
+    for (const axis of PANE_AXES[e.kind]) {
+      const name = e[axis];
+      if (name === undefined || name === null) entry[axis] = null;
+      else if (name === TIME_AXIS && e.kind === 'xyz' && !time) { entry[axis] = name; time = true; }
+      else if (name !== TIME_AXIS && isName(name)) entry[axis] = name;
+      else { warn(`${path}.${k}.${axis}`, name); entry[axis] = null; }
+    }
+    if (Object.hasOwn(entry, 'mode') && !(e.kind === 'xy' && XY_MODES.includes(entry.mode))) {
+      warn(`${path}.${k}.mode`, entry.mode);
+      delete entry.mode;
+    }
+    if (Object.hasOwn(entry, 'range') && !(e.kind === 'xyz' && XYZ_RANGES.includes(entry.range))) {
+      warn(`${path}.${k}.range`, entry.range);
+      delete entry.range;
+    }
+    out[p] = entry;
+  }
+  return out;
+}
+
+/** Kind entry of pane p ({kind: 'yt'} when it is a time pane). */
+export function paneKindOf(map, p) {
+  const e = isObject(map) && Object.hasOwn(map, p) ? map[p] : null;
+  return isObject(e) && PANE_KINDS.includes(e.kind) && e.kind !== 'yt' ? e : TIME;
+}
+
+/** Pane p shows time traces. */
+export const isTimePane = (map, p) => paneKindOf(map, p).kind === 'yt';
+
+/**
+ * The map after a layout change to `paneCount` panes. Panes that still exist keep their kind (time
+ * panes included: layout.js reassignPanes moves the traces of the panes that are gone onto the last
+ * pane, which must stay a time pane then, or they would all be hidden). The kinds of the panes
+ * that are gone are set aside in `aside` (pane index -> entry, mutated) and come back when a later
+ * layout has those panes again (new panes: no trace is on them). Without `aside` they are dropped.
+ * @param {Object} map
+ * @param {number} paneCount
+ * @param {Object} [aside]  kinds set aside by earlier layout changes (kept by the caller)
+ * @returns {Object} a new map
+ */
+export function keepPaneKinds(map, paneCount, aside = null) {
+  const out = {};
+  if (!(paneCount >= 1)) return out;
+  if (isObject(map)) {
+    for (const [k, e] of Object.entries(map)) {
+      const p = Number(k);
+      if (!/^\d+$/.test(k) || paneKindOf(map, p).kind === 'yt') continue;
+      if (p < paneCount) out[p] = e;
+      else if (aside) aside[p] = e;
+    }
+  }
+  if (isObject(aside)) {
+    for (const k of Object.keys(aside)) {
+      const p = Number(k);
+      if (!(p < paneCount)) continue;
+      if (!Object.hasOwn(out, p) && paneKindOf(aside, p).kind !== 'yt') out[p] = aside[k];
+      delete aside[k];
+    }
+  }
+  return out;
+}
+
+/**
+ * The map with pane p set to `entry` ({kind, x, y...}; kind 'yt' or null: a time pane again).
+ * @returns {Object} a new map
+ */
+export function setPaneKind(map, p, entry) {
+  const out = isObject(map) ? { ...map } : {};
+  if (!entry || entry.kind === 'yt' || !PANE_KINDS.includes(entry.kind)) {
+    delete out[p];
+    return out;
+  }
+  const next = { kind: entry.kind };
+  for (const axis of PANE_AXES[entry.kind]) next[axis] = typeof entry[axis] === 'string' && entry[axis] ? entry[axis] : null;
+  if (entry.kind === 'xy' && entry.mode === 'points') next.mode = 'points';
+  if (entry.kind === 'xyz' && entry.range === 'all') next.range = 'all';
+  out[p] = next;
+  return out;
+}
+
+/**
+ * The map with trace `name` on `axis` of pane p (a descriptor dropped on an axis slot). Nothing
+ * changes when the pane has no such axis.
+ * @returns {Object} a new map (the same object when nothing changed)
+ */
+export function assignAxis(map, p, axis, name) {
+  const e = paneKindOf(map, p);
+  if (!PANE_AXES[e.kind].includes(axis) || e[axis] === name) return map;
+  return { ...map, [p]: { ...e, [axis]: name } };
+}
+
+/**
+ * The map with every axis naming a trace that `has(name)` refuses set to null (a session restored
+ * on a notebook without that trace, a zoom trace that was deleted). TIME_AXIS stays.
+ * @returns {Object} a new map (the same object when nothing changed)
+ */
+export function keepPaneTraces(map, has) {
+  if (!isObject(map)) return {};
+  let changed = false;
+  const out = {};
+  for (const [k, e] of Object.entries(map)) {
+    let next = e;
+    for (const axis of PANE_AXES[e?.kind] ?? []) {
+      if (e[axis] !== null && e[axis] !== undefined && e[axis] !== TIME_AXIS && !has(e[axis])) {
+        if (next === e) next = { ...e };
+        next[axis] = null;
+        changed = true;
+      }
+    }
+    out[k] = next;
+  }
+  return changed ? out : map;
+}
+
+/**
+ * Loads that XY and 3D panes ask for on every render while a trace's data is missing. Each trace
+ * is asked for once per pane until the pane's kind entry changes (another trace on an axis, another
+ * kind, a session): scope.js load() keeps no record of a failed load, so asking again every frame
+ * would retry a trace that cannot be read at frame rate, with an error notice each time.
+ * @param {(name:string) => void} load   start loading a trace (no-op when loading or loaded)
+ */
+export function createLoadGate(load) {
+  const panes = new Map();   // pane -> {entry, asked: Set of names}
+  const askedOf = (p, entry) => {
+    let a = panes.get(p);
+    if (!a || a.entry !== entry) { a = { entry, asked: new Set() }; panes.set(p, a); }
+    return a.asked;
+  };
+  return {
+    /** Trace `name` is needed by pane p (kind entry `entry`); `loaded`: its data is there. */
+    need(p, entry, name, loaded) {
+      const asked = askedOf(p, entry);
+      if (loaded) { asked.delete(name); return; }
+      if (asked.has(name)) return;
+      asked.add(name);
+      load(name);
+    },
+    /** Pane p asked for `name`, which is neither loaded nor loading: its load failed. */
+    failed: (p, entry, name, loaded, loading) => !loaded && !loading && askedOf(p, entry).has(name),
+    /** Forget every request (e.g. a new notebook state): the next render asks again. */
+    reset: () => panes.clear(),
+  };
+}
+
+/**
+ * X and Y for a pane just switched to XY: the first two distinct names of `candidates` (the pane's
+ * own traces first, then the others), null where there are not enough.
+ * @param {string[]} candidates
+ */
+export function defaultXYAxes(candidates) {
+  const list = [...new Set(candidates.filter((n) => typeof n === 'string' && n))];
+  return { x: list[0] ?? null, y: list[1] ?? null };
+}
+
+/**
+ * X, Y and Z for a pane just switched to 3D: three traces when there are three candidates (the
+ * pane's own traces first, then the others), else time on X and the traces on Y and Z.
+ * @param {string[]} candidates
+ */
+export function defaultXYZAxes(candidates) {
+  const list = [...new Set(candidates.filter((n) => typeof n === 'string' && n && n !== TIME_AXIS))];
+  if (list.length >= 3) return { x: list[0], y: list[1], z: list[2] };
+  return { x: TIME_AXIS, y: list[0] ?? null, z: list[1] ?? null };
+}
+
+/**
+ * What a 3D pane can draw: its axes (trace names that `isKnown` accepts, TIME_AXIS, else null),
+ * the traces to align (each once, the master first: the first axis with a trace, whose sample
+ * instants and time window are used) and the trace whose colour the trajectory takes (Z's, else
+ * Y's, else X's). `reason` says why it cannot draw yet: 'unassigned' (an axis has nothing) or
+ * 'timeTwice' (plot3d.js allows time on one axis only).
+ * @param {{x?:*, y?:*, z?:*}} entry
+ * @param {(name:string) => boolean} isKnown
+ * @returns {{axes:{x:string|null,y:string|null,z:string|null}, traces:string[], master:string|null,
+ *            colorOf:string|null, reason:'unassigned'|'timeTwice'|null}}
+ */
+export function xyzPlan(entry, isKnown) {
+  const axes = {};
+  for (const axis of PANE_AXES.xyz) {
+    const v = entry?.[axis];
+    axes[axis] = v === TIME_AXIS || (typeof v === 'string' && v && isKnown(v)) ? v : null;
+  }
+  const values = PANE_AXES.xyz.map((a) => axes[a]);
+  const traces = [...new Set(values.filter((v) => v && v !== TIME_AXIS))];
+  const colorOf = [...values].reverse().find((v) => v && v !== TIME_AXIS) ?? null;
+  const reason = values.includes(null) ? 'unassigned'
+    : values.filter((v) => v === TIME_AXIS).length > 1 ? 'timeTwice' : null;
+  return { axes, traces, master: traces[0] ?? null, colorOf, reason };
+}
+
+/**
+ * The plot3d cameras of a session (`plot3d`: {pane index: camera state}), or null when `v` is not
+ * such an object. Each state is checked by plot3d.js setState when it is applied.
+ */
+export function camerasOf(v) {
+  if (!isObject(v)) return null;
+  const out = {};
+  for (const [k, s] of Object.entries(v)) {
+    if (/^\d{1,3}$/.test(k) && Number(k) < MAX_PANES && isObject(s)) out[Number(k)] = s;
+  }
+  return out;
+}
+
+// ---- XY pane geometry -------------------------------------------------------------------------
+
+/** Size of an axis slot (CSS px); smaller panes get smaller slots. */
+const SLOT = { w: 150, h: 22, inset: 6 };
+
+/**
+ * Axis slots of an XY pane (CSS px, inside the pane): X centred on the bottom edge, Y centred on
+ * the left edge. They show the trace of each axis while a descriptor is dragged (or the axis has
+ * none) and are the drop targets that assign a trace to the axis.
+ * @param {{x:number, y:number, w:number, h:number}} rect
+ * @returns {{x: {x:number,y:number,w:number,h:number}, y: {x:number,y:number,w:number,h:number}}}
+ */
+export function xySlots(rect) {
+  const w = Math.max(24, Math.min(SLOT.w, rect.w / 2 - 2 * SLOT.inset));
+  const h = Math.max(12, Math.min(SLOT.h, rect.h / 4));
+  const inset = Math.min(SLOT.inset, rect.h / 16, rect.w / 16);
+  return {
+    x: { x: rect.x + (rect.w - w) / 2, y: rect.y + rect.h - h - inset, w, h },
+    y: { x: rect.x + inset, y: rect.y + (rect.h - h) / 2, w, h },
+  };
+}
+
+/**
+ * Axis slots of a 3D pane (CSS px, inside the pane): X, Y and Z side by side, centred on the
+ * bottom edge (screen directions of 3D axes change with the camera).
+ * @param {{x:number, y:number, w:number, h:number}} rect
+ */
+export function xyzSlots(rect) {
+  const gap = 6;
+  const inset = Math.min(SLOT.inset, rect.h / 16, rect.w / 16);
+  const w = Math.max(24, Math.min(SLOT.w, (rect.w - 2 * inset - 2 * gap) / 3));
+  const h = Math.max(12, Math.min(SLOT.h, rect.h / 4));
+  const left = rect.x + (rect.w - 3 * w - 2 * gap) / 2;
+  const y = rect.y + rect.h - h - inset;
+  return Object.fromEntries(PANE_AXES.xyz.map((axis, i) => [axis, { x: left + i * (w + gap), y, w, h }]));
+}
+
+/** Axis slot at (px, py) of an XY pane (kind 'xy', the default) or a 3D pane ('xyz'), or null. */
+export function slotAt(rect, px, py, kind = 'xy') {
+  const s = kind === 'xyz' ? xyzSlots(rect) : xySlots(rect);
+  for (const axis of Object.keys(s)) {
+    const b = s[axis];
+    if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) return axis;
+  }
+  return null;
+}
+
+/**
+ * Pane position (CSS px) of an XY point (physical values): X across 10 divisions, Y across 8, as
+ * xyview.js drawXY draws it.
+ */
+export function xyToPane(rect, frameX, frameY, vx, vy) {
+  return {
+    px: rect.x + rect.w * (0.5 + (vx - frameX.center) / (10 * frameX.perDiv)),
+    py: rect.y + rect.h * (0.5 - (vy - frameY.center) / (8 * frameY.perDiv)),
+  };
+}
+
+/**
+ * Index of the XY pair nearest to (px, py) on screen within `maxDist` px, or -1.
+ * @param {{xs: ArrayLike<number>, ys: ArrayLike<number>}} pair
+ */
+export function nearestPoint(pair, rect, frameX, frameY, px, py, maxDist = 12) {
+  const n = Math.min(pair.xs.length, pair.ys.length);
+  if (!(frameX.perDiv > 0) || !(frameY.perDiv > 0)) return -1;
+  const sx = rect.w / (10 * frameX.perDiv), sy = rect.h / (8 * frameY.perDiv);
+  const cx = rect.x + rect.w / 2, cy = rect.y + rect.h / 2;
+  let best = -1;
+  let bestD = maxDist * maxDist;
+  for (let i = 0; i < n; i++) {
+    const dx = cx + (pair.xs[i] - frameX.center) * sx - px;
+    const dy = cy - (pair.ys[i] - frameY.center) * sy - py;
+    const d = dx * dx + dy * dy;
+    if (d <= bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+
+const PREFIXES = [[1e-15, 'f'], [1e-12, 'p'], [1e-9, 'n'], [1e-6, 'µ'], [1e-3, 'm'], [1, ''], [1e3, 'k'], [1e6, 'M'], [1e9, 'G']];
+
+/**
+ * A value for the XY read-out: 4 significant digits with an SI prefix and the unit after a narrow
+ * gap ("1.234 mV", "-250 µs"); `space` is the gap (format.js UNIT_SPACE in the app).
+ */
+export function formatValue(v, unit = '', space = ' ') {
+  if (!Number.isFinite(v)) return '—';
+  const u = unit === 'S' ? 's' : unit;
+  if (v === 0) return u ? `0${space}${u}` : '0';
+  let best = PREFIXES[5];
+  for (const p of PREFIXES) if (Math.abs(v) >= p[0] * 0.99995) best = p;
+  const text = String(Number((v / best[0]).toPrecision(4)));
+  const suffix = `${best[1]}${u}`;
+  return suffix ? `${text}${space}${suffix}` : text;
+}

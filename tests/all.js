@@ -31,6 +31,8 @@ import './segments.test.js';
 import './color-picker.test.js';
 import './trace-copy.test.js';
 import './line-style.test.js';
+import './panes.test.js';
+import './xyzpane.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

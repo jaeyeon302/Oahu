@@ -1,0 +1,270 @@
+import { test, assert } from './harness.js';
+import {
+  PANE_KINDS, SELECTABLE_PANE_KINDS, paneKindsOf, paneKindOf, isTimePane, keepPaneKinds, setPaneKind, assignAxis,
+  keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate,
+} from '../js/panes.js';
+import { sessionFromState, validateSession, applySession } from '../js/preset.js';
+import { I18N as XY_I18N } from '../js/xyview.js';
+
+const roundTrip = (v) => JSON.parse(JSON.stringify(v));
+const XY = (x, y) => ({ kind: 'xy', x, y });
+
+test('panes: kinds; a pane not listed (or listed as yt or garbage) is a time pane', () => {
+  assert.deepEqual(PANE_KINDS, ['yt', 'xy', 'xyz']);
+  assert.deepEqual(SELECTABLE_PANE_KINDS, ['yt', 'xy', 'xyz']);
+  const map = { 1: XY('C1', 'C2'), 2: { kind: 'yt' }, 3: { kind: 'polar' }, 4: null };
+  assert.deepEqual(paneKindOf(map, 1), XY('C1', 'C2'));
+  for (const p of [0, 2, 3, 4, 9]) assert.deepEqual(paneKindOf(map, p), { kind: 'yt' }, String(p));
+  assert.deepEqual(paneKindOf(null, 0), { kind: 'yt' });
+  assert.ok(isTimePane(map, 0) && !isTimePane(map, 1));
+});
+
+test('panes: paneKindsOf validates indices, kinds and axis names, warning about each drop', () => {
+  const warnings = [];
+  const warn = (path, value) => warnings.push([path, value]);
+  const out = paneKindsOf({
+    0: XY('C1', 'C2'),
+    1: { kind: 'xy', x: 'F1' },               // y missing: unassigned
+    2: { kind: 'yt' },                         // default: dropped silently
+    3: { kind: 'polar', x: 'C1' },             // unknown kind
+    4: { kind: 'xyz', x: 'C1', y: 'C2', z: 7, note: 'kept' },
+    5: 'xy',
+    999: XY('C1', 'C2'),                       // beyond 16 x 16 panes
+    '-1': XY('C1', 'C2'),
+    6: { kind: 'xy', x: '', y: 'C2' },
+  }, { warn });
+  assert.deepEqual(out, {
+    0: XY('C1', 'C2'),
+    1: XY('F1', null),
+    4: { note: 'kept', kind: 'xyz', x: 'C1', y: 'C2', z: null },
+    6: XY(null, 'C2'),
+  });
+  assert.deepEqual(warnings.map((w) => w[0]).sort(), ['panes.-1', 'panes.3.kind', 'panes.4.z', 'panes.5.kind', 'panes.6.x', 'panes.999'].sort());
+  assert.equal(paneKindsOf([XY('C1', 'C2')]), null);
+  assert.equal(paneKindsOf('xy'), null);
+  assert.deepEqual(paneKindsOf({}), {});
+});
+
+test('panes: a layout change keeps the kinds of the panes that remain and never turns a time pane', () => {
+  const map = { 1: XY('C1', 'C2'), 3: XY('C3', 'C4'), 5: XY('F1', 'F2') };
+  assert.deepEqual(keepPaneKinds(map, 8), map);
+  // Panes that are gone are dropped: the last pane (which takes their traces) stays as it was.
+  assert.deepEqual(keepPaneKinds(map, 3), { 1: XY('C1', 'C2') });
+  assert.deepEqual(keepPaneKinds(map, 2), { 1: XY('C1', 'C2') });
+  assert.deepEqual(keepPaneKinds(map, 1), {});
+  assert.deepEqual(keepPaneKinds({ 0: { kind: 'yt' }, x: XY('C1', 'C2') }, 4), {});
+  assert.deepEqual(keepPaneKinds(null, 4), {});
+  assert.deepEqual(keepPaneKinds(map, 0), {});
+});
+
+test('panes: 2 x 2 -> 1 x 1 -> 2 x 2 keeps pane 0 a time pane and brings the XY and 3D panes back', () => {
+  const xy = XY('C1', 'C2'), xyz = { kind: 'xyz', x: 'C1', y: 'C2', z: 't' };
+  const aside = {};
+  const one = keepPaneKinds({ 1: xy, 3: xyz }, 1, aside);
+  assert.deepEqual(one, {}, 'the only pane (all traces on it) stays a time pane');
+  assert.ok(isTimePane(one, 0));
+  assert.equal(aside[1], xy);
+  assert.equal(aside[3], xyz);
+  // 2 x 1: pane 1 is back (same entry object: a 3D camera follows it); pane 3 waits.
+  const two = keepPaneKinds(one, 2, aside);
+  assert.equal(two[1], xy);
+  assert.deepEqual(Object.keys(aside), ['3']);
+  const four = keepPaneKinds(two, 4, aside);
+  assert.ok(isTimePane(four, 0) && isTimePane(four, 2));
+  assert.equal(four[1], xy);
+  assert.equal(four[3], xyz);
+  assert.deepEqual(aside, {});
+  // A pane that exists keeps its own kind; a set-aside kind never replaces it.
+  const again = {};
+  keepPaneKinds({ 1: xy }, 1, again);
+  assert.deepEqual(keepPaneKinds({ 1: XY('F1', 'F2') }, 2, again), { 1: XY('F1', 'F2') });
+  assert.deepEqual(again, {});
+});
+
+test('panes: an XY pane may draw dots; 3D keeps time on one axis only', () => {
+  const warnings = [];
+  const out = paneKindsOf({
+    0: { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' },
+    1: { kind: 'xy', x: 'C1', y: 'C2', mode: 'dots' },
+    2: { kind: 'xyz', x: 't', y: 't', z: 'C1', mode: 'points' },
+    3: { kind: 'xy', x: 't', y: 'C2' },
+  }, { warn: (path) => warnings.push(path) });
+  assert.deepEqual(out, {
+    0: { mode: 'points', kind: 'xy', x: 'C1', y: 'C2' },   // unknown and extra fields first
+    1: XY('C1', 'C2'),
+    2: { kind: 'xyz', x: 't', y: null, z: 'C1' },
+    3: XY(null, 'C2'),
+  });
+  assert.deepEqual(warnings.sort(), ['panes.1.mode', 'panes.2.mode', 'panes.2.y', 'panes.3.x']);
+  assert.deepEqual(setPaneKind({}, 0, { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' })[0], { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' });
+  assert.deepEqual(setPaneKind({}, 0, { kind: 'xy', x: 'C1', y: 'C2', mode: 'line' })[0], XY('C1', 'C2'));
+  assert.deepEqual(setPaneKind({}, 0, { kind: 'xyz', x: 'C1', y: 'C2', z: 't', mode: 'points' })[0], { kind: 'xyz', x: 'C1', y: 'C2', z: 't' });
+  assert.equal(assignAxis(out, 0, 'x', 'C3')[0].mode, 'points', 'a drop keeps the mode');
+  // A 3D pane may show the whole record (range 'all'); 'view' is the default and not stored.
+  const r = paneKindsOf({ 0: { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'all' }, 1: { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'some' },
+    2: { kind: 'xy', x: 'C1', y: 'C2', range: 'all' } }, { warn: (path) => warnings.push(path) });
+  assert.equal(r[0].range, 'all');
+  assert.ok(!Object.hasOwn(r[1], 'range') && !Object.hasOwn(r[2], 'range'));
+  assert.ok(warnings.includes('panes.1.range') && warnings.includes('panes.2.range'));
+  assert.equal(setPaneKind({}, 0, { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'all' })[0].range, 'all');
+  assert.ok(!Object.hasOwn(setPaneKind({}, 0, { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'view' })[0], 'range'));
+});
+
+test('panes: the load gate asks once per trace until the pane entry changes', () => {
+  const asked = [];
+  const gate = createLoadGate((n) => asked.push(n));
+  const e = XY('C1', 'C2');
+  for (let frame = 0; frame < 5; frame++) { gate.need(0, e, 'C1', false); gate.need(0, e, 'C2', true); }
+  assert.deepEqual(asked, ['C1'], 'a failed or pending load is not asked again every frame');
+  assert.ok(gate.failed(0, e, 'C1', false, false), 'not loaded, not loading: failed');
+  assert.ok(!gate.failed(0, e, 'C1', false, true), 'still loading');
+  assert.ok(!gate.failed(0, e, 'C2', true, false));
+  assert.ok(!gate.failed(1, e, 'C1', false, false), 'pane 1 did not ask');
+  const e2 = { ...e, y: 'C3' };
+  gate.need(0, e2, 'C1', false);
+  assert.deepEqual(asked, ['C1', 'C1'], 'another entry (a trace dropped on an axis): asked again once');
+  gate.need(0, e2, 'C1', true);
+  gate.need(0, e2, 'C1', false);
+  assert.deepEqual(asked, ['C1', 'C1', 'C1'], 'loaded then gone (unloaded): asked again');
+  gate.reset();
+  gate.need(0, e2, 'C1', false);
+  assert.equal(asked.length, 4);
+});
+
+test('panes: setPaneKind, assignAxis and keepPaneTraces return new maps', () => {
+  const map = { 1: XY('C1', 'C2') };
+  const a = setPaneKind(map, 0, { kind: 'xy', x: 'F1', y: '', extra: 1 });
+  assert.deepEqual(a, { 0: XY('F1', null), 1: XY('C1', 'C2') });
+  assert.deepEqual(map, { 1: XY('C1', 'C2') }, 'input unchanged');
+  assert.deepEqual(setPaneKind(a, 0, { kind: 'yt' }), { 1: XY('C1', 'C2') });
+  assert.deepEqual(setPaneKind(a, 1, null), { 0: XY('F1', null) });
+  assert.deepEqual(setPaneKind(a, 2, { kind: 'polar' }), a);
+
+  const b = assignAxis(a, 0, 'y', 'C3');
+  assert.deepEqual(b[0], XY('F1', 'C3'));
+  assert.deepEqual(a[0], XY('F1', null), 'input unchanged');
+  assert.equal(assignAxis(b, 0, 'y', 'C3'), b, 'same trace: nothing changes');
+  assert.equal(assignAxis(b, 2, 'x', 'C3'), b, 'a time pane has no axis slots');
+  assert.equal(assignAxis(b, 0, 'z', 'C3'), b, 'an XY pane has no z');
+
+  const has = (n) => n !== 'C2';
+  const c = keepPaneTraces(b, has);
+  assert.deepEqual(c, { 0: XY('F1', 'C3'), 1: XY('C1', null) });
+  assert.equal(keepPaneTraces(c, has), c, 'nothing to drop: same object');
+});
+
+test('panes: default X and Y are the first two distinct candidates', () => {
+  assert.deepEqual(defaultXYAxes(['C2', 'C2', 'C1', 'C3']), { x: 'C2', y: 'C1' });
+  assert.deepEqual(defaultXYAxes(['C1']), { x: 'C1', y: null });
+  assert.deepEqual(defaultXYAxes([]), { x: null, y: null });
+});
+
+test('panes: axis slots sit inside the pane (X bottom centre, Y left middle) and are hit-tested', () => {
+  const r = { x: 10, y: 20, w: 600, h: 400 };
+  const s = xySlots(r);
+  for (const b of [s.x, s.y]) {
+    assert.ok(b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h, JSON.stringify(b));
+  }
+  assert.ok(Math.abs(s.x.x + s.x.w / 2 - (r.x + r.w / 2)) < 1e-9, 'X centred');
+  assert.ok(Math.abs(s.y.y + s.y.h / 2 - (r.y + r.h / 2)) < 1e-9, 'Y centred');
+  assert.equal(slotAt(r, s.x.x + 1, s.x.y + 1), 'x');
+  assert.equal(slotAt(r, s.y.x + s.y.w - 1, s.y.y + s.y.h - 1), 'y');
+  assert.equal(slotAt(r, r.x + r.w / 2, r.y + r.h / 2), null);
+  const tiny = xySlots({ x: 0, y: 0, w: 60, h: 40 });
+  assert.ok(tiny.x.x + tiny.x.w <= 60 && tiny.y.y + tiny.y.h <= 40);
+});
+
+test('panes: XY points map to the pane as drawXY draws them; the nearest one is found', () => {
+  const r = { x: 0, y: 0, w: 1000, h: 800 };
+  const fx = { center: 1, perDiv: 0.5 };   // X: 1 ± 2.5 across 10 divisions
+  const fy = { center: 0, perDiv: 2 };     // Y: ±8 across 8 divisions
+  assert.deepEqual(xyToPane(r, fx, fy, 1, 0), { px: 500, py: 400 });
+  assert.deepEqual(xyToPane(r, fx, fy, 3.5, 8), { px: 1000, py: 0 });
+  const pair = { xs: [1, 2, 3.5, -1], ys: [0, 2, 8, -8] };
+  assert.equal(nearestPoint(pair, r, fx, fy, 502, 398), 0);
+  assert.equal(nearestPoint(pair, r, fx, fy, 995, 5), 2);
+  assert.equal(nearestPoint(pair, r, fx, fy, 300, 300), -1, 'nothing within 12 px');
+  assert.equal(nearestPoint(pair, r, fx, fy, 650, 330, 1000), 1);
+  assert.equal(nearestPoint(pair, r, { center: 0, perDiv: 0 }, fy, 0, 0), -1);
+  assert.equal(nearestPoint({ xs: [], ys: [] }, r, fx, fy, 0, 0), -1);
+});
+
+test('panes: read-out values with SI prefixes and a narrow gap before the unit', () => {
+  assert.equal(formatValue(0.0012346, 'V'), '1.235 mV');
+  assert.equal(formatValue(-2.5e-4, 's'), '-250 µs');
+  assert.equal(formatValue(1500, 'A'), '1.5 kA');
+  assert.equal(formatValue(0, 'V'), '0 V');
+  assert.equal(formatValue(0, ''), '0');
+  assert.equal(formatValue(3.25, ''), '3.25');
+  assert.equal(formatValue(2e-3, 'S'), '2 ms');
+  assert.equal(formatValue(NaN, 'V'), '—');
+  assert.equal(formatValue(1, 'V', ' '), '1 V');
+});
+
+test('panes: XY strings exist in English and Korean with the same placeholders', () => {
+  const keys = Object.keys(XY_I18N.en);
+  assert.deepEqual(Object.keys(XY_I18N.ko).sort(), [...keys].sort());
+  for (const k of ['pane.type', 'pane.kind.yt', 'pane.kind.xy', 'pane.kind.xyz', 'pane.button', 'xy.slot', 'xy.slotEmpty', 'xy.readout',
+    'xy.unassigned', 'xy.points', 'xy.decimated', 'xy.loadFailed']) {
+    assert.ok(XY_I18N.en[k] && XY_I18N.ko[k], k);
+    const ph = (s) => (s.match(/\{\w+\}/g) ?? []).sort().join();
+    assert.equal(ph(XY_I18N.ko[k]), ph(XY_I18N.en[k]), k);
+  }
+});
+
+// ---- sessions ----------------------------------------------------------------------------------
+
+function state() {
+  return {
+    grid: { rows: 2, cols: 2 },
+    paneOf: { C1: 0, C2: 1, C3: 2 },
+    visible: { C1: true, C2: true, C3: true },
+    color: { C1: '#00DBDB', C2: '#CCCC00', C3: '#FF0000' },
+    frame: {},
+    view: { tStart: 0, tEnd: 1 },
+    paneKind: { 3: XY('C1', 'C2') },
+  };
+}
+
+test('panes: an LNB session keeps the pane kinds and restores them', () => {
+  const s = sessionFromState(state());
+  assert.deepEqual(s.panes, { 3: XY('C1', 'C2') });
+  const v = validateSession(roundTrip(s));
+  assert.ok(v.ok);
+  assert.deepEqual(v.warnings, []);
+  assert.deepEqual(v.value.panes, { 3: XY('C1', 'C2') });
+  const patch = applySession(v.value, { ...state(), paneKind: {} });
+  assert.deepEqual(patch.paneKind, { 3: XY('C1', 'C2') });
+  // A session without panes (saved before XY panes) keeps the current kinds.
+  const old = validateSession({ ...roundTrip(s), panes: undefined }).value;
+  assert.equal(old.panes, null);
+  assert.ok(!Object.hasOwn(applySession(old, state()), 'paneKind'));
+  // A state without paneKind writes no panes.
+  const { paneKind: _drop, ...bare } = state();
+  assert.equal(sessionFromState(bare).panes, null);
+});
+
+test('panes: session panes: unknown kinds dropped with a warning, panes moved into the grid, unknown traces cleared', () => {
+  const v = validateSession({
+    schema: 'oahu.session/1',
+    grid: { rows: 2, cols: 1 },
+    panes: { 0: { kind: 'spectrogram' }, 3: XY('C2', 'C9'), 1: { kind: 'xy', x: 5, y: 'C1' } },
+  });
+  assert.ok(v.ok);
+  assert.deepEqual(v.warnings.map((w) => w.path).sort(), ['panes.0.kind', 'panes.1.x']);
+  assert.deepEqual(v.value.panes, { 1: XY(null, 'C1'), 3: XY('C2', 'C9') });
+  const patch = applySession(v.value, state());
+  // Grid 2 x 1: pane 3 is gone (its kind is dropped); C9 is not in the file.
+  assert.deepEqual(patch.paneKind, { 1: XY(null, 'C1') });
+  // A kind of a pane beyond the grid never lands on the last pane, which takes the traces of the
+  // panes beyond the grid (paneOf) and must show them.
+  const moved = applySession({ ...v.value, panes: { 3: XY('C2', 'C9') } }, state());
+  assert.deepEqual(moved.paneKind, {});
+  // A zoom trace of the session may be an axis.
+  const z = validateSession({
+    schema: 'oahu.session/1',
+    zooms: [{ name: 'Zc1', source: 'C1', window: { tStart: 0, tEnd: 0.5 } }],
+    panes: { 0: XY('Zc1', 'C2') },
+  }).value;
+  assert.deepEqual(applySession(z, state()).paneKind, { 0: XY('Zc1', 'C2') });
+});
