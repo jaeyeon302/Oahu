@@ -37,7 +37,8 @@ const MUTED = '#707070';
 
 /**
  * @param {Object} o
- * @param {Object} o.renderer                  plot.js renderer
+ * @param {Object} o.renderer                  plot.js renderer (read on every draw: the scope builds
+ *        a new one when a lost WebGL context is restored)
  * @param {CanvasRenderingContext2D} o.ctx     the overlay (CSS px transform set by the scope)
  * @param {Object} o.state                     scope state (paneKind, frame, color, progress)
  * @param {(n:string) => Object|undefined} o.traceData   loaded TraceData of a trace

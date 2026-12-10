@@ -27,28 +27,33 @@ export const I18N = {
   en: {
     'descriptors.strip': 'Trace descriptors',
     'descriptors.traces': 'Traces',
-    'descriptors.traceHint': 'Click to edit the name, scale, center and label. Drag onto a pane to move the trace there, or hold Alt (Option on a Mac) as you drop to show a copy of it there as well. Drag onto another box to copy the scale and center to that trace. Text between $…$ is shown as math.',
+    'descriptors.traceHint': 'Click to edit the name, scale, center, label and pane, or to copy the scale and center to another trace. Drag onto a pane to move the trace there, or hold Alt (Option on a Mac) as you drop to show a copy of it there as well. Drag onto another box to copy the scale and center to that trace. Text between $…$ is shown as math.',
     // On a dragged box while Alt/Option is held over a pane: the drop shows a copy of the trace.
     'descriptors.copyCue': 'Copy',
     'descriptors.traceLabel': '{name} {alias}: {line1}, {line2}',
     'descriptors.traceOff': '{label} (off)',
+    // In a box's body when its samples could not be read (as the pane legend: scope.readFailed).
+    'descriptors.readFailed': 'read failed',
     'descriptors.timebase': 'Timebase',
     'descriptors.timebaseHint': 'Click to change the time/div and the center time.',
     'descriptors.trigger': 'Trigger',
     'descriptors.resolutionLabel': 'Resolution: {bits}',
     'descriptors.timebaseLabel': 'Timebase: {perDiv}, delay {delay}, {points}, {rate}',
     'descriptors.triggerLabel': 'Trigger: {type}, source {source} ({coupling}), level {level}, slope {slope}, {mode}',
-    // The on/off toggle of a box (aria-pressed = on); the label says what pressing it does.
+    // The on/off toggle of a box: aria-pressed = on, with one name in both states (trace.show);
+    // its tooltip says what pressing it does.
+    'trace.show': 'Show {name}',
     'trace.on': 'Turn {name} off',
     'trace.off': 'Turn {name} on',
   },
   ko: {
     'descriptors.strip': '트레이스 정보',
     'descriptors.traces': '트레이스',
-    'descriptors.traceHint': '클릭하면 신호명, 배율, 중앙값, 레이블을 편집합니다. Pane으로 끌어다 놓으면 트레이스를 그 Pane으로 옮기고, Alt(Mac은 Option)를 누른 채 놓으면 트레이스는 그대로 두고 그 Pane에 복제본을 하나 더 표시합니다. 다른 상자에 놓으면 배율과 중앙값을 그 트레이스에 복사합니다. $…$ 사이의 글은 수식으로 표시됩니다.',
+    'descriptors.traceHint': '클릭하면 신호명, 배율, 중앙값, 레이블, Pane을 편집하거나 배율과 중앙값을 다른 트레이스에 복사합니다. Pane으로 끌어다 놓으면 트레이스를 그 Pane으로 옮기고, Alt(Mac은 Option)를 누른 채 놓으면 트레이스는 그대로 두고 그 Pane에 복제본을 하나 더 표시합니다. 다른 상자에 놓으면 배율과 중앙값을 그 트레이스에 복사합니다. $…$ 사이의 글은 수식으로 표시됩니다.',
     'descriptors.copyCue': '복제',
     'descriptors.traceLabel': '{name} {alias}: {line1}, {line2}',
     'descriptors.traceOff': '{label} (꺼짐)',
+    'descriptors.readFailed': '읽기 실패',
     // Instrument terms: the headings stay as on the scope.
     'descriptors.timebase': 'Timebase',
     'descriptors.timebaseHint': '클릭하면 시간/div와 중앙 시간을 바꿉니다.',
@@ -56,6 +61,7 @@ export const I18N = {
     'descriptors.resolutionLabel': '분해능: {bits}',
     'descriptors.timebaseLabel': 'Timebase: {perDiv}, 지연 {delay}, {points}, {rate}',
     'descriptors.triggerLabel': 'Trigger: {type}, 소스 {source} ({coupling}), 레벨 {level}, 기울기 {slope}, {mode}',
+    'trace.show': '{name} 표시',
     'trace.on': '{name} 끄기',
     'trace.off': '{name} 켜기',
   },
@@ -224,6 +230,8 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  * @property {boolean} selected      selected boxes are wider and show "/div" units
  * @property {boolean} off           the trace is not shown: its box is drawn 80% transparent
  * @property {number|null} progress  0..1 while the trace loads (the body shows "42%"), else null
+ * @property {boolean} failed        its samples could not be read: the strip shows "read failed"
+ *                                   (descriptors.readFailed) instead of the body
  */
 
 /**
@@ -251,6 +259,7 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  * @param {Object<string, boolean>|null} [o.visible]  shown traces; a name missing from the map is
  *        off. null (default): every trace is on
  * @param {Object<string, number>} [o.progress]  0..1 for traces that are loading
+ * @param {Object<string, boolean>} [o.failed]  traces whose samples could not be read (not loading)
  * @param {Object<string, {tStart:number, tEnd:number}>} [o.windows]  own time windows of non-channel
  *        traces: such a box shows its own time/div (span / 10) instead of the view's
  * @param {Object<string, string>} [o.sources]  zoom traces' sources: a zoom trace whose samples are
@@ -261,7 +270,7 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  */
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
-  visible = null, progress = {}, windows = {}, sources = {}, hUnits = {},
+  visible = null, progress = {}, failed = {}, windows = {}, sources = {}, hUnits = {},
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -324,6 +333,7 @@ export function buildDescriptorModel({
       selected: isSelected,
       off: visible !== null && typeof visible === 'object' ? !own(visible, name) : false,
       progress: loading,
+      failed: loading === null && own(failed, name) === true,
     };
   });
 
@@ -454,6 +464,11 @@ function fill(template, vars) {
   return String(template).replace(/\{(\w+)\}/g, (all, k) => (vars && vars[k] !== undefined ? String(vars[k]) : all));
 }
 
+/** The two body lines a box shows: its values, or "read failed" when its samples could not be read. */
+function bodyLines(trace, tx) {
+  return trace.failed ? [tx('descriptors.readFailed'), ''] : trace.body;
+}
+
 /** Host t(key, vars) with a fallback to this module's English strings for unknown keys. */
 function translator(t) {
   return (key, vars) => {
@@ -462,7 +477,36 @@ function translator(t) {
   };
 }
 
-const plain = (alias) => alias.replace(/\$+/g, '').trim(); // for accessible names
+// Greek letters and a few symbols of signal names, as characters (mathText).
+const TEX_SYMBOLS = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε', zeta: 'ζ', eta: 'η',
+  theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π',
+  rho: 'ρ', sigma: 'σ', tau: 'τ', upsilon: 'υ', phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π', Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ',
+  Omega: 'Ω', cdot: '·', times: '×', pm: '±', infty: '∞', circ: '°', prime: '′', sqrt: '√',
+};
+
+/**
+ * A formula of a signal name as plain text, for accessible names and tooltips: Greek letters and a
+ * few symbols as characters, other commands and braces dropped, sub- and superscripts kept as _
+ * and ^ ("i_{\alpha}" -> "i_α", "i_{cs}^{ref}" -> "i_cs^ref", "\frac{a}{b}" -> "a/b").
+ * @param {string} tex
+ * @returns {string}
+ */
+export function mathText(tex) {
+  return String(tex)
+    .replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '{$1}/{$2}')
+    .replace(/\\([A-Za-z]+)\s*|\\(.)|[{}]/g, (all, name, char) => {
+      if (name) return TEX_SYMBOLS[name] ?? '';
+      if (char) return /[,;:! ]/.test(char) ? ' ' : char; // \, \; ... are spaces; \{ \_ \% the character
+      return '';
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** A signal name for accessible names and tooltips: its $..$ formulas as plain text (mathText). */
+const plain = (alias) => parseMath(String(alias)).map((s) => (s.type === 'text' ? s.value : mathText(s.value))).join('').trim();
 
 // ---------------------------------------------------------------------------------------------
 // Math (browser only): $..$ in names, typeset once per formula by textbox.js (shared cache)
@@ -507,8 +551,8 @@ const CSS = `
 .oahu-desc-item.is-off .oahu-desc-box{opacity:${OFF_OPACITY}}
 .oahu-desc-item.is-drop-target{outline:2px solid ${COLOR.selectedOutline};outline-offset:1px}
 .oahu-desc-box{position:relative;display:block;width:${G.traceW}px;height:${G.traceH}px;margin:0;padding:0;border:0;border-radius:0;background:${COLOR.body};color:${COLOR.bodyText};font:inherit;text-align:left;cursor:pointer;touch-action:none;-webkit-appearance:none;appearance:none}
-.oahu-desc-box[aria-pressed="true"]{width:${G.selectedW}px;background:${COLOR.selectedBody}}
-.oahu-desc-box[aria-pressed="true"]::after{content:"";position:absolute;inset:0;border:${G.outline}px solid ${COLOR.selectedOutline};pointer-events:none}
+.oahu-desc-box[aria-current="true"]{width:${G.selectedW}px;background:${COLOR.selectedBody}}
+.oahu-desc-box[aria-current="true"]::after{content:"";position:absolute;inset:0;border:${G.outline}px solid ${COLOR.selectedOutline};pointer-events:none}
 .oahu-desc-box:focus{outline:none}
 .oahu-desc-box:focus-visible{z-index:1;outline:2px solid ${COLOR.focus};outline-offset:1px}
 .oahu-desc-head{display:block;height:${G.headH}px;padding:${G.headPad}px ${G.textR}px ${G.headPad}px ${G.textL}px;color:${COLOR.headText}}
@@ -518,7 +562,8 @@ const CSS = `
 .oahu-desc-power{position:absolute;z-index:2;top:${G.powerInset}px;right:${G.powerInset}px;display:grid;place-items:center;width:${G.power}px;height:${G.power}px;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:${COLOR.headText};cursor:pointer;-webkit-appearance:none;appearance:none}
 .oahu-desc-power:hover{background:rgba(255,255,255,.45)}
 .oahu-desc-power:focus{outline:none}
-.oahu-desc-power:focus-visible{outline:2px solid ${COLOR.focus};outline-offset:0}
+.oahu-desc-power:focus-visible{outline:2px solid ${COLOR.focus};outline-offset:0;background:${COLOR.page}}
+.oahu-desc-power:focus-visible svg{stroke:${COLOR.powerOff}}
 .oahu-desc-power svg{display:block;fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round}
 .oahu-desc-cluster{display:flex;gap:${G.gap}px;flex:none;margin-left:auto;padding:${G.padY}px ${G.padX}px ${G.padY}px ${G.clusterGap}px}
 .oahu-desc-fixed{flex:none;height:${G.clusterH}px;background:${COLOR.body};color:${COLOR.bodyText}}
@@ -721,6 +766,7 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     item.root.dataset.trace = name;
     item.button.type = 'button';
     item.button.className = 'oahu-desc-box';
+    item.button.setAttribute('aria-haspopup', 'dialog'); // a click opens the trace editor
     item.button.dataset.trace = name;
     item.head = span('oahu-desc-head');
     item.line1 = span('oahu-desc-line oahu-desc-name');
@@ -741,9 +787,11 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
 
   function fillItem(item, trace) {
     item.root.classList.toggle('is-off', Boolean(trace.off));
-    setAttr(item.button, 'aria-pressed', String(Boolean(trace.selected)));
+    // The selected box (Shift+wheel scales it): the current one, not a pressed toggle.
+    setAttr(item.button, 'aria-current', String(Boolean(trace.selected)));
+    const body = bodyLines(trace, tx);
     let label = tx('descriptors.traceLabel', {
-      name: trace.header[0], alias: plain(trace.header[1]), line1: trace.body[0], line2: trace.body[1],
+      name: trace.header[0], alias: plain(trace.header[1]), line1: body[0], line2: body[1],
     }).replace(/\s+:/, ':').replace(/,\s*$/, ''); // no alias: "C6 :" -> "C6:"; loading: no empty line 2
     if (trace.off) label = tx('descriptors.traceOff', { label });
     setAttr(item.button, 'aria-label', label);
@@ -757,13 +805,14 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
       item.alias = trace.header[1];
       renderAlias(item.line2, item.alias);
     }
-    setText(item.body1, trace.body[0]);
-    setText(item.body2, trace.body[1]);
+    setText(item.body1, body[0]);
+    setText(item.body2, body[1]);
     const on = !trace.off;
-    const powerLabel = tx(on ? 'trace.on' : 'trace.off', { name: trace.name });
+    // One name in both states, the state in aria-pressed ("Show C1, pressed"); the tooltip says
+    // what pressing it does.
     setAttr(item.power, 'aria-pressed', String(on));
-    setAttr(item.power, 'aria-label', powerLabel);
-    setAttr(item.power, 'title', powerLabel);
+    setAttr(item.power, 'aria-label', tx('trace.show', { name: trace.name }));
+    setAttr(item.power, 'title', tx(on ? 'trace.on' : 'trace.off', { name: trace.name }));
     item.power.style.color = on ? trace.textColor ?? COLOR.headText : COLOR.powerOff;
   }
 
@@ -1107,7 +1156,7 @@ export async function drawDescriptorStrip(ctx, model, { x = 0, y = 0, width, sca
 
   if (doc) {
     const sample = [
-      ...model.traces.flatMap((tr) => [...tr.header, ...tr.body]), model.hd.title, model.hd.body,
+      ...model.traces.flatMap((tr) => [...tr.header, ...bodyLines(tr, tx)]), model.hd.title, model.hd.body,
       tx('descriptors.timebase'), tx('descriptors.trigger'), ...Object.values(model.timebase), ...Object.values(model.trigger),
     ].join(' ');
     await loadFonts(doc, sample);
@@ -1148,7 +1197,7 @@ export async function drawDescriptorStrip(ctx, model, { x = 0, y = 0, width, sca
       const top = b.y + G.headPad;
       gl(tr.header[0], b.x + G.textL, top, { maxWidth: inner(b) - nameInset, color: headColor(tr) });
       drawRuns(g, runs[i], b.x + G.textL, top + G.line, inner(b), headColor(tr), digit[FONT]);
-      tr.body.forEach((text, k) => {
+      bodyLines(tr, tx).forEach((text, k) => {
         gl(text, b.x + b.w - G.textR, b.y + G.headH + G.bodyPad + k * G.line,
           { align: 'right', maxWidth: inner(b), color: COLOR.bodyText });
       });

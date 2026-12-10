@@ -109,8 +109,12 @@ function overlaps(a, b) {
 /**
  * Show `form` as a popover anchored to an element (a strip box, a legend), with the shared
  * behaviour: placed by popoverPlacement in the viewport, Escape / Cancel close it, Enter during IME
- * composition does not submit, Enter on a check box or radio button applies, a pointer pressed
- * outside it (and outside the anchor element, whose own clicks the host handles) closes it.
+ * composition does not submit, Enter on a check box, radio button or closed list applies, a pointer
+ * pressed outside it (and outside the anchor element, whose own clicks the host handles) closes it.
+ * The focus leaving it closes it too (a non-modal dialog, so the keys work again outside): by Tab
+ * or Shift+Tab the focus then goes back to the anchor (o.onClose), as after Escape; otherwise it
+ * stays where it went. Escape while the focus is outside it (on nothing, after a click on its
+ * text) closes it as well.
  * o.onClose runs when it closes and the focus is to go back; o.onClosed whenever it closes.
  * reposition(anchor) places it again when the anchor changed and now lies under it (a legend that
  * grew with a new arrangement); otherwise it stays put, so the buttons do not move under the pointer.
@@ -145,23 +149,49 @@ function mountPopover(o, form, first, info) {
   form.addEventListener('compositionstart', () => { composing = true; });
   form.addEventListener('compositionend', () => { composing = false; });
   form.querySelector('[data-act="cancel"]').addEventListener('click', () => close());
+  let tabbing = false; // a Tab key is moving the focus now: it leaves by keyboard
   form.addEventListener('keydown', (e) => {
     e.stopPropagation(); // keep scope/annotation shortcuts out of the form
-    if (e.key === 'Escape' && !composing && !e.isComposing) { e.preventDefault(); close(); }
+    tabbing = e.key === 'Tab';
+    // The focus moves during this key's default action; a later click is not a Tab.
+    if (tabbing) setTimeout(() => { tabbing = false; }, 0);
+    // Safari sends the key that ends an IME composition after compositionend, with keyCode 229.
+    if (e.key === 'Escape' && !composing && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); close(); }
     // Enter during Korean IME composition finishes the syllable; it must not submit.
     if (e.key === 'Enter' && (composing || e.isComposing || e.keyCode === 229)) { e.preventDefault(); return; }
-    // Enter on a check box or radio button applies the form, like in a text field.
-    if (e.key === 'Enter' && /^(checkbox|radio)$/.test(e.target.type)) { e.preventDefault(); form.requestSubmit(); }
+    // Enter on a check box, a radio button or a closed list applies the form, like in a text field.
+    const choice = /^(checkbox|radio)$/.test(e.target.type) || (e.target.type === 'select-one' && !e.defaultPrevented);
+    if (e.key === 'Enter' && choice) { e.preventDefault(); form.requestSubmit(); }
   });
   const outside = (e) => {
     if (form.contains(e.target) || o.anchorElement?.contains(e.target)) return;
     close();
   };
   setTimeout(() => { if (open === handle) doc.addEventListener('pointerdown', outside, true); }, 0);
+  // The focus left (Tab past the last field, a key that moved it): a popover nobody sees the focus
+  // in would keep Escape and the tool shortcuts blocked. The anchor's own clicks are the host's;
+  // Tab or Shift+Tab onto the anchor (the Timebase box, just before the popover) closes it there.
+  form.addEventListener('focusout', (e) => {
+    const to = e.relatedTarget;
+    const action = focusLeaveAction({
+      to: Boolean(to), inForm: Boolean(to && form.contains(to)),
+      onAnchor: Boolean(to && o.anchorElement?.contains(to)), tabbing,
+    });
+    if (action === 'stay') return;
+    close({ restoreFocus: false });
+    if (action === 'back') setTimeout(() => o.onClose?.(), 0); // after the browser has moved the focus
+  });
+  const escapeOutside = (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || form.contains(e.target)) return;
+    e.preventDefault(); // used: no Select tool from this key
+    close();
+  };
+  doc.addEventListener('keydown', escapeOutside);
 
   function close({ restoreFocus = true } = {}) {
     if (!form.isConnected && open !== handle) return;
     doc.removeEventListener('pointerdown', outside, true);
+    doc.removeEventListener('keydown', escapeOutside);
     form.remove();
     if (open === handle) open = null;
     o.onClosed?.();
@@ -175,11 +205,54 @@ function mountPopover(o, form, first, info) {
   return handle;
 }
 
-/** Inline error under the fields; the field with the problem gets the focus. */
+/**
+ * What the focus leaving a popover's form does (mountPopover): 'stay' open (it went nowhere, into
+ * the form, or onto the anchor by a pointer or a script: the host handles the anchor's clicks),
+ * 'close', or 'back' (close, and the focus goes back to the anchor: it left by Tab or Shift+Tab for
+ * another place). Tab or Shift+Tab onto the anchor itself (the Timebase box, just before the
+ * popover) closes it there.
+ * @param {{to:boolean, inForm:boolean, onAnchor:boolean, tabbing:boolean}} o
+ *        to: it went to an element; tabbing: a Tab key moved it
+ * @returns {'stay'|'close'|'back'}
+ */
+export function focusLeaveAction({ to, inForm, onAnchor, tabbing }) {
+  if (!to || inForm || (onAnchor && !tabbing)) return 'stay';
+  return tabbing && !onAnchor ? 'back' : 'close';
+}
+
+/**
+ * An ID reference list (aria-describedby) with `id` added (on) or removed, other IDs kept in order.
+ * @param {string|null} list
+ * @param {string} id
+ * @param {boolean} on
+ * @returns {string}  '' when no ID is left
+ */
+export function idList(list, id, on) {
+  const ids = String(list ?? '').split(/\s+/).filter((x) => x && x !== id);
+  return (on ? [...ids, id] : ids).join(' ');
+}
+
+let errorNumber = 0;
+
+/**
+ * Inline error under the fields; the field with the problem gets the focus, aria-invalid and the
+ * message as its description, until it is typed in again.
+ */
 function showError(form, input, message) {
   const error = form.querySelector('.trace-editor-error');
+  error.id ||= `trace-editor-error-${++errorNumber}`;
   error.textContent = message;
   error.hidden = false;
+  const describe = (field, on) => {
+    const ids = idList(field.getAttribute('aria-describedby'), error.id, on);
+    if (ids) field.setAttribute('aria-describedby', ids);
+    else field.removeAttribute('aria-describedby');
+    if (on) field.setAttribute('aria-invalid', 'true');
+    else field.removeAttribute('aria-invalid');
+  };
+  for (const field of form.querySelectorAll(`[aria-describedby~="${error.id}"]`)) describe(field, false);
+  describe(input, true);
+  input.addEventListener('input', () => describe(input, false), { once: true });
   input.focus();
   input.select();
 }
@@ -212,11 +285,20 @@ function showError(form, input, message) {
  *        and calls this
  * @param {{width:number, mode:'line'|'dots'}} [o.line]  how the trace is drawn (line-style.js);
  *        omit to hide the line section
+ * @param {{count:number, value:number, disabled?:Object<number, string>}} [o.pane]  the grid's
+ *        number of panes and the trace's pane (0-based): a "Pane" list, the keyboard way to drag
+ *        the box onto a pane. disabled: panes a trace cannot be moved to (XY, 3D), listed greyed
+ *        with that text, as in the zoom dialog. Shown when there is somewhere else to go
+ * @param {string[]} [o.copyTargets]  the other traces: a "Copy scale and center to" list, the
+ *        keyboard way to drop the box on another box
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{alias:string, perDiv:number, center:number, frameEdited:boolean,
  *            label?:{on:boolean, text:string, box:boolean},
  *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean},
- *            color?:string, line?:{width:number, mode:'line'|'dots'}}) => void} o.onApply
+ *            color?:string, line?:{width:number, mode:'line'|'dots'}, pane?:number,
+ *            copyTo?:string}) => void} o.onApply
+ *        pane: only when another pane was chosen; copyTo: the trace to give this trace's scale
+ *        and center (none chosen: absent);
  *        frameEdited: the scale or center field was changed; color: only when another colour was
  *        chosen (it is then also the newest recent colour); time (when o.time was given):
  *        edited = a time field was changed (perDiv/center are NaN when they do not parse and
@@ -236,6 +318,8 @@ export function openTraceEditor(o) {
     <label><span data-k="trace.name"></span><input name="alias" type="text" autocomplete="off" spellcheck="false"></label>
     <label><span data-k="trace.scale"></span><input name="perDiv" type="text" inputmode="decimal" autocomplete="off"></label>
     <label><span data-k="trace.center"></span><input name="center" type="text" inputmode="decimal" autocomplete="off"></label>
+    <label class="trace-editor-pane"><span data-k="trace.pane"></span><select name="pane"></select></label>
+    <label class="trace-editor-copy"><span data-k="trace.copyTo"></span><select name="copyTo"></select></label>
     <fieldset class="trace-editor-label">
       <legend data-k="trace.label"></legend>
       <label class="trace-editor-check"><input name="labelOn" type="checkbox"><span data-k="trace.labelShow"></span></label>
@@ -266,6 +350,8 @@ export function openTraceEditor(o) {
   form.querySelector('[data-k="trace.labelShow"]').textContent = o.t('trace.labelShow');
   form.querySelector('[data-k="trace.labelBox"]').textContent = o.t('trace.labelBox');
   form.querySelector('[data-k="trace.labelText"]').textContent = o.t('trace.labelText');
+  form.querySelector('[data-k="trace.pane"]').textContent = o.t('trace.pane');
+  form.querySelector('[data-k="trace.copyTo"]').textContent = o.t('trace.copyTo');
   for (const k of ['trace.time', 'trace.follow', 'timebase.perDiv', 'timebase.center']) {
     form.querySelector(`.trace-editor-time [data-k="${k}"]`).textContent = o.t(k);
   }
@@ -285,6 +371,29 @@ export function openTraceEditor(o) {
   showFallback();
   form.alias.addEventListener('input', showFallback);
   const shown = { perDiv: form.perDiv.value, center: form.center.value };
+
+  // Pane and "Copy scale and center to": what dragging the box onto a pane or a box does, for the
+  // keyboard and a pointer that cannot drag.
+  const option = (text, value) => Object.assign(doc.createElement('option'), { textContent: text, value });
+  // XY and 3D panes draw no time traces: listed, but not to be chosen (as in the zoom dialog).
+  const paneCount = o.pane?.count ?? 0;
+  let paneChoices = 0;
+  for (let p = 0; p < paneCount; p++) {
+    const item = option(o.t('zoom.pane', { pane: p + 1 }), String(p));
+    const kind = o.pane.disabled?.[p];
+    if (typeof kind === 'string') {
+      item.disabled = true;
+      item.textContent += ` (${kind})`;
+    }
+    if (!item.disabled || p === o.pane.value) paneChoices++;
+    form.pane.append(item);
+  }
+  if (paneCount) form.pane.value = String(o.pane.value);
+  form.querySelector('.trace-editor-pane').hidden = paneChoices < 2; // nowhere else to go
+  const shownPane = form.pane.value;
+  const copyTargets = o.copyTargets ?? [];
+  form.querySelector('.trace-editor-copy').hidden = !copyTargets.length;
+  form.copyTo.append(option(o.t('trace.copyNone'), ''), ...copyTargets.map((n) => option(n, n)));
 
   // Time section (non-channel traces): typing a time unticks "Follow the timebase".
   const timeSet = form.querySelector('.trace-editor-time');
@@ -360,6 +469,8 @@ export function openTraceEditor(o) {
       alias: form.alias.value.trim(), perDiv, center, frameEdited, ...(label ? { label } : {}), ...(time ? { time } : {}),
       ...(nextColor ? { color: nextColor } : {}),
       ...(lineValue ? { line: lineValue } : {}),
+      ...(form.pane.value !== shownPane ? { pane: Number(form.pane.value) } : {}),
+      ...(form.copyTo.value ? { copyTo: form.copyTo.value } : {}),
     });
   });
 
@@ -368,13 +479,9 @@ export function openTraceEditor(o) {
     if (previewing) { previewing = false; o.onColorPreview?.(null); }
     o.onClosed?.();
   };
+  // The focus leaving it (Tab, a menu reached by keyboard) closes it like a press outside
+  // (mountPopover): a draft colour must not stay on the trace for a session, an image or an undo.
   const handle = mountPopover({ ...o, onClosed }, form, form.perDiv, { kind: 'trace', name: o.name });
-  // The focus leaving it (Tab, a menu reached by keyboard) closes it like a press outside: a draft
-  // colour must not stay on the trace for a session, an image or an undo made meanwhile.
-  form.addEventListener('focusout', (e) => {
-    const to = e.relatedTarget;
-    if (to && !form.contains(to) && !o.anchorElement?.contains(to)) handle.close({ restoreFocus: false });
-  });
   return handle;
 }
 
@@ -453,6 +560,8 @@ function lineSection(form, o) {
  * @param {number} o.center   s, middle of the screen now
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{perDiv:number, center:number}) => void} o.onApply
+ * @param {() => void} [o.onReset]  shows a "Reset view" button (the keyboard way to the double-click
+ *        on the panes): closes the popover, the focus back on the anchor, and calls this
  * @param {() => void} [o.onClose]
  * @returns {{kind:'timebase', close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
  */
@@ -469,6 +578,7 @@ export function openTimebaseEditor(o) {
     <p class="trace-editor-hint"></p>
     <p class="trace-editor-error" role="alert" hidden></p>
     <div class="trace-editor-actions">
+      <button type="button" class="trace-editor-reset" data-act="reset" hidden></button>
       <button type="button" data-act="cancel"></button>
       <button type="submit" class="primary" data-act="apply"></button>
     </div>`;
@@ -491,6 +601,17 @@ export function openTimebaseEditor(o) {
     handle.close();
     o.onApply({ perDiv, center });
   });
+
+  if (o.onReset) {
+    const reset = form.querySelector('[data-act="reset"]');
+    reset.hidden = false;
+    reset.textContent = o.t('timebase.reset');
+    reset.title = o.t('timebase.resetTitle');
+    reset.addEventListener('click', () => {
+      handle.close();
+      o.onReset();
+    });
+  }
 
   const handle = mountPopover(o, form, form.perDiv, { kind: 'timebase' });
   return handle;
@@ -578,7 +699,8 @@ export function openLegendEditor(o) {
   for (const label of form.querySelectorAll('.legend-arrangement[data-arrangement]')) { // not the pane kinds
     const name = o.t(`legend.${label.dataset.arrangement}`);
     label.title = name;
-    label.querySelector('input').setAttribute('aria-label', name);
+    // The accessible name starts with the visible text ("1 × N (One row)"), so speech input finds it.
+    label.querySelector('input').setAttribute('aria-label', `${label.textContent.trim()} (${name})`);
   }
   const smaller = form.querySelector('[data-act="smaller"]');
   const larger = form.querySelector('[data-act="larger"]');

@@ -1,0 +1,2 @@
+# Third-party files are kept byte for byte as published (vendor/README.md): no whitespace checks.
+vendor/** -whitespace

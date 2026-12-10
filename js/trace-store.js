@@ -10,7 +10,12 @@
 //   raw codes only when they fit too. `onMemory` fires once when a trace's raw codes are not kept
 //   or the pyramids alone exceed the budget.
 // - Other traces fetch raw codes on demand in 1 M-sample tiles (File.slice), kept in an LRU
-//   cache; `onUpdate` fires when a requested tile arrives so the view can redraw.
+//   cache; `onUpdate` fires when a requested tile arrives so the view can redraw. A tile that
+//   cannot be read (the file was moved, changed or deleted) is not asked for again; `onReadError`
+//   fires once.
+// - Loads run LOAD_CONCURRENCY at a time, in the order asked (createLoadQueue), so the first
+//   traces are drawn early and planned (memory) in that order. If the worker fails to start or
+//   dies, every load rejects with an error whose `worker` is true, at once.
 
 import { pyramidBytes } from './lod.js';
 import { overlayBytes, overlayLayout, segmentTable } from './segments.js';
@@ -21,6 +26,42 @@ const HEAD_BYTES = 1 << 16; // as trace.worker.js: the header of most traces
 const MiB = 2 ** 20;
 /** Highest lowest-kept pyramid level a trace drops to (level 3: 1/512 of the samples). */
 export const MAX_KEEP_FROM = 3;
+/** Trace loads the worker runs at once (each holds one chunk; together they would all finish last). */
+export const LOAD_CONCURRENCY = 2;
+
+/**
+ * Run async tasks at most `limit` at a time, in the order they were asked for; `first` puts a
+ * task ahead of the waiting ones (a trace the user just turned on).
+ * @param {number} limit
+ * @returns {{run: (task: () => any, o?: {first?: boolean}) => Promise<any>,
+ *            readonly active: number, readonly waiting: number}}
+ */
+export function createLoadQueue(limit) {
+  const waiting = [];
+  let active = 0;
+  function next() {
+    while (active < limit && waiting.length) {
+      const { task, resolve, reject } = waiting.shift();
+      active++;
+      Promise.resolve().then(task).then(resolve, reject).then(() => {
+        active--;
+        next();
+      });
+    }
+  }
+  return {
+    run(task, { first = false } = {}) {
+      return new Promise((resolve, reject) => {
+        const item = { task, resolve, reject };
+        if (first) waiting.unshift(item);
+        else waiting.push(item);
+        next();
+      });
+    },
+    get active() { return active; },
+    get waiting() { return waiting.length; },
+  };
+}
 
 /**
  * How to load a trace whose samples take `size` bytes, `sampleBytes` each (2 for 16-bit codes, 1
@@ -46,7 +87,9 @@ export class TraceStore {
   /**
    * @param {Blob} file  The .lnb (or .trc) file.
    * @param {{rawBudget?: number, tileBudget?: number, onUpdate?: () => void,
-   *          onMemory?: () => void}} [o]  rawBudget: bytes for pyramids and resident raw codes
+   *          onMemory?: () => void, onReadError?: (error: Error) => void, concurrency?: number,
+   *          worker?: Worker}} [o]  rawBudget: bytes for pyramids and resident raw codes; worker: a
+   *          Worker-like object instead of trace.worker.js (tests)
    */
   constructor(file, o = {}) {
     this.file = file;
@@ -54,6 +97,11 @@ export class TraceStore {
     this.tileBudget = o.tileBudget ?? 128 * 2 ** 20;
     this.onUpdate = o.onUpdate ?? (() => {});
     this.onMemory = o.onMemory ?? (() => {});
+    this.onReadError = o.onReadError ?? (() => {});
+    this.readErrorReported = false;
+    this.failedTiles = new Set(); // tile keys that could not be read: not asked for again
+    this.failed = null;           // the worker's failure: every load rejects with it
+    this.queue = createLoadQueue(o.concurrency ?? LOAD_CONCURRENCY);
     this.memoryWarned = false;
     this.rawUsed = 0;       // bytes of resident raw codes (reserved)
     this.pyramidUsed = 0;   // bytes of kept pyramid levels (reserved, then as built)
@@ -63,7 +111,14 @@ export class TraceStore {
     this.traces = new Map();    // name -> Promise<TraceData>
     this.nextId = 1;
     this.jobs = new Map();
-    this.worker = new Worker(new URL('./trace.worker.js', import.meta.url), { type: 'module' });
+    this.worker = o.worker ?? new Worker(new URL('./trace.worker.js', import.meta.url), { type: 'module' });
+    // The worker did not start (its script could not be fetched) or died: no load would ever end.
+    const fail = (e) => {
+      e?.preventDefault?.(); // reported through the loads' rejections
+      this._fail(e?.message || 'the trace worker stopped');
+    };
+    this.worker.onerror = fail;
+    this.worker.onmessageerror = fail;
     this.worker.onmessage = ({ data }) => {
       const job = this.jobs.get(data.id);
       if (!job) return;
@@ -76,39 +131,53 @@ export class TraceStore {
     };
   }
 
+  /** The worker failed: every load waiting for it, and every later one, rejects. */
+  _fail(message) {
+    if (this.failed) return;
+    this.failed = Object.assign(new Error(message), { worker: true });
+    for (const job of this.jobs.values()) job.reject(this.failed);
+    this.jobs.clear();
+  }
+
   /**
-   * Load a trace entry once (later calls return the same promise).
+   * Load a trace entry once (later calls return the same promise). Loads wait in a queue
+   * (LOAD_CONCURRENCY at a time); `o.first` puts this one ahead of the waiting ones.
    * @param {{offset:number, size:number}} entry  absolute byte range of the .trc in the file
    * @param {string} name
    * @param {(done:number, total:number) => void} [onProgress]
+   * @param {{first?: boolean}} [o]
    * @returns {Promise<import('./view.js').TraceData & {name:string, header:Object}>}
    */
-  load(entry, name, onProgress) {
+  load(entry, name, onProgress, o = {}) {
     if (this.traces.has(name)) return this.traces.get(name);
     // Plan from the header: the sample width decides the pyramid's size (16-bit codes: half as
-    // many samples as bytes). Loads started together plan one after another as headers arrive.
+    // many samples as bytes). Loads plan one after another, in the queue's order.
     let plan = null;
     let reserved = 0; // pyramid and overlay bytes: reserved once planned, the real size once built
-    const p = this._header(entry, name).then((h) => {
-      const sampleBytes = h.word ? 2 : 1;
-      // A sequence trace's overlay is kept too (as the worker builds it).
-      const table = h.segmentCount > 1 ? segmentTable(h) : null;
-      const overlay = table ? overlayBytes(overlayLayout(table, h.dt)) : 0;
-      plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes, overlay);
-      const { keepRaw, keepFrom } = plan;
-      this.rawUsed += plan.raw;
-      reserved = plan.pyramid;
-      this.pyramidUsed += reserved;
-      if ((!keepRaw || plan.overBudget) && !this.memoryWarned) {
-        this.memoryWarned = true;
-        this.onMemory();
-      }
-      const id = this.nextId++;
-      return new Promise((resolve, reject) => {
-        this.jobs.set(id, { resolve, reject, onProgress });
-        this.worker.postMessage({ id, file: this.file, offset: entry.offset, size: entry.size, name, keepRaw, keepFrom });
+    const p = this.queue.run(() => {
+      if (this.failed) throw this.failed;
+      return this._header(entry, name).then((h) => {
+        if (this.failed) throw this.failed;
+        const sampleBytes = h.word ? 2 : 1;
+        // A sequence trace's overlay is kept too (as the worker builds it).
+        const table = h.segmentCount > 1 ? segmentTable(h) : null;
+        const overlay = table ? overlayBytes(overlayLayout(table, h.dt)) : 0;
+        plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes, overlay);
+        const { keepRaw, keepFrom } = plan;
+        this.rawUsed += plan.raw;
+        reserved = plan.pyramid;
+        this.pyramidUsed += reserved;
+        if ((!keepRaw || plan.overBudget) && !this.memoryWarned) {
+          this.memoryWarned = true;
+          this.onMemory();
+        }
+        const id = this.nextId++;
+        return new Promise((resolve, reject) => {
+          this.jobs.set(id, { resolve, reject, onProgress });
+          this.worker.postMessage({ id, file: this.file, offset: entry.offset, size: entry.size, name, keepRaw, keepFrom });
+        });
       });
-    }).then(({ header, pyramid, raw, segments, overlay }) => {
+    }, { first: o.first === true }).then(({ header, pyramid, raw, segments, overlay }) => {
       const bytes = (pyr) => (pyr?.levels ?? []).reduce((sum, level) => sum + (level?.byteLength ?? 0), 0);
       const built = bytes(pyramid) + bytes(overlay);
       this.pyramidUsed += built - reserved;
@@ -164,15 +233,19 @@ export class TraceStore {
         cache: store.tiles,
         cacheBytes: store.tileBudget,
       },
-      rawRange(start, end) {
+      // o.fetch false: only from memory (cached tiles), never a file read (a value under the pointer).
+      rawRange(start, end, o) {
         if (raw) return raw.subarray(start, end);
-        return store._tileRange(name, entry, h, start, end);
+        return store._tileRange(name, entry, h, start, end, o?.fetch !== false);
       },
     };
   }
 
-  /** Raw samples [start, end) from cached tiles, or null while missing tiles are fetched. */
-  _tileRange(name, entry, h, start, end) {
+  /**
+   * Raw samples [start, end) from cached tiles, or null while missing tiles are fetched (`fetch`
+   * false: not fetched; a tile that could not be read: never again).
+   */
+  _tileRange(name, entry, h, start, end, fetch = true) {
     const t0 = Math.floor(start / TILE), t1 = Math.floor((end - 1) / TILE);
     if (t1 - t0 > 3) return null; // never assemble huge ranges; the pyramid covers that zoom level
     const parts = [];
@@ -181,7 +254,7 @@ export class TraceStore {
       const key = `${name}:${t}`;
       const tile = this.tiles.get(key);
       if (tile) { this.tiles.delete(key); this.tiles.set(key, tile); parts.push(tile); } // refresh LRU
-      else { missing = true; this._fetchTile(name, entry, h, t); }
+      else { missing = true; if (fetch) this._fetchTile(name, entry, h, t); }
     }
     if (missing) return null;
     const out = h.word ? new Int16Array(end - start) : new Int8Array(end - start);
@@ -198,14 +271,26 @@ export class TraceStore {
 
   async _fetchTile(name, entry, h, t) {
     const key = `${name}:${t}`;
-    if (this.pendingTiles.has(key)) return;
+    if (this.pendingTiles.has(key) || this.failedTiles.has(key)) return;
     this.pendingTiles.add(key);
     try {
       const bps = h.word ? 2 : 1;
       const first = t * TILE;
       const n = Math.min(TILE, h.count - first);
       const a = entry.offset + h.dataStart + first * bps;
-      const bytes = new Uint8Array(await this.file.slice(a, a + n * bps).arrayBuffer());
+      let bytes;
+      try {
+        bytes = new Uint8Array(await this.file.slice(a, a + n * bps).arrayBuffer());
+      } catch (e) {
+        // The file cannot be read any more (moved, changed, deleted, its drive removed): the view
+        // keeps drawing the pyramid there, without asking for this tile on every frame.
+        this.failedTiles.add(key);
+        if (!this.readErrorReported) {
+          this.readErrorReported = true;
+          this.onReadError(e);
+        }
+        return;
+      }
       let tile;
       if (h.word) {
         tile = new Int16Array(n);

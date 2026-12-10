@@ -191,7 +191,7 @@ const STYLE = `
   outline-offset: 1px;
 }
 .oahu-cp-root .oahu-cp-hex[aria-invalid="true"] { border-bottom: 2px solid var(--accent, #FF0000); }
-.oahu-cp-error { margin: 0; color: var(--accent, #FF0000); font-size: 11px; }
+.oahu-cp-error { margin: 0; color: #D00000; font-size: 11px; } /* 5.7:1 on white; the accent red is 4.0:1 */
 .oahu-cp-error:not(:empty) { margin-top: 4px; }
 `;
 

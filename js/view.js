@@ -184,8 +184,11 @@ export function formatPerDiv(value, unit) {
   const prefixes = [[1e-15, 'f'], [1e-12, 'p'], [1e-9, 'n'], [1e-6, 'µ'], [1e-3, 'm'], [1, ''], [1e3, 'k'], [1e6, 'M'], [1e9, 'G']];
   const u = unit === 'S' ? 's' : unit;
   if (!(value > 0)) return withUnit('0', `${u}/div`);
+  // Round to 3 significant digits first, so 0.99961 V reads "1 V/div" (as the strip's "1.00 V"),
+  // not "1000 mV/div".
+  const rounded = Number(value.toPrecision(3));
   let best = prefixes[5];
-  for (const p of prefixes) if (value >= p[0] * 0.9999999) best = p;
+  for (const p of prefixes) if (rounded >= p[0] * 0.9999999) best = p;
   const scaled = value / best[0];
   const text = Number(scaled.toPrecision(3)).toString();
   return withUnit(text, `${best[1]}${u}/div`);

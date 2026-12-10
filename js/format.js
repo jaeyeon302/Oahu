@@ -23,3 +23,21 @@ export const UNIT_SPACE = ' ';
 export function withUnit(number, unit = '') {
   return unit ? `${number}${UNIT_SPACE}${unit}` : String(number);
 }
+
+/**
+ * A file size in decimal units with one decimal (the notebook footer, the Traces tab): 532 ->
+ * "532 B", 10400 -> "10.4 kB", 999999 -> "1.0 MB". The value is rounded before the unit is chosen,
+ * so a size just below the next unit never reads "1000.0 kB".
+ * @param {number} n  bytes
+ */
+export function decimalBytes(n) {
+  if (n < 1000) return withUnit(n, 'B');
+  const units = ['kB', 'MB', 'GB', 'TB'];
+  let v = n / 1000;
+  let u = 0;
+  while (Number(v.toFixed(1)) >= 1000 && u < units.length - 1) {
+    v /= 1000;
+    u++;
+  }
+  return withUnit(v.toFixed(1), units[u]);
+}

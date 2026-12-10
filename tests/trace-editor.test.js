@@ -1,5 +1,6 @@
 import { test, assert } from './harness.js';
-import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement, fieldValue } from '../js/trace-editor.js';
+import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement, fieldValue, idList,
+  focusLeaveAction } from '../js/trace-editor.js';
 
 test('trace editor: numbers with SI prefixes', () => {
   assert.equal(parseNumber('0.5'), 0.5);
@@ -76,4 +77,22 @@ test('trace editor: an untouched field keeps its exact value, a typed one is par
   assert.ok(Number.isNaN(fieldValue('x', shown, center, parseTime)));
   assert.equal(fieldValue('0.5', '0.5', 0.5000001), 0.5000001, 'parseNumber by default');
   assert.ok(Number.isNaN(fieldValue('', '', NaN)), 'no exact value: the text is parsed');
+});
+
+test('trace editor: an error message joins and leaves a field\'s description list', () => {
+  assert.equal(idList(null, 'err-1', true), 'err-1');
+  assert.equal(idList('note', 'err-1', true), 'note err-1');            // the field's own note is kept
+  assert.equal(idList('note err-1', 'err-1', true), 'note err-1');      // never twice
+  assert.equal(idList('  note   err-1 ', 'err-1', false), 'note');
+  assert.equal(idList('err-1', 'err-1', false), '');                   // empty: remove the attribute
+});
+
+test('popovers: where the focus went decides whether one closes', () => {
+  const leave = (o) => focusLeaveAction({ to: true, inForm: false, onAnchor: false, tabbing: false, ...o });
+  assert.equal(leave({ to: false }), 'stay');                      // window blur, a removed node
+  assert.equal(leave({ inForm: true, tabbing: true }), 'stay');     // Tab between its fields
+  assert.equal(leave({ onAnchor: true }), 'stay');                  // a click on the anchor: the host's
+  assert.equal(leave({ onAnchor: true, tabbing: true }), 'close');  // Shift+Tab onto the anchor: focus is there
+  assert.equal(leave({ tabbing: true }), 'back');                   // Tab past the last field
+  assert.equal(leave({}), 'close');                                 // a click elsewhere: the focus stays there
 });

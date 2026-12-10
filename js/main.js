@@ -15,6 +15,7 @@ import { I18N as XY_I18N } from './xyview.js';
 import { I18N as XYZ_I18N } from './xyzpane.js';
 import { I18N as PLOT3D_I18N } from './plot3d.js';
 import { I18N as DESCRIPTORS_I18N } from './descriptors.js';
+import { I18N as TEXTBOX_I18N } from './textbox.js';
 import {
   I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset, loadLastPreset, presetApplies,
   sessionFromState, applySession, validateSession, sessionMatchesFile, sessionMatchMessage,
@@ -25,7 +26,7 @@ import { createAnnotations, labelTracesKept, mergeSessionAnnotations, shortcutTo
 import { createMenus, isMenuOpen } from './menu.js';
 import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
 import { TraceStore } from './trace-store.js';
-import { withUnit } from './format.js';
+import { withUnit, decimalBytes } from './format.js';
 import { APP_VERSION } from './version.js';
 import { chooseFiles, skippedReason, uniqueTraceNames } from './open-files.js';
 import { I18N as PARSER_I18N, parserMessage, issueVars, undrawableWarning } from './parser-messages.js';
@@ -46,7 +47,9 @@ const GPU = hasWebGL2();
 
 // Feature modules ship their own strings (annotate.*, export.*, descriptors.*, trace.on/off...);
 // serve them through the app's t().
-for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N]) {
+for (const table of [
+  ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
+]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
 
@@ -224,18 +227,22 @@ async function openFile(files, onOpened) {
 /**
  * Several .trc files open together; of other files only one opens: a notebook first (open-files.js
  * chooseFiles). When files were left out, a banner says so once the chosen ones are open.
+ * Unsaved work (annotations, edits) is asked about first (confirmDiscard). Resolves true once the
+ * opening has started (earlier banners are cleared then), false when nothing is opened (cancelled).
  */
-function openFiles(fileList) {
+async function openFiles(fileList) {
   const files = [...fileList];
-  if (!files.length) return;
+  if (!files.length) return false;
   // The export dialog belongs to the notebook on screen: it closes when another one has been read
   // (openFile; a file that cannot be opened leaves both), and nothing opens while it writes a file
   // (its progress is shown, and it has Cancel).
-  if (exportDialogStatus() === 'busy') return;
+  if (exportDialogStatus() === 'busy') return false;
+  if (!(await confirmDiscard()) || exportDialogStatus() === 'busy') return false;
   const chosen = chooseFiles(files);
   const name = chosen.map((f) => f.name).join(', ');
   const why = skippedReason(files, chosen);
   openFile(chosen, why ? () => showError(why === 'other' ? 'error.otherFiles' : 'error.oneFile', { name }) : null);
+  return true;
 }
 
 function messageOf(e) {
@@ -379,6 +386,7 @@ function disposeScope() {
   scopeDoc = null;
   sessionFile = null;   // the next notebook's record comes from rememberFile
   loadedSession = null;
+  unsaved = false;
   syncFileMenus();
   renderAnnotateTools(); // disabled until the next scope view (never without WebGL 2)
 }
@@ -392,20 +400,24 @@ async function syncScope(s) {
   try {
     scope = createScopeView($('scope-root'), {
       file: s.blob, doc, lss: s.setup, colors, t,
-      // text(t): the message in the language of t, so the banner follows later language changes.
-      onStatus: (detail, text) => (text ? showNotice((tr) => tr('scope.error', { detail: text(tr) }))
-        : showError('scope.error', { detail })),
+      // A trace that cannot be read is its own banner (the others are drawn); text(t) is the whole
+      // message in the language of t, so the banner follows later language changes.
+      onStatus: (detail, text) => (text ? showNotice(text) : showError('scope.error', { detail })),
       onAnnotationsChange: renderAnnotateTools,
+      onTraceChange: markEdited,
       keysEnabled: scopeOwnsKeys,
       onMemory: () => addNote(doc, { key: 'note.memory' }),
+      onReadError: () => addNote(doc, { key: 'note.readError' }),
     });
     // Undo/Redo follow the scope's one timeline (annotations, own time windows, colours, zoom traces).
     scope.history.subscribe(renderAnnotateTools);
+    scope.history.subscribe(() => { if (scope?.history.canUndo()) markEdited(); });
     applyLastPreset(doc);
     syncLayoutSelect();
     renderAnnotateTools();
     syncFileMenus();
     fileReady = rememberFile(s);
+    unsaved = false; // the last preset's colours are not the user's edits
   } catch (e) {
     showError('scope.error', { detail: messageOf(e) });
   }
@@ -467,6 +479,7 @@ function syncLayoutSelect(current = $('scope-layout').value) {
 function changeLayout(value) {
   if (!scope) return;
   scope.setGrid(value === 'original' ? scope.initialGrid : parsePreset(value));
+  markEdited();
 }
 
 /** Tool buttons reflect the active tool; Undo/Redo follow the scope's undo timeline (scope.history). */
@@ -526,7 +539,7 @@ function disposeDataStore() {
 
 /** All traces of the notebook, read once (in list order); a trace that cannot be read is left out. */
 async function readAllTraces(doc, blob) {
-  if (dataStore?.doc !== doc) {
+  if (dataStore?.doc !== doc || dataStore.store.failed) { // a failed worker: try a new one
     disposeDataStore();
     // No onMemory: note.memory is about zooming in, which needs the scope view.
     dataStore = { doc, store: new TraceStore(blob) };
@@ -540,8 +553,15 @@ async function readAllTraces(doc, blob) {
     try {
       traces.push(await traceStore.load({ offset: e.offset, size: e.size }, e.filename.replace(/\.trc$/i, '')));
     } catch (err) {
-      // Name the trace: several may fail, and the translated reader message does not name it.
-      if (dataStore?.store === traceStore) showError('scope.loadError', { name: traceName(e), message: messageOf(err) }, err?.issue);
+      // Name the trace: several may fail, and the translated reader message does not name it. The
+      // trace reader (worker) did not start or died: one banner, as the others fail the same way.
+      if (dataStore?.store === traceStore) {
+        if (err?.worker) {
+          const name = traceName(e);
+          showNotice((tr) => tr('scope.loadError', { name, message: tr('scope.workerError') }));
+        } else showError('scope.loadError', { name: traceName(e), message: messageOf(err) }, err?.issue);
+      }
+      if (traceStore.failed) break;
     }
     if (dataStore?.store === traceStore) store.set({ reading: { done: i + 1, total } });
   }
@@ -568,7 +588,9 @@ async function saveImage() {
     const blob = await canvasBlob(await view.exportCanvas(2));
     if (view === scope) downloadBlob(blob, name);
   } catch (e) {
-    showError('error.image', { detail: messageOf(e) });
+    const key = e?.i18nKey; // the app's own message (no room, lost context): in the current language
+    if (key) showNotice((tr) => tr('error.image', { detail: tr(key) }));
+    else showError('error.image', { detail: messageOf(e) });
   }
 }
 
@@ -615,6 +637,7 @@ async function saveSession() {
     version: APP_VERSION, base: loadedSession, // its unknown fields only: the known ones come from the state
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
+  unsaved = false;
 }
 
 /**
@@ -677,6 +700,8 @@ async function openJson(file) {
     showNotice((tr) => issueMessage({ code: 'bad-annotations' }, tr));
     return;
   }
+  // A session replaces the annotations: unsaved ones are asked about first.
+  if (!(await confirmDiscard()) || scope !== view) return;
   const match = sessionMatchesFile(v.value, sessionFile);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
   showIgnored(v.warnings);
@@ -694,6 +719,45 @@ async function openJson(file) {
   }
   scope.history.clear(); // a restored session starts a new undo timeline
   loadedSession = match === 'match' ? v.value : null;
+  unsaved = false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unsaved work. Annotations and edits live only in the scope view: opening another file or an LNB
+// session, the O‘ahu link (it loads the page again) and closing the tab lose them. Edited since
+// the notebook opened or its LNB session was last saved: ask first.
+
+let unsaved = false;
+
+function markEdited() {
+  unsaved = true;
+}
+
+/** True when nothing is unsaved, or the user chose to discard it (a dialog in the app's style). */
+function confirmDiscard() {
+  if (!unsaved || !scope) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const back = document.activeElement;
+    const title = el('h2', { id: 'unsaved-title', textContent: t('unsaved.title') });
+    const body = el('p', { id: 'unsaved-body', textContent: t('unsaved.body') });
+    const cancel = el('button', { type: 'button', className: 'button', textContent: t('unsaved.cancel') });
+    const discard = el('button', { type: 'button', className: 'button button-primary', textContent: t('unsaved.discard') });
+    const dialog = el('dialog', { className: 'confirm-dialog' }, [title, body, el('div', { className: 'confirm-actions' }, [cancel, discard])]);
+    dialog.setAttribute('aria-labelledby', title.id);
+    dialog.setAttribute('aria-describedby', body.id);
+    const done = (ok) => {
+      dialog.close();
+      dialog.remove();
+      if (!ok && back?.isConnected) back.focus();
+      resolve(ok);
+    };
+    cancel.addEventListener('click', () => done(false));
+    discard.addEventListener('click', () => done(true));
+    dialog.addEventListener('cancel', (e) => { e.preventDefault(); done(false); }); // Escape
+    document.body.append(dialog);
+    dialog.showModal();
+    cancel.focus(); // the safe choice first
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -764,15 +828,7 @@ function formatNumber(x) {
 const formatInt = (n) => (Number.isFinite(n) ? n.toLocaleString('en-US') : DASH);
 
 function formatBytes(n) {
-  if (n < 1000) return withUnit(n, 'B');
-  const units = ['kB', 'MB', 'GB', 'TB'];
-  let v = n / 1000;
-  let u = 0;
-  while (v >= 1000 && u < units.length - 1) {
-    v /= 1000;
-    u++;
-  }
-  return withUnit(v.toFixed(1), units[u]);
+  return decimalBytes(n); // format.js: rounded before the unit is chosen ("1.0 MB", not "1000.0 kB")
 }
 
 /** WAVEDESC writes seconds as "S". */
@@ -867,31 +923,72 @@ function gpuMessage() {
   ]);
 }
 
+// Error banners by id, kept while they are shown: a new error adds its banner, a dismissed one
+// goes, and the others stay the same nodes (a role="alert" node inserted again is announced again).
+const bannerNodes = new Map(); // error id -> {node, text, close, details: {summary, list} | null}
+let gpuBanner = null;
+
 function renderBanners(s) {
-  const banners = [];
+  const host = $('banners');
   // With a notebook open, the Scope tab shows the message instead (the other tabs need no GPU).
-  if (!s.gpu && !s.doc) banners.push(gpuMessage());
-  for (const err of s.errors) {
-    const close = el('button', { type: 'button', className: 'button button-quiet', textContent: t('banner.dismiss') });
-    close.addEventListener('click', () => dismissError(err.id));
-    const text = err.text ? err.text(t) : t(err.key, issueVars(err.vars, err.issue, t));
-    const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: text }), close]);
-    if (err.details) {
-      // Rebuilt on every change (language, another banner): a list the user opened stays open.
-      const details = el('details', { className: 'banner-details', open: openDetails.has(err.id) }, [
-        el('summary', { textContent: t('banner.details') }),
-        el('ul', {}, err.details(t).map((line) => el('li', { textContent: line }))),
-      ]);
-      details.addEventListener('toggle', () => {
-        if (details.open) openDetails.add(err.id);
-        else openDetails.delete(err.id);
-      });
-      banner.append(details);
-    }
-    banner.setAttribute('role', 'alert');
-    banners.push(banner);
+  const gpu = !s.gpu && !s.doc ? gpuMessage() : null;
+  if (gpuBanner) gpuBanner.replaceWith(...(gpu ? [gpu] : []));
+  else if (gpu) host.prepend(gpu);
+  gpuBanner = gpu;
+  const ids = new Set(s.errors.map((err) => err.id));
+  for (const [id, banner] of bannerNodes) {
+    if (ids.has(id)) continue;
+    banner.node.remove();
+    bannerNodes.delete(id);
   }
-  $('banners').replaceChildren(...banners);
+  for (const err of s.errors) {
+    let banner = bannerNodes.get(err.id);
+    if (!banner) {
+      const text = el('p', { id: `banner-${err.id}` });
+      const close = el('button', { type: 'button', className: 'button button-quiet' });
+      close.setAttribute('aria-describedby', text.id); // "Close" of which message
+      close.addEventListener('click', () => dismissBanner(err.id));
+      const node = el('section', { className: 'banner banner-error' }, [text, close]);
+      banner = { node, text, close, details: null };
+      if (err.details) {
+        // A list the user opened stays open (openDetails) while the banner is shown.
+        const summary = el('summary');
+        const list = el('ul');
+        const details = el('details', { className: 'banner-details', open: openDetails.has(err.id) }, [summary, list]);
+        details.addEventListener('toggle', () => {
+          if (details.open) openDetails.add(err.id);
+          else openDetails.delete(err.id);
+        });
+        node.append(details);
+        banner.details = { summary, list };
+      }
+      node.setAttribute('role', 'alert');
+      bannerNodes.set(err.id, banner);
+      host.append(node);
+    }
+    // In place: a language change updates the words of the banners that are shown.
+    setText(banner.text, err.text ? err.text(t) : t(err.key, issueVars(err.vars, err.issue, t)));
+    setText(banner.close, t('banner.dismiss'));
+    if (banner.details) {
+      setText(banner.details.summary, t('banner.details'));
+      const lines = err.details(t);
+      const items = [...banner.details.list.children];
+      if (items.length !== lines.length) {
+        banner.details.list.replaceChildren(...lines.map((line) => el('li', { textContent: line })));
+      } else {
+        items.forEach((li, i) => setText(li, lines[i]));
+      }
+    }
+  }
+}
+
+/** Close a banner; the focus goes to the next banner's Close (else the previous one's, else Open). */
+function dismissBanner(id) {
+  const order = [...bannerNodes.keys()];
+  const i = order.indexOf(id);
+  const next = order[i + 1] ?? order[i - 1];
+  dismissError(id);
+  (bannerNodes.get(next)?.close ?? $('open-button')).focus();
 }
 
 function renderNotebookHeader(s) {
@@ -909,7 +1006,7 @@ function renderNotebookHeader(s) {
     record?.reportTime,
     setup?.model,
     setup?.firmware && t('nb.footerFirmware', { version: setup.firmware }),
-    t('nb.footerTraces', { count: doc.traces.length }),
+    t(doc.traces.length === 1 ? 'nb.footerTrace' : 'nb.footerTraces', { count: doc.traces.length }),
   ].filter(Boolean);
   $('nb-footer').textContent = footer.join('  ·  ');
   renderLayoutOptions(s);
@@ -1187,14 +1284,35 @@ function bindEvents() {
       return;
     }
     const rest = items.filter((item) => !folders.includes(item)).map((item) => item.getAsFile()).filter(Boolean);
-    if (rest.length) openFiles(rest); // clears earlier banners (openFile)
-    else store.set({ errors: [] });   // as opening a file would: they were about earlier actions
-    showError('error.folder', { name: folders.map((item) => item.getAsFile()?.name ?? '').join(', ') });
+    const name = folders.map((item) => item.getAsFile()?.name ?? '').join(', ');
+    if (!rest.length) {
+      store.set({ errors: [] }); // as opening a file would: they were about earlier actions
+      showError('error.folder', { name });
+      return;
+    }
+    // After openFile has cleared the earlier banners (it may first ask about unsaved work); not
+    // when nothing is opened (Cancel).
+    openFiles(rest).then((started) => { if (started) showError('error.folder', { name }); });
   });
 
   for (const b of document.querySelectorAll('[data-lang]')) {
     b.addEventListener('click', () => store.set({ lang: b.dataset.lang }));
   }
+
+  // The O‘ahu link loads the start page again; closing or reloading the tab ends the page.
+  document.querySelector('.brand').addEventListener('click', async (e) => {
+    if (!unsaved || !scope || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const { href } = e.currentTarget;
+    if (!(await confirmDiscard())) return;
+    unsaved = false;
+    location.href = href;
+  });
+  window.addEventListener('beforeunload', (e) => {
+    if (!unsaved || !scope) return;
+    e.preventDefault(); // the browser's own "Leave site?" question
+    e.returnValue = '';
+  });
 
   const tabs = [...document.querySelectorAll('[role="tab"]')];
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));

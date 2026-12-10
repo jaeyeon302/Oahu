@@ -4,13 +4,15 @@ import {
 } from './annotate.js';
 import { withUnit } from './format.js';
 import {
-  createTextBox, deserialize, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, makeTextBox,
+  createTextBox, deserialize, fontLoadWatcher, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, makeTextBox,
   parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
 } from './textbox.js';
 
 export const I18N = {
   en: {
     'annotate.layer': 'Pane annotations',
+    // Keyboard use of the annotations (Select tool): Tab reaches them as one stop.
+    'annotate.layerKeys': 'Arrow keys: next or previous annotation. Enter or F2: edit a text. Delete: delete it.',
     'annotate.select': 'Select',
     'annotate.arrow': 'Arrow',
     'annotate.line': 'Line',
@@ -54,6 +56,7 @@ export const I18N = {
   },
   ko: {
     'annotate.layer': 'Pane 주석',
+    'annotate.layerKeys': '화살표 키: 다음 또는 이전 주석. Enter 또는 F2: 텍스트 편집. Delete: 삭제.',
     'annotate.select': '선택',
     'annotate.arrow': '화살표',
     'annotate.line': '선',
@@ -67,7 +70,7 @@ export const I18N = {
     'annotate.rectTitle': '사각형 (R)',
     'annotate.ellipseTitle': '원 (C)',
     'annotate.textTitle': '텍스트 (T)',
-    'annotate.scopelabel': '파형 레이블',
+    'annotate.scopelabel': '트레이스 레이블',
     'annotate.properties': '주석 속성',
     'annotate.fontSize': '글자 크기',
     'annotate.fontSmaller': '글자 크기 줄이기',
@@ -150,7 +153,7 @@ const PROPERTIES_STYLE = `
   }
   .oahu-annotation-properties > :is(button, input[type=color]) { cursor: pointer; }
   .oahu-annotation-properties > button { display: grid; place-items: center; }
-  .oahu-annotation-properties > input[type=number] { width: 43px; }
+  .oahu-annotation-properties > input[type=number] { width: 43px; border-color: #8A8A8A; }
   .oahu-annotation-properties > input[type=color] { width: 28px; padding: 2px; }
   .oahu-annotation-properties > button[aria-pressed=true] {
     background: #000; border-color: #000; color: #fff;
@@ -158,7 +161,8 @@ const PROPERTIES_STYLE = `
   .oahu-annotation-properties > button > span {
     box-sizing: border-box; width: 12px; height: 12px; border: 1px solid #d5d5d5;
   }
-  .oahu-annotation-properties > :focus-visible, .oahu-annotation-focus:focus-visible {
+  .oahu-annotation-properties > :focus-visible, .oahu-annotation-focus:focus-visible,
+  .oahu-annotation-layer:focus-visible {
     outline: 2px solid ${ACCENT}; outline-offset: -2px;
   }
 `;
@@ -488,6 +492,7 @@ export function createAnnotationLayer(container, {
   if (needsPosition) container.style.position = 'relative';
 
   const root = doc.createElement('div');
+  root.className = 'oahu-annotation-layer';
   root.setAttribute('role', 'group');
   const textSurface = doc.createElement('div');
   const handles = doc.createElement('div');
@@ -509,6 +514,8 @@ export function createAnnotationLayer(container, {
   // label shows the raw "$..$" until its formula is ready, then the layer draws again.
   const exSizes = new Map(); // label font -> CSS px of 1ex (MathJax sizes formulas in ex)
   const typesetting = new Set();
+  // After each render: fonts still loading redraw the labels once ready (Safari has no 'loadingdone').
+  const checkFonts = fontLoadWatcher(doc.fonts, fontsLoaded);
   function exOf(font) {
     if (!exSizes.has(font)) {
       const probe = doc.createElement('span');
@@ -568,6 +575,12 @@ export function createAnnotationLayer(container, {
   let propertyLayout;
   let syncProperties = [];
   let shownItems = new Map(); // id -> item as last drawn (stacked labels at their drawn place)
+  // Keyboard (Select tool): the annotations drawn, in drawing order. With none selected the layer
+  // is their one tab stop; focusing it selects nothing (Tab passes by), the arrow keys select and
+  // go through them (keyDown).
+  let drawnIds = [];
+  let keySelected = null; // id selected with the arrow keys: unselected when the focus leaves (leaveLayer)
+  let keyEdit = null;     // id of a text whose edit was started with Enter or F2
   const textViews = new Map();
   const activate = () => activeLayers.set(doc, root);
   const resize = new view.ResizeObserver(positionProperties);
@@ -770,6 +783,7 @@ export function createAnnotationLayer(container, {
     focus.tabIndex = 0;
     const name = item.kind === 'arrow' && item.heads === 'none' ? 'line' : item.kind;
     focus.setAttribute('aria-label', item.box?.text || geometry.label?.text || translate(`annotate.${name}`));
+    focus.setAttribute('aria-description', translate('annotate.layerKeys'));
     if (!properties.hidden) showProperties(item, geometry.frames);
     positionProperties();
   }
@@ -887,9 +901,20 @@ export function createAnnotationLayer(container, {
           if (text.trim()) annotations.update(item.id, { box: { ...current.box, text } });
           else annotations.remove(item.id);
         },
-        onEditEnd() {
+        onEditEnd(commit, byKey) {
           if (draft?.id === item.id) draft = null;
           if (!disposed && !entry.removing) render();
+          // An edit started with Enter or F2, or ended with Escape or Ctrl/⌘+Enter, gives the focus
+          // back to the text when it is the selection (not when it left by Tab or a click elsewhere).
+          const back = keyEdit === item.id || byKey;
+          if (keyEdit === item.id) keyEdit = null;
+          if (back) {
+            view.setTimeout(() => {
+              if (!disposed && selectedId === item.id && (!doc.activeElement || doc.activeElement === doc.body)) {
+                selection?.focus.focus({ preventScroll: true });
+              }
+            }, 0);
+          }
         },
       });
       editor.element.dataset.annotationId = item.id;
@@ -944,7 +969,9 @@ export function createAnnotationLayer(container, {
       else items[index] = preview;
     }
     root.setAttribute('aria-label', translate('annotate.layer'));
+    root.setAttribute('aria-description', translate('annotate.layerKeys'));
     const arranged = arrange(items, panes);
+    const drawn = [];
     shownItems = new Map(arranged.filter(item => item.id).map(item => [item.id, item]));
     const defs = svgElement('defs');
     const fragment = doc.createDocumentFragment();
@@ -956,6 +983,7 @@ export function createAnnotationLayer(container, {
       const isPreview = preview !== undefined && items[index] === preview;
       const geometry = describe(item, panes, measure, valueAt, typeset);
       if (!geometry) return;
+      if (item.id && !isPreview && item.id !== draft?.id && !drawn.includes(item.id)) drawn.push(item.id);
       const isSelected = tool === 'select' && item.id === selectedId;
       if (item.kind === 'text') {
         visibleText.add(item.id);
@@ -981,10 +1009,14 @@ export function createAnnotationLayer(container, {
     svg.replaceChildren(defs, fragment);
     handles.replaceChildren(...selectedHandles);
     showSelection(...selected);
+    drawnIds = drawn;
+    if (tool === 'select' && !selection && drawnIds.length) root.tabIndex = 0;
+    else root.removeAttribute('tabindex');
     for (const id of textViews.keys()) {
       if (!visibleText.has(id)) removeTextView(id);
     }
     positionOverride(panes);
+    checkFonts();
   }
 
   /** Items with the stacked scope labels at their place (sizes as drawn now). */
@@ -1068,6 +1100,7 @@ export function createAnnotationLayer(container, {
       const item = id && (shownItems.get(id) ?? placeLabel(annotations.get(id), panes));
       if (!item) return;
       gesture = { pointer: event.pointerId, start: point, item, handle };
+      keySelected = null; // a pointer selection: it stays when the focus leaves
       // Keep the clicked nodes mounted so the browser can dispatch a native double-click.
       const geometry = describe(item, panes, measure, valueAt, typeset);
       if (selectedId !== id) {
@@ -1220,7 +1253,10 @@ export function createAnnotationLayer(container, {
       } while (annotations.get(id));
       copy = { ...copy, id, box: { ...copy.box, id } };
     }
+    const byKey = keySelected === selectedId;
     selectedId = annotations.add(copy);
+    // A copy of an arrow-key selection is one too: it ends when the focus leaves (leaveLayer).
+    if (byKey) keySelected = selectedId;
     propertiesDismissed = false;
     render();
     selection?.focus.focus({ preventScroll: true });
@@ -1257,16 +1293,79 @@ export function createAnnotationLayer(container, {
       properties.hidden = true;
       selection.focus.focus({ preventScroll: true });
     } else if (undo || redo) {
+      const onLayer = event.target === root || (selection && event.target === selection.focus);
+      const before = new Set(annotations.list().map(item => item.id));
       if (!(undo ? annotations.undo() : annotations.redo())) return;
+      // From the annotations, the focus stays there: on the one item the step brought back (it is
+      // selected), else on the selection when it is still shown, else on the layer (as after
+      // Delete), also when the step removed the item that had the focus.
+      if (onLayer) {
+        const back = annotations.list().filter(item => !before.has(item.id));
+        if (back.length === 1) selectByKey(back[0].id);
+        keepFocus();
+      }
     } else if (duplicate) {
       if (!duplicateSelected()) return;
     } else if ((key === 'delete' || key === 'backspace') && tool === 'select' && selectedId) {
       // Only a selection that is shown (the Select tool's) is deleted.
+      const onItem = selection && event.target === selection.focus;
       annotations.remove(selectedId);
+      // Deleted from the keyboard: the focus stays on the annotations (nothing selected).
+      if (onItem && root.tabIndex === 0) root.focus({ preventScroll: true });
+    } else if (stepKey(event) && (event.target === root || (selection && event.target === selection.focus))) {
+      const i = drawnIds.indexOf(selectedId);
+      const step = stepKey(event);
+      selectByKey(drawnIds[i < 0 ? (step > 0 ? 0 : drawnIds.length - 1) : (i + step + drawnIds.length) % drawnIds.length]);
+    } else if ((key === 'enter' || key === 'f2') && selection && event.target === selection.focus) {
+      const item = annotations.get(selectedId);
+      if (item?.kind === 'text') {
+        keyEdit = item.id;
+        textViews.get(item.id)?.editor.edit();
+      } else if (item?.kind === 'divlabel') {
+        editOverride(item);
+      } else {
+        return;
+      }
     } else {
       return;
     }
     event.preventDefault();
+  }
+
+  /** The focus on the selection, else on the layer when it is a tab stop (nothing selected). */
+  function keepFocus() {
+    const target = selection?.focus ?? (root.tabIndex === 0 ? root : null);
+    if (target && doc.activeElement !== target) target.focus({ preventScroll: true });
+  }
+
+  /** +1 / -1 for an arrow key without modifiers (next / previous annotation), else 0. */
+  function stepKey(event) {
+    if (tool !== 'select' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return 0;
+    return { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key] ?? 0;
+  }
+
+  /** Select annotation `id` from the keyboard and focus it (its properties bar shows). */
+  function selectByKey(id) {
+    if (!id || tool !== 'select') return;
+    selectedId = id;
+    keySelected = id;
+    propertiesDismissed = false;
+    render();
+    selection?.focus.focus({ preventScroll: true });
+  }
+
+  /**
+   * The focus left the annotations (and their properties bar) for another control: a selection
+   * made with the arrow keys ends, so no properties bar stays over the plot and Delete or Escape
+   * pressed on that control (a trace box) does not act on the annotation. A pointer selection stays.
+   */
+  function leaveLayer(event) {
+    const to = event.relatedTarget;
+    if (!to || root.contains(to) || !selectedId || selectedId !== keySelected) return;
+    keySelected = null;
+    selectedId = null;
+    propertiesDismissed = false;
+    render();
   }
 
   function activateOnPointer(event) {
@@ -1290,6 +1389,7 @@ export function createAnnotationLayer(container, {
   // Listen on the document until capture starts, so a drag can leave a thin hit shape.
   container.addEventListener('pointerdown', activateOnPointer, true);
   root.addEventListener('focusin', activate);
+  root.addEventListener('focusout', leaveLayer);
   root.addEventListener('pointerdown', pointerDown);
   properties.addEventListener('wheel', wheelOnProperties, { passive: false });
   doc.addEventListener('pointermove', pointerMove, true);
@@ -1418,6 +1518,7 @@ export function createAnnotationLayer(container, {
       finishOverride(false);
       resize.disconnect();
       container.removeEventListener('pointerdown', activateOnPointer, true);
+      root.removeEventListener('focusout', leaveLayer);
       doc.removeEventListener('pointermove', pointerMove, true);
       doc.removeEventListener('pointerup', pointerUp, true);
       doc.removeEventListener('pointercancel', pointerCancel, true);

@@ -177,6 +177,32 @@ export function gridGeometry(divX, divY, sub, w, h, dpr = 1, dotSize = 1) {
 }
 
 /**
+ * Call `onChange` whenever the device pixel ratio changes, also when the CSS size stays the same (a
+ * window moved to a screen with another resolution: no resize is observed). The query is armed
+ * again for each new ratio. Returns a function that stops watching.
+ * @param {{devicePixelRatio?: number, matchMedia?: (query: string) => MediaQueryList}} win
+ * @param {() => void} onChange
+ * @returns {() => void}
+ */
+export function watchPixelRatio(win, onChange) {
+  let query = null;
+  const changed = () => {
+    arm();
+    onChange();
+  };
+  function arm() {
+    query?.removeEventListener('change', changed);
+    query = win?.matchMedia?.(`(resolution: ${win.devicePixelRatio || 1}dppx)`) ?? null;
+    query?.addEventListener?.('change', changed);
+  }
+  arm();
+  return () => {
+    query?.removeEventListener('change', changed);
+    query = null;
+  };
+}
+
+/**
  * Create the renderer on a canvas. Returns null when WebGL2 is unavailable.
  * @param {HTMLCanvasElement} canvas
  */

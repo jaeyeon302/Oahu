@@ -77,7 +77,7 @@ export const I18N = {
     'textbox.mathError': 'This formula could not be rendered.',
   },
   ko: {
-    'textbox.placeholder': '텍스트 또는 LaTeX를 입력하세요',
+    'textbox.placeholder': '텍스트 또는 LaTeX', // fits the 120 px of an empty text box
     'textbox.mathError': '이 수식을 표시할 수 없습니다.',
   },
 };
@@ -467,6 +467,26 @@ export function inlineImageNow(tex, width, height, color) {
   return inlineImages.get(JSON.stringify([tex, width, height, color]))?.image;
 }
 
+/**
+ * A check to run after drawing canvas text: while `fonts` (document.fonts) is loading, `onLoaded`
+ * runs once its `ready` promise settles (one wait at a time). Canvas views redraw then; the
+ * FontFaceSet 'loadingdone' event does that in Chromium and Firefox but never fires in Safari.
+ * @param {{status?: string, ready?: Promise<unknown>}|undefined} fonts
+ * @param {() => void} onLoaded
+ * @returns {() => void}
+ */
+export function fontLoadWatcher(fonts, onLoaded) {
+  let waiting = false;
+  return () => {
+    if (waiting || fonts?.status !== 'loading') return;
+    waiting = true;
+    Promise.resolve(fonts.ready).catch(() => {}).then(() => {
+      waiting = false;
+      onLoaded();
+    });
+  };
+}
+
 function font(box, scale = 1) {
   return `${box.fontSize * scale}px ${box.fontFamily}`;
 }
@@ -768,7 +788,8 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
     element.style.height = editor.style.height;
   }
 
-  function finishEditing(commit = true) {
+  /** `byKey`: ended with Escape or Shift/Ctrl/⌘+Enter (the focus was in the text: it is on the page now). */
+  function finishEditing(commit = true, byKey = false) {
     if (!editor) return;
     const textarea = editor;
     editor = undefined;
@@ -783,7 +804,7 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
     try {
       if (commit) onCommit?.({ ...current });
     } finally {
-      onEditEnd?.(commit);
+      onEditEnd?.(commit, byKey);
     }
   }
 
@@ -821,7 +842,7 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
       // Shift, Ctrl or Command + Enter finish editing like a click outside; plain Enter is a new line.
       if (event.key === 'Escape' || (event.key === 'Enter' && (event.shiftKey || event.ctrlKey || event.metaKey))) {
         event.preventDefault();
-        finishEditing(event.key === 'Enter');
+        finishEditing(event.key === 'Enter', true);
       }
     });
     textarea.addEventListener('blur', () => {

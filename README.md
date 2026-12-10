@@ -12,7 +12,10 @@ install, and your files stay in your browser (see [Privacy](#privacy)).
   press `Ctrl+O` (`⌘O` on a Mac).
 - Waveform files (`.trc`) open the same way. Several `.trc` files dropped or chosen together open as
   one notebook of traces, ordered by name.
-- One notebook is open at a time. Opening another file replaces it.
+- One notebook is open at a time. Opening another file replaces it. When the open notebook has
+  annotations or edits not yet kept in an LNB session, O‘ahu asks first (**Cancel** or **Discard**),
+  as it does before **Open ▾ ▸ LNB session…** replaces them and when you click the O‘ahu name; closing
+  or reloading the tab gets the browser's own question.
 - **Open ▾ ▸ LNB session…** and **Open ▾ ▸ Display preset…** load files saved with the Save menu
   (see [Saving](#saving)). They need an open notebook.
 
@@ -34,11 +37,13 @@ parts, missing trigger times) appear at the top of the notebook.
 
 - **Layout** (Scope tab toolbar) switches between the scope's original grid (for example
   "Original (Quattro)") and 1 × 1, 2 × 1, 3 × 1, 4 × 1, 8 × 1, 2 × 2, 2 × 3, 4 × 2 and 4 × 4
-  (rows × columns). Traces on panes that disappear gather in the last pane. A grid that is not
+  (rows × columns). Traces on panes that disappear gather in the last pane. A later layout that
+  has their panes again, or Original, puts every trace back in its own pane: where the notebook,
+  you (a drag or the editor's **Pane**), an LNB session or a zoom put it. A grid that is not
   one of these (an LNB session or display preset can bring one, for example 4 × 3) shows as one
   more choice.
 - To move a trace to another pane, drag its box in the descriptor strip onto that pane (a Time
-  pane; an XY or 3D pane takes a box only on an axis slot).
+  pane; an XY or 3D pane takes a box only on an axis slot), or choose the **Pane** in its editor.
 - **Pane type**: a pane shows time traces (**Time**, the default), Y against X (**XY**) or a 3D
   line (**3D**). Choose it in the pane's legend settings (click the legend); see
   [XY and 3D panes](#xy-and-3d-panes).
@@ -75,11 +80,11 @@ assigned to it and show again when you choose **Time**.
   `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
   finger rotates, two fingers zoom and pan, a double-tap goes back). These move only the 3D view,
   not the time window; with a drawing tool, the wheel and double-click still act on the 3D view.
-  Point at the line to read the values of the nearest point. The buttons at
-  its top: **XY**, **XZ**, **YZ** and **ISO** views, **Perspective** (off: orthographic), **Dots**,
-  **1:1** (the same scale on all three axes, when they share a unit) and **All** (instead of the
-  time window, the whole time range that all its traces cover; of a sequence trace, its first
-  segment).
+  Point at the line to read the values of the nearest point. The buttons at its top (under the
+  legend when a small pane has no room beside it): **XY**, **XZ**, **YZ** and **ISO** views,
+  **Perspective** (off: orthographic), **Dots**, **1:1** (the same scale on all three axes, when
+  they share a unit) and **All** (instead of the time window, the whole time range that all its
+  traces cover; of a sequence trace, its first segment).
 - Of a sequence (segmented) trace, XY and 3D panes use the first segment only; the legend says so.
 - 3D panes use three.js, which is loaded the first time a 3D pane opens.
 - Pane types stay with their panes when the layout changes; a pane that disappears gets its type
@@ -104,7 +109,8 @@ annotation with the others.
 | `Shift`+wheel | Vertical scale of the selected trace; with no trace selected, of every trace in the pane under the pointer. |
 
 - **Timebase**: click the Timebase box in the descriptor strip to type the time/div and the center
-  time (the time at the middle of the screen).
+  time (the time at the middle of the screen). Its **Reset view** puts every time window (the
+  timebase window and every own window) back where it started; a double-click does this for one pane.
 - **Own time windows**: every trace except the channels (C1 to C16) can have its own time window.
   Click the trace's box and, under **Time**, clear **Follow the timebase** and type its Time/div and
   Center time (typing clears the check box by itself; clearing it without typing keeps the window
@@ -170,6 +176,10 @@ scale and offset or time/div), the zoom traces after the notebook's own, then th
   - **Scale** (unit/div) and **Center value**. Numbers accept SI prefixes: `0.5`, `500m`, `2k`, `1e-3`.
   - **Label**: show a label on the waveform, with or without a box, and its text (empty: the signal
     name).
+  - **Pane** (when there is another time pane): the time pane to move the trace to, as dragging its
+    box there does. XY and 3D panes are listed but cannot be chosen.
+  - **Copy scale and center to**: another trace that gets this trace's scale and center, as
+    dropping the box on that trace's box does.
   - **Time** (not for channels): see [own time windows](#time-and-zoom).
   - **Color**: swatches of the scope's channel colors (**Channels**, C1 to C8; **Channels, dark**,
     C9 to C16) and function colors (**Functions**, F1 to F12), the last 8 colors you applied
@@ -193,7 +203,9 @@ scale and offset or time/div), the zoom traces after the notebook's own, then th
 ### Legends and zero levels
 
 Each pane has a legend inside it: the time/div and each trace's signal name (math included) and
-scale. Click the legend to set:
+scale. When a line is too long, the signal name is cut with "…" and the scale stays whole. A trace
+whose samples could not be read shows **read failed** instead of its scale, here and in its box in
+the descriptor strip. Click the legend to set:
 
 | Setting | Choices |
 |---|---|
@@ -227,6 +239,13 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   of their pane. A box around a label is off unless turned on (trace editor, or the label's
   properties bar).
 - Division labels saved by older versions still load; double-click one to edit it. No tool makes them.
+- **Keyboard**: with the **Select** tool, `Tab` reaches the annotations as one stop. The arrow keys
+  select one and go to the next or previous one (its properties bar shows), `Enter` or `F2` edits a
+  text or division label, and `Delete` deletes it. An annotation selected this way is unselected
+  when the focus moves on. Undo and Redo pressed there keep the focus on the annotations: an
+  annotation the step brings back is selected, otherwise the focus stays on the selected one, or
+  on the layer when the step removed it. A text edit finished with `Esc` or
+  `Shift`/`Ctrl`/`⌘`+`Enter` gives the focus back to the text. See also [Keyboard](#keyboard).
 - Annotation changes can be undone: see [Undo and redo](#undo-and-redo).
 
 ### Undo and redo
@@ -245,6 +264,20 @@ focus and no menu, dialog or editor is open. Undo steps are:
 Not undo steps: wheel, pan, double-click, the Timebase box, on/off, scales and centers, signal
 names, line widths and drawing modes, pane moves, pane types and axes, legend settings and the
 layout. Opening a notebook or an LNB session starts a new history.
+
+### Keyboard
+
+The trace boxes, their editors, the legends and the annotations of the Scope tab work from the
+keyboard (drawing a zoom area or an annotation needs a pointer):
+
+- `Tab` goes through the legends, the annotations (one stop, see [Annotations](#annotations)), each
+  trace box and its power button, and the Timebase box. `Enter` (or `F2`) on a trace box opens its
+  editor, where **Pane** and **Copy scale and center to** do what dragging the box does; `Enter` on
+  the Timebase box opens its editor, with **Reset view** for what a double-click does.
+- In an editor or a legend's settings, `Enter` applies (also on a check box, a radio button or a
+  closed list) and `Esc` closes it without changes. Moving the focus out of it with `Tab` or
+  `Shift`+`Tab` closes it too, and the focus goes back to its box or legend.
+- The tool keys and Undo/Redo: see [Annotations](#annotations) and [Undo and redo](#undo-and-redo).
 
 ### Saving
 
@@ -287,6 +320,12 @@ with its tools and Layout disabled. **Save ▾ ▸ Data (.mat, .dat, original fi
 it first reads all the notebook's traces, then offers the full record of each. The other
 **Save ▾** items and **Open ▾ ▸ LNB session…** and **Display preset…** are unavailable.
 
+If the browser loses its graphics (WebGL) context while a notebook is open (a GPU reset, a driver
+update, a switch between GPUs), the panes say so at the bottom and keep their legends; the
+waveforms come back when the browser restores the context. **Save ▾ ▸ Image** says why it cannot
+save meanwhile. The 3D panes have a graphics context of their own: when it is lost, their legends
+say so, they stay blank until it is restored, and **Save ▾ ▸ Image** says why it cannot save.
+
 ## Privacy
 
 - Files are read inside your browser and never uploaded. O‘ahu has no server of its own; the site is
@@ -294,9 +333,10 @@ it first reads all the notebook's traces, then offers the full record of each. T
 - The published site loads Google Tag Manager to count page views. The page title is always
   "O‘ahu", and O‘ahu sends nothing about your files to it: no file names, no data.
 - Run locally (`localhost` or `127.0.0.1`), the page loads no analytics.
-- Fonts and libraries (Pretendard, MathJax for math, fflate for ZIP files, three.js for 3D panes,
-  only once a 3D pane opens) come from the jsDelivr CDN. These requests carry nothing from your
-  files.
+- Fonts and libraries (Pretendard, MathJax for math, three.js for 3D panes, only once a 3D pane
+  opens) come from the jsDelivr CDN. These requests carry nothing from your files. fflate, which
+  writes the ZIP files of **Save ▾ ▸ Data**, is served from this site (`vendor/`, see
+  [vendor/README.md](vendor/README.md)).
 - The browser's local storage keeps only your language, the last display preset you saved or
   opened, and the last 8 trace colors you applied.
 - A saved LNB session contains the notebook's file name, size and a fingerprint (a hash of its first
@@ -347,7 +387,7 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | # | Do | Check |
 |---|---|---|
 | 1 | Drop a `.lnb` on the start screen. | Scope tab: panes as on the scope, trace colors, descriptor strip, facts line at the bottom. Traces and Original screen tabs fill in. |
-| 2 | Change **Layout** to 1 × 1, then to 4 × 4, then back to Original. | The panes change; traces from panes that disappeared are in the last pane. |
+| 2 | Change **Layout** to 1 × 1, then to 4 × 4, then back to Original. | The panes change; traces from panes that disappeared are in the last pane; back at Original every trace is in its own pane again. |
 | 3 | Drag a trace box onto another pane; drag one box onto another. | The trace moves; the second trace gets the first one's scale and center. |
 | 4 | Click a box: signal name `$i_{a}$`, scale `500m`, Apply. | Box, legend and waveform update; the name is shown as math. |
 | 5 | Wheel, `Alt`+drag, middle-drag, sideways scroll, double-click; edit the Timebase box. | Time zooms, pans and resets; the Timebase box follows. |
@@ -365,6 +405,8 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | 17 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. Then open a third notebook. | Colors, line widths, layout, legend font size and language are applied, and the Layout menu shows the new layout. The third notebook opens with the preset applied and a note that says so. |
 | 18 | Switch to 한국어; reload. | The menus, tabs, editors and dialogs are in Korean (instrument terms such as Timebase stay as on the scope); the choice is kept. |
 | 19 | Open several `.trc` files at once. | They open together as one notebook. |
+| 20 | Without the mouse: `Tab` through the legends, the annotations (arrow keys), the trace boxes and power buttons and the Timebase box; `Enter` on a trace box, choose another **Pane**, `Enter`. | Each stop shows a red focus ring; the trace moves; `Tab` or `Shift`+`Tab` out of an editor closes it. |
+| 21 | Draw an arrow, then drop another notebook; **Cancel**; drop it again and **Discard**. | O‘ahu asks first; Cancel keeps the notebook and the arrow, Discard opens the other one. |
 
 ## Development
 

@@ -373,10 +373,11 @@ export async function createPlot3D({
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(WHITE);
-  const gridMaterial = new THREE.LineBasicMaterial({ color: GRID_COLOR, toneMapped: false });
-  const edgeMaterial = new THREE.LineBasicMaterial({ color: EDGE_COLOR, toneMapped: false });
-  const lineMaterial = new THREE.LineBasicMaterial({ toneMapped: false });
-  const pointMaterial = new THREE.PointsMaterial({ size: 1, sizeAttenuation: false, toneMapped: false });
+  // let: copies replace them after a lost context came back (renewObjects).
+  let gridMaterial = new THREE.LineBasicMaterial({ color: GRID_COLOR, toneMapped: false });
+  let edgeMaterial = new THREE.LineBasicMaterial({ color: EDGE_COLOR, toneMapped: false });
+  let lineMaterial = new THREE.LineBasicMaterial({ toneMapped: false });
+  let pointMaterial = new THREE.PointsMaterial({ size: 1, sizeAttenuation: false, toneMapped: false });
   const ortho = new THREE.OrthographicCamera(-2, 2, 2, -2, 0, 1e6);
   const perspective = new THREE.PerspectiveCamera(FOV, 1, 1e-4, 1e6);
   ortho.up.set(0, 0, 1);
@@ -954,9 +955,12 @@ export async function createPlot3D({
           visible.fillStyle = WHITE;
           visible.fillRect(0, 0, canvas.width, canvas.height);
         }
-        visible.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
-        drawLabels(visible, width, height);
-        drawHover();
+        // Context lost: white, no labels without their box, until it is restored (render()).
+        if (baseReady || !contextLost) {
+          visible.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+          drawLabels(visible, width, height);
+          drawHover();
+        }
       }
     } finally {
       frameId = null;
@@ -1025,13 +1029,36 @@ export async function createPlot3D({
   surface.addEventListener('webglcontextlost', () => {
     contextLost = true;
     screenValid = false;
+    baseReady = false; // the scene cannot be drawn again for a new camera: no stale picture
     overlayDirty = true;
     scheduleFrame();
   }, listenerOptions);
   surface.addEventListener('webglcontextrestored', () => {
     contextLost = false;
+    renewObjects();
     render();
   }, listenerOptions);
+
+  /**
+   * After a restored context, three.js keeps its GPU bookkeeping anew, but the geometries and
+   * materials it drew before still carry the old bookkeeping's dispose listeners, which would delete
+   * objects of the lost context when they are disposed (browser warnings "object does not belong to
+   * this context"). Their GPU copies went with that context: copies are drawn from now on, and the
+   * old objects are dropped without dispose().
+   */
+  function renewObjects() {
+    const oldEdge = edgeMaterial;
+    [gridMaterial, edgeMaterial, lineMaterial, pointMaterial] =
+      [gridMaterial, edgeMaterial, lineMaterial, pointMaterial].map((material) => material.clone());
+    for (const guide of guides) {
+      guide.geometry = guide.geometry.clone();
+      guide.material = guide.material === oldEdge ? edgeMaterial : gridMaterial;
+    }
+    if (trajectory) {
+      trajectory.geometry = trajectory.geometry.clone();
+      trajectory.material = trajectory.isPoints ? pointMaterial : lineMaterial;
+    }
+  }
 
   canvas.addEventListener('pointermove', (event) => {
     if (touch && Math.hypot(event.clientX - touch.x, event.clientY - touch.y) > HOVER_RADIUS) {

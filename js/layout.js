@@ -114,6 +114,47 @@ export function reassignPanes(paneOf, paneCount) {
 }
 
 /**
+ * Every trace's pane as chosen for it (`chosen`: its Setup.lss pane, or where the user, a session
+ * or a zoom dialog put it, see choosePanes); a trace not listed keeps its pane now. Not yet moved
+ * into a grid (reassignPanes; scope.js setGrid also moves traces off an XY or 3D last pane).
+ * @param {Object<string, number>} paneOf  trace name -> pane index now
+ * @param {Object<string, number>} chosen
+ * @returns {Object<string, number>}
+ */
+export function wantedPanes(paneOf, chosen) {
+  // Built from entries: a trace named "__proto__" stays an own key.
+  return Object.fromEntries(Object.entries(paneOf).map(([name, p]) => [name, Object.hasOwn(chosen, name) ? chosen[name] : p]));
+}
+
+/**
+ * Panes in a new grid (Layout menu): every trace goes to the pane chosen for it (wantedPanes),
+ * then as reassignPanes. So a smaller layout and back (e.g. Quattro -> 1x1 -> Original) brings the
+ * placement back.
+ * @param {Object<string, number>} paneOf  trace name -> pane index now
+ * @param {Object<string, number>} chosen
+ * @param {number} paneCount
+ */
+export function restorePanes(paneOf, chosen, paneCount) {
+  return reassignPanes(wantedPanes(paneOf, chosen), paneCount);
+}
+
+/**
+ * The chosen panes (see wantedPanes) after a session or preset set the panes to `paneOf` in a
+ * grid of `paneCount` panes: a trace whose new pane is only its chosen pane moved into that grid
+ * (reassignPanes; e.g. a preset's 1x1 layout) keeps its choice; any other new pane is its choice.
+ * @param {Object<string, number>} chosen
+ * @param {Object<string, number>} paneOf
+ * @param {number} paneCount
+ */
+export function choosePanes(chosen, paneOf, paneCount) {
+  const out = new Map(Object.entries(chosen)); // a Map: a trace named "__proto__" stays a key
+  for (const [name, p] of Object.entries(paneOf)) {
+    if (!Object.hasOwn(chosen, name) || reassignPanes({ [name]: chosen[name] }, paneCount)[name] !== p) out.set(name, p);
+  }
+  return Object.fromEntries(out);
+}
+
+/**
  * Time window shown by MAUI: 10 divisions of HorScale, starting HorOffsetOrigin divisions left
  * of the trigger, shifted by HorOffset (all from Setup.lss; property paths in any case).
  */
@@ -297,6 +338,18 @@ export function legendLayout(rect, widths, {
   return { x, y, w, h, rows, cols, lines, more, textWidth, colWidths, cells };
 }
 
+/**
+ * Room (px) in a legend line `room` px wide for its name (`name` px) and the value after it
+ * (`value` px: the per-div value): the value is kept whole and the name cut first; only when the
+ * value alone does not fit is the name left out and the value cut.
+ * @returns {{name:number, value:number}}
+ */
+export function legendLineRoom(name, value, room) {
+  if (name + value <= room) return { name, value };
+  if (value <= room) return { name: room - value, value };
+  return { name: 0, value: Math.max(0, room) };
+}
+
 /** Columns of a legend table with `cols` columns and at most `slots` rows (see legendLayout). */
 function legendTable(widths, cols, slots, ellipsisWidth, gap) {
   const more = Math.ceil(widths.length / cols) > slots;
@@ -361,8 +414,12 @@ export function initialView(lss, traceNames) {
   const mode = lss?.gridMode || 'Auto';
   const grid = gridForMode(mode, used.size || 1);
   const count = grid.rows * grid.cols;
+  // Auto (and unknown modes): one pane per distinct grid in use, so a grid's pane is its rank
+  // among the grids in use (YT2 and YT3 alone: panes 0 and 1), as gridForMode counts them.
+  const auto = !GRID_MODES[String(mode).toLowerCase().replace(/^xy/, '')];
+  const rank = (p) => [...used].filter((u) => u < p).length;
   for (const name of traceNames) {
-    paneOf[name] = paneForGrid(mode, grid, paneOf[name]);
+    paneOf[name] = auto ? rank(paneOf[name]) : paneForGrid(mode, grid, paneOf[name]);
     if (paneOf[name] >= count) paneOf[name] = count - 1;
   }
   return {

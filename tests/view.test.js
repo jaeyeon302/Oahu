@@ -1,5 +1,6 @@
 import { test, assert } from './harness.js';
 import { formatPerDiv } from '../js/view.js';
+import { watchPixelRatio } from '../js/plot.js';
 
 test('view: per-division labels use SI prefixes like MAUI ("400 ns/div", "100 V/div")', () => {
   assert.equal(formatPerDiv(400e-9, 'S'), '400\u202fns/div');
@@ -12,4 +13,49 @@ test('view: per-division labels use SI prefixes like MAUI ("400 ns/div", "100 V/
   assert.equal(formatPerDiv(100, 'rpm'), '100\u202frpm/div');
   assert.equal(formatPerDiv(2500, 'rpm'), '2.5\u202fkrpm/div');
   assert.equal(formatPerDiv(1e-3, 'V'), '1\u202fmV/div');
+});
+
+test('view: per-division labels round before choosing the prefix (no "1000 mV/div" just below a decade)', () => {
+  assert.equal(formatPerDiv(0.99961, 'V'), '1 V/div');
+  assert.equal(formatPerDiv(0.9995, 'V'), '1 V/div');
+  assert.equal(formatPerDiv(0.00099996, 'V'), '1 mV/div');
+  assert.equal(formatPerDiv(0.0009996, 'S'), '1 ms/div');
+  assert.equal(formatPerDiv(999.6, 'V'), '1 kV/div');
+  assert.equal(formatPerDiv(0.99949, 'V'), '999 mV/div');
+  assert.equal(formatPerDiv(0.0009994, 'S'), '999 µs/div');
+});
+
+test('plot: watchPixelRatio reports a device pixel ratio change and watches the new ratio', () => {
+  const queries = [];
+  const win = {
+    devicePixelRatio: 1,
+    matchMedia(query) {
+      const listeners = new Set();
+      const q = {
+        query,
+        listeners,
+        addEventListener: (type, fn) => { if (type === 'change') listeners.add(fn); },
+        removeEventListener: (type, fn) => { if (type === 'change') listeners.delete(fn); },
+        fire: () => { for (const fn of [...listeners]) fn(); },
+      };
+      queries.push(q);
+      return q;
+    },
+  };
+  let changes = 0;
+  const stop = watchPixelRatio(win, () => { changes++; });
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].query, '(resolution: 1dppx)');
+  win.devicePixelRatio = 2; // the window moved to a Retina screen
+  queries[0].fire();
+  assert.equal(changes, 1);
+  assert.equal(queries.length, 2);
+  assert.equal(queries[1].query, '(resolution: 2dppx)');
+  assert.equal(queries[0].listeners.size, 0, 'the old query is no longer watched');
+  win.devicePixelRatio = 1;
+  queries[1].fire();
+  assert.equal(changes, 2);
+  stop();
+  assert.equal(queries[2].listeners.size, 0, 'stopped');
+  assert.equal(typeof watchPixelRatio({}, () => {}), 'function', 'no matchMedia: nothing to watch');
 });

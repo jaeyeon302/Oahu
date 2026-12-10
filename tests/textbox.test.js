@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import {
-  I18N, deserialize, isSafeTex, layoutLines, makeTextBox, parseMath, serialize, shouldIgnoreGlobalKey,
+  I18N, deserialize, fontLoadWatcher, isSafeTex, layoutLines, makeTextBox, parseMath, serialize, shouldIgnoreGlobalKey,
 } from '../js/textbox.js';
 
 const text = value => ({ type: 'text', value });
@@ -170,4 +170,32 @@ test('textbox: TeX that could fetch a URL or style the page is refused before ty
     assert.equal(isSafeTex(tex), false, tex);
   }
   assert.equal(isSafeTex(null), false);
+});
+
+test('textbox: fontLoadWatcher redraws once when the fonts loading now are ready (Safari: no loadingdone)', async () => {
+  let release;
+  const fonts = { status: 'loaded', ready: Promise.resolve() };
+  let calls = 0;
+  const check = fontLoadWatcher(fonts, () => { calls++; });
+  check();
+  await null;
+  assert.equal(calls, 0, 'nothing loading: no redraw');
+  fonts.status = 'loading';
+  fonts.ready = new Promise((resolve) => { release = resolve; });
+  check();
+  check(); // one wait at a time
+  await null;
+  assert.equal(calls, 0, 'still loading');
+  fonts.status = 'loaded';
+  release();
+  for (let i = 0; i < 3; i++) await null;
+  assert.equal(calls, 1);
+  // A rejected ready (should not happen) still ends the wait.
+  fonts.status = 'loading';
+  fonts.ready = Promise.reject(new Error('x'));
+  check();
+  for (let i = 0; i < 4; i++) await null;
+  assert.equal(calls, 2);
+  fontLoadWatcher(undefined, () => { calls++; })();
+  assert.equal(calls, 2, 'no FontFaceSet: nothing');
 });

@@ -1,5 +1,10 @@
 // The checker and its source scan run in both Node and JavaScriptCore.
-export const FORBIDDEN_KO_TERMS = Object.freeze({ 라벨: '레이블', 패널: 'Pane', 패인: 'Pane', 페인: 'Pane' });
+export const FORBIDDEN_KO_TERMS = Object.freeze({
+  라벨: '레이블', 패널: 'Pane', 패인: 'Pane', 페인: 'Pane', 칸: 'Pane', '파형 창': 'Pane',
+});
+// English instrument headings a Korean string may only start with (the strip box's heading, and the
+// accessible name that begins with it); elsewhere Korean prose uses the Korean word.
+export const KO_HEADING_TERMS = Object.freeze({ Timebase: '타임베이스' });
 
 const APP_NAME = /(?<![\p{Script=Latin}\p{N}_])O['’ʻ]?ahu(?![\p{Script=Latin}\p{N}_])/u;
 const URL = /\b[a-z][a-z\d+.-]*:\/\/[^\s<>"“”]+/gi;
@@ -159,7 +164,7 @@ const I18N_ATTR = /^data-i18n(?:-[\w-]+)?$/i;
 const HTML_KEY_ATTR = /^(?:data-i18n(?:-[\w-]+)?|data-k)$/i;
 const DOTTED_KEY = /^[\w-]+(?:\.[\w-]+)+$/;
 const KEY_ARGUMENT = new Map([
-  ['t', 0], ['tx', 0], ['translate', 0], ['userError', 0], ['showError', 0],
+  ['t', 0], ['tx', 0], ['tr', 0], ['translate', 0], ['userError', 0], ['showError', 0],
   ['error', 0], ['propertyControl', 1], ['readOptional', 3],
 ]);
 
@@ -230,6 +235,11 @@ function lintText(report, key, lang, text) {
   if (lang === 'ko') {
     for (const [term, replacement] of Object.entries(FORBIDDEN_KO_TERMS)) {
       if (koreanTerm(text, term)) report('ko-term', key, lang, `Use ${replacement} in place of ${term}.`);
+    }
+    for (const [term, replacement] of Object.entries(KO_HEADING_TERMS)) {
+      if (text.slice(1).includes(term)) {
+        report('ko-term', key, lang, `Use ${replacement} in place of ${term} in Korean prose (only a heading starts with ${term}).`);
+      }
     }
   }
   if (lang === 'en') {

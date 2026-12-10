@@ -2,11 +2,13 @@ import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { parseLss, decodeText } from '../js/lnb.js';
 import {
-  gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, initialView,
+  gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, restorePanes, choosePanes, wantedPanes,
+  initialView,
   lssTimeWindow, headerVerticalFrame, niceStep, LAYOUT_PRESETS, copyFrame, horizontalDelay, timebaseView,
   zeroLevelMarkers, legendBox, legendLayout, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
-  LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT, layoutChoice,
+  LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT, layoutChoice, legendLineRoom,
 } from '../js/layout.js';
+import { gatherOnTimePane, keepPaneKinds } from '../js/panes.js';
 
 test('layout: MAUI grid modes (Quattro is 2x2, Quad is 4 stacked)', () => {
   assert.deepEqual(gridForMode('Quattro'), { rows: 2, cols: 2 });
@@ -38,6 +40,96 @@ test('layout: pane rectangles tile the area in reading order', () => {
 
 test('layout: traces whose pane disappears move to the last pane', () => {
   assert.deepEqual(reassignPanes({ C1: 0, C2: 3, F1: 7, X: -1 }, 2), { C1: 0, C2: 1, F1: 1, X: -1 });
+});
+
+test('layout: "Original" brings the notebook traces back to their own panes after a smaller grid', () => {
+  const original = { C1: 0, C2: 0, C3: 0, C4: 1, F1: 2, F2: 3 };
+  const collapsed = reassignPanes({ ...original, Zc1: 3 }, 1); // 1x1: all in pane 0
+  assert.deepEqual(restorePanes(collapsed, original, 4), { C1: 0, C2: 0, C3: 0, C4: 1, F1: 2, F2: 3, Zc1: 0 });
+  // A trace not in the chosen map keeps its pane, clamped to the grid as reassignPanes.
+  assert.deepEqual(restorePanes({ C1: 1, Zc1: 5 }, { C1: 0 }, 4), { C1: 0, Zc1: 3 });
+  assert.deepEqual(restorePanes({ C1: 1, X: -1 }, { C1: 3 }, 2), { C1: 1, X: -1 });
+  // Chosen names no longer shown (a deleted zoom trace) are not added.
+  assert.deepEqual(restorePanes({ C1: 0 }, { C1: 1, Zc9: 2 }, 4), { C1: 1 });
+});
+
+test('layout: a hand-made placement survives a layout round trip (chosen panes)', () => {
+  // Quattro; the user dragged C4 to pane 3 (scope.js moveTrace sets its chosen pane).
+  const chosen = { C1: 0, C2: 0, C3: 0, C4: 3, F1: 2 };
+  const at4x4 = restorePanes({ C1: 0, C2: 0, C3: 0, C4: 3, F1: 2 }, chosen, 16);
+  assert.deepEqual(at4x4, chosen);
+  assert.deepEqual(restorePanes(at4x4, chosen, 4), chosen);            // back to Original: kept
+  const at1x1 = restorePanes(at4x4, chosen, 1);
+  assert.deepEqual(restorePanes(at1x1, chosen, 4), chosen);            // 1x1 and back: kept too
+});
+
+test('layout: a session or preset changes the chosen panes only where it is more than a clamp', () => {
+  const chosen = { C1: 0, C4: 1, F1: 2, F2: 3 };
+  // A preset with a 1x1 layout (applyPreset: reassignPanes of the panes now): choices kept.
+  assert.deepEqual(choosePanes(chosen, { C1: 0, C4: 0, F1: 0, F2: 0 }, 1), chosen);
+  // A 2x1 layout: F1 and F2 in pane 1 is only the clamp; C4 already there.
+  assert.deepEqual(choosePanes(chosen, { C1: 0, C4: 1, F1: 1, F2: 1 }, 2), chosen);
+  // A session that put C4 in pane 3 and F2 in pane 0: those are new choices.
+  assert.deepEqual(choosePanes(chosen, { C1: 0, C4: 3, F1: 2, F2: 0 }, 4), { C1: 0, C4: 3, F1: 2, F2: 0 });
+  // In a 1x1 grid, C4 in pane 0 is the clamp; a trace not chosen yet (Zc1) gets its pane.
+  assert.deepEqual(choosePanes(chosen, { C4: 0, Zc1: 0 }, 1), { ...chosen, Zc1: 0 });
+  // -1 (not on a grid) is a choice.
+  assert.deepEqual(choosePanes(chosen, { C1: -1 }, 4), { ...chosen, C1: -1 });
+  assert.deepEqual(chosen, { C1: 0, C4: 1, F1: 2, F2: 3 }); // not modified
+});
+
+test('layout: chosen panes with an XY or 3D last pane (scope.js setGrid: wantedPanes, then gatherOnTimePane)', () => {
+  const setGrid = (paneOf, chosen, kinds, count, aside) => {
+    const wanted = wantedPanes(paneOf, chosen);
+    return gatherOnTimePane(wanted, reassignPanes(wanted, count), keepPaneKinds(kinds, count, aside), count);
+  };
+  // Quattro, C1..C4 chosen in panes 0..3, pane 1 an XY pane. 2x1: C3 and C4 would land on the XY
+  // pane, so they go to the last time pane (0); C2 stays on its XY pane (hidden there, as before).
+  const chosen = { C1: 0, C2: 1, C3: 2, C4: 3 };
+  const aside = {};
+  const two = setGrid(chosen, chosen, { 1: { kind: 'xy', x: 'C1', y: 'C2' } }, 2, aside);
+  assert.deepEqual(two.paneOf, { C1: 0, C2: 1, C3: 0, C4: 0 });
+  assert.equal(two.paneKind[1].kind, 'xy');
+  // Back to four panes: every trace to its chosen pane again, not left on pane 0.
+  const four = setGrid(two.paneOf, chosen, two.paneKind, 4, aside);
+  assert.deepEqual(four.paneOf, chosen);
+  assert.equal(four.paneKind[1].kind, 'xy');
+  // A 1x1 layout with that XY pane gone: one time pane, everything on it; and back.
+  const one = setGrid(four.paneOf, chosen, four.paneKind, 1, aside);
+  assert.deepEqual(one.paneOf, { C1: 0, C2: 0, C3: 0, C4: 0 });
+  assert.deepEqual(setGrid(one.paneOf, chosen, one.paneKind, 4, aside).paneOf, chosen);
+});
+
+test('layout: chosen panes keep a trace named __proto__ (wantedPanes, restorePanes, choosePanes)', () => {
+  const map = (entries) => Object.fromEntries(entries);
+  const now = map([['C1', 0], ['__proto__', 0]]);
+  const chosen = map([['__proto__', 3]]);
+  const wanted = wantedPanes(now, chosen);
+  assert.ok(Object.hasOwn(wanted, '__proto__'));
+  assert.equal(wanted.__proto__, 3); // an own key: no prototype
+  assert.deepEqual(Object.entries(restorePanes(now, chosen, 2)), [['C1', 0], ['__proto__', 1]]);
+  const next = choosePanes(map([['C1', 0]]), map([['__proto__', 2]]), 4);
+  assert.deepEqual(Object.entries(next), [['C1', 0], ['__proto__', 2]]);
+  assert.ok(Object.getPrototypeOf(next) === Object.prototype);
+});
+
+test('layout: GridMode Auto puts each grid in use on its own pane, in YT order, even with gaps', () => {
+  const auto = (traces) => initialView({ gridMode: 'Auto', values: {}, traces }, Object.keys(traces));
+  let v = auto({ C1: { useGrid: 'YT2', view: true }, C2: { useGrid: 'YT3', view: true } });
+  assert.deepEqual(v.grid, { rows: 2, cols: 1 });
+  assert.deepEqual(v.paneOf, { C1: 0, C2: 1 });
+  // A hidden trace on a grid no visible trace uses goes where that grid would be.
+  v = auto({ C1: { useGrid: 'YT1', view: false }, C2: { useGrid: 'YT2', view: true }, C3: { useGrid: 'YT4', view: true } });
+  assert.deepEqual(v.grid, { rows: 2, cols: 1 });
+  assert.deepEqual(v.paneOf, { C1: 0, C2: 0, C3: 1 });
+  // Unknown modes (and a bare "XY") follow the same rule; more than 8 grids share the last pane.
+  const many = Object.fromEntries([...Array(10).keys()].map((i) => [`F${i + 1}`, { useGrid: `YT${i + 1}`, view: true }]));
+  v = initialView({ gridMode: 'XY', values: {}, traces: many }, Object.keys(many));
+  assert.deepEqual(v.grid, { rows: 8, cols: 1 });
+  assert.deepEqual(Object.values(v.paneOf), [0, 1, 2, 3, 4, 5, 6, 7, 7, 7]);
+  // Named modes keep the YT number as the pane.
+  v = initialView({ gridMode: 'Quad', values: {}, traces: { C1: { useGrid: 'YT2', view: true } } }, ['C1']);
+  assert.deepEqual(v.paneOf, { C1: 1 });
 });
 
 test('layout: initial view from Setup.lss (grid, panes, visibility, labels, channel frames, time)', () => {
@@ -355,4 +447,12 @@ test('layout: the Layout menu follows the grid a preset or session set', () => {
   // A session grid that no preset has keeps its "RxC" name (main.js adds an entry for it).
   assert.equal(layoutChoice({ rows: 3, cols: 3 }, quattro, 'original'), '3x3');
   assert.equal(layoutChoice({ rows: 1, cols: 1 }, null, ''), '1x1');
+});
+
+test('layout: a legend line too long cuts the signal name, never the per-div value', () => {
+  assert.deepEqual(legendLineRoom(80, 40, 200), { name: 80, value: 40 });   // fits
+  assert.deepEqual(legendLineRoom(300, 40, 200), { name: 160, value: 40 }); // name cut to the rest
+  assert.deepEqual(legendLineRoom(300, 40, 40), { name: 0, value: 40 });
+  assert.deepEqual(legendLineRoom(300, 40, 30), { name: 0, value: 30 });    // only then the value
+  assert.deepEqual(legendLineRoom(10, 40, -5), { name: 0, value: 0 });
 });

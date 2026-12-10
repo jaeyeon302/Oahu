@@ -212,6 +212,20 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 .banner-details summary { cursor: pointer; width: max-content; }
 .banner-details ul { margin: 4px 0 0; padding-left: 18px; }
 
+/* Question before unsaved work is lost (js/main.js confirmDiscard). */
+.confirm-dialog {
+  width: min(28rem, calc(100vw - 32px));
+  padding: 16px 20px;
+  border: 1px solid var(--chrome-rule);
+  border-radius: 0;
+  color: var(--chrome-fg);
+  background: var(--chrome-bg);
+}
+.confirm-dialog::backdrop { background: rgba(255, 255, 255, 0.75); }
+.confirm-dialog h2 { font-size: 16px; font-weight: 700; }
+.confirm-dialog p { margin-top: 8px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
 .browser-list {
   display: flex;
   flex-wrap: wrap;
@@ -429,4 +443,19 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   .traces th, .traces td { padding: 4px 6px; }
   .empty { padding: 32px; }
   .empty h1 { font-size: 36px; }
+}
+
+/* Narrow windows (200% zoom of a 1280 px window is 640 px): the tabs would cover Save, so they get
+   a row of their own under the menus, still centred, their red line on the bar's bottom rule. */
+@media (max-width: 760px) {
+  .topbar { height: auto; min-height: var(--topbar-height); grid-template-rows: var(--topbar-height) auto; }
+  .tabs { position: static; transform: none; grid-column: 1 / -1; grid-row: 2; justify-content: center; height: 36px; margin-bottom: -1px; }
+  .status { max-width: none; }
+}
+
+/* 400% zoom (320 px): the first row (O‘ahu, Open, Save, the languages) fits with narrower gaps. */
+@media (max-width: 420px) {
+  .topbar { gap: 0 8px; padding: 0 8px; }
+  .menu-button { padding-left: 10px; padding-right: 10px; }
+  .lang button { padding: 4px 6px; }
 }

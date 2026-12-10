@@ -1,5 +1,5 @@
 import { test, assert } from './harness.js';
-import { extractLiteralTables, FORBIDDEN_KO_TERMS, lintI18n } from '../tools/i18n-lint.js';
+import { extractLiteralTables, FORBIDDEN_KO_TERMS, KO_HEADING_TERMS, lintI18n } from '../tools/i18n-lint.js';
 
 const table = (en, ko, more = {}) => ({ file: 'js/demo-strings.js', name: 'I18N', en, ko, ...more });
 const source = (text, file = 'js/example.js') => ({ file, text });
@@ -76,10 +76,22 @@ test('i18n: checks Korean terminology and accepts common words with similar spel
   const ko = { label: '라벨을 표시', panel: '패널', pain: '패인 메뉴', pane: '페인을 닫기',
     correct: '레이블 및 Pane', context: '스페인 캠페인에서 깊게 패인 홈' };
   const result = lint(table(en, ko));
-  assert.deepEqual(FORBIDDEN_KO_TERMS, { 라벨: '레이블', 패널: 'Pane', 패인: 'Pane', 페인: 'Pane' });
+  assert.deepEqual(FORBIDDEN_KO_TERMS, {
+    라벨: '레이블', 패널: 'Pane', 패인: 'Pane', 페인: 'Pane', 칸: 'Pane', '파형 창': 'Pane',
+  });
   assert.deepEqual(codes(result.errors), Object.keys(en).slice(0, 4).map(key => ['ko-term', key, 'ko']));
   assert.ok(result.errors[0].message.includes('레이블'));
   assert.ok(result.errors[1].message.includes('Pane'));
+});
+
+test('i18n: a pane is "Pane" in Korean, and Timebase is 타임베이스 in Korean prose', () => {
+  const en = { cell: 'Pane', window: 'Pane notes', blank: 'Blank', heading: 'Timebase', name: 'Timebase: 20 ms', prose: 'Follow' };
+  const ko = { cell: '표시할 칸', window: '파형 창 주석', blank: '빈칸에 입력', heading: 'Timebase',
+    name: 'Timebase: 20 ms', prose: 'Timebase 따르기와 Timebase' };
+  const result = lint(table(en, ko));
+  assert.deepEqual(KO_HEADING_TERMS, { Timebase: '타임베이스' });
+  assert.deepEqual(codes(result.errors), [['ko-term', 'cell', 'ko'], ['ko-term', 'window', 'ko'], ['ko-term', 'prose', 'ko']]);
+  assert.ok(result.errors[2].message.includes('타임베이스'));
 });
 
 test('i18n: reports literal JS and HTML references once per file with the issue fields', () => {

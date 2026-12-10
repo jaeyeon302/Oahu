@@ -5,14 +5,14 @@
 // MAUI-style descriptor strip (descriptors.js draws it; this module wires what its boxes do).
 // Wires lnb.js/layout.js/trace-store.js/plot.js/view.js/descriptors.js.
 
-import { createPlotRenderer, hexToRgba } from './plot.js';
+import { createPlotRenderer, hexToRgba, watchPixelRatio } from './plot.js';
 import { drawTrace, formatPerDiv, sampleIndexAt, traceExtent } from './view.js';
 import { withinOneSegment } from './segments.js';
 import { lineStyleOf } from './line-style.js';
 import { TraceStore } from './trace-store.js';
 import {
-  initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, copyFrame, timebaseView,
-  zeroLevelMarkers, legendLayout, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
+  initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, wantedPanes, choosePanes, copyFrame,
+  timebaseView, zeroLevelMarkers, legendLayout, legendLineRoom, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
   LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
 } from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
@@ -32,7 +32,7 @@ import {
 import { createAnnotationLayer } from './annotate-layer.js';
 import { issueVars } from './parser-messages.js';
 import { openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openEditor } from './trace-editor.js';
-import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow } from './textbox.js';
+import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow, fontLoadWatcher } from './textbox.js';
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
 } from './descriptors.js';
@@ -94,9 +94,14 @@ const NAME_MAPS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame
  * @param {Object<string,string>} [o.colors]  recovered colours by trace name
  * @param {(key:string, vars?:Object) => string} [o.t]  i18n
  * @param {(msg:string, text:(t:Function) => string) => void} [o.onStatus]  a trace could not be
- *           read: msg, and text(t) that gives it in the language of t
+ *           read: msg, and text(t) that gives it in the language of t (the whole message, for a
+ *           banner of its own; it follows a language change)
  * @param {() => boolean} [o.keysEnabled]  false while the annotation keys belong elsewhere
+ * @param {(name:string|null) => void} [o.onTraceChange]  something an LNB session keeps was changed:
+ *        about trace `name`, or (null) a legend or timebase setting applied in its popover or a 3D
+ *        pane's toolbar option
  * @param {() => void} [o.onMemory]  once: the traces do not all fit the memory budget (TraceStore)
+ * @param {() => void} [o.onReadError]  once: the file can no longer be read (TraceStore tiles)
  * @returns {{setGrid:(g:{rows:number,cols:number})=>void, render:()=>void, dispose:()=>void,
  *            state:Object, renderer:Object}}
  */
@@ -113,8 +118,9 @@ export function createScopeView(container, o) {
   const stripHost = container.querySelector('.scope-strip');
   stripHost.style.minHeight = `${stripHeight()}px`;
   const ctx = overlay.getContext('2d');
-  const renderer = createPlotRenderer(glCanvas);
+  let renderer = createPlotRenderer(glCanvas); // built again when a lost WebGL context comes back
   if (!renderer) throw new Error('WebGL2 unavailable');
+  let glLost = false; // the WebGL context is lost (no GL work until it comes back, see contextLost)
 
   // The notebook's traces, in natural order; `names` adds the zoom traces made here (Zc1, Zc2, ...
   // in numeric order, see syncNames). Only baseNames have data in the notebook.
@@ -132,6 +138,7 @@ export function createScopeView(container, o) {
     frame: nameMap(),       // name -> {center, perDiv}
     data: nameMap(),        // name -> TraceData once loaded
     progress: nameMap(),    // name -> 0..1 while loading
+    failed: nameMap(),      // name -> true: its samples could not be read (load; legend and strip say so)
     lineWidth: nameMap(),   // name -> line width in CSS px (absent: 1, line-style.js)
     lineMode: nameMap(),    // name -> 'line' | 'dots' (absent: 'line')
     view: iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : null,
@@ -158,12 +165,18 @@ export function createScopeView(container, o) {
   };
   /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
   const legendBounds = [];
+  // The pane chosen for each trace: its Setup.lss pane, else where the user dropped it, a session
+  // or preset put it (choosePanes) or a zoom trace was made. A layout change puts every trace there
+  // again, or in the last pane when the grid has no such pane (setGrid, layout.js wantedPanes), so
+  // a smaller layout and back keeps the placement. Code that moves a trace updates it (moveTrace).
+  let chosenPane = nameMap(iv.paneOf);
 
   // XY panes (xypane.js): pairs, drawing, legend lines, axis slots, read-out. A zoom trace on an
   // axis reads its source's samples (dataOf); deleting it empties its axes (deleteZoom: a new zoom
   // trace that reuses the name is not plotted there), and undo puts it back on them.
   const xy = createXYPanes({
-    renderer, ctx, state, t, windowOf, displayName, load, font: legendFont,
+    get renderer() { return renderer; }, // the current one: a new one after a restored WebGL context
+    ctx, state, t, windowOf, displayName, load, font: legendFont,
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
     names: () => names,
@@ -174,6 +187,8 @@ export function createScopeView(container, o) {
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
     names: () => names,
+    onEdit: () => o.onTraceChange?.(null),
+    legendBox: (p) => legendBounds[p] ?? null, // the toolbar keeps clear of it
   });
   let xyDrop = null;        // while a box is dragged: {pane, axis} of the XY/3D axis slot under it (pane -1: none)
   let paneKindsAside = {};  // kinds of panes a smaller layout dropped, back when they return (panes.js keepPaneKinds)
@@ -194,7 +209,7 @@ export function createScopeView(container, o) {
   // ahead for the non-channel traces (readUnits) so their box and editor are right while they are off.
   const hUnit = {};
 
-  const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory });
+  const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory, onReadError: o.onReadError });
   let disposed = false;
 
   /** Set an attribute only when it changes (the view redraws every frame while panning). */
@@ -326,6 +341,7 @@ export function createScopeView(container, o) {
       home: copyWindow(state.homeWindow[n]),
       frame: copyFrameOf(state.frame[n]),
       pane: state.paneOf[n],
+      chosen: chosenPane[n], // its chosen pane (a smaller layout may have moved it): see setGrid
       visible: state.visible[n] !== false,
       color: draft ? colorPreview.color : state.color[n],
       alias: state.alias[n],
@@ -341,7 +357,8 @@ export function createScopeView(container, o) {
    * horizontal unit was known (a copy undone then and redone now) loses the source's Setup.lss
    * window if that unit is not seconds (dropStaleLssWindows).
    * @param {{name:string, source:string, window?:Object|null, home?:Object|null, frame?:Object|null,
-   *          pane?:number, visible?:boolean, color?:string, alias?:string}} spec
+   *          pane?:number, chosen?:number, visible?:boolean, color?:string, alias?:string}} spec
+   *          (chosen: the pane a later layout change puts it in, default pane; zoomSpec keeps it)
    */
   function addZoom(spec) {
     const n = spec.name;
@@ -350,6 +367,7 @@ export function createScopeView(container, o) {
     state.zoom[n] = { source };
     const pane = Number.isInteger(spec.pane) ? spec.pane : state.paneOf[source] ?? 0;
     state.paneOf[n] = Math.max(0, Math.min(last, pane));
+    chosenPane[n] = Number.isInteger(spec.chosen) && spec.chosen >= 0 ? spec.chosen : Math.max(0, pane);
     state.visible[n] = spec.visible !== false;
     state.color[n] = typeof spec.color === 'string' && spec.color ? spec.color : state.color[source];
     state.alias[n] = typeof spec.alias === 'string' ? spec.alias : aliasOf(source);
@@ -374,6 +392,7 @@ export function createScopeView(container, o) {
       state.homeWindow, state.frame, state.lineWidth, state.lineMode]) {
       if (isObject(map) && Object.hasOwn(map, n)) delete map[n];
     }
+    delete chosenPane[n];
     if (state.selected === n) state.selected = null;
   }
 
@@ -604,7 +623,8 @@ export function createScopeView(container, o) {
     if (!d) return null;
     const i = sampleIndexAt(d, time); // a sequence trace: the first segment with a point there
     if (i < 0) return null;
-    const raw = d.rawRange(i, i + 1);
+    // Only samples in memory: a pointer move must not read a 1 M-sample tile from the file.
+    const raw = d.rawRange(i, i + 1, { fetch: false });
     if (raw) return d.gain * raw[0] - d.offset;
     // Raw not resident: middle of the finest kept min/max block.
     for (let k = 1; k <= d.pyramid.levelCount; k++) {
@@ -619,8 +639,10 @@ export function createScopeView(container, o) {
   }
 
   // Load displayed traces first (channels before math, as listed), then nothing else until asked.
-  // A zoom trace loads its source.
-  async function load(n) {
+  // A zoom trace loads its source. The store runs two loads at a time in this order; `first`: ahead
+  // of the waiting ones (a trace the user turned on).
+  let workerFailed = false; // reported once
+  async function load(n, first = false) {
     const name = sourceOf(n);
     if (!Object.hasOwn(entryOf, name) || state.data[name] || state.progress[name] !== undefined) return;
     state.progress[name] = 0;
@@ -630,8 +652,9 @@ export function createScopeView(container, o) {
       const d = await store.load({ offset: e.offset, size: e.size }, name, (done, total) => {
         state.progress[name] = done / total;
         schedule();
-      });
+      }, { first });
       state.data[name] = d;
+      delete state.failed[name];
       settleUnit(name, d.hUnit);
       // Keep a frame the user already set in the trace editor.
       state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
@@ -651,9 +674,17 @@ export function createScopeView(container, o) {
         if (Number.isFinite(home.tStart) && Number.isFinite(home.tEnd) && home.tEnd > home.tStart) state.homeView = home;
       }
     } catch (err) {
+      state.failed[name] = true;
       // The text, and the same as a function of t: a banner that follows later language changes.
-      const text = (tr) => tr('scope.loadError', issueVars({ name, message: err.message }, err.issue, tr));
-      o.onStatus?.(text(t), text);
+      // The trace reader (worker) did not start or died: one message for every trace.
+      if (!err?.worker) {
+        const text = (tr) => tr('scope.loadError', issueVars({ name, message: err.message }, err.issue, tr));
+        o.onStatus?.(text(t), text);
+      } else if (!workerFailed) {
+        workerFailed = true;
+        const text = (tr) => tr('scope.error', { detail: tr('scope.workerError') });
+        o.onStatus?.(text(t), text);
+      }
     } finally {
       delete state.progress[name];
       refreshStrip();
@@ -742,7 +773,7 @@ export function createScopeView(container, o) {
       overlay.width = glCanvas.width;
       overlay.height = glCanvas.height;
     }
-    renderer.clear();
+    if (!glLost) renderer.clear(); // the context is lost: the legends only, until it comes back
     const rs = rects();
     const dpr = renderer.dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -753,13 +784,13 @@ export function createScopeView(container, o) {
     // zoom traces share one tile cache, so their windows must not evict each other's tiles.
     const frameTiles = new Map();
     rs.forEach((r, p) => {
-      renderer.drawGrid(r);
+      if (!glLost) renderer.drawGrid(r);
       const inPane = paneTraces(p);
-      if (xy.isXY(p)) xy.draw(p, r);     // an XY pane: Y against X instead of time traces
+      if (xy.isXY(p) && !glLost) xy.draw(p, r);     // an XY pane: Y against X instead of time traces
       for (const n of inPane) {
         const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
-        if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles);
+        if (d && w && !glLost) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles);
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
@@ -785,6 +816,7 @@ export function createScopeView(container, o) {
     xyz.sync(rs, dpr, exporting);        // 3D views over their panes, with the legends just drawn
     syncLegendButtons();
     layer.render();                      // after the legends: stacked labels step around them
+    checkFonts();
   }
 
   // ---- pane legends -------------------------------------------------------------------------
@@ -809,6 +841,9 @@ export function createScopeView(container, o) {
   }
   const onFonts = () => { exPx.clear(); schedule(); };
   document.fonts?.addEventListener('loadingdone', onFonts);
+  // Run after each frame: Safari never fires 'loadingdone', so fonts the frame started loading
+  // (Pretendard, a Hangul subset) redraw the legends once ready.
+  const checkFonts = fontLoadWatcher(document.fonts, () => { if (!disposed) onFonts(); });
 
   /** Name shown for a trace in its pane's legend: the signal name, else the trace name. */
   function displayName(n) {
@@ -875,28 +910,43 @@ export function createScopeView(container, o) {
     return lo || ctx.measureText('…').width <= max ? `${chars.slice(0, lo).join('')}…` : '';
   }
 
-  /** Draw runs from x on the baseline up to `right` (cut with "…"), formulas inside their line. */
+  /**
+   * Draw runs from x on the baseline up to `right` (cut with "…"), formulas inside their line.
+   * Returns where the text drawn ends.
+   */
   function drawRuns(runs, x, base, right, lineTop, lineHeight) {
     let cx = x;
+    const cut = (text) => {
+      const shown = fitText(text, right - cx);
+      ctx.fillText(shown, cx, base);
+      return cx + ctx.measureText(shown).width;
+    };
     for (const run of runs) {
       if (run.type === 'math') {
-        if (cx + run.width > right) {
-          ctx.fillText(fitText('…', right - cx), cx, base);
-          return;
-        }
+        if (cx + run.width > right) return cut('…');
         const top = Math.max(lineTop, Math.min(base - (run.height - run.depth), lineTop + lineHeight - run.height));
         if (run.image) ctx.drawImage(run.image, cx, top, run.width, run.height);
         cx += run.width;
       } else {
         const width = ctx.measureText(run.value).width;
-        if (cx + width > right) {
-          ctx.fillText(fitText(run.value, right - cx), cx, base);
-          return;
-        }
+        if (cx + width > right) return cut(run.value);
         ctx.fillText(run.value, cx, base);
         cx += width;
       }
     }
+    return cx;
+  }
+
+  /**
+   * Draw a legend line up to `right`: its name runs, then its value (`tail`, the per-div value or
+   * the loading progress). A name too long is cut with "…" so that the value stays whole
+   * (legendLineRoom).
+   */
+  function drawLine(line, x, base, right, lineTop, lineHeight) {
+    if (!line.tail) { drawRuns(line.runs, x, base, right, lineTop, lineHeight); return; }
+    const room = legendLineRoom(runsWidth(line.runs), ctx.measureText(line.tail).width, right - x);
+    const end = room.name > 0 ? drawRuns(line.runs, x, base, x + room.name, lineTop, lineHeight) : x;
+    ctx.fillText(fitText(line.tail, right - end), end, base);
   }
 
   /** Corner of a pane's legend. */
@@ -943,12 +993,14 @@ export function createScopeView(container, o) {
     for (const n of inPane) {
       const f = state.frame[n];
       const pr = progressOf(n);
-      const value = pr !== undefined ? `${Math.round(pr * 100)}%` : f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '';
+      const value = pr !== undefined ? `${Math.round(pr * 100)}%`
+        : state.failed[sourceOf(n)] ? t('scope.readFailed')
+          : f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '';
       const runs = labelRuns(displayName(n), state.color[n], dpr, size);
-      if (value) runs.push({ type: 'text', value: ` ${value}` });
-      lines.push({ color: state.color[n], runs });
+      lines.push({ color: state.color[n], runs, tail: value ? ` ${value}` : '' });
     }
-    const box = legendLayout(r, lines.map((line) => runsWidth(line.runs)), {
+    const widths = lines.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0));
+    const box = legendLayout(r, widths, {
       arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
       gap: size, ellipsisWidth: ctx.measureText('…').width,
     });
@@ -970,7 +1022,7 @@ export function createScopeView(container, o) {
     for (const cell of box.cells) {
       const line = cell.item >= 0 ? lines[cell.item] : more;
       ctx.fillStyle = line.color;
-      drawRuns(line.runs, cell.x, cell.y + baseline, cell.x + cell.w, cell.y, lineHeight);
+      drawLine(line, cell.x, cell.y + baseline, cell.x + cell.w, cell.y, lineHeight);
     }
     ctx.restore();
   }
@@ -1061,6 +1113,7 @@ export function createScopeView(container, o) {
       }),
       t,
       onApply: ({ corner: next, arrangement, zeroLevels, fontSize, paneType }) => {
+        const before = legendSettings(p);
         if (paneType) setPaneType(p, paneType);
         if (next === 'tr') delete state.legendCorners[p];
         else state.legendCorners[p] = next;
@@ -1070,6 +1123,7 @@ export function createScopeView(container, o) {
         setZeroLevels(p, zeroLevels);
         state.legendFontSize = fontSize;
         schedule();
+        if (legendSettings(p) !== before) o.onTraceChange?.(null); // an edit (unsaved work)
       },
       onClose: () => legendButtons[p]?.focus(),
       onClosed: () => {
@@ -1090,6 +1144,17 @@ export function createScopeView(container, o) {
     state.paneKind = setPaneKind(state.paneKind, p, entry);
     xy.clear();
     schedule();
+  }
+
+  /**
+   * Pane p's legend settings as stored (not a preview), with its type (time, XY, 3D and their
+   * axes), to tell whether an Apply changed them.
+   */
+  function legendSettings(p) {
+    return JSON.stringify([
+      cornerOf(p), state.legendArrangements?.[p] ?? null, state.zeroLevels.includes(p), state.legendFontSize,
+      paneKindOf(state.paneKind, p),
+    ]);
   }
 
   /** Keep the legend corners and arrangements of the panes that still exist (layout change, session). */
@@ -1223,7 +1288,7 @@ export function createScopeView(container, o) {
     return buildDescriptorModel({
       names, lss: o.lss, visible: state.visible, traces: withZooms(state.data), frames: state.frame,
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
-      progress: withZooms(state.progress), windows: state.window,
+      progress: withZooms(state.progress), failed: withZooms(state.failed), windows: state.window,
       sources: Object.fromEntries(Object.entries(state.zoom).map(([z, { source }]) => [z, source])),
       hUnits: Object.fromEntries(names.map((n) => [n, horizontalUnit(unitOf(n))])),
     });
@@ -1295,8 +1360,23 @@ export function createScopeView(container, o) {
       color: state.color[n],
       line: shownLine,
       onColorPreview: (hex) => previewColor(n, hex),
+      // The keyboard ways to drag the box onto a pane or onto another box. XY and 3D panes are
+      // listed but cannot be chosen (a box dropped on one goes on an axis slot, not into the pane).
+      pane: {
+        count: state.grid.rows * state.grid.cols,
+        value: state.paneOf[n],
+        disabled: Object.fromEntries(Array.from({ length: state.grid.rows * state.grid.cols }, (_, q) => q)
+          .filter((q) => !isTimePane(state.paneKind, q))
+          .map((q) => [q, t(`pane.kind.${paneKindOf(state.paneKind, q).kind}`)])),
+      },
+      copyTargets: names.filter((m) => m !== n),
       t,
-      onApply: ({ alias, perDiv, center, frameEdited, label: next, time, color, line }) => {
+      onApply: ({ alias, perDiv, center, frameEdited, label: next, time, color, line, pane, copyTo }) => {
+        // An edit for the host (unsaved work) only when something changed: the name, the frame or
+        // the line here; the pane, colour, window and copy tell it themselves, the label via the
+        // history. A field stored straight into the state below must count here too.
+        const lineEdited = Boolean(line) && (line.width !== shownLine.width || line.mode !== shownLine.mode);
+        const edited = frameEdited || lineEdited || alias !== String(state.alias[n] ?? '').trim();
         state.alias[n] = alias;
         // Line width and mode: only what was changed is stored (a session lists only those).
         if (line && line.width !== shownLine.width) state.lineWidth[n] = line.width;
@@ -1304,6 +1384,9 @@ export function createScopeView(container, o) {
         // A trace that was never loaded has no frame yet: the placeholder 1/div around 0 is kept
         // only when typed in, so the header frame is used when the trace is turned on.
         if (known || frameEdited) state.frame[n] = { center, perDiv };
+        // Another pane first, so a label made in this Apply goes there with the trace. Only a time
+        // pane (the list offers no XY or 3D pane, as a drop onto one does not move the trace).
+        if (pane !== undefined && inGrid(pane) && isTimePane(state.paneKind, pane)) moveTrace(n, pane);
         // One Apply = one undo step: the colour (with the labels that follow it), the time window
         // and the label change together. The colour first, so a new label gets it; the window
         // before the label, so a new label's leader lands inside it.
@@ -1315,9 +1398,10 @@ export function createScopeView(container, o) {
           }
           if (next) applyLabel(n, next);
         });
+        if (copyTo) copyScale(n, copyTo); // the frame just applied
         refreshStrip();
         schedule();
-        o.onTraceChange?.(n);
+        if (edited) o.onTraceChange?.(n);
       },
       // A zoom trace can be deleted (one undo step with its labels; the focus goes to its source).
       onDelete: isZoom(n) ? () => deleteZoom(n) : undefined,
@@ -1330,12 +1414,13 @@ export function createScopeView(container, o) {
     if (editorOpen() && editor.kind === 'timebase') { editor.focus(); return; }
     if (!state.view) return;
     const { tStart, tEnd } = state.view;
+    const shown = { perDiv: (tEnd - tStart) / 10, center: (tStart + tEnd) / 2 };
     editor = openTimebaseEditor({
       container,
       anchor: el.getBoundingClientRect(),
       anchorElement: el,
-      perDiv: (tEnd - tStart) / 10,
-      center: (tStart + tEnd) / 2,
+      perDiv: shown.perDiv,
+      center: shown.center,
       t,
       onApply: ({ perDiv, center }) => {
         const view = timebaseView(perDiv, center);
@@ -1343,9 +1428,37 @@ export function createScopeView(container, o) {
         state.view = view;
         refreshStrip();
         schedule();
+        // A time typed in is an edit (unsaved work); both fields left as shown are not.
+        if (perDiv !== shown.perDiv || center !== shown.center) o.onTraceChange?.(null);
       },
+      onReset: () => resetWindows(),
       onClose: () => strip.focus(null),
     });
+  }
+
+  /**
+   * Every time window back home (the global view: homeView; own windows: the trace's home window,
+   * else homeView), hidden traces' too; a double-click does this for the windows of one pane.
+   * Timebase editor ▸ Reset view, the keyboard way. Not undoable and, like the double-click and the
+   * wheel, not an edit for the host (it only moves the view).
+   */
+  function resetWindows() {
+    windowsHome({ global: true, own: names.filter(hasOwnWindow) });
+    refreshStrip();
+    schedule();
+  }
+
+  /**
+   * The windows in `targets` (the global view and/or own windows, as targetsAt gives them) back
+   * home: the global view to homeView, an own window to the trace's home window, else homeView.
+   * The double-click on a pane and Reset view (resetWindows). Not undoable.
+   */
+  function windowsHome(targets) {
+    if (targets.global && state.homeView) state.view = { ...state.homeView };
+    for (const n of targets.own) {
+      const home = state.homeWindow[n] ?? state.homeView;
+      if (home) state.window[n] = { ...home };
+    }
   }
 
   /** The editor's label section, as one annotation change (one undo step). */
@@ -1493,7 +1606,7 @@ export function createScopeView(container, o) {
   }
 
   function moveTrace(n, pane) {
-    state.paneOf[n] = pane;
+    state.paneOf[n] = chosenPane[n] = pane;
     if (!state.visible[n]) setVisible(n, true);
     else { refreshStrip(); schedule(); }
     o.onTraceChange?.(n);
@@ -1501,7 +1614,7 @@ export function createScopeView(container, o) {
 
   function setVisible(n, on) {
     state.visible[n] = on;
-    if (on) load(n);
+    if (on) load(n, true);
     refreshStrip();
     schedule();
     o.onTraceChange?.(n);
@@ -1546,8 +1659,10 @@ export function createScopeView(container, o) {
     if (intent === 'scale') {
       // Shift + wheel: vertical scale of the selected trace, or of every trace in the pane under the
       // cursor. macOS (Safari in particular) turns Shift + vertical wheel into a horizontal scroll,
-      // so the amount may arrive in deltaX instead of deltaY.
-      const delta = e.deltaY || e.deltaX;
+      // so the amount may arrive in deltaX instead of deltaY. In px (wheelDelta): a wheel forwarded
+      // from a legend or the properties bar may keep Firefox's line mode.
+      const { dx, dy } = wheelDelta(e, r.h);
+      const delta = dy || dx;
       const xyAxes = xy.isXY(p) ? Object.values(xy.axes(p)).filter((n) => n && state.frame[n]) : null;
       const names = state.selected && state.frame[state.selected]
         ? [state.selected]
@@ -1720,12 +1835,7 @@ export function createScopeView(container, o) {
       xyz.reset(p); // through a drawing tool's surface (on the view itself, onPanes left it to the view)
       return;
     }
-    const targets = targetsAt(p);
-    if (targets.global && state.homeView) state.view = { ...state.homeView };
-    for (const n of targets.own) {
-      const home = state.homeWindow[n] ?? state.homeView;
-      if (home) state.window[n] = { ...home };
-    }
+    windowsHome(targetsAt(p));
     schedule();
   });
 
@@ -1741,6 +1851,39 @@ export function createScopeView(container, o) {
   const ro = new ResizeObserver(() => schedule());
   ro.observe(container);
   ro.observe(stage);
+  // A new device pixel ratio with the same CSS size (another screen): redraw at the new resolution.
+  const stopPixelRatio = watchPixelRatio(window, () => schedule());
+
+  // WebGL context loss (GPU reset, driver update, GPU switch, memory pressure): the panes say so
+  // and keep their legends; the loss is accepted (preventDefault) so that the browser restores
+  // the context, and then the renderer (programs, buffers, grid) is built again and redrawn.
+  const lostNote = document.createElement('p');
+  lostNote.className = 'banner banner-error scope-gl-lost';
+  lostNote.setAttribute('role', 'alert');
+  lostNote.hidden = true;
+  stage.append(lostNote);
+  const contextLost = (e) => {
+    e.preventDefault();
+    glLost = true;
+    lostNote.textContent = t('scope.contextLost');
+    lostNote.hidden = false;
+    schedule();
+  };
+  const contextRestored = () => {
+    let next = null;
+    try {
+      next = createPlotRenderer(glCanvas);
+    } catch {
+      next = null; // lost again meanwhile: wait for the next restore
+    }
+    if (!next || next.gl.isContextLost()) return;
+    renderer = next;
+    glLost = false;
+    lostNote.hidden = true;
+    schedule();
+  };
+  glCanvas.addEventListener('webglcontextlost', contextLost);
+  glCanvas.addEventListener('webglcontextrestored', contextRestored);
 
   refreshStrip();
   schedule();
@@ -1755,8 +1898,18 @@ export function createScopeView(container, o) {
    */
   async function exportCanvas(scale = 2) {
     // Hidden (another tab) or squeezed to nothing: an error, not a picture 1 pixel wide.
-    if (!glCanvas.clientWidth || !glCanvas.clientHeight) throw new Error(t('scope.imageNoRoom'));
+    if (!glCanvas.clientWidth || !glCanvas.clientHeight) {
+      throw Object.assign(new Error(t('scope.imageNoRoom')), { i18nKey: 'scope.imageNoRoom' });
+    }
+    // The panes would be blank. The context is lost at once, its event comes later: ask it too.
+    // The same for the 3D panes' renderer (xyzpane.js), which has a context of its own.
+    // i18nKey: the host shows the message in the current language.
+    const lostKey = () => (glLost || renderer.gl.isContextLost() ? 'scope.contextLost'
+      : xyz.contextLost() ? 'xyz.imageLost' : null);
+    const lost = (key) => Object.assign(new Error(t(key)), { i18nKey: key });
+    if (lostKey()) throw lost(lostKey());
     await prepareLegends(scale);
+    if (lostKey()) throw lost(lostKey()); // lost while the formulas were drawn
     const model = stripModel();
     const preview = [legendPreview, fontPreview];
     legendPreview = fontPreview = null; // the image shows applied settings only
@@ -1808,7 +1961,8 @@ export function createScopeView(container, o) {
 
   return {
     state,
-    renderer,
+    /** The WebGL renderer (plot.js), a new one after a lost context came back. */
+    get renderer() { return renderer; },
     /** The scope's own grid from Setup.lss (GridMode), for "Original" in the layout menu. */
     initialGrid: iv.grid,
     annotations,
@@ -1849,18 +2003,21 @@ export function createScopeView(container, o) {
     render: () => render(),
     exportCanvas,
     /**
-     * Change the pane grid; traces on panes that disappear move to the last pane (to the last time
-     * pane when that one is an XY or 3D pane: panes.js gatherOnTimePane). Panes that still exist
-     * keep their zero-level setting and legend corner and arrangement.
+     * Change the pane grid; every trace goes to its chosen pane (chosenPane: Setup.lss, a drop, a
+     * session...), or to the last pane when the grid has no such pane, and from there to the last
+     * time pane when the last pane is an XY or 3D pane (panes.js gatherOnTimePane). Panes that
+     * still exist keep their type, zero-level setting and legend corner and arrangement.
      */
     setGrid(grid) {
       // The zoom dialog lists the panes, and its area belongs to one: it closes.
       if (editorOpen() && editor.kind === 'zoom') closeEditor();
       state.grid = grid;
       const count = grid.rows * grid.cols;
-      // Traces of the panes that are gone: onto the last pane, or the last time pane before it.
-      ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(state.paneOf,
-        reassignPanes(state.paneOf, count), keepPaneKinds(state.paneKind, count, paneKindsAside), count));
+      // Each trace's chosen pane (or its pane now), then moved into the grid; the traces of panes
+      // that are gone onto the last pane, or the last time pane before it.
+      const wanted = wantedPanes(state.paneOf, chosenPane);
+      ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(wanted,
+        reassignPanes(wanted, count), keepPaneKinds(state.paneKind, count, paneKindsAside), count));
       state.paneOf = nameMap(state.paneOf);
       xy.clear();
       keepZeroLevels();
@@ -1888,6 +2045,8 @@ export function createScopeView(container, o) {
       if (rest.paneKind) paneKindsAside = {};   // a session's panes replace the set-aside ones
       Object.assign(state, rest);
       for (const k of NAME_MAPS) if (isObject(rest[k])) state[k] = nameMap(rest[k]);
+      // Panes a session or preset set are chosen, unless only moved into its grid (choosePanes).
+      if (isObject(rest.paneOf)) chosenPane = nameMap(choosePanes(chosenPane, rest.paneOf, state.grid.rows * state.grid.cols));
       // Changed colours (a preset's) as one undo step, so the scope labels follow them: a colour
       // change is undoable wherever it comes from (as in the trace editor); the preset's other
       // display settings are not, so undo right after a preset reverts its colours only.
@@ -1921,6 +2080,7 @@ export function createScopeView(container, o) {
       if (rest.grid && rest.paneOf && !rest.paneKind) {
         ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(paneOfBefore, state.paneOf,
           state.paneKind, state.grid.rows * state.grid.cols));
+        state.paneOf = nameMap(state.paneOf);
       }
       xy.clear();
       for (const n of names) if (state.visible[n]) load(n);
@@ -1960,6 +2120,7 @@ export function createScopeView(container, o) {
      */
     refresh() {
       closeEditor();
+      if (glLost) lostNote.textContent = t('scope.contextLost');
       refreshStrip();
       layer.render();
       schedule();
@@ -1972,9 +2133,12 @@ export function createScopeView(container, o) {
       strip.dispose();
       layer.dispose();
       ro.disconnect();
+      stopPixelRatio();
+      glCanvas.removeEventListener('webglcontextlost', contextLost);
+      glCanvas.removeEventListener('webglcontextrestored', contextRestored);
       store.dispose();
       xyz.dispose();
-      renderer.dispose();
+      if (!glLost) renderer.dispose();
       container.textContent = '';
     },
   };

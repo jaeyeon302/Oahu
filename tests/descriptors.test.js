@@ -3,7 +3,7 @@ import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
 import { defaultColor } from '../js/colors.js';
 import {
-  I18N, buildDescriptorModel, formatSI, layoutDescriptorStrip, stripHeight,
+  I18N, buildDescriptorModel, drawDescriptorStrip, formatSI, layoutDescriptorStrip, stripHeight, mathText,
 } from '../js/descriptors.js';
 
 /** Setup.lss from the fixture builder plus extra VBScript lines (Horizontal, Trigger, Alias...). */
@@ -130,7 +130,7 @@ test('descriptors: trace boxes of a Quad notebook read like the scope screen', (
   assert.equal(f2.color, defaultColor('F2'));
   assert.deepEqual(f3, {
     name: 'F3', color: defaultColor('F3'), textColor: '#000000', header: ['F3', '$i_{w}$'],
-    body: ['10.0\u202fA/div', '5.00\u202fms/div'], selected: true, off: false, progress: null,
+    body: ['10.0\u202fA/div', '5.00\u202fms/div'], selected: true, off: false, progress: null, failed: false,
   });
   assert.deepEqual(f4.body, ['2.00\u202fA', '5\u202fms']);
   assert.equal(f4.header[1], '');
@@ -407,6 +407,34 @@ test('descriptors: every trace has a box; traces that are off are flagged (drawn
   assert.deepEqual([off.header, off.body, off.color], [on.header, on.body, on.color]);
 });
 
+test('descriptors: a trace whose samples could not be read says so in its box (EN/KO)', async () => {
+  const m = quadModel({ failed: { F1: true, F2: true, F4: false }, progress: { F2: 0.5 } });
+  const [c3, f1, f2, , f4] = m.traces;
+  assert.equal(f1.failed, true);
+  assert.deepEqual(f1.body, ['10.0\u202fA', '5\u202fms']); // the values stay in the model
+  assert.equal(f2.failed, false, 'loading again: the progress shows');
+  assert.equal(f4.failed, false);
+  assert.equal(c3.failed, false);
+  assert.equal(I18N.en['descriptors.readFailed'], 'read failed');
+  assert.equal(I18N.ko['descriptors.readFailed'], '읽기 실패');
+  // The PNG export's strip draws the failure instead of F1's values, in the language given.
+  const drawn = [];
+  const ctx = new Proxy({ canvas: { width: 1200, height: 200 } }, {
+    get(target, key) {
+      if (key in target) return target[key];
+      if (key === 'measureText') return (text) => ({ width: 6 * String(text).length });
+      if (key === 'fillText') return (text) => { drawn.push(String(text)); };
+      return () => {};
+    },
+    set(target, key, value) { target[key] = value; return true; },
+  });
+  const ko = (key) => I18N.ko[key] ?? key;
+  await drawDescriptorStrip(ctx, m, { width: 1200, t: ko });
+  assert.ok(drawn.includes('읽기 실패'), drawn.join('|'));
+  assert.ok(!drawn.includes('10.0\u202fA'));
+  assert.ok(drawn.includes('2.00\u202fA'), 'the other boxes show their values');
+});
+
 test('descriptors: a loading trace shows its progress in the body', () => {
   const m = quadModel({ progress: { F1: 0.424, F2: 0, F4: 1.7, F5: NaN } });
   const [, f1, f2, , f4, f5] = m.traces;
@@ -416,4 +444,15 @@ test('descriptors: a loading trace shows its progress in the body', () => {
   assert.deepEqual([f5.body, f5.progress], [['—', '5\u202fms'], null]);  // not a number: not loading
   assert.equal(m.traces[0].progress, null);
   assert.deepEqual(m.traces[0].body, ['5.00\u202fV', '-7.5\u202fV']);
+});
+
+test('descriptors: formulas of signal names read as plain text in accessible names', () => {
+  assert.equal(mathText('i_{\\alpha}'), 'i_α');
+  assert.equal(mathText('i_{cs}^{ref}'), 'i_cs^ref');
+  assert.equal(mathText('v_{a}'), 'v_a');
+  assert.equal(mathText('\\frac{d i}{d t}'), 'd i/d t');
+  assert.equal(mathText('\\mathrm{V}_{DC} \\cdot 2'), 'V_DC ·2');   // a command takes the space after it
+  assert.equal(mathText('\\Omega\\,\\{x\\}'), 'Ω {x}');      // spacing commands, escaped braces
+  assert.equal(mathText('\\unknowncmd{a}b'), 'ab');
+  assert.equal(mathText(''), '');
 });

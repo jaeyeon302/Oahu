@@ -9,7 +9,8 @@
 // so the browser can keep the written bytes outside the JavaScript heap.
 //
 // Everything above openExportDialog is DOM-free and runs in JavaScriptCore (tests). fflate is
-// imported only when a ZIP is written.
+// imported only when a ZIP is written, from this site's own copy (vendor/fflate-0.8.4, see
+// vendor/README.md): it is given every exported byte, so it is not loaded from a CDN.
 
 import {
   datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
@@ -29,7 +30,6 @@ export const LARGE_OUTPUT = 2 ** 30;
 /** Format ids in dialog order. */
 export const FORMATS = ['mat', 'dat', 'dat-amplitude', 'original'];
 
-const FFLATE_URL = 'https://cdn.jsdelivr.net/npm/fflate@0.8.4/esm/browser.js';
 const MAT_HEADER_BYTES = 128;            // every MAT v5 file starts with this header
 const CHUNK_SAMPLES = 1 << 22;           // samples per read (8 MiB of int16)
 const CHUNK_BYTES = 8 * 2 ** 20;         // bytes per read when copying original files
@@ -597,7 +597,7 @@ const STYLE = `
 .oahu-export-summary p { margin: 0; }
 .oahu-export-messages { margin: 6px 0 0; padding: 0; list-style: none; }
 .oahu-export-messages li { margin: 4px 0 0; }
-.oahu-export-messages .is-error { color: #FF0000; }
+.oahu-export-messages .is-error { color: #D00000; } /* 5.7:1 on white; #FF0000 is 4.0:1 */
 .oahu-export-progress { margin-top: 8px; }
 .oahu-export-bar { height: 2px; background: #E6E6E6; }
 .oahu-export-bar > div { height: 100%; width: 0; background: #212121; }
@@ -921,7 +921,7 @@ export function openExportDialog(o) {
   }
 
   async function writeZip(outs) {
-    const { Zip, ZipDeflate, ZipPassThrough } = await import(FFLATE_URL);
+    const { Zip, ZipDeflate, ZipPassThrough } = await import('../vendor/fflate-0.8.4/browser.js');
     const sink = blobSink('application/zip');
     let zipError = null;
     const zip = new Zip((err, chunk) => {

@@ -46,6 +46,7 @@ const MUTED = '#707070';
 const TEXT = '#212121';
 const DROP = '#178BE9';
 const FRAME = '#666666';   // the pane frame, as plot.js drawGrid draws it around time panes
+const BAR_INSET = 4;       // the 3D toolbar's distance from the pane's edges (scope.css .scope-3d-bar)
 const HEX = /^#[0-9a-f]{6}$/i;
 
 export const I18N = {
@@ -56,6 +57,8 @@ export const I18N = {
     'xyz.timeTwice': 'Time can be on one axis only',
     'xyz.loading': 'Loading the 3D view…',
     'xyz.failed': '3D view unavailable: {detail}',
+    'xyz.contextLost': 'Graphics (WebGL) lost: the 3D view comes back when the browser restores it',
+    'xyz.imageLost': 'the 3D views cannot be drawn right now: the browser lost their graphics (WebGL) context. Save the image again once they are back.',
     'xyz.toolbar': '3D view',
     'xyz.view': 'View the {plane} plane',
     'xyz.viewIso': 'Isometric view',
@@ -76,6 +79,8 @@ export const I18N = {
     'xyz.timeTwice': '시간은 한 축에만 둘 수 있음',
     'xyz.loading': '3D 보기를 불러오는 중…',
     'xyz.failed': '3D 보기를 쓸 수 없음: {detail}',
+    'xyz.contextLost': '그래픽(WebGL)을 잃음: 브라우저가 되살리면 3D 보기가 다시 나타남',
+    'xyz.imageLost': '브라우저가 그래픽(WebGL) 컨텍스트를 잃어 지금은 3D 보기를 그릴 수 없습니다. 3D 보기가 다시 나타나면 이미지를 다시 저장하세요.',
     'xyz.toolbar': '3D 보기',
     'xyz.view': '{plane} 평면 보기',
     'xyz.viewIso': '등각 보기',
@@ -173,6 +178,10 @@ function sharedRenderer() {
  * @param {() => void} o.schedule              redraw the scope
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(size:number) => string} o.font
+ * @param {() => void} [o.onEdit]               a setting an LNB session keeps was changed in a
+ *        pane's toolbar (perspective, dots, 1:1, All); the camera (views, rotate, zoom) is not one
+ * @param {(p:number) => ({x:number,y:number,w:number,h:number}|null)} [o.legendBox]  pane p's
+ *        legend as last drawn (overlay CSS px, like the pane rects), null when none
  */
 export function createXYZPanes(o) {
   const { state } = o;
@@ -183,6 +192,18 @@ export function createXYZPanes(o) {
   // Loading progress of a trace (a zoom trace: its source's), undefined when it is not loading.
   const progressOf = o.progressOf ?? ((n) => state.progress?.[n]);
   let language = null;
+  // The shared renderer once a view has it: while its WebGL context is lost the 3D panes say so
+  // (legend) and Save ▸ Image refuses, as for the scope's own context (they would be blank).
+  let renderer3d = null;
+  const watch = new AbortController();
+  function useRenderer(renderer) {
+    if (renderer3d) return;
+    renderer3d = renderer;
+    for (const type of ['webglcontextlost', 'webglcontextrestored']) {
+      renderer.domElement.addEventListener(type, () => o.schedule(), { signal: watch.signal });
+    }
+  }
+  const contextLost = () => views.size > 0 && Boolean(renderer3d?.getContext().isContextLost());
 
   const kindOf = (p) => paneKindOf(state.paneKind, p);
   const isXYZ = (p) => kindOf(p).kind === 'xyz';
@@ -211,7 +232,7 @@ export function createXYZPanes(o) {
     cap.setAttribute('aria-hidden', 'true');
     const view = {
       pane: p, entry: kindOf(p), host, canvas, cap, bar: null, plot: null, error: null,
-      camera: null, shown: null, wait: null, timer: 0, retries: 0, status: null, disposed: false,
+      camera: null, shown: null, wait: null, timer: 0, retries: 0, status: null, disposed: false, barSize: null,
     };
     view.camera = cameras.get(view.entry) ?? null;
     view.bar = toolbar(view);
@@ -219,7 +240,10 @@ export function createXYZPanes(o) {
     o.overlay.after(host);
     views.set(p, view);
     sharedRenderer()
-      .then((renderer) => (view.disposed ? null : createPlot3D({ canvas, renderer, t: o.t })))
+      .then((renderer) => {
+        useRenderer(renderer);
+        return view.disposed ? null : createPlot3D({ canvas, renderer, t: o.t });
+      })
       .then((plot) => {
         if (!plot) return;
         if (view.disposed) { plot.dispose(); return; }
@@ -267,7 +291,10 @@ export function createXYZPanes(o) {
       const b = button({ view: name }, () => view.plot.setView(name));
       b.textContent = name.toUpperCase();
     }
-    const option = (key, patch) => button({ option: key }, () => view.plot.setOptions(patch(view.plot.getState())));
+    const option = (key, patch) => button({ option: key }, () => {
+      view.plot.setOptions(patch(view.plot.getState()));
+      o.onEdit?.();
+    });
     option('perspective', (s) => ({ projection: s.projection === 'perspective' ? 'orthographic' : 'perspective' }));
     option('points', (s) => ({ drawMode: s.drawMode === 'points' ? 'line' : 'points' }));
     option('equal', (s) => ({ equalAspect: !s.equalAspect }));
@@ -276,6 +303,7 @@ export function createXYZPanes(o) {
       const e = kindOf(view.pane);
       state.paneKind = setPaneKind(state.paneKind, view.pane, { ...e, range: e.range === 'all' ? 'view' : 'all' });
       o.schedule();
+      o.onEdit?.();
     });
     return bar;
   }
@@ -307,6 +335,40 @@ export function createXYZPanes(o) {
       const disabled = !s || (k === 'equal' && !sameUnits);
       if (b.disabled !== disabled) b.disabled = disabled;
     }
+  }
+
+  /**
+   * The toolbar does not cover the legend (its time/div and caption): at the top, beside the legend
+   * when that row has room for the whole toolbar, else under the legend (small panes, e.g. 4 × 4)
+   * when it fits there above the X/Y/Z drop slots.
+   */
+  function placeBar(view, r) {
+    const box = o.legendBox?.(view.pane);
+    const size = box && barSize(view);
+    let top = BAR_INSET;
+    if (box && box.y < r.y + BAR_INSET + size.h) {
+      const room = view.bar.dataset.corner === 'tr' ? r.x + r.w - (box.x + box.w) : box.x - r.x;
+      const under = box.y + box.h - r.y + BAR_INSET;
+      const floor = xyzSlots(r).x.y - r.y; // the slots' top
+      if (room < size.w + 2 * BAR_INSET && under + size.h + BAR_INSET <= floor) top = under;
+    }
+    if (view.bar.style.top !== `${top}px`) view.bar.style.top = `${top}px`;
+  }
+
+  /**
+   * The toolbar's size on one row (CSS px), measured again when its texts or the fonts change (not
+   * kept while it has no size: the Scope tab is hidden).
+   */
+  function barSize(view) {
+    const key = `${o.t('xyz.perspective')}|${doc.fonts?.status ?? ''}`;
+    if (view.barSize?.key === key) return view.barSize;
+    const st = view.bar.style;
+    st.width = 'max-content';
+    st.maxWidth = 'none';
+    const size = { key, w: view.bar.offsetWidth, h: view.bar.offsetHeight };
+    st.width = st.maxWidth = '';
+    if (size.w && size.h) view.barSize = size;
+    return size;
   }
 
   function place(view, r) {
@@ -410,6 +472,7 @@ export function createXYZPanes(o) {
       copyCap(view, r, dpr);
       feed(view);
       syncBar(view);
+      placeBar(view, r);
       if (relabel) view.plot?.render(); // its read-out texts come from t()
     });
   }
@@ -430,6 +493,7 @@ export function createXYZPanes(o) {
     const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     const note = failed ? o.t('xy.loadFailed', { name: failed })
       : view?.error ? o.t('xyz.failed', { detail: String(view.error?.message ?? view.error) })
+      : contextLost() ? o.t('xyz.contextLost')
       : !view?.plot ? o.t('xyz.loading')
         : view.status === 'empty' ? o.t('xy.noOverlap')
           : view.status === 'approximate' ? o.t('xy.approximate') : null;
@@ -555,7 +619,10 @@ export function createXYZPanes(o) {
         else cameras.set(e, camera);
       }
     },
+    /** True while the 3D panes cannot be drawn: the shared renderer's WebGL context is lost. */
+    contextLost,
     dispose() {
+      watch.abort();
       for (const view of [...views.values()]) unmount(view);
     },
   };

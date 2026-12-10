@@ -12,7 +12,7 @@
 .annotate-tools .tool-icon svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .annotate-tools .tool:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 .scope-layout { display: flex; align-items: center; gap: 6px; font-size: 12px; }
-.scope-layout select { font: inherit; padding: 4px 6px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; }
+.scope-layout select { font: inherit; padding: 4px 6px; border: 1px solid #8a8a8a; border-radius: 0; background: #fff; }
 .scope-layout select:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 /* Notebook facts at the very bottom, about 7.5 pt. */
 .nb-footer { margin: 8px 0 0; font-size: 10px; line-height: 1.4; color: #707070; font-variant-numeric: tabular-nums; }
@@ -22,6 +22,9 @@
 .scope-stage { position: relative; flex: 1 1 auto; min-height: 240px; }
 .scope-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .scope-overlay { touch-action: none; cursor: crosshair; }
+/* WebGL context lost (js/scope.js): a banner over the bottom of the panes until it comes back
+   (the legends sit at the top by default; the panes are blank meanwhile). */
+.scope-gl-lost { position: absolute; z-index: 3; bottom: 8px; left: 8px; right: 8px; margin: 0; background: #fff; }
 
 .scope { position: relative; } /* the trace editor popover is positioned inside the view */
 /* Descriptor strip (js/descriptors.js styles the boxes); it scrolls sideways when they overflow. */
@@ -38,8 +41,11 @@
 .trace-editor:focus { outline: none; } /* focused by a press on its title or padding (Escape closes it) */
 .trace-editor-title { margin: 0; font-weight: 700; }
 .trace-editor label { display: grid; gap: 3px; }
-.trace-editor input { font: inherit; font-variant-numeric: tabular-nums; padding: 4px 6px; border: 1px solid #d5d5d5; border-radius: 0; }
+/* Fields and lists are outlined in #8a8a8a (3.4:1 on white): their border is all that shows them. */
+.trace-editor input { font: inherit; font-variant-numeric: tabular-nums; padding: 4px 6px; border: 1px solid #8a8a8a; border-radius: 0; }
 .trace-editor input:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
+.trace-editor select { font: inherit; min-width: 0; padding: 3px 4px; border: 1px solid #8a8a8a; border-radius: 0; background: #fff; color: #212121; }
+.trace-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
 .trace-editor fieldset { margin: 0; padding: 4px 8px 8px; display: grid; gap: 6px; border: 1px solid #d5d5d5; border-radius: 0; }
 .trace-editor fieldset[hidden] { display: none; }
 .trace-editor legend { padding: 0 4px; font-weight: 700; }
@@ -55,7 +61,8 @@
 }
 .trace-editor-color .oahu-cp-palette { gap: 4px; }
 .trace-editor-color .oahu-cp-custom .oahu-cp-field { grid-auto-flow: column; align-items: center; gap: 6px; }
-.trace-editor-error { margin: 0; color: #ff0000; font-size: 11px; }
+/* Error text in a darker red (5.7:1 on white); #ff0000 (4.0:1) stays for focus and selection marks. */
+.trace-editor-error { margin: 0; color: #d00000; font-size: 11px; }
 /* The actions stay in sight when a tall editor scrolls (short screens): stuck to the bottom of the
    visible part on a white band that covers the editor's bottom padding (bottom: -10px: sticky
    keeps clear of the padding), the fields scrolling under it; a line above it while more is below. */
@@ -70,6 +77,7 @@
 .trace-editor-actions .primary { background: #212121; border-color: #212121; color: #fff; }
 .trace-editor-actions .trace-editor-delete { margin-right: auto; }
 .trace-editor-actions .trace-editor-delete[hidden] { display: none; }
+.trace-editor-actions .trace-editor-reset { margin-right: auto; }
 .trace-editor-actions button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 
 /* Pane legends (js/scope.js draws them on the overlay canvas): one transparent button over each,
@@ -133,7 +141,7 @@
 .zoom-source-alias { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #707070; }
 .zoom-source-alias svg { max-height: 16px; vertical-align: middle; }
 .zoom-editor select {
-  font: inherit; padding: 3px 4px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121;
+  font: inherit; padding: 3px 4px; border: 1px solid #8a8a8a; border-radius: 0; background: #fff; color: #212121;
 }
 .zoom-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
 
@@ -157,8 +165,6 @@
 .pane-axes { display: grid; gap: 4px; }
 .pane-axes[hidden], .trace-editor .trace-editor-check[hidden] { display: none; }
 .trace-editor .pane-axes label { grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 6px; }
-.trace-editor select { font: inherit; min-width: 0; padding: 3px 4px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121; }
-.trace-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
 .trace-editor .pane-axes label[hidden] { display: none; }
 
 /* 3D panes (js/xyzpane.js): a white host over the pane rect holding the plot3d.js canvas, a copy
@@ -174,3 +180,14 @@
 .scope-3d-bar button[aria-pressed="true"] { background: #212121; border-color: #212121; color: #fff; }
 .scope-3d-bar button:disabled { color: #a0a0a0; cursor: default; }
 .scope-3d-bar button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+
+/* Windows High Contrast (forced colours) drops background colours: the legend's corner marks and
+   the checked corner and arrangement are drawn in system colours instead. */
+@media (forced-colors: active) {
+  .legend-corner-icon { border-color: CanvasText; }
+  .legend-corner-icon::after { forced-color-adjust: none; background: GrayText; }
+  .legend-corner input:checked + .legend-corner-icon { border: 2px solid Highlight; }
+  .legend-corner input:checked + .legend-corner-icon::after { background: Highlight; }
+  .legend-arrangement span { border-color: CanvasText; }
+  .legend-arrangement input:checked + span { forced-color-adjust: none; background: Highlight; border-color: Highlight; color: HighlightText; }
+}
