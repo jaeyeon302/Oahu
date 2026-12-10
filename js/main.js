@@ -1,0 +1,734 @@
+// Oahu entry point: opens files, keeps the app state in one store and renders it.
+// Plotting is not part of this module yet; the notebook view is a header, a trace table and
+// the original screen image.
+
+import { fromFile, openLnb, readEntry, readText, parseLss, parseXPortRecord, filetimeToDate } from './lnb.js';
+import { parseTrcHeader } from './trc.js';
+import { createStore } from './state.js';
+import { t, getLanguage, setLanguage, applyI18n } from './i18n.js';
+import { createScopeView, screenColors } from './scope.js';
+
+const $ = (id) => document.getElementById(id);
+
+/**
+ * Per-trace UI state, aligned by index with doc.traces.
+ * @typedef {Object} TraceState
+ * @property {'loading'|'ready'|'error'} status
+ * @property {Object|null} info      Header values of the trace (see summarize), no samples.
+ * @property {string|null} error
+ * @property {boolean} expanded
+ */
+
+const GPU = hasWebGL2();
+
+const store = createStore({
+  lang: getLanguage(),
+  gpu: GPU,
+  opening: null,  // names of the files being opened
+  file: null,     // {names, size} of the open file(s)
+  kind: null,     // 'lnb' | 'trc'
+  doc: null,      // LnbDocument; loose .trc files are shown as one (see readTraceFiles)
+  setup: null,    // LssSetup | null
+  record: null,   // XPortRecord | null
+  notes: [],      // document warnings as {key, vars}
+  traces: [],     // TraceState[]
+  blob: null,     // the opened file (or the joined .trc files), read by the scope view
+  tab: GPU ? 'scope' : 'traces',  // 'scope' | 'traces' | 'screen'
+  screen: { status: 'idle', url: null, error: null },
+  errors: [],     // dismissible banners as {id, key, vars}
+});
+
+// ---------------------------------------------------------------------------------------------
+// Opening files
+
+const XPCF_MAGIC = [0x34, 0x43, 0xf7, 0x4c, 0xae, 0x04, 0xd8, 0xe3, 0x8e, 0x6f, 0xb8, 0x21, 0xa0, 0xbe, 0xd3, 0x90];
+const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04]; // "PK\3\4": legacy LabNotebook archives were ZIP files
+const isTrcName = (name) => /\.trc$/i.test(name);
+
+/** An error whose message is a translation key (shown with {name} = the file name). */
+function userError(key) {
+  const e = new Error(key);
+  e.key = key;
+  return e;
+}
+
+function startsWith(bytes, magic) {
+  return bytes.length >= magic.length && magic.every((b, i) => bytes[i] === b);
+}
+
+/** 'lnb' | 'zip' | 'trc' | 'unknown', from the first bytes and the file name. */
+function sniff(head, filename) {
+  if (startsWith(head, XPCF_MAGIC)) return 'lnb';
+  if (startsWith(head, ZIP_MAGIC)) return 'zip';
+  // A .trc starts with an optional "#N<digits>" block header (at most 17 bytes) and then WAVEDESC.
+  if (isTrcName(filename) || String.fromCharCode(...head).includes('WAVEDESC')) return 'trc';
+  return 'unknown';
+}
+
+/**
+ * The XML directory is the last thing in an .lnb, so an interrupted copy loses it first.
+ * Checking the header here lets the UI say "truncated" instead of showing a parser message.
+ */
+function isTruncated(head, size) {
+  if (head.length < 80) return true;
+  const dv = new DataView(head.buffer, head.byteOffset, 80);
+  const u64 = (pos) => dv.getUint32(pos, true) + dv.getUint32(pos + 4, true) * 2 ** 32;
+  return u64(0x28) + u64(0x30) > size; // directory offset + directory length
+}
+
+const traceName = (entry) => entry.filename.replace(/\.trc$/i, '');
+
+/** The open file(s) as one label: the file name, or "3 waveform files (.trc)". */
+const filesLabel = (names) => (names.length === 1 ? names[0] : t('nb.traceFiles', { count: names.length }));
+
+/** Read and parse an optional text entry; a failure becomes a document note, not an error. */
+async function readOptional(doc, entry, parse, noteKey, notes) {
+  if (!entry) return null;
+  try {
+    return parse(await readText(doc, entry));
+  } catch (e) {
+    notes.push({ key: noteKey, vars: { detail: messageOf(e) } });
+    return null;
+  }
+}
+
+/** Everything the store needs about newly opened files. Throws userError for known problems. */
+async function readDocument(files) {
+  if (files.length > 1) return readTraceFiles(files);
+  const [file] = files;
+  if (file.size === 0) throw userError('error.empty');
+  const source = fromFile(file);
+  const head = await source.read(0, Math.min(file.size, 80));
+  const kind = sniff(head, file.name);
+  if (kind === 'zip') throw userError('error.zip');
+  if (kind === 'unknown') throw userError('error.notLnb');
+  if (kind === 'trc') return readTraceFiles(files);
+
+  if (isTruncated(head, file.size)) throw userError('error.truncated');
+  const doc = await openLnb(source);
+  const notes = doc.warnings.map((text) => ({ key: 'note.raw', vars: { text } }));
+  const setup = await readOptional(doc, doc.setup, parseLss, 'note.setupFailed', notes);
+  const record = await readOptional(doc, doc.record, parseXPortRecord, 'note.recordFailed', notes);
+  // The trace headers are read right after the table is shown (see readTraceInfos).
+  const traces = doc.traces.map(() => ({ status: 'loading', info: null, error: null, expanded: false }));
+  return { file: { names: [file.name], size: file.size }, kind: 'lnb', blob: file, doc, setup, record, notes, traces };
+}
+
+// Loose .trc files have no Setup.lss to name or order them; order them like trace names
+// ("C2" before "C10"). Unlike lnb.js, other names (e.g. "TP01") sort among the letters.
+const byTraceName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }).compare;
+
+/**
+ * Loose .trc files shown as a notebook of traces. The files are joined into one Blob (browsers
+ * reference the files instead of copying them), so each trace is an entry of one ByteSource,
+ * like the traces of an .lnb. The headers are read before the table is shown, so a file that is
+ * not a waveform at all fails with a banner.
+ */
+async function readTraceFiles(files) {
+  const sorted = [...files].sort((a, b) => byTraceName(a.name, b.name));
+  let offset = 0;
+  const entries = sorted.map((f, index) => {
+    const entry = { index, filename: f.name, type: 2, attributes: 0, offset, size: f.size, lastWriteTime: '' };
+    offset += f.size;
+    return entry;
+  });
+  const blob = new Blob(sorted);
+  const doc = {
+    source: fromFile(blob), header: null, entries, traces: entries,
+    setup: null, screenDump: null, record: null, warnings: [],
+  };
+  const results = await Promise.allSettled(entries.map((entry) => readTraceInfo(doc, entry)));
+  if (results.every((r) => r.status === 'rejected')) throw results[0].reason;
+  const expanded = files.length === 1; // a single waveform is exactly what the user asked to see
+  const traces = results.map((r) => (r.status === 'fulfilled'
+    ? { status: 'ready', info: r.value, error: null, expanded }
+    : { status: 'error', info: null, error: messageOf(r.reason), expanded }));
+  const file = { names: sorted.map((f) => f.name), size: offset };
+  return { file, kind: 'trc', blob, doc, setup: null, record: null, notes: [], traces };
+}
+
+let openSeq = 0; // only the most recent open may update the store
+
+async function openFile(files) {
+  const seq = ++openSeq;
+  const names = files.map((f) => f.name);
+  store.set({ opening: names, errors: [] });
+  try {
+    const opened = await readDocument(files);
+    if (seq !== openSeq) return;
+    releaseScreen();
+    disposeScope();
+    const tab = store.get().gpu ? 'scope' : 'traces';
+    store.set({ ...opened, opening: null, tab, screen: { status: 'idle', url: null, error: null } });
+    const pending = opened.traces.flatMap((tr, i) => (tr.status === 'loading' ? [i] : []));
+    readTraceInfos(opened.doc, pending);
+  } catch (e) {
+    if (seq !== openSeq) return;
+    store.set({ opening: null });
+    showError(e.key || 'error.readFailed', { name: names.join(', '), detail: messageOf(e) });
+  }
+}
+
+/** Several .trc files open together; otherwise only the first file opens. */
+function openFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  if (files.every((f) => isTrcName(f.name))) {
+    openFile(files);
+    return;
+  }
+  openFile([files[0]]); // clears old banners synchronously, before its first await
+  if (files.length > 1) showError('error.oneFile', { name: files[0].name });
+}
+
+function messageOf(e) {
+  return (e && e.message) || String(e);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trace headers. Only the first bytes of each trace are read (the descriptor and the blocks
+// before the samples), so a trace of any size costs a few kB; the plotting phase reads the
+// samples of the traces it shows.
+
+const HEAD_BYTES = 64 * 1024; // covers the block header, WAVEDESC and the user text of most traces
+
+/** The header values of one trace, read from its first bytes. */
+async function readTraceInfo(doc, entry) {
+  // A damaged directory can claim more bytes than the file holds: check against what is there.
+  const available = Math.max(0, Math.min(entry.size, doc.source.size - entry.offset));
+  const read = (length) => doc.source.read(entry.offset, Math.min(length, available));
+  const opts = { name: traceName(entry) };
+  try {
+    return summarize(parseTrcHeader(await read(HEAD_BYTES), available, opts));
+  } catch (e) {
+    if (!e.needBytes) throw e; // long user text or many sequence segments: read that much
+    return summarize(parseTrcHeader(await read(e.needBytes), available, opts));
+  }
+}
+
+/** The header values the table and the detail view show. */
+function summarize(trace) {
+  return {
+    template: trace.template,
+    count: trace.count,
+    segmentCount: trace.segmentCount,
+    gain: trace.gain,
+    offset: trace.offset,
+    dt: trace.dt,
+    t0: trace.t0,
+    vUnit: trace.vUnit,
+    hUnit: trace.hUnit,
+    header: trace.header,
+    warnings: trace.warnings,
+  };
+}
+
+function updateTraces(indices, patch) {
+  store.set((s) => ({ traces: s.traces.map((tr, i) => (indices.includes(i) ? { ...tr, ...patch } : tr)) }));
+}
+
+/** Read the headers of the given traces one after another; each row fills in when its read ends. */
+async function readTraceInfos(doc, indices) {
+  for (const i of indices) {
+    if (store.get().doc !== doc) return; // another file was opened meanwhile
+    let patch;
+    try {
+      patch = { status: 'ready', info: await readTraceInfo(doc, doc.traces[i]), error: null };
+    } catch (e) {
+      patch = { status: 'error', info: null, error: messageOf(e) };
+    }
+    if (store.get().doc === doc) updateTraces([i], patch);
+  }
+}
+
+/** Expanding a row whose header could not be read tries again (the file may have been busy). */
+function toggleRow(i) {
+  const { doc, traces } = store.get();
+  const expanded = !traces[i].expanded;
+  const retry = expanded && traces[i].status === 'error';
+  updateTraces([i], retry ? { expanded, status: 'loading', error: null } : { expanded });
+  if (retry) readTraceInfos(doc, [i]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Original screen (ScreenDump.png), read when its tab is first shown
+
+async function loadScreen() {
+  const { doc, screen } = store.get();
+  if (!doc.screenDump || screen.status !== 'idle') return;
+  store.set({ screen: { status: 'loading', url: null, error: null } });
+  try {
+    const bytes = await readEntry(doc, doc.screenDump);
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+    if (store.get().doc !== doc) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    store.set({ screen: { status: 'ready', url, error: null } });
+  } catch (e) {
+    if (store.get().doc === doc) store.set({ screen: { status: 'error', url: null, error: messageOf(e) } });
+  }
+}
+
+function releaseScreen() {
+  const { url } = store.get().screen;
+  if (url) URL.revokeObjectURL(url);
+}
+
+function selectTab(tab) {
+  store.set({ tab });
+  if (tab === 'screen') loadScreen();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scope view (GPU waveforms). Created when the Scope tab is first shown for a document, so the
+// panel has its size; disposed when another file opens.
+
+let scope = null;
+let scopeDoc = null;
+
+function disposeScope() {
+  scope?.dispose();
+  scope = null;
+  scopeDoc = null;
+}
+
+async function syncScope(s) {
+  if (!s.gpu || !s.doc || !s.blob || s.tab !== 'scope' || scopeDoc === s.doc) return;
+  const doc = s.doc;
+  scopeDoc = doc;
+  const colors = await screenColors(doc, s.setup); // the scope's own trace colours, if recoverable
+  if (store.get().doc !== doc) return;
+  try {
+    scope = createScopeView($('scope-root'), {
+      file: s.blob, doc, lss: s.setup, colors, t,
+      onStatus: (detail) => showError('scope.error', { detail }),
+    });
+  } catch (e) {
+    showError('scope.error', { detail: messageOf(e) });
+  }
+}
+
+function exportScopePng() {
+  if (!scope) return;
+  const s = store.get();
+  const base = (s.record?.title || s.file?.names?.[0] || 'oahu').replace(/\.(lnb|trc)$/i, '');
+  scope.exportCanvas(2).toBlob((png) => {
+    if (!png) return;
+    const a = el('a', { href: URL.createObjectURL(png), download: `${base}.png` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }, 'image/png');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Banners and the GPU check
+
+let errorSeq = 0;
+
+function showError(key, vars) {
+  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, key, vars }] }));
+}
+
+function dismissError(id) {
+  store.set((s) => ({ errors: s.errors.filter((e) => e.id !== id) }));
+}
+
+/** Waveform plots will need WebGL 2; check once at startup. */
+function hasWebGL2() {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext(); // plots create their own contexts later
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// First desktop versions with WebGL 2 (project decision; current versions are recommended).
+// Minimum versions for everything the app uses, not only WebGL 2: module workers (Firefox 114),
+// import maps (Safari 16.4), Object.hasOwn (Chrome/Edge 93).
+const SUPPORTED_BROWSERS = [['Chrome', 93], ['Edge', 93], ['Firefox', 114], ['Safari', '16.4']];
+
+// ---------------------------------------------------------------------------------------------
+// Formatting
+
+const SI_PREFIX = { '-15': 'f', '-12': 'p', '-9': 'n', '-6': 'µ', '-3': 'm', 0: '', 3: 'k', 6: 'M', 9: 'G', 12: 'T' };
+const DASH = '—';
+
+/** Engineering notation with an SI prefix, e.g. 2e-8 -> "20 ns", -0.05 -> "-50 ms". */
+function formatSi(value, unit, digits = 6) {
+  if (!Number.isFinite(value)) return DASH;
+  if (value === 0) return `0 ${unit}`;
+  const mantissa = (e) => Number((value / 10 ** e).toPrecision(digits));
+  let exp = Math.min(12, Math.max(-15, Math.floor(Math.log10(Math.abs(value)) / 3) * 3));
+  if (Math.abs(mantissa(exp)) >= 1000 && exp < 12) exp += 3; // 999.9999 rounded up to 1000
+  return `${mantissa(exp)} ${SI_PREFIX[exp]}${unit}`;
+}
+
+/** Five significant digits, exponent form outside [1e-3, 1e6), e.g. 1.2207e-5, -180. */
+function formatNumber(x) {
+  if (!Number.isFinite(x)) return DASH;
+  const r = Number(x.toPrecision(5));
+  const a = Math.abs(r);
+  return a === 0 || (a >= 1e-3 && a < 1e6) ? String(r) : r.toExponential();
+}
+
+const formatInt = (n) => (Number.isFinite(n) ? n.toLocaleString('en-US') : DASH);
+
+function formatBytes(n) {
+  if (n < 1000) return `${n} B`;
+  const units = ['kB', 'MB', 'GB', 'TB'];
+  let v = n / 1000;
+  let u = 0;
+  while (v >= 1000 && u < units.length - 1) {
+    v /= 1000;
+    u++;
+  }
+  return `${v.toFixed(1)} ${units[u]}`;
+}
+
+/** WAVEDESC writes seconds as "S". */
+const timeUnit = (hUnit) => (hUnit === 'S' ? 's' : hUnit || '');
+
+/** A WAVEDESC value as read by trc.js: number, string, null, or a timestamp object (TRIGGER_TIME). */
+function formatHeaderValue(v) {
+  if (v === null || v === undefined) return DASH;
+  if (typeof v !== 'object') return String(v);
+  if ('year' in v && 'seconds' in v) {
+    const p2 = (n) => String(n).padStart(2, '0');
+    return `${v.year}-${p2(v.months)}-${p2(v.days)} ${p2(v.hours)}:${p2(v.minutes)}:${v.seconds.toFixed(6).padStart(9, '0')}`;
+  }
+  return JSON.stringify(v);
+}
+
+function formatFiletime(raw) {
+  if (!raw) return '';
+  const d = filetimeToDate(raw);
+  return Number.isNaN(d.getTime()) ? raw : `${d.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering. render() runs after every store change; each part redraws only when its inputs
+// changed, so focused controls (row toggles, banner buttons) survive progress updates.
+
+function el(tag, props = {}, children = []) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function render(s, prev) {
+  const langChanged = s.lang !== prev.lang;
+  if (langChanged) {
+    setLanguage(s.lang);
+    document.documentElement.lang = s.lang;
+    applyI18n(document.body);
+    for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === s.lang));
+  }
+  setText($('status'), statusText(s));
+  if (langChanged || s.errors !== prev.errors || s.gpu !== prev.gpu) renderBanners(s);
+
+  $('empty-state').hidden = Boolean(s.doc);
+  $('notebook').hidden = !s.doc;
+  if (!s.doc) return;
+
+  if (s.doc !== prev.doc) buildTraceRows(s.doc);
+  if (langChanged || s.doc !== prev.doc) {
+    document.title = `${filesLabel(s.file.names)} - Oahu`;
+    renderNotebookHeader(s);
+  }
+  renderTabs(s);
+  $('scope-export').disabled = !s.gpu;
+  syncScope(s);
+  if (langChanged || s.traces !== prev.traces) renderTraceRows(s, langChanged);
+  if (langChanged || s.screen !== prev.screen || s.doc !== prev.doc) renderScreen(s);
+}
+
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function statusText(s) {
+  if (s.opening) return t('status.opening', { name: filesLabel(s.opening) });
+  if (s.traces.some((tr) => tr.status === 'loading')) {
+    const done = s.traces.filter((tr) => tr.status !== 'loading').length;
+    return t('status.readingHeaders', { done, total: s.traces.length });
+  }
+  if (s.screen.status === 'loading') return t('status.readingScreen');
+  return '';
+}
+
+function renderBanners(s) {
+  const banners = [];
+  if (!s.gpu) {
+    banners.push(el('section', { className: 'banner banner-error' }, [
+      el('p', { className: 'banner-title', textContent: t('gpu.title') }),
+      el('p', { textContent: t('gpu.body') }),
+      el('p', { textContent: t('gpu.browsers') }),
+      el('ul', { className: 'browser-list' }, SUPPORTED_BROWSERS.map(([browser, version]) =>
+        el('li', { textContent: t('gpu.minVersion', { browser, version }) }))),
+    ]));
+  }
+  for (const err of s.errors) {
+    const close = el('button', { type: 'button', className: 'button button-quiet', textContent: t('banner.dismiss') });
+    close.addEventListener('click', () => dismissError(err.id));
+    const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: t(err.key, err.vars) }), close]);
+    banner.setAttribute('role', 'alert');
+    banners.push(banner);
+  }
+  $('banners').replaceChildren(...banners);
+}
+
+function renderNotebookHeader(s) {
+  const { file, setup, record, doc } = s;
+  const label = filesLabel(file.names);
+  $('nb-title').textContent = record?.title || label;
+  const description = record?.description || (s.kind === 'trc' && file.names.length === 1 ? t('nb.singleTrace') : '');
+  $('nb-description').textContent = description;
+  $('nb-description').hidden = !description;
+
+  const meta = [
+    ['nb.file', `${label}, ${formatBytes(file.size)}`],
+    ['nb.reportTime', record?.reportTime],
+    ['nb.instrument', setup?.model],
+    ['nb.firmware', setup?.firmware],
+    ['nb.gridMode', setup?.gridMode],
+    ['nb.traces', String(doc.traces.length)],
+  ].filter(([, value]) => value);
+  $('nb-meta').replaceChildren(...meta.map(([key, value]) =>
+    el('div', {}, [el('dt', { textContent: t(key) }), el('dd', { textContent: value })])));
+
+  $('nb-notes').replaceChildren(...s.notes.map((n) => el('li', { textContent: t(n.key, n.vars) })));
+  $('nb-notes').hidden = !s.notes.length;
+}
+
+function renderTabs(s) {
+  for (const tab of document.querySelectorAll('[role="tab"]')) {
+    const selected = tab.dataset.tab === s.tab;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute('aria-controls')).hidden = !selected;
+  }
+}
+
+// One <tr> plus a detail <tr> per trace, created once per document and then updated in place.
+let rows = [];
+
+const COLUMNS = ['label', 'points', 'segments', 'dt', 't0', 'unit', 'gain', 'offset', 'view', 'grid', 'warnings'];
+const NUMERIC = new Set(['points', 'segments', 'dt', 't0', 'gain', 'offset']);
+const CLIPPED = new Set(['label', 'warnings']); // long free text, cut with an ellipsis (full text in the tooltip)
+
+function buildTraceRows(doc) {
+  rows = doc.traces.map((entry, i) => {
+    const toggle = el('button', { type: 'button', className: 'row-toggle', textContent: traceName(entry) });
+    toggle.setAttribute('aria-controls', `trace-detail-${i}`);
+    const tds = [el('th', { scope: 'row' }, [toggle])];
+    const cells = {}; // column -> element that receives the text
+    for (const c of COLUMNS) {
+      const td = el('td', { className: `col-${c}${NUMERIC.has(c) ? ' num' : ''}` });
+      cells[c] = CLIPPED.has(c) ? td.appendChild(el('span', { className: 'clip' })) : td;
+      tds.push(td);
+    }
+    const row = el('tr', { className: 'trace-row' }, tds);
+    row.dataset.index = String(i);
+    const detailCell = el('td', { colSpan: COLUMNS.length + 1 });
+    const detail = el('tr', { className: 'trace-detail', id: `trace-detail-${i}`, hidden: true }, [detailCell]);
+    return { row, toggle, cells, detail, detailCell, state: null };
+  });
+  $('trace-rows').replaceChildren(...rows.flatMap((r) => [r.row, r.detail]));
+}
+
+function renderTraceRows(s, force) {
+  rows.forEach((r, i) => {
+    const tr = s.traces[i];
+    if (!force && r.state === tr) return;
+    r.state = tr;
+    const entry = s.doc.traces[i];
+    const lss = lssTrace(s.setup, traceName(entry));
+    const info = tr.info;
+
+    r.toggle.setAttribute('aria-expanded', String(tr.expanded));
+    r.toggle.title = t(tr.expanded ? 'row.collapse' : 'row.expand');
+    r.row.classList.toggle('is-expanded', tr.expanded);
+    r.row.classList.toggle('is-error', tr.status === 'error');
+
+    const label = lss?.label || info?.header?.TRACE_LABEL || '';
+    const warnings = tr.error || (info ? info.warnings.join('; ') : '');
+    const values = {
+      label,
+      points: info ? formatInt(info.count) : (tr.status === 'loading' ? t('cell.reading') : DASH),
+      segments: info ? formatInt(info.segmentCount) : DASH,
+      dt: info ? formatSi(info.dt, timeUnit(info.hUnit)) : DASH,
+      t0: info ? formatSi(info.t0, timeUnit(info.hUnit)) : DASH,
+      unit: info?.vUnit || DASH, // some analysis traces (e.g. MDA TP01) have an empty VERTUNIT
+      gain: info ? formatNumber(info.gain) : DASH,
+      offset: info ? formatNumber(info.offset) : DASH,
+      view: lss ? t(lss.view ? 'cell.on' : 'cell.off') : DASH,
+      grid: lss ? gridText(lss.useGrid) : DASH,
+      warnings,
+    };
+    for (const c of COLUMNS) setText(r.cells[c], values[c]);
+    r.cells.label.title = label;
+    r.cells.warnings.title = warnings;
+
+    r.detail.hidden = !tr.expanded;
+    if (tr.expanded) r.detailCell.replaceChildren(traceDetail(entry, s.kind, lss, tr));
+  });
+}
+
+/** The Setup.lss entry of a trace, or null (traces is a plain object keyed by file-derived names). */
+function lssTrace(setup, name) {
+  return setup && Object.prototype.hasOwnProperty.call(setup.traces, name) ? setup.traces[name] : null;
+}
+
+function gridText(useGrid) {
+  if (!useGrid) return DASH;
+  return useGrid === 'NotOnGrid' ? t('cell.notOnGrid') : useGrid;
+}
+
+/** Expanded row: where the trace sits in the file, its Setup.lss display values and every WAVEDESC field. */
+function traceDetail(entry, kind, lss, tr) {
+  const pairs = [
+    [t('detail.size'), `${formatBytes(entry.size)} (${formatInt(entry.size)} B)`],
+    // Loose .trc files are joined only in memory, so a position means something in an .lnb only.
+    [t('detail.position'), kind === 'lnb' ? formatInt(entry.offset) : ''],
+    [t('detail.fileTime'), formatFiletime(entry.lastWriteTime)],
+    [t('detail.verScale'), lss?.verScale != null ? String(lss.verScale) : ''],
+    [t('detail.verOffset'), lss?.verOffset != null ? String(lss.verOffset) : ''],
+  ].filter(([, v]) => v);
+  const parts = [keyValues(pairs, 'kv')];
+
+  if (tr.status === 'loading') parts.push(el('p', { className: 'muted', textContent: t('cell.reading') }));
+  if (tr.status === 'error') {
+    parts.push(el('p', { className: 'error-text', textContent: t('error.trace', { detail: tr.error }) }));
+  }
+  if (tr.info) {
+    if (tr.info.warnings.length) {
+      parts.push(el('ul', { className: 'detail-warnings' }, tr.info.warnings.map((w) => el('li', { textContent: w }))));
+    }
+    parts.push(el('h3', { textContent: t('detail.wavedesc', { template: tr.info.template }) }));
+    parts.push(keyValues(Object.entries(tr.info.header).map(([k, v]) => [k, formatHeaderValue(v)]), 'kv kv-mono'));
+  }
+  return el('div', { className: 'detail' }, parts);
+}
+
+function keyValues(pairs, className) {
+  return el('dl', { className }, pairs.map(([k, v]) => el('div', {}, [el('dt', { textContent: k }), el('dd', { textContent: v })])));
+}
+
+function renderScreen(s) {
+  const message = $('screen-message');
+  const figure = $('screen-figure');
+  const img = $('screen-image');
+  const { status, url, error } = s.screen;
+  let text = '';
+  if (!s.doc.screenDump) text = t('screen.none');
+  else if (status === 'error') text = t('error.screen', { detail: error });
+  else if (status !== 'ready') text = t('status.readingScreen');
+  message.textContent = text;
+  message.hidden = !text;
+  message.classList.toggle('error-text', status === 'error');
+
+  figure.hidden = status !== 'ready';
+  if (status !== 'ready') {
+    img.removeAttribute('src');
+    return;
+  }
+  if (img.getAttribute('src') !== url) img.src = url;
+  img.alt = t('screen.alt');
+  renderScreenCaption();
+}
+
+function renderScreenCaption() {
+  const img = $('screen-image');
+  const name = store.get().doc?.screenDump?.filename ?? '';
+  $('screen-caption').textContent = img.naturalWidth
+    ? t('screen.caption', { name, width: img.naturalWidth, height: img.naturalHeight })
+    : name;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Event wiring
+
+function bindEvents() {
+  const input = $('file-input');
+  const pick = () => input.click();
+  $('open-button').addEventListener('click', pick);
+  $('choose-button').addEventListener('click', pick);
+  input.addEventListener('change', () => {
+    openFiles(input.files);
+    input.value = ''; // so that choosing the same file again still fires "change"
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing) return;
+    // e.key is the typed letter (layout-aware); fall back to the physical key when an IME
+    // (e.g. Korean input) reports a non-Latin character.
+    const isO = e.key.toLowerCase() === 'o' || (e.code === 'KeyO' && !/^[a-z]$/i.test(e.key));
+    if (!isO) return;
+    e.preventDefault();
+    pick();
+  });
+
+  // Drag and drop anywhere. dragenter/dragleave fire for every child element, so count depth.
+  let dragDepth = 0;
+  const carriesFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const setDragging = (on) => document.documentElement.classList.toggle('is-dragging', on);
+  window.addEventListener('dragenter', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    setDragging(true);
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault(); // required to allow the drop
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!carriesFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) setDragging(false);
+  });
+  window.addEventListener('drop', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault(); // otherwise the browser navigates to the file
+    dragDepth = 0;
+    setDragging(false);
+    openFiles(e.dataTransfer.files);
+  });
+
+  for (const b of document.querySelectorAll('[data-lang]')) {
+    b.addEventListener('click', () => store.set({ lang: b.dataset.lang }));
+  }
+
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
+  // Arrow keys move between tabs (WAI-ARIA tabs pattern with automatic activation).
+  document.querySelector('[role="tablist"]').addEventListener('keydown', (e) => {
+    const i = tabs.indexOf(document.activeElement);
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (i < 0 || next === undefined) return;
+    e.preventDefault();
+    const tab = tabs[(next + tabs.length) % tabs.length];
+    tab.focus();
+    selectTab(tab.dataset.tab);
+  });
+
+  // A click anywhere on a trace row toggles it, unless the user was selecting text.
+  $('trace-rows').addEventListener('click', (e) => {
+    const row = e.target.closest('.trace-row');
+    if (!row) return;
+    if (!e.target.closest('.row-toggle') && !window.getSelection().isCollapsed) return;
+    toggleRow(Number(row.dataset.index));
+  });
+
+  $('screen-image').addEventListener('load', renderScreenCaption);
+  $('scope-export').addEventListener('click', exportScopePng);
+}
+
+bindEvents();
+store.subscribe(render);
+render(store.get(), {});

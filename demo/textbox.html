@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-label="demo.textbox.title"></title>
+  <link rel="stylesheet" crossorigin="anonymous"
+    href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/static/pretendard-dynamic-subset.css"
+    integrity="sha384-3+XHWXE6EqTGriqGGRitZOf8pyyOI9ZyXDINLMob/7G7yb9BJR8L6hxYJuavKdhf">
+  <style>
+    body { margin: 24px; color: #212121; background: #fff; font: 15px Pretendard, system-ui, sans-serif; }
+    h1 { font-size: 22px; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 12px; }
+    button, select, textarea { font: inherit; color: inherit; }
+    .pane-scroll { width: min(100%, 902px); overflow: auto; }
+    #pane { position: relative; width: 900px; height: 520px; background: #fff; border: 1px solid #212121; overflow: hidden; }
+    #pane .selected { outline: 1px solid #ff0000; outline-offset: 1px; z-index: 1; }
+    #session { box-sizing: border-box; display: block; width: min(100%, 902px); margin-block: 8px; }
+    pre { max-width: 902px; min-height: 1em; white-space: pre-wrap; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1 data-label="demo.textbox.title"></h1>
+  <p data-label="demo.textbox.help"></p>
+  <div class="controls">
+    <button id="add" type="button" data-label="demo.textbox.add"></button>
+    <button id="export" type="button" data-label="demo.textbox.export"></button>
+    <button id="check" type="button" data-label="demo.textbox.check"></button>
+    <label for="language" data-label="demo.textbox.language"></label>
+    <select id="language">
+      <option value="en" data-label="demo.textbox.en"></option>
+      <option value="ko" data-label="demo.textbox.ko"></option>
+    </select>
+  </div>
+  <div class="pane-scroll"><div id="pane" role="group" data-aria-label="demo.textbox.pane"></div></div>
+  <pre id="result" role="status"></pre>
+  <div class="controls">
+    <label for="session" data-label="demo.textbox.session"></label>
+    <button id="serialize" type="button" data-label="demo.textbox.serialize"></button>
+    <button id="load" type="button" data-label="demo.textbox.load"></button>
+  </div>
+  <textarea id="session" rows="5" spellcheck="false"></textarea>
+  <h2 data-label="demo.textbox.log"></h2>
+  <pre id="log" aria-live="off"></pre>
+
+  <script type="module">
+    import {
+      I18N, makeTextBox, createTextBox, serialize, deserialize, shouldIgnoreGlobalKey,
+      renderToCanvas, loadMathEngine,
+    } from '../js/textbox.js';
+
+    const demo = {
+      en: {
+        'demo.textbox.title': 'Annotation text boxes',
+        'demo.textbox.help': 'Click to select. Double-click to edit. Ctrl or Command + Enter saves. Esc cancels.',
+        'demo.textbox.add': 'Add box',
+        'demo.textbox.export': 'Export PNG (2×)',
+        'demo.textbox.check': 'Self-check',
+        'demo.textbox.language': 'Language',
+        'demo.textbox.en': 'EN',
+        'demo.textbox.ko': 'KO',
+        'demo.textbox.pane': 'Annotation demo pane',
+        'demo.textbox.session': 'Session JSON',
+        'demo.textbox.serialize': 'Serialize',
+        'demo.textbox.load': 'Load',
+        'demo.textbox.log': 'Recent keydown events',
+        'demo.textbox.keyEvent': 'key={key}, isComposing={composing}, keyCode={code}, ignored={ignored}',
+        'demo.textbox.sampleCurrent': String.raw`상전류 $i_a(t) = I_m \sin(\omega t)$`,
+        'demo.textbox.samplePower': 'Power:\n' + String.raw`$$P = \frac{1}{T}\int_0^T v(t)\,i(t)\,dt$$`,
+        'demo.textbox.sampleError': String.raw`Error example: $\frac{1}{$ 뒤의 텍스트는 정상`,
+        'demo.textbox.samplePrice': 'Price $5 and $10 stays text.',
+        'demo.textbox.sampleWrap': '한국어 문장은 공백을 기준으로 줄을 나눕니다. 공백없이길게이어진단어도한줄보다길면글자사이에서줄을나눕니다.',
+        'demo.textbox.new': 'New annotation',
+        'demo.textbox.filename': 'oahu-annotations.png',
+        'demo.textbox.exported': 'PNG export succeeded.',
+        'demo.textbox.exportError': 'PNG export failed.',
+        'demo.textbox.sessionError': 'Load failed. Paste an array of text boxes with valid schemas and unique identifiers.',
+        'demo.textbox.sessionLoaded': 'Annotations loaded.',
+        'demo.textbox.sessionSerialized': 'Annotations serialized.',
+        'demo.textbox.checkRunning': 'Checking the export…',
+        'demo.textbox.blobOk': 'Canvas toBlob succeeded.',
+        'demo.textbox.blobError': 'Canvas toBlob failed.',
+        'demo.textbox.mathUnavailable': 'MathJax could not load.',
+        'demo.textbox.checkPass': 'Self-check passed.',
+        'demo.textbox.checkFail': 'Self-check failed.',
+        'demo.textbox.checkArea': 'Box {id}, formula {index} ({status}) has {pixels} non-white pixels.',
+        'demo.textbox.checkNoMath': 'The pane contains no formulas to check.',
+        'demo.textbox.statusReady': 'typeset',
+        'demo.textbox.statusError': 'raw source',
+        'demo.textbox.statusPending': 'loading',
+        'demo.textbox.userAgent': 'User agent: {ua}',
+      },
+      ko: {
+        'demo.textbox.title': '텍스트 주석 상자',
+        'demo.textbox.help': '클릭하면 선택하고 두 번 클릭하면 편집합니다. Ctrl 또는 Command + Enter로 저장하고 Esc로 취소합니다.',
+        'demo.textbox.add': '상자 추가',
+        'demo.textbox.export': 'PNG 내보내기 (2배)',
+        'demo.textbox.check': '자체 검사',
+        'demo.textbox.language': '언어',
+        'demo.textbox.en': 'EN',
+        'demo.textbox.ko': 'KO',
+        'demo.textbox.pane': '주석 예제 영역',
+        'demo.textbox.session': '세션 JSON',
+        'demo.textbox.serialize': '직렬화',
+        'demo.textbox.load': '불러오기',
+        'demo.textbox.log': '최근 키 입력 이벤트',
+        'demo.textbox.keyEvent': 'key={key}, isComposing={composing}, keyCode={code}, 무시={ignored}',
+        'demo.textbox.sampleCurrent': String.raw`상전류 $i_a(t) = I_m \sin(\omega t)$`,
+        'demo.textbox.samplePower': '전력\n' + String.raw`$$P = \frac{1}{T}\int_0^T v(t)\,i(t)\,dt$$`,
+        'demo.textbox.sampleError': String.raw`오류 예제 $\frac{1}{$ 뒤의 텍스트는 정상`,
+        'demo.textbox.samplePrice': '가격 표기 $5 및 $10은 텍스트로 표시됩니다.',
+        'demo.textbox.sampleWrap': '한국어 문장은 공백을 기준으로 줄을 나눕니다. 공백없이길게이어진단어도한줄보다길면글자사이에서줄을나눕니다.',
+        'demo.textbox.new': '새 주석',
+        'demo.textbox.filename': 'oahu-annotations.png',
+        'demo.textbox.exported': 'PNG를 내보냈습니다.',
+        'demo.textbox.exportError': 'PNG를 내보내지 못했습니다.',
+        'demo.textbox.sessionError': '불러오지 못했습니다. 유효한 스키마와 고유 식별자를 가진 텍스트 상자 배열을 붙여넣으세요.',
+        'demo.textbox.sessionLoaded': '주석을 불러왔습니다.',
+        'demo.textbox.sessionSerialized': '주석을 직렬화했습니다.',
+        'demo.textbox.checkRunning': '내보내기 검사 중…',
+        'demo.textbox.blobOk': '캔버스 toBlob에 성공했습니다.',
+        'demo.textbox.blobError': '캔버스 toBlob에 실패했습니다.',
+        'demo.textbox.mathUnavailable': 'MathJax를 불러오지 못했습니다.',
+        'demo.textbox.checkPass': '자체 검사를 통과했습니다.',
+        'demo.textbox.checkFail': '자체 검사를 통과하지 못했습니다.',
+        'demo.textbox.checkArea': '{id} 상자의 수식 {index} ({status})에 흰색이 아닌 픽셀이 {pixels}개 있습니다.',
+        'demo.textbox.checkNoMath': '검사할 수식이 없습니다.',
+        'demo.textbox.statusReady': '수식',
+        'demo.textbox.statusError': '원문',
+        'demo.textbox.statusPending': '불러오는 중',
+        'demo.textbox.userAgent': '사용자 에이전트: {ua}',
+      },
+    };
+
+    const pane = document.querySelector('#pane');
+    const session = document.querySelector('#session');
+    const result = document.querySelector('#result');
+    const language = document.querySelector('#language');
+    const views = new Map();
+    const recentKeys = [];
+    const scale = 2;
+    let selected;
+    let nextId = 1;
+
+    function t(key, fields = {}) {
+      const lang = language.value;
+      const message = demo[lang][key] ?? I18N[lang][key] ?? key;
+      return message.replace(/\{(\w+)\}/g, (match, name) => Object.hasOwn(fields, name) ? fields[name] : match);
+    }
+
+    function drawLog() {
+      document.querySelector('#log').textContent = recentKeys.map(event => t('demo.textbox.keyEvent', event)).join('\n');
+    }
+
+    function translate() {
+      document.documentElement.lang = language.value;
+      for (const node of document.querySelectorAll('[data-label]')) node.textContent = t(node.dataset.label);
+      for (const node of document.querySelectorAll('[data-aria-label]')) node.setAttribute('aria-label', t(node.dataset.ariaLabel));
+      for (const view of views.values()) void view.update({});
+      drawLog();
+    }
+
+    function select(view) {
+      selected?.element.classList.remove('selected');
+      selected = view;
+      selected?.element.classList.add('selected');
+    }
+
+    function add(fields) {
+      const view = createTextBox(pane, makeTextBox(fields), { t });
+      view.element.addEventListener('pointerdown', () => select(view));
+      views.set(view.box.id, view);
+      return view;
+    }
+
+    const samples = [
+      { id: 'current', x: 32, y: 30, fontSize: 20, key: 'demo.textbox.sampleCurrent', expected: 'ready' },
+      { id: 'power', x: 32, y: 105, width: 365, fontSize: 20, key: 'demo.textbox.samplePower', expected: 'ready' },
+      { id: 'error', x: 32, y: 242, fontSize: 18, key: 'demo.textbox.sampleError', expected: 'error' },
+      { id: 'price', x: 32, y: 309, fontSize: 18, key: 'demo.textbox.samplePrice' },
+      { id: 'wrap', x: 520, y: 40, width: 220, fontSize: 18, key: 'demo.textbox.sampleWrap' },
+    ].map(({ key, expected, ...fields }) => {
+      const text = t(key);
+      add({ ...fields, text });
+      return { id: fields.id, text, expected };
+    });
+
+    function snapshot() {
+      return [...views.values()].map(view => view.box);
+    }
+
+    async function renderExport(boxes) {
+      const canvas = document.createElement('canvas');
+      canvas.width = pane.clientWidth * scale;
+      canvas.height = pane.clientHeight * scale;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      for (const box of boxes) await renderToCanvas(ctx, box, scale);
+      return canvas;
+    }
+
+    function toBlob(canvas) {
+      return new Promise((resolve, reject) => {
+        canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Canvas produced no image')), 'image/png');
+      });
+    }
+
+    function areaPixels(data, area) {
+      const x0 = Math.max(0, Math.ceil(area.x * scale));
+      const x1 = Math.min(data.width, Math.ceil((area.x + area.width) * scale));
+      const y0 = Math.max(0, Math.ceil(area.y * scale));
+      const y1 = Math.min(data.height, Math.ceil((area.y + area.height) * scale));
+      let count = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const index = 4 * (y * data.width + x);
+          if (data.data[index] !== 255 || data.data[index + 1] !== 255 || data.data[index + 2] !== 255) count++;
+        }
+      }
+      return count;
+    }
+
+    async function selfCheck() {
+      result.textContent = t('demo.textbox.checkRunning');
+      const messages = [];
+      let passed = true;
+      let encoded = false;
+      try {
+        const active = [...views.values()];
+        active.forEach(view => view.finishEditing());
+        await Promise.all(active.map(view => view.update({})));
+        const boxes = active.map(view => view.box);
+        const areas = active.flatMap((view, index) => {
+          const box = boxes[index];
+          const expected = samples.find(sample => sample.id === box.id && sample.text === box.text)?.expected;
+          return [...view.element.querySelectorAll('[data-textbox-math]')].map((node, formula) => ({
+            id: box.id, index: formula + 1, status: node.dataset.textboxMath, expected,
+            x: box.x + parseFloat(node.style.left), y: box.y + parseFloat(node.style.top),
+            width: parseFloat(node.style.width), height: parseFloat(node.style.height),
+          }));
+        });
+        const canvas = await renderExport(boxes);
+        await toBlob(canvas);
+        encoded = true;
+        if (areas.length) {
+          const ready = await loadMathEngine().then(() => true, () => false);
+          if (!ready) messages.push(t('demo.textbox.mathUnavailable'));
+          passed = ready;
+          const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+          for (const area of areas) {
+            const pixels = areaPixels(data, area);
+            const key = { ready: 'statusReady', error: 'statusError', pending: 'statusPending' }[area.status];
+            messages.push(t('demo.textbox.checkArea', { ...area, status: t(`demo.textbox.${key}`), pixels }));
+            if (!pixels || area.status === 'pending' || (area.expected && area.expected !== area.status)) passed = false;
+          }
+        } else {
+          messages.push(t('demo.textbox.checkNoMath'));
+        }
+      } catch {
+        passed = false;
+      }
+      result.textContent = [
+        t(passed ? 'demo.textbox.checkPass' : 'demo.textbox.checkFail'),
+        t(encoded ? 'demo.textbox.blobOk' : 'demo.textbox.blobError'),
+        ...messages,
+        t('demo.textbox.userAgent', { ua: navigator.userAgent }),
+      ].join('\n');
+    }
+
+    pane.addEventListener('pointerdown', event => { if (event.target === pane) select(undefined); });
+    window.addEventListener('keydown', event => {
+      const ignored = shouldIgnoreGlobalKey(event);
+      recentKeys.unshift({ key: event.key, composing: event.isComposing, code: event.keyCode, ignored });
+      recentKeys.length = Math.min(recentKeys.length, 8);
+      drawLog();
+      if (ignored || !selected || !['Delete', 'Backspace'].includes(event.key)) return;
+      event.preventDefault();
+      const view = selected;
+      select(undefined);
+      views.delete(view.box.id);
+      view.destroy();
+    }, true);
+
+    document.querySelector('#add').addEventListener('click', () => {
+      while (views.has(`box-${nextId}`)) nextId++;
+      const x = 32 + (nextId % 6) * 24;
+      const y = 388 + (nextId % 3) * 32;
+      const view = add({ id: `box-${nextId++}`, x, y, text: t('demo.textbox.new') });
+      select(view);
+      view.edit();
+    });
+    document.querySelector('#export').addEventListener('click', async () => {
+      try {
+        const blob = await toBlob(await renderExport(snapshot()));
+        const link = document.createElement('a');
+        const url = URL.createObjectURL(blob);
+        link.href = url;
+        link.download = t('demo.textbox.filename');
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        result.textContent = t('demo.textbox.exported');
+      } catch {
+        result.textContent = t('demo.textbox.exportError');
+      }
+    });
+    document.querySelector('#serialize').addEventListener('click', () => {
+      session.value = JSON.stringify(snapshot().map(serialize), null, 2);
+      result.textContent = t('demo.textbox.sessionSerialized');
+    });
+    document.querySelector('#load').addEventListener('click', () => {
+      try {
+        const boxes = JSON.parse(session.value).map(deserialize);
+        if (new Set(boxes.map(box => box.id)).size !== boxes.length) throw new Error('Duplicate box id');
+        select(undefined);
+        for (const view of views.values()) view.destroy();
+        views.clear();
+        for (const box of boxes) add(box);
+        result.textContent = t('demo.textbox.sessionLoaded');
+      } catch {
+        result.textContent = t('demo.textbox.sessionError');
+      }
+    });
+    document.querySelector('#check').addEventListener('click', selfCheck);
+    language.addEventListener('change', translate);
+    translate();
+  </script>
+</body>
+</html>

@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>3D waveform plots</title>
+<script type="importmap">{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"},
+ "integrity":{
+  "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js":"sha384-T/E3B9AvPtLn5PKD7aTSFqizQcA4kHDfU0lub7u0fvM4w9BMGcSb3yI7r5LqMAMn",
+  "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.core.js":"sha384-drH6BueSlcvoXCwAqWkNJvXwu2Ax3mnGOmZnIXaomedIw+uXSP9Bf/XIUINgLUW+",
+  "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/controls/OrbitControls.js":"sha384-ZVBN/wmVxgX0mUGjFJXakzzdZrAF4g4aHfKyusbjoF0WsVXSoGpeM/qRaVnXtaFo"}}
+</script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #fff; color: #212121; font: 14px system-ui, sans-serif; }
+  main { max-width: 1440px; margin: auto; padding: 24px; }
+  h1 { font-size: 24px; margin: 0; }
+  h2 { font-size: 15px; margin: 0; }
+  header, .toolbar, .pane-header, .state-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  header, .pane-header { justify-content: space-between; }
+  .toolbar { margin: 16px 0; }
+  fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; margin: 0; padding: 8px; border: 1px solid #dadde1; }
+  .controls { display: contents; }
+  button, select, textarea { font: inherit; color: inherit; background: #fff; border: 1px solid #8a9099; border-radius: 0; }
+  button, select { padding: 4px 8px; }
+  :is(button, select, textarea, input, canvas):focus-visible { outline: 2px solid #212121; outline-offset: 2px; }
+  .panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .pane { min-width: 0; border: 1px solid #8a9099; }
+  .pane-header, .hover { padding: 8px; }
+  canvas { display: block; width: 100%; height: clamp(320px, 46vw, 530px); background: #fff; }
+  .hover { display: block; min-height: 36px; border-top: 1px solid #dadde1; font-variant-numeric: tabular-nums; }
+  .state-controls { margin-top: 16px; }
+  textarea { display: block; width: 100%; min-height: 88px; margin-top: 8px; resize: vertical; }
+  .warning { color: #f00; }
+  @media (max-width: 745px) { main { padding: 14px; } .panes { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 data-text="title">3D waveform plots</h1>
+    <label><span data-text="language">Language</span>
+      <select id="language">
+        <option value="en" data-text="english">EN</option>
+        <option value="ko" data-text="korean">KO</option>
+      </select>
+    </label>
+  </header>
+  <div class="toolbar">
+    <fieldset id="settings" disabled>
+      <legend data-text="both">Both panes</legend>
+      <div class="controls">
+        <button type="button" data-view="xy" data-text="xy">XY</button>
+        <button type="button" data-view="xz" data-text="xz">XZ</button>
+        <button type="button" data-view="yz" data-text="yz">YZ</button>
+        <button type="button" data-view="iso" data-text="iso">ISO</button>
+        <button type="button" id="reset" data-text="reset">Reset</button>
+      </div>
+      <label><span data-text="projection">Projection</span>
+        <select id="projection">
+          <option value="orthographic" data-text="orthographic">Orthographic</option>
+          <option value="perspective" data-text="perspective">Perspective</option>
+        </select>
+      </label>
+      <label><span data-text="drawMode">Draw mode</span>
+        <select id="drawMode">
+          <option value="line" data-text="line">Line</option>
+          <option value="points" data-text="points">Points</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="equalAspect"> <span data-text="equalAspect">Equal aspect</span></label>
+      <label><span data-text="pointCount">Points per trace</span>
+        <select id="count">
+          <option value="10000" data-text="tenThousand">10k</option>
+          <option value="1000000" data-text="oneMillion">1M</option>
+          <option value="3000000" data-text="threeMillion">3M</option>
+        </select>
+      </label>
+    </fieldset>
+    <output id="fps">Frames per second (fps) —</output>
+  </div>
+  <div class="panes">
+    <section class="pane">
+      <div class="pane-header">
+        <h2 id="currents-title" data-text="currents">Three traces</h2>
+        <button type="button" data-export="0" data-text="export" disabled>Export PNG</button>
+      </div>
+      <canvas id="currents" aria-labelledby="currents-title" tabindex="0"></canvas>
+      <output class="hover" id="current-hover" data-text="noHover">Point values</output>
+    </section>
+    <section class="pane">
+      <div class="pane-header">
+        <h2 id="voltage-title" data-text="voltages">Time + two traces</h2>
+        <button type="button" data-export="1" data-text="export" disabled>Export PNG</button>
+      </div>
+      <canvas id="voltages" aria-labelledby="voltage-title" tabindex="0"></canvas>
+      <output class="hover" id="voltage-hover" data-text="noHover">Point values</output>
+    </section>
+  </div>
+  <div class="state-controls">
+    <button type="button" id="save" data-text="save" disabled>Save state</button>
+    <button type="button" id="restore" data-text="restore" disabled>Restore state</button>
+    <label for="state" data-text="state">Camera state (JSON)</label>
+  </div>
+  <textarea id="state" spellcheck="false"></textarea>
+  <output class="warning" id="warning" role="alert"></output>
+</main>
+
+<script type="module">
+import { createPlot3D, formatSI, I18N } from '../js/plot3d.js';
+
+const messages = {
+  en: {
+    title: '3D waveform plots', language: 'Language', english: 'EN', korean: 'KO',
+    both: 'Both panes', xy: 'XY', xz: 'XZ', yz: 'YZ', iso: 'ISO',
+    projection: 'Projection', orthographic: 'Orthographic', perspective: 'Perspective',
+    drawMode: 'Draw mode', line: 'Line', points: 'Points', equalAspect: 'Equal aspect',
+    pointCount: 'Points per trace', tenThousand: '10k', oneMillion: '1M', threeMillion: '3M',
+    reset: 'Reset', export: 'Export PNG', save: 'Save state', restore: 'Restore state',
+    state: 'Camera state (JSON)', currents: 'Three traces', voltages: 'Time + two traces',
+    noHover: 'Point values', fps: 'Frames per second (fps) {value}',
+    invalidState: 'The camera state is invalid.', exportFailed: 'Could not export this plot.',
+    startupFailed: 'Could not load the plots. This demo requires three.js and WebGL 2.',
+  },
+  ko: {
+    title: '3차원 파형 그래프', language: '언어', english: 'EN', korean: 'KO',
+    both: '두 그래프', xy: 'XY', xz: 'XZ', yz: 'YZ', iso: '등각 보기',
+    projection: '투영', orthographic: '직교 투영', perspective: '원근 투영',
+    drawMode: '표시 방식', line: '선', points: '점', equalAspect: '축 단위 길이 맞춤',
+    pointCount: '파형당 점 수', tenThousand: '1만', oneMillion: '100만', threeMillion: '300만',
+    reset: '초기화', export: 'PNG 내보내기', save: '상태 저장', restore: '상태 복원',
+    state: '카메라 상태 (JSON)', currents: '파형 3개', voltages: '시간 + 파형 2개',
+    noHover: '점의 값', fps: '초당 프레임 수 (fps) {value}',
+    invalidState: '카메라 상태가 올바르지 않습니다.', exportFailed: '그래프를 내보낼 수 없습니다.',
+    startupFailed: '그래프를 불러올 수 없습니다. three.js와 WebGL 2가 필요합니다.',
+  },
+};
+const demoI18N = Object.fromEntries(Object.entries(messages).map(([locale, entries]) => [
+  locale, Object.fromEntries(Object.entries(entries).map(([key, value]) => [`demo.plot3d.${key}`, value])),
+]));
+const byId = (id) => document.getElementById(id);
+const canvases = [byId('currents'), byId('voltages')];
+const hoverOutputs = [byId('current-hover'), byId('voltage-hover')];
+const hoverInfo = [null, null];
+const plots = [];
+let locale = 'en';
+let warning = '';
+let fpsValue = '—';
+
+const t = (key) => demoI18N[locale][key] ?? I18N[locale][key] ?? key;
+const tr = (key, fields = {}) => t(`demo.plot3d.${key}`).replace(/\{(\w+)\}/g, (_, name) => fields[name]);
+const moduleText = (key, fields) => t(`plot3d.${key}`).replace(/\{(\w+)\}/g, (_, name) => fields[name]);
+
+function showWarning(key = '') {
+  warning = key;
+  byId('warning').textContent = key ? tr(key) : '';
+}
+
+function showHover(pane, info) {
+  hoverInfo[pane] = info;
+  if (!info) {
+    hoverOutputs[pane].textContent = tr('noHover');
+    return;
+  }
+  const entries = pane === 0
+    ? [['Ia', info.x, 'A'], ['Ib', info.y, 'A'], ['Ic', info.z, 'A']]
+    : [['Va', info.y, 'V'], ['Vb', info.z, 'V']];
+  hoverOutputs[pane].textContent = [
+    moduleText('point', { index: info.index }),
+    moduleText('time', { value: formatSI(info.t, 's') }),
+    ...entries.map(([label, value, unit]) => moduleText('series', { label, value: formatSI(value, unit) })),
+  ].join('  ·  ');
+}
+
+function showFps(value = fpsValue) {
+  fpsValue = value;
+  byId('fps').textContent = tr('fps', { value });
+}
+
+function setLanguage() {
+  locale = byId('language').value;
+  document.documentElement.lang = locale;
+  document.title = tr('title');
+  document.querySelectorAll('[data-text]').forEach((element) => {
+    element.textContent = tr(element.dataset.text);
+  });
+  hoverInfo.forEach((info, pane) => showHover(pane, info));
+  showFps();
+  showWarning(warning);
+  plots.forEach((plot) => plot.render());
+}
+
+function syntheticData(count) {
+  const timestamps = new Float64Array(count);
+  const phases = Array.from({ length: 3 }, () => new Float32Array(count));
+  const va = new Float32Array(count);
+  const vb = new Float32Array(count);
+  const tau = 2 * Math.PI;
+  let noiseSeed = 123456789;
+  for (let i = 0; i < count; i++) {
+    const time = -0.05 + 0.1 * (i / (count - 1));
+    timestamps[i] = time;
+    const angle = tau * 50 * time;
+    const common = 0.07 * Math.sin(3 * angle);
+    for (let phase = 0; phase < 3; phase++) {
+      const shifted = angle - phase * tau / 3;
+      noiseSeed = (Math.imul(noiseSeed, 1664525) + 1013904223) >>> 0;
+      const noise = 0.025 * (noiseSeed / 4294967296 - 0.5);
+      phases[phase][i] = Math.sin(shifted) + 0.12 * Math.sin(5 * shifted) +
+        0.08 * Math.sin(7 * shifted) + common + noise;
+    }
+    va[i] = Math.sin(tau * 150 * time);
+    vb[i] = Math.sin(tau * 100 * time + Math.PI / 4);
+  }
+  const series = (label, unit, values) => ({ kind: 'series', label, unit, values });
+  return [{
+    t: timestamps, color: '#1D966B', title: 'Ia / Ib / Ic',
+    x: series('Ia', 'A', phases[0]), y: series('Ib', 'A', phases[1]), z: series('Ic', 'A', phases[2]),
+  }, {
+    t: timestamps, color: '#CD521D', title: 't / Va / Vb',
+    x: { kind: 'time', label: 't', unit: 's' }, y: series('Va', 'V', va), z: series('Vb', 'V', vb),
+  }];
+}
+
+function loadCount() {
+  syntheticData(Number(byId('count').value)).forEach((data, i) => plots[i].setData(data));
+}
+
+function monitorRotation(canvas, plot) {
+  let frame = 0;
+  let until = 0;
+  let start = 0;
+  let updates = 0;
+  let previous = plot.getState();
+
+  function measure(now) {
+    const state = plot.getState();
+    if (state.azimuth !== previous.azimuth || state.polar !== previous.polar) updates++;
+    previous = state;
+    if (now - start >= 250) {
+      showFps(updates ? String(Math.round(1000 * updates / (now - start))) : '—');
+      start = now;
+      updates = 0;
+    }
+    frame = now < until ? requestAnimationFrame(measure) : 0;
+  }
+
+  canvas.addEventListener('pointermove', (event) => {
+    if (event.buttons !== 1 || event.shiftKey || event.ctrlKey || event.metaKey) return;
+    until = performance.now() + 800;
+    if (!frame) {
+      start = performance.now();
+      updates = 0;
+      previous = plot.getState();
+      frame = requestAnimationFrame(measure);
+    }
+  });
+}
+
+async function exportPlot(index) {
+  try {
+    const image = plots[index].renderToCanvas(2);
+    const blob = await new Promise((resolve) => image.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('Image export failed.');
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = index === 0 ? 'plot3d-currents.png' : 'plot3d-voltages.png';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showWarning();
+  } catch {
+    showWarning('exportFailed');
+  }
+}
+
+function restoreState() {
+  const before = plots.map((plot) => plot.getState());
+  let applied = 0;
+  try {
+    const states = JSON.parse(byId('state').value);
+    if (!Array.isArray(states) || states.length !== plots.length) throw new Error('Invalid state count.');
+    plots.forEach((plot, i) => {
+      plot.setState(states[i]);
+      applied++;
+    });
+    const [left, right] = states;
+    for (const key of ['projection', 'drawMode']) {
+      byId(key).value = left[key] === right[key] ? left[key] : '';
+    }
+    byId('equalAspect').checked = left.equalAspect && right.equalAspect;
+    byId('equalAspect').indeterminate = left.equalAspect !== right.equalAspect;
+    showWarning();
+  } catch {
+    for (let i = 0; i < applied; i++) plots[i].setState(before[i]);
+    showWarning('invalidState');
+  }
+}
+
+byId('language').addEventListener('change', setLanguage);
+setLanguage();
+
+try {
+  const { WebGLRenderer } = await import('three');
+  const renderer = new WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(1);
+  for (const [i, canvas] of canvases.entries()) {
+    plots.push(await createPlot3D({ canvas, renderer, t, onHover: (info) => showHover(i, info) }));
+    monitorRotation(canvas, plots[i]);
+  }
+  loadCount();
+  document.querySelectorAll('[data-view]').forEach((button) => {
+    button.addEventListener('click', () => plots.forEach((plot) => plot.setView(button.dataset.view)));
+  });
+  for (const key of ['projection', 'drawMode', 'equalAspect']) {
+    byId(key).addEventListener('change', (event) => {
+      const value = key === 'equalAspect' ? event.target.checked : event.target.value;
+      plots.forEach((plot) => plot.setOptions({ [key]: value }));
+    });
+  }
+  byId('count').addEventListener('change', loadCount);
+  byId('reset').addEventListener('click', () => plots.forEach((plot) => plot.reset()));
+  byId('save').addEventListener('click', () => {
+    byId('state').value = JSON.stringify(plots.map((plot) => plot.getState()), null, 2);
+    showWarning();
+  });
+  byId('restore').addEventListener('click', restoreState);
+  document.querySelectorAll('[data-export]').forEach((button) => {
+    button.addEventListener('click', () => exportPlot(Number(button.dataset.export)));
+  });
+  document.querySelectorAll('[disabled]').forEach((element) => { element.disabled = false; });
+} catch {
+  showWarning('startupFailed');
+}
+</script>
+</body>
+</html>

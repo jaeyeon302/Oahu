@@ -1,1 +1,11 @@
 .DS_Store
+
+# Real measurement data never goes into this public repo.
+*.lnb
+*.LNB
+*.trc
+*.TRC
+*.dat
+
+# Python bytecode from local verification scripts
+__pycache__/

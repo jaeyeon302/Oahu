@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Waveform export</title>
+  <style>
+    body {
+      max-width: 50rem;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      color: #161616;
+      background: #fff;
+      font: 1rem/1.5 system-ui, sans-serif;
+    }
+    h1 { margin: 0 0 .75rem; }
+    h2 { margin: 0 0 .5rem; font-size: 1.2rem; }
+    section { margin-top: 1.5rem; border-top: 1px solid #ccc; padding-top: 1rem; }
+    pre { margin: .75rem 0; overflow-x: auto; }
+    button, select { font: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 data-i18n="demo.export.title">Waveform export</h1>
+    <label>
+      <span data-i18n="demo.export.language">Language</span>
+      <select id="language">
+        <option value="en">EN</option>
+        <option value="ko" lang="ko">KO</option>
+      </select>
+    </label>
+    <p data-i18n="demo.export.description">The previews show the first five lines of each synthetic waveform export.</p>
+    <button id="download-mat" type="button" data-i18n="demo.export.mat">Download all traces (.mat)</button>
+    <p id="benchmark" role="status" data-i18n="demo.export.running">Timing a 1,000,000-point .dat export…</p>
+    <div id="traces"></div>
+  </main>
+
+  <script type="module">
+    import { datChunks, exportFileName, matParts } from '../js/export.js';
+
+    const messages = {
+      en: {
+        'demo.export.title': 'Waveform export',
+        'demo.export.language': 'Language',
+        'demo.export.description': 'The previews show the first five lines of each synthetic waveform export.',
+        'demo.export.mat': 'Download all traces (.mat)',
+        'demo.export.dat': 'Download {name} (.dat)',
+        'demo.export.sine': 'C1 · 50 Hz sine with noise',
+        'demo.export.offset': 'F3 · 8-bit samples with an offset',
+        'demo.export.sequence': 'TP01 · Three-segment sequence',
+        'demo.export.running': 'Timing a 1,000,000-point .dat export…',
+        'demo.export.elapsed': 'Generated a 1,000,000-point .dat in {ms} ms',
+      },
+      ko: {
+        'demo.export.title': '파형 내보내기',
+        'demo.export.language': '언어',
+        'demo.export.description': '각 합성 파형을 내보냈을 때의 처음 다섯 줄을 보여 줍니다.',
+        'demo.export.mat': '모든 파형 다운로드 (.mat)',
+        'demo.export.dat': '{name} 다운로드 (.dat)',
+        'demo.export.sine': 'C1 · 잡음이 섞인 50 Hz 사인파',
+        'demo.export.offset': 'F3 · 오프셋이 있는 8비트 샘플',
+        'demo.export.sequence': 'TP01 · 3개 구간으로 구성된 파형',
+        'demo.export.running': '100만 점의 .dat 생성 시간을 측정하는 중…',
+        'demo.export.elapsed': '100만 점의 .dat 생성 시간 {ms} ms',
+      },
+    };
+
+    function makeTrace(name, raw, options = {}) {
+      const {
+        gain = Math.fround(0.001), offset = 0, dt = Math.fround(1e-4), t0 = 0, segments = [],
+      } = options;
+      const segmentCount = segments.length || 1;
+      return {
+        name, template: 'LECROY_2_3', raw, count: raw.length, segmentCount,
+        pointsPerSegment: raw.length / segmentCount, gain, offset, dt, t0,
+        hUnit: 'S', vUnit: 'V', nominalBits: raw.BYTES_PER_ELEMENT * 8, segments, header: {}, warnings: [],
+      };
+    }
+
+    function syntheticSine(count) {
+      const raw = new Int16Array(count);
+      let state = 12345;
+      for (let i = 0; i < count; i++) {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        const noise = ((state >>> 0) / 2 ** 32 - 0.5) * 100;
+        raw[i] = Math.round(10000 * Math.sin(2 * Math.PI * 50 * i * 1e-4) + noise);
+      }
+      return makeTrace('C1', raw);
+    }
+
+    const traces = [
+      syntheticSine(100_000),
+      makeTrace('F3', Int8Array.of(2, 4, 8, -2, -4, -8), { gain: 0.25, offset: 1.5 }),
+      makeTrace('TP01', Int8Array.of(0, 1, 2, -1, -2, -3, 4, 2, 0), {
+        segments: [
+          { triggerTime: 0, triggerOffset: -0.002 },
+          { triggerTime: 0.1, triggerOffset: -0.003 },
+          { triggerTime: 0.2, triggerOffset: -0.004 },
+        ],
+      }),
+    ];
+
+    function download(parts, filename, type) {
+      const url = URL.createObjectURL(new Blob([...parts], { type }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    const list = document.querySelector('#traces');
+    for (const [i, label] of ['sine', 'offset', 'sequence'].entries()) {
+      const trace = traces[i];
+      const section = document.createElement('section');
+      const heading = document.createElement('h2');
+      heading.dataset.i18n = 'demo.export.' + label;
+      const preview = document.createElement('pre');
+      const previewChunks = datChunks(trace, { linesPerChunk: 5 });
+      preview.textContent = previewChunks.next().value;
+      previewChunks.return();
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.i18n = 'demo.export.dat';
+      button.dataset.name = trace.name;
+      button.addEventListener('click', () => download(
+        datChunks(trace), exportFileName({ source: trace.name, ext: 'dat' }), 'text/plain',
+      ));
+      section.append(heading, preview, button);
+      list.append(section);
+    }
+
+    document.querySelector('#download-mat').addEventListener('click', () => download(
+      matParts(traces.map((trace) => ({ trace }))), exportFileName({ ext: 'mat' }), 'application/octet-stream',
+    ));
+
+    const language = document.querySelector('#language');
+    const benchmark = document.querySelector('#benchmark');
+    let elapsed;
+    function localize() {
+      const locale = language.value;
+      document.documentElement.lang = locale;
+      for (const element of document.querySelectorAll('[data-i18n]')) {
+        const label = messages[locale][element.dataset.i18n];
+        element.textContent = element.dataset.name ? label.replace('{name}', element.dataset.name) : label;
+      }
+      document.title = messages[locale]['demo.export.title'];
+      if (elapsed !== undefined) {
+        const ms = elapsed.toLocaleString(locale, { maximumFractionDigits: 1 });
+        benchmark.textContent = messages[locale]['demo.export.elapsed'].replace('{ms}', ms);
+      }
+    }
+
+    language.addEventListener('change', localize);
+    localize();
+    setTimeout(() => {
+      const trace = syntheticSine(1_000_000);
+      const start = performance.now();
+      let bytes = 0;
+      for (const chunk of datChunks(trace)) bytes += chunk.length;
+      elapsed = performance.now() - start;
+      benchmark.dataset.bytes = bytes;
+      localize();
+    }, 0);
+  </script>
+</body>
+</html>

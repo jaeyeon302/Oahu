@@ -1,0 +1,463 @@
+const exponentBits = new DataView(new ArrayBuffer(8));
+const PART_LIMIT = 8 * 1024 * 1024;
+
+function checkPrecision(precision) {
+  if (!Number.isInteger(precision) || precision < 1 || precision > 17) {
+    throw new RangeError('export: precision must be an integer from 1 to 17');
+  }
+}
+
+function checkExponentDigits(expDigits) {
+  if (expDigits !== 2 && expDigits !== 3) {
+    throw new RangeError('export: expDigits must be 2 or 3');
+  }
+}
+
+// A midpoint at decimal step 10^step has exactly step - 1 factors of 2.
+// For a positive step, its integer significand must also supply step factors of 5.
+function isMidpoint(value, step) {
+  exponentBits.setFloat64(0, value);
+  const high = exponentBits.getUint32(0);
+  const low = exponentBits.getUint32(4);
+  const exponent = high >>> 20;
+  const significandHigh = (high & 0xfffff) + (exponent ? 0x100000 : 0);
+  const lastWord = low || significandHigh;
+  const trailing = (low ? 0 : 32) + 31 - Math.clz32(lastWord & -lastWord);
+  const binaryPower = (exponent || 1) - 1075 + trailing;
+  if (binaryPower !== step - 1) return false;
+  if (step <= 0) return true;
+  // The 53-bit significand cannot contain 5^23.
+  return step <= 22 && (significandHigh * 0x100000000 + low) % (5 ** step) === 0;
+}
+
+function formatNumber(x, precision, expDigits) {
+  if (x === 0) return Object.is(x, -0) ? '-0' : '0';
+  if (!Number.isFinite(x)) return x === Infinity ? 'inf' : x === -Infinity ? '-inf' : 'nan';
+
+  const abs = Math.abs(x);
+  const sign = x < 0 ? '-' : '';
+  const scientific = abs.toExponential(precision - 1);
+  const marker = scientific.indexOf('e');
+  const exponent = Number(scientific.slice(marker + 1));
+  let digits = scientific[0] + scientific.slice(2, marker);
+  const last = digits.charCodeAt(precision - 1);
+  // A carry from 9 to 1 at precision 1 already rounded toward an even digit.
+  if ((last & 1) && digits !== '1' && isMidpoint(abs, exponent - precision + 1)) {
+    digits = digits.slice(0, -1) + String.fromCharCode(last - 1);
+  }
+  let end = digits.length;
+  while (digits[end - 1] === '0') end--;
+  digits = digits.slice(0, end);
+
+  if (exponent < -4 || exponent >= precision) {
+    const fraction = end > 1 ? '.' + digits.slice(1) : '';
+    const expSign = exponent < 0 ? '-' : '+';
+    return sign + digits[0] + fraction + 'e' + expSign + String(Math.abs(exponent)).padStart(expDigits, '0');
+  }
+  const point = exponent + 1;
+  if (point <= 0) return sign + '0.' + '0'.repeat(-point) + digits;
+  if (point >= end) return sign + digits + '0'.repeat(point - end);
+  return sign + digits.slice(0, point) + '.' + digits.slice(point);
+}
+
+export function formatG(x, precision = 6, expDigits = 2) {
+  checkPrecision(precision);
+  checkExponentDigits(expDigits);
+  return formatNumber(x, precision, expDigits);
+}
+
+export function nominalInterval(dt) {
+  const value = Math.fround(dt);
+  if (value === 0 || !Number.isFinite(value)) return value;
+  const abs = Math.abs(value);
+  const sign = value < 0 ? -1 : 1;
+  for (let precision = 1; precision <= 9; precision++) {
+    const decimal = abs.toExponential(precision - 1);
+    const nearest = Number(decimal);
+    if (Math.fround(nearest) === abs) return sign * nearest;
+
+    // At a binary power of two, the float32 rounding interval can be asymmetric.
+    // Check the adjacent decimal on the other side before adding a digit.
+    const marker = decimal.indexOf('e');
+    const significand = Number(decimal[0] + decimal.slice(2, marker));
+    const step = Number(decimal.slice(marker + 1)) - precision + 1;
+    const lower = nearest > abs;
+    const neighbor = lower && significand === 10 ** (precision - 1)
+      ? Number(`${10 * significand - 1}e${step - 1}`)
+      : Number(`${significand + (lower ? -1 : 1)}e${step}`);
+    if (Math.fround(neighbor) === abs) return sign * neighbor;
+  }
+  return value;
+}
+
+function checkShape(trace) {
+  if (!trace || !Number.isSafeInteger(trace.count) || trace.count < 0 ||
+      !Number.isSafeInteger(trace.segmentCount) || trace.segmentCount < 1 ||
+      trace.count % trace.segmentCount !== 0) {
+    throw new TypeError('export: invalid trace count or segment count');
+  }
+}
+
+function checkTrace(trace) {
+  const { raw, count, segments, segmentCount, gain, offset, dt, t0 } = trace;
+  if (!(raw instanceof Int8Array || raw instanceof Int16Array) || raw.length < count) {
+    throw new TypeError('export: raw must be an Int8Array or Int16Array with at least count points');
+  }
+  if (!Array.isArray(segments) || (segments.length !== 0 && segments.length !== segmentCount)) {
+    throw new TypeError('export: invalid trace segments length');
+  }
+  for (const segment of segments) {
+    if (typeof segment?.triggerOffset !== 'number') {
+      throw new TypeError('export: segment triggerOffset must be a number');
+    }
+  }
+  if (typeof gain !== 'number' || typeof offset !== 'number' ||
+      typeof dt !== 'number' || typeof t0 !== 'number') {
+    throw new TypeError('export: trace gain, offset, dt and t0 must be numbers');
+  }
+}
+
+function exportRange(trace, first, count) {
+  if (trace.segmentCount !== 1 && (first !== undefined || count !== undefined)) {
+    throw new RangeError('export: ranges require a single-segment trace');
+  }
+  if (first === undefined) first = 0;
+  if (!Number.isSafeInteger(first) || first < 0 || first > trace.count) {
+    throw new RangeError('export: range is outside the trace');
+  }
+  if (count === undefined) count = trace.count - first;
+  if (!Number.isSafeInteger(count) || count < 0 || count > trace.count - first) {
+    throw new RangeError('export: range is outside the trace');
+  }
+  return { first, count, rows: count / trace.segmentCount };
+}
+
+// Time of a segment's first point. Sequence traces: TRIGGER_OFFSET[s] alone (MAUI manual p. 6-29,
+// x[i,n] = HORIZ_INTERVAL*i + TRIGGER_OFFSET[n]); single sweeps: HORIZ_OFFSET.
+function segmentOrigin(trace, segment) {
+  return trace.segments.length ? trace.segments[segment].triggerOffset : trace.t0;
+}
+
+function firstTime(trace, segment, first, dt) {
+  let time = segmentOrigin(trace, segment);
+  for (let i = 0; i < first; i++) time += dt;
+  return time;
+}
+
+function checkOptions(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new RangeError('export: options must be an object');
+  }
+}
+
+export function datChunks(trace, options = {}) {
+  checkShape(trace);
+  checkTrace(trace);
+  checkOptions(options);
+  const {
+    subformat = 'time+amplitude', timePrecision = 10, ampPrecision = 6, expDigits = 2,
+    first, count, linesPerChunk = 65536,
+  } = options;
+  if (subformat !== 'time+amplitude' && subformat !== 'amplitude') {
+    throw new Error('export: unknown .dat subformat');
+  }
+  checkPrecision(timePrecision);
+  checkPrecision(ampPrecision);
+  checkExponentDigits(expDigits);
+  if (!Number.isSafeInteger(linesPerChunk) || linesPerChunk < 1) {
+    throw new RangeError('export: linesPerChunk must be a positive integer');
+  }
+  const range = exportRange(trace, first, count);
+  const withTime = subformat === 'time+amplitude';
+  const dt = withTime ? nominalInterval(trace.dt) : 0;
+  return writeDat(trace, range, dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk);
+}
+
+function* writeDat(trace, range, dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk) {
+  if (!range.count) return;
+  const { raw, gain, offset, segmentCount } = trace;
+  let index = range.first;
+  let lines = 0;
+  let chunk = '';
+  for (let s = 0; s < segmentCount; s++) {
+    let time = withTime ? firstTime(trace, s, range.first, dt) : 0;
+    for (let i = 0; i < range.rows; i++, index++) {
+      const amplitude = formatNumber(gain * raw[index] - offset, ampPrecision, expDigits);
+      if (withTime) {
+        chunk += formatNumber(time, timePrecision, expDigits) + ' ' + amplitude + '\r\n';
+        time += dt;
+      } else {
+        chunk += amplitude + '\r\n';
+      }
+      // Keep buffering bounded even if the caller requests a very high line count.
+      if (++lines === linesPerChunk || chunk.length >= PART_LIMIT) {
+        yield chunk;
+        chunk = '';
+        lines = 0;
+      }
+    }
+  }
+  if (lines) yield chunk;
+}
+
+const unsafeFileChars = /[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/g;
+
+export function exportFileName(options) {
+  checkOptions(options);
+  const { source = '', title = '', counter = 0, ext } = options;
+  if (!Number.isInteger(counter) || counter < 0 || counter > 99999) {
+    throw new RangeError('export: counter must be an integer from 0 to 99999');
+  }
+  if (typeof source !== 'string' || typeof title !== 'string' ||
+      typeof ext !== 'string' || !ext || ext.includes('.') || ext.replace(unsafeFileChars, '') !== ext) {
+    throw new RangeError('export: invalid source, title or extension');
+  }
+  const clean = (part) => part.replace(unsafeFileChars, '_').replace(/^[ .]+|[ .]+$/g, '');
+  const prefix = clean(source);
+  return `${prefix ? prefix + '--' : ''}${clean(title) || 'Trace'}--${String(counter).padStart(5, '0')}.${ext}`;
+}
+
+const matlabKeywords = new Set(
+  'break case catch classdef continue else elseif end for function global if otherwise parfor persistent return spmd switch try while'.split(' '),
+);
+
+export function matVariableName(name, taken = new Set()) {
+  if (typeof name !== 'string' || !(taken instanceof Set)) {
+    throw new TypeError('export: MAT variable naming requires a string and a Set');
+  }
+  let base = name.replace(/[^A-Za-z0-9_]/gu, '_');
+  if (!/^[A-Za-z]/.test(base)) base = 'x' + base;
+  if (matlabKeywords.has(base)) base += '_';
+  base = base.slice(0, 63);
+  let candidate = base;
+  for (let i = 2; taken.has(candidate); i++) {
+    const suffix = '_' + i;
+    candidate = base.slice(0, 63 - suffix.length) + suffix;
+  }
+  taken.add(candidate);
+  return candidate;
+}
+
+// MathWorks MAT-File Format, Level 5: data types and array classes.
+const MI_INT8 = 1, MI_INT32 = 5, MI_UINT32 = 6, MI_DOUBLE = 9, MI_MATRIX = 14, MI_UTF8 = 16;
+const MX_STRUCT = 2, MX_CHAR = 4, MX_DOUBLE = 6;
+const HEADER_BYTES = 128;
+const FIELD_WIDTH = 32;
+const FIELDS = ['t', 'y', 'dt', 't0', 'unit_x', 'unit_y', 'name'];
+
+function padding(size) {
+  return (8 - size % 8) % 8;
+}
+
+function elementLength(size) {
+  return size <= 4 ? 8 : 8 + size + padding(size);
+}
+
+function matrixPayloadLength(nameLength, dataLength) {
+  return 32 + elementLength(nameLength) + dataLength; // Array flags and dimensions use 16 bytes each.
+}
+
+function unnamedMatrixLength(dataLength) {
+  return 8 + matrixPayloadLength(0, elementLength(dataLength));
+}
+
+const STRUCT_FIELDS_LENGTH = 8 + elementLength(FIELD_WIDTH * FIELDS.length);
+const SCALAR_MATRIX_LENGTH = unnamedMatrixLength(8);
+
+function utf8Width(codePoint) {
+  return codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+}
+
+function utf8Length(str) {
+  let bytes = 0;
+  for (const char of str) bytes += utf8Width(char.codePointAt(0));
+  return bytes;
+}
+
+function matLayout(item, taken) {
+  const trace = item?.trace;
+  checkShape(trace);
+  const { name, hUnit, vUnit, segmentCount } = trace;
+  const source = item.name === undefined ? name : item.name;
+  if ([name, hUnit, vUnit, source].some((value) => typeof value !== 'string')) {
+    throw new TypeError('export: trace name, units and MAT variable name must be strings');
+  }
+  const variable = matVariableName(source, taken);
+  const range = exportRange(trace, item.first, item.count);
+  const chars = [hUnit, vUnit, name].map((str) => ({ str, size: utf8Length(str) }));
+  let dataLength = STRUCT_FIELDS_LENGTH + 2 * unnamedMatrixLength(8 * range.count) + 2 * SCALAR_MATRIX_LENGTH;
+  for (const { size } of chars) dataLength += unnamedMatrixLength(size);
+  const payloadLength = matrixPayloadLength(variable.length, dataLength);
+  if (payloadLength > 0x7fffffff) {
+    throw new RangeError(`export: MAT variable ${variable} exceeds 2 GB; use a shorter range or .dat`);
+  }
+  if (range.rows > 0x7fffffff || segmentCount > 0x7fffffff) {
+    throw new RangeError(`export: MAT variable ${variable} exceeds the dimension limit`);
+  }
+  return { trace, variable, range, chars, dataLength, payloadLength };
+}
+
+export function matByteLength(items) {
+  if (!Array.isArray(items)) throw new TypeError('export: MAT items must be an array');
+  const taken = new Set();
+  let length = HEADER_BYTES;
+  for (const item of items) length += 8 + matLayout(item, taken).payloadLength;
+  return length;
+}
+
+function writeAscii(bytes, offset, str) {
+  for (let i = 0; i < str.length; i++) bytes[offset + i] = str.charCodeAt(i);
+}
+
+function makeHeader(now) {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    throw new RangeError('export: now must be a valid Date');
+  }
+  const header = new Uint8Array(HEADER_BYTES);
+  header.fill(0x20, 0, 116);
+  writeAscii(header, 0, 'MATLAB 5.0 MAT-file, Platform: Oahu, Created on: ' + now.toISOString());
+  new DataView(header.buffer).setUint16(124, 0x0100, true);
+  writeAscii(header, 126, 'IM');
+  return header;
+}
+
+function writeTag(view, offset, type, size) {
+  if (size > 0 && size <= 4) {
+    view.setUint32(offset, (size << 16) | type, true);
+    return offset + 4;
+  }
+  view.setUint32(offset, type, true);
+  view.setUint32(offset + 4, size, true);
+  return offset + 8;
+}
+
+function tag(type, size) {
+  const bytes = new Uint8Array(8);
+  writeTag(new DataView(bytes.buffer), 0, type, size);
+  return bytes;
+}
+
+function matrixPrefix(arrayClass, rows, cols, name, dataLength) {
+  const bytes = new Uint8Array(8 + matrixPayloadLength(name.length, 0));
+  const view = new DataView(bytes.buffer);
+  writeTag(view, 0, MI_MATRIX, matrixPayloadLength(name.length, dataLength));
+  const flags = writeTag(view, 8, MI_UINT32, 8);
+  view.setUint32(flags, arrayClass, true);
+  const dims = writeTag(view, 24, MI_INT32, 8);
+  view.setInt32(dims, rows, true);
+  view.setInt32(dims + 4, cols, true);
+  writeAscii(bytes, writeTag(view, 40, MI_INT8, name.length), name);
+  return bytes;
+}
+
+function fieldNames() {
+  const bytes = new Uint8Array(STRUCT_FIELDS_LENGTH);
+  const view = new DataView(bytes.buffer);
+  view.setInt32(writeTag(view, 0, MI_INT32, 4), FIELD_WIDTH, true);
+  const start = writeTag(view, 8, MI_INT8, FIELD_WIDTH * FIELDS.length);
+  for (let i = 0; i < FIELDS.length; i++) writeAscii(bytes, start + i * FIELD_WIDTH, FIELDS[i]);
+  return bytes;
+}
+
+function putUtf8(bytes, index, codePoint, width) {
+  if (codePoint >= 0xd800 && codePoint <= 0xdfff) codePoint = 0xfffd;
+  if (width === 1) {
+    bytes[index] = codePoint;
+    return;
+  }
+  for (let i = index + width - 1; i > index; i--) {
+    bytes[i] = 0x80 | (codePoint & 0x3f);
+    codePoint >>= 6;
+  }
+  bytes[index] = (0xff << (8 - width)) | codePoint;
+}
+
+function* charMatrix({ str, size }) {
+  yield matrixPrefix(MX_CHAR, 1, str.length, '', elementLength(size));
+  const inline = size <= 4;
+  if (!inline) yield tag(MI_UTF8, size);
+  let remaining = size;
+  let bytes = inline ? tag(MI_UTF8, size) : new Uint8Array(Math.min(remaining, PART_LIMIT));
+  let position = inline ? 4 : 0;
+  for (const char of str) {
+    const codePoint = char.codePointAt(0);
+    const width = utf8Width(codePoint);
+    if (position + width > bytes.length) {
+      yield bytes.subarray(0, position);
+      remaining -= position;
+      bytes = new Uint8Array(Math.min(remaining, PART_LIMIT));
+      position = 0;
+    }
+    putUtf8(bytes, position, codePoint, width);
+    position += width;
+  }
+  yield bytes;
+  if (!inline && padding(size)) yield new Uint8Array(padding(size));
+}
+
+function* scalarMatrix(value) {
+  yield matrixPrefix(MX_DOUBLE, 1, 1, '', elementLength(8));
+  const bytes = new Uint8Array(16);
+  const view = new DataView(bytes.buffer);
+  view.setFloat64(writeTag(view, 0, MI_DOUBLE, 8), value, true);
+  yield bytes;
+}
+
+function* waveformMatrix(trace, range, dt, withTime) {
+  const { count, rows, first } = range;
+  const { raw, gain, offset, segmentCount } = trace;
+  yield matrixPrefix(MX_DOUBLE, rows, segmentCount, '', elementLength(8 * count));
+  yield tag(MI_DOUBLE, 8 * count);
+  if (!count) return;
+
+  const doublesPerPart = PART_LIMIT / 8;
+  let row = 0;
+  let segment = 0;
+  let time = withTime ? firstTime(trace, segment, first, dt) : 0;
+  for (let start = 0; start < count; start += doublesPerPart) {
+    const size = Math.min(doublesPerPart, count - start);
+    const part = new Uint8Array(8 * size);
+    const view = new DataView(part.buffer);
+    if (withTime) {
+      for (let i = 0; i < size; i++) {
+        view.setFloat64(8 * i, time, true);
+        if (++row === rows && ++segment < segmentCount) {
+          time = segmentOrigin(trace, segment);
+          row = 0;
+        } else {
+          time += dt;
+        }
+      }
+    } else {
+      for (let i = 0; i < size; i++) view.setFloat64(8 * i, gain * raw[first + start + i] - offset, true);
+    }
+    yield part;
+  }
+}
+
+export function matParts(items, options = {}) {
+  matByteLength(items);
+  checkOptions(options);
+  const { now = new Date() } = options;
+  const header = makeHeader(now);
+  const taken = new Set();
+  const layouts = items.map((item) => {
+    checkTrace(item.trace);
+    return matLayout(item, taken);
+  });
+  return writeMat(layouts, header);
+}
+
+function* writeMat(layouts, header) {
+  yield header;
+  for (const { trace, variable, range, chars, dataLength } of layouts) {
+    const dt = nominalInterval(trace.dt);
+    yield matrixPrefix(MX_STRUCT, 1, 1, variable, dataLength);
+    yield fieldNames();
+    yield* waveformMatrix(trace, range, dt, true);
+    yield* waveformMatrix(trace, range, dt, false);
+    yield* scalarMatrix(dt);
+    yield* scalarMatrix(trace.t0);
+    for (const str of chars) yield* charMatrix(str);
+  }
+}

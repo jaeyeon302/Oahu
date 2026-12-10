@@ -1,0 +1,160 @@
+// Min/max level-of-detail pyramid for raw waveform codes (Int8/Int16). DOM-free.
+//
+// Level k (k >= 1) stores one [min, max] pair per FACTOR^k raw samples, interleaved in an
+// Int16Array: [min0, max0, min1, max1, ...]. Raw codes are kept (not physical values) so the
+// GPU can apply gain/offset in the shader and the pyramid stays 1/FACTOR^k * 2 of the raw size.
+//
+// The builder is incremental: feed samples in order, in chunks of any size, so a trace never
+// has to be resident as a whole (LNB files have no size limit).
+
+export const LOD_FACTOR = 8;
+
+/** Number of [min,max] pairs at `level` for `count` samples. */
+export function pairCount(count, level, factor = LOD_FACTOR) {
+  return Math.ceil(count / factor ** level);
+}
+
+export class PyramidBuilder {
+  /**
+   * @param {number} count     Total number of samples that will be pushed.
+   * @param {object} [o]
+   * @param {number} [o.factor=8]
+   * @param {number} [o.keepFrom=1]  Lowest level to keep in memory (levels below are only used
+   *                                 to build higher ones). Use 2 or 3 for very large traces.
+   * @param {number} [o.topPairs=1024] Stop adding levels once a level has at most this many pairs.
+   */
+  constructor(count, o = {}) {
+    this.count = count;
+    this.factor = o.factor ?? LOD_FACTOR;
+    this.keepFrom = Math.max(1, o.keepFrom ?? 1);
+    const topPairs = o.topPairs ?? 1024;
+    // Decide the levels up front so every level can be filled while streaming.
+    this.levelCount = 1;
+    while (pairCount(count, this.levelCount, this.factor) > topPairs) this.levelCount++;
+    this.levels = [];       // levels[k] = Int16Array of pairs (undefined when not kept), k >= 1
+    this.cursor = [];       // next pair index per level
+    this.acc = [];          // running [min, max, filled] per level
+    for (let k = 1; k <= this.levelCount; k++) {
+      if (k >= this.keepFrom) this.levels[k] = new Int16Array(2 * pairCount(count, k, this.factor));
+      this.cursor[k] = 0;
+      this.acc[k] = [32767, -32768, 0];
+    }
+    this.pushed = 0;
+  }
+
+  /** Feed the next raw samples (Int8Array/Int16Array/number[]). */
+  push(samples) {
+    const f = this.factor;
+    const a1 = this.acc[1];
+    let mn = a1[0], mx = a1[1], filled = a1[2];
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i];
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+      if (++filled === f) {
+        this._emit(1, mn, mx);
+        mn = 32767; mx = -32768; filled = 0;
+      }
+    }
+    a1[0] = mn; a1[1] = mx; a1[2] = filled;
+    this.pushed += samples.length;
+  }
+
+  /** Flush partial blocks. Call once after the last push. Returns `this`. */
+  finish() {
+    // Bottom-up: emitting a partial block at level k adds one child to level k+1, which is
+    // then flushed in the next iteration (or cascades if that completed a full block).
+    for (let k = 1; k <= this.levelCount; k++) {
+      const a = this.acc[k];
+      if (a[2] > 0) {
+        const mn = a[0], mx = a[1];
+        a[0] = 32767; a[1] = -32768; a[2] = 0;
+        this._emit(k, mn, mx);
+      }
+    }
+    return this;
+  }
+
+  _store(k, mn, mx) {
+    const arr = this.levels[k];
+    if (arr) {
+      const j = this.cursor[k] * 2;
+      arr[j] = mn;
+      arr[j + 1] = mx;
+    }
+    this.cursor[k]++;
+  }
+
+  _emit(k, mn, mx) {
+    this._store(k, mn, mx);
+    if (k < this.levelCount) {
+      const a = this.acc[k + 1];
+      if (mn < a[0]) a[0] = mn;
+      if (mx > a[1]) a[1] = mx;
+      if (++a[2] === this.factor) {
+        const pmn = a[0], pmx = a[1];
+        a[0] = 32767; a[1] = -32768; a[2] = 0;
+        this._emit(k + 1, pmn, pmx);
+      }
+    }
+  }
+
+  /** The finished pyramid. */
+  result() {
+    return { count: this.count, factor: this.factor, keepFrom: this.keepFrom, levelCount: this.levelCount, levels: this.levels };
+  }
+}
+
+/** Build a whole pyramid from samples already in memory. */
+export function buildPyramid(raw, o = {}) {
+  const b = new PyramidBuilder(raw.length, o);
+  b.push(raw);
+  return b.finish().result();
+}
+
+/**
+ * Pick the pyramid level for a view: the coarsest kept level whose blocks are still at most
+ * half a pixel column wide, so every column spans at least two pairs. Returns 0 when raw
+ * samples should be drawn instead (fewer than 2*factor samples per column).
+ */
+export function chooseLevel(pyr, samplesPerColumn) {
+  let level = 0;
+  for (let k = 1; k <= pyr.levelCount; k++) {
+    if (pyr.factor ** k * 2 > samplesPerColumn) break;
+    if (pyr.levels[k]) level = k;
+  }
+  return level;
+}
+
+/**
+ * Per-pixel-column envelope of the sample range [start, end) from pyramid `level` (>= 1).
+ * Column c covers samples [start + c*w, start + (c+1)*w), w = (end-start)/columns. Blocks that
+ * straddle a column edge are included in both columns, so the envelope never misses a peak
+ * (it may extend by at most one block, which is less than half a column by chooseLevel).
+ * Writes [min, max] raw codes into `out` (Int16Array of length >= 2*columns); columns with no
+ * data get min > max (32767, -32768). Returns `out`.
+ */
+export function columnEnvelope(pyr, level, start, end, columns, out = new Int16Array(2 * columns)) {
+  const data = pyr.levels[level];
+  if (!data) throw new Error(`pyramid level ${level} is not kept`);
+  const block = pyr.factor ** level;
+  const pairs = data.length / 2;
+  const w = (end - start) / columns;
+  for (let c = 0; c < columns; c++) {
+    const s0 = Math.max(0, start + c * w);
+    const s1 = Math.min(pyr.count, start + (c + 1) * w);
+    let mn = 32767, mx = -32768;
+    if (s1 > s0) {
+      const p0 = Math.floor(s0 / block);
+      const p1 = Math.min(pairs, Math.ceil(s1 / block));
+      for (let p = p0; p < p1; p++) {
+        const a = data[2 * p], b = data[2 * p + 1];
+        if (a < mn) mn = a;
+        if (b > mx) mx = b;
+      }
+    }
+    out[2 * c] = mn;
+    out[2 * c + 1] = mx;
+  }
+  return out;
+}

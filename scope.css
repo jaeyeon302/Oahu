@@ -1,0 +1,30 @@
+/* Oscilloscope view (js/scope.js). White plots, MAUI-like descriptor strip. */
+.panel-scope { display: flex; flex-direction: column; gap: 8px; }
+.scope-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.scope-hint { margin: 0; font-size: 12px; }
+/* Two classes so this wins over `.scope { height: 100% }` below (the view adds .scope to the root). */
+.panel-scope .scope-root { height: max(480px, calc(100vh - 220px)); border: 1px solid #e6e6e6; }
+.scope { display: flex; flex-direction: column; min-height: 0; height: 100%; background: #fff; }
+.scope-stage { position: relative; flex: 1 1 auto; min-height: 240px; }
+.scope-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.scope-overlay { touch-action: none; cursor: crosshair; }
+
+.scope-descriptors {
+  display: flex; gap: 3px; padding: 6px 8px; overflow-x: auto; flex: 0 0 auto;
+  border-top: 1px solid #e6e6e6; background: #fff;
+}
+.descriptor {
+  display: flex; flex-direction: column; min-width: 88px; padding: 0; border: 0; border-radius: 0;
+  background: #444444; color: #fff; text-align: left; cursor: pointer; font: inherit;
+}
+.descriptor:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+.descriptor-head {
+  display: flex; flex-direction: column; padding: 3px 6px; color: #000;
+  font-weight: 700; font-size: 12px; line-height: 1.25;
+}
+.descriptor-sub { font-weight: 400; font-size: 11px; min-height: 1.25em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+.descriptor-body {
+  padding: 3px 6px; font-size: 12px; text-align: right;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums;
+}
+.descriptor.is-selected { background: #2b4e6a; outline: 2px solid #178be9; outline-offset: -2px; }
