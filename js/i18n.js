@@ -141,6 +141,7 @@ export const dictionaries = {
     'scope.loadError': 'Trace {name} could not be read: {message}',
     'scope.imageNoRoom': 'the panes have no room on the screen. Make the window larger.',
     'scope.workerError': 'the trace reader (a web worker) could not start or stopped. Check the network connection and reload the page.',
+    'scope.fontError': 'The LaTeX font (New Computer Modern) could not be loaded, so the panes use Times New Roman for now. Check the network connection: the font is loaded again the next time you choose LaTeX or save an image.',
     'scope.readFailed': 'read failed', // a pane legend: in place of the trace's value per division
     'scope.contextLost': 'The waveforms cannot be drawn right now: the browser lost its graphics (WebGL) context. They come back when the browser restores it. If they do not, save an LNB session and open the file again.',
     'traces.hint': 'Expand a row to see every field of its WAVEDESC header.',
@@ -344,6 +345,7 @@ export const dictionaries = {
     'scope.loadError': '{name} 트레이스를 읽지 못했습니다: {message}',
     'scope.imageNoRoom': '화면에 Pane을 그릴 자리가 없습니다. 창을 키우세요.',
     'scope.workerError': '트레이스를 읽는 작업(웹 워커)을 시작하지 못했거나 작업이 멈췄습니다. 네트워크 연결을 확인하고 페이지를 다시 불러오세요.',
+    'scope.fontError': 'LaTeX 글꼴(New Computer Modern)을 불러오지 못해 Pane에 우선 Times New Roman을 씁니다. 네트워크 연결을 확인하세요. 다음에 LaTeX를 고르거나 이미지를 저장할 때 글꼴을 다시 불러옵니다.',
     'scope.readFailed': '읽기 실패',
     'scope.contextLost': '브라우저가 그래픽(WebGL) 컨텍스트를 잃어 지금은 파형을 그릴 수 없습니다. 브라우저가 컨텍스트를 되살리면 다시 그려집니다. 되살아나지 않으면 LNB 세션을 저장한 뒤 파일을 다시 여세요.',
     'traces.hint': '행을 펼치면 해당 트레이스의 WAVEDESC 헤더 값을 모두 볼 수 있습니다.',

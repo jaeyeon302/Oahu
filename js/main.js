@@ -633,15 +633,22 @@ async function readAllTraces(doc, blob) {
   return traces;
 }
 
+// The scope view Save ▸ Image is making a picture of, while it does: it can wait (the LaTeX pane
+// font's files are fetched first). Meanwhile the item is greyed out and the cursor shows progress.
+let imageView = null;
+
 /**
  * Save ▸ Image: what the Scope tab shows (panes with annotations, legends and zero levels, and
  * the descriptor strip) as a PNG at twice the CSS resolution, at once, named after the notebook
- * (or the first .trc file).
+ * (or the first .trc file). One at a time.
  */
 async function saveImage() {
   const view = scope;
-  if (!view) return;
+  if (!view || imageView === view) return;
   const name = imageFileName(store.get().file?.names[0]);
+  imageView = view;
+  document.documentElement.classList.add('is-saving-image');
+  syncFileMenus();
   try {
     // The picture is the Scope tab: from another tab it is shown first (hidden, it has no size).
     if (store.get().tab !== 'scope') {
@@ -655,6 +662,12 @@ async function saveImage() {
     const key = e?.i18nKey; // the app's own message (no room, lost context): in the current language
     if (key) showNotice((tr) => tr('error.image', { detail: tr(key) }));
     else showError('error.image', { detail: messageOf(e) });
+  } finally {
+    if (imageView === view) {
+      imageView = null;
+      document.documentElement.classList.remove('is-saving-image');
+    }
+    syncFileMenus();
   }
 }
 
@@ -1286,7 +1299,8 @@ function syncFileMenus() {
   const { doc, reading } = store.get();
   for (const item of document.querySelectorAll('.menu-list [data-action]')) {
     const { action } = item.dataset;
-    const enabled = action === 'open-file' || Boolean(scope) || (action === 'save-data' && Boolean(doc) && !reading);
+    const enabled = action === 'open-file' || (action === 'save-image' ? Boolean(scope) && imageView !== scope
+      : Boolean(scope) || (action === 'save-data' && Boolean(doc) && !reading));
     item.setAttribute('aria-disabled', String(!enabled));
   }
 }

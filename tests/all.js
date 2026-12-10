@@ -36,6 +36,7 @@ import './xyzpane.test.js';
 import './open-files.test.js';
 import './parser-messages.test.js';
 import './trace-store.test.js';
+import './pane-font.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

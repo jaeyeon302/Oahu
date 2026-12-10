@@ -190,6 +190,8 @@ function sharedRenderer() {
  * @param {() => void} o.schedule              redraw the scope
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(size:number) => string} o.font
+ * @param {() => string} [o.fontFamily]  CSS font family of the 3D views' axis labels and read-out
+ *        (the panes' font); after a change call restyle()
  * @param {() => void} [o.onEdit]               a setting an LNB session keeps was changed in a
  *        pane's toolbar (perspective, dots, 1:1, All); the camera (views, rotate, zoom) is not one
  * @param {(p:number) => ({x:number,y:number,w:number,h:number}|null)} [o.legendBox]  pane p's
@@ -261,7 +263,7 @@ export function createXYZPanes(o) {
     sharedRenderer()
       .then((renderer) => {
         useRenderer(renderer);
-        return view.disposed ? null : createPlot3D({ canvas, renderer, t: o.t });
+        return view.disposed ? null : createPlot3D({ canvas, renderer, t: o.t, fontFamily: o.fontFamily });
       })
       .then((plot) => {
         if (!plot) return;
@@ -670,6 +672,10 @@ export function createXYZPanes(o) {
     },
     /** True while the 3D panes cannot be drawn: the shared renderer's WebGL context is lost. */
     contextLost,
+    /** The panes' font changed (o.fontFamily) or a font loaded: the views draw their labels again. */
+    restyle() {
+      for (const view of views.values()) view.plot?.render();
+    },
     dispose() {
       watch.abort();
       for (const view of [...views.values()]) unmount(view);

@@ -107,8 +107,11 @@ const MIN_FONT_SIZE = 8;
 const MAX_FONT_SIZE = 72;
 const DEFAULT_FONT_SIZE = 14;
 const FILL_ALPHA = '1F'; // The nearest 8-bit alpha to 12%.
+// The layer's default font, and always that of its properties bar (app controls). The host may
+// draw labels and text boxes in another one (o.fontFamily: the scope's pane font, pane-font.js);
+// text boxes keep this one in their saved fontFamily, which is not used for drawing them.
 const FONT_FAMILY = '"Pretendard Variable", "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
-const labelFont = size => `${size}px ${FONT_FAMILY}`;
+const labelFont = (size, family = FONT_FAMILY) => `${size}px ${family}`;
 const LABEL_FONT = labelFont(DEFAULT_FONT_SIZE);
 // 'line' draws an arrow item with heads 'none'. Division labels (kind 'divlabel') are no longer
 // made by a tool, but saved ones still load, draw, move and can be edited.
@@ -220,7 +223,8 @@ function labelRuns(text, math, formula, exPx) {
   });
 }
 
-function describe(item, panes, measure, valueAt, typeset) {
+/** Geometry of `item` with its labels measured in CSS font family `family` (the layer's describe). */
+function describeIn(family, item, panes, measure, valueAt, typeset) {
   if (item.from) {
     const fromPane = panes.get(item.from.pane);
     const toPane = panes.get(item.to.pane);
@@ -260,7 +264,7 @@ function describe(item, panes, measure, valueAt, typeset) {
   const text = labelText(item, pane);
   if (!text) return null;
   const fontSize = fontSizeOf(item);
-  const font = labelFont(fontSize);
+  const font = labelFont(fontSize, family);
   measure.font = font;
   const scope = item.kind === 'scopelabel';
   const pad = scope ? 4 : 0;
@@ -482,10 +486,13 @@ export function duplicatePlacement(item, panes, offset = DUPLICATE_OFFSET) {
  * @param {() => boolean} [o.keysEnabled]  false while the host's keys belong elsewhere (another
  *        tab, a popover or menu): no Delete, Undo/Redo or Escape. The layer itself also ignores
  *        keys while its container is not shown or a <dialog> it is not in is open.
+ * @param {() => string} [o.fontFamily]  CSS font family of the labels and text boxes, asked at each
+ *        render (render() after a change); every text box is drawn in it, whatever its saved
+ *        fontFamily says
  */
 export function createAnnotationLayer(container, {
   annotations, getPanes, valueAt = () => null, t = key => I18N.en[key] ?? key, onChange, isReserved,
-  keysEnabled = () => true,
+  keysEnabled = () => true, fontFamily = () => FONT_FAMILY,
 }) {
   const doc = container.ownerDocument;
   const view = doc.defaultView;
@@ -512,6 +519,9 @@ export function createAnnotationLayer(container, {
   vectorFocus.style.position = 'absolute';
   vectorFocus.hidden = true;
   const measure = doc.createElement('canvas').getContext('2d');
+  // Every geometry the layer works out has its labels measured in the font they are drawn in.
+  const describe = (item, panes, measure, valueAt, typeset) =>
+    describeIn(fontFamily(), item, panes, measure, valueAt, typeset);
 
   // Formulas in scope labels: typeset once per TeX (cache shared with the descriptor strip); a
   // label shows the raw "$..$" until its formula is ready, then the layer draws again.
@@ -881,7 +891,7 @@ export function createAnnotationLayer(container, {
 
   function showText(item, { at, frames: [pane] }, order) {
     const { x, y, w, h } = pane.rect;
-    const box = { ...deserialize(item.box), x: at.x - x, y: at.y - y };
+    const box = { ...deserialize(item.box), x: at.x - x, y: at.y - y, fontFamily: fontFamily() };
     let entry = textViews.get(item.id);
     if (entry && box.id !== entry.editor.box.id) {
       removeTextView(item.id);
@@ -962,7 +972,7 @@ export function createAnnotationLayer(container, {
     const pane = panes.get(item.at?.pane);
     const at = pane && anchorToPoint(item.at, pane);
     if (!at) return item;
-    const box = deserialize(item.box);
+    const box = { ...deserialize(item.box), fontFamily: fontFamily() };
     const size = measureTextBox(measure, box);
     const width = size.width;
     // Room for stacked formulas, which typeset taller than their raw text.
@@ -1077,7 +1087,8 @@ export function createAnnotationLayer(container, {
     input.placeholder = divLabelText({ ...item, text: null }, paneMap().get(item.pane));
     input.setAttribute('aria-label', translate('annotate.override'));
     Object.assign(input.style, {
-      position: 'absolute', pointerEvents: 'auto', font: LABEL_FONT, background: '#FFFFFF', color: COLOR,
+      position: 'absolute', pointerEvents: 'auto', font: labelFont(DEFAULT_FONT_SIZE, fontFamily()),
+      background: '#FFFFFF', color: COLOR,
       border: `1px solid ${COLOR}`, outline: `1px solid ${ACCENT}`, borderRadius: '0', zIndex: '2',
     });
     override = { input, id: item.id };
@@ -1473,7 +1484,7 @@ export function createAnnotationLayer(container, {
         const pane = panes.get(item.at?.pane);
         if (pane && (item.kind === 'divlabel' || item.kind === 'scopelabel')) {
           const text = labelText(item, pane);
-          const font = labelFont(fontSizeOf(item));
+          const font = labelFont(fontSizeOf(item), fontFamily());
           if (text) fonts.set(font, (fonts.get(font) ?? '') + text);
         }
       }
@@ -1497,7 +1508,7 @@ export function createAnnotationLayer(container, {
         }
         const clip = new view.Path2D(geometry.frames.map(frame => rectPath(frame.rect)).join(' '));
         if (item.kind === 'text') {
-          textBoxes.push({ box: { ...deserialize(item.box), ...geometry.at }, clip });
+          textBoxes.push({ box: { ...deserialize(item.box), ...geometry.at, fontFamily: fontFamily() }, clip });
           continue;
         }
         ctx.save();

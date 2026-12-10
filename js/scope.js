@@ -42,6 +42,7 @@ import {
 import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
 import { DEFAULT_GRID_DOTS, gridDotsOf, snapGridDots } from './display-options.js';
+import { DEFAULT_PANE_FONT, isPaneFont, loadPaneFont, paneFontFamily, paneFontLoaded } from './pane-font.js';
 
 /**
  * Trace colours as shown on the scope, recovered from the notebook's ScreenDump.png.
@@ -68,9 +69,6 @@ export async function screenColors(doc, lss) {
   }
 }
 
-const FONT_FAMILY = '"Pretendard Variable", "Helvetica Neue", Arial, sans-serif';
-const legendFont = (size) => `${size}px ${FONT_FAMILY}`;
-const zeroFont = (size) => `600 ${size}px ${FONT_FAMILY}`;
 const LEGEND = { pad: 3, inset: 4, alpha: 0.85 };
 /** The zoom area (R15): grey at 85% transparency, no border. */
 const ZOOM_AREA_FILL = 'rgba(128,128,128,0.15)';
@@ -95,8 +93,8 @@ const NAME_MAPS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame
  * @param {Object<string,string>} [o.colors]  recovered colours by trace name
  * @param {(key:string, vars?:Object) => string} [o.t]  i18n
  * @param {(msg:string, text:(t:Function) => string) => void} [o.onStatus]  a trace could not be
- *           read: msg, and text(t) that gives it in the language of t (the whole message, for a
- *           banner of its own; it follows a language change)
+ *           read, or the LaTeX pane font could not be loaded: msg, and text(t) that gives it in the
+ *           language of t (the whole message, for a banner of its own; it follows a language change)
  * @param {() => boolean} [o.keysEnabled]  false while the annotation keys belong elsewhere
  * @param {(name:string|null) => void} [o.onTraceChange]  something an LNB session keeps was changed:
  *        about trace `name`, or (null) a legend or timebase setting applied in its popover or a 3D
@@ -166,7 +164,13 @@ export function createScopeView(container, o) {
     legendFontSize: LEGEND_FONT_SIZE, // px, every pane legend and the zero-level names
     paneKind: {},           // pane index -> {kind: 'xy', x, y} (panes.js); absent: a time pane
     gridDots: DEFAULT_GRID_DOTS, // % opacity of the dotted division lines of time and XY panes (display-options.js)
+    paneFont: DEFAULT_PANE_FONT, // font of every text on the panes (pane-font.js): 'sans' | 'latex' | 'times'
   };
+  // The family the panes' texts are drawn in: state.paneFont's once its faces are loaded (see
+  // usePaneFont), so no text is drawn in a stand-in face and laid out again a moment later.
+  let paneFamily = paneFontFamily(DEFAULT_PANE_FONT);
+  const legendFont = (size) => `${size}px ${paneFamily}`;
+  const zeroFont = (size) => `600 ${size}px ${paneFamily}`;
   /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
   const legendBounds = [];
   // The pane chosen for each trace: its Setup.lss pane, else where the user dropped it, a session
@@ -189,6 +193,7 @@ export function createScopeView(container, o) {
   // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
   const xyz = createXYZPanes({
     overlay, ctx, state, t, windowOf, displayName, load, schedule, font: legendFont,
+    fontFamily: () => paneFamily, // the 3D views' axis labels and read-out
     unitOf: (n) => unitOf(n),
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
@@ -265,6 +270,7 @@ export function createScopeView(container, o) {
     // A legend opens its settings instead; Alt/Option + press pans the panes with any tool.
     isReserved: (point, e) => legendAt(point.x, point.y) >= 0 || e?.altKey === true,
     keysEnabled: o.keysEnabled, // the host: Scope tab shown, no popover or menu open
+    fontFamily: () => paneFamily, // trace labels and text boxes, in the panes' font
   });
 
   // ---- time windows ---------------------------------------------------------------------------
@@ -924,7 +930,7 @@ export function createScopeView(container, o) {
     }
     return exPx.get(size);
   }
-  const onFonts = () => { exPx.clear(); schedule(); };
+  const onFonts = () => { exPx.clear(); xyz.restyle(); schedule(); };
   document.fonts?.addEventListener('loadingdone', onFonts);
   // Run after each frame: Safari never fires 'loadingdone', so fonts the frame started loading
   // (Pretendard, a Hangul subset) redraw the legends once ready.
@@ -1367,6 +1373,71 @@ export function createScopeView(container, o) {
     const count = state.grid.rows * state.grid.cols;
     const list = Array.isArray(state.zeroLevels) ? state.zeroLevels : [];
     state.zeroLevels = [...new Set(list.filter((p) => Number.isInteger(p) && p >= 0 && p < count))].sort((a, b) => a - b);
+  }
+
+  // ---- pane font ------------------------------------------------------------------------------
+  // One font for every text drawn on the panes (pane-font.js): legends, zero levels, XY and 3D
+  // labels and read-outs, trace labels, text boxes. Not undoable, like the legends' font size; a
+  // change is unsaved work. New Computer Modern ('latex') is fetched the first time it is chosen:
+  // the panes switch to it once its faces are loaded, and Save ▸ Image waits for that (fontShown).
+  // When its files cannot be fetched (offline, a network error) the panes draw in Times New Roman
+  // meanwhile and a banner says so; they are fetched again the next time LaTeX is chosen or set by
+  // a session or preset, and when an image is saved.
+
+  let fontTicket = 0;
+  let fontReady = Promise.resolve(); // settles when the font chosen last shows, or another is chosen
+  let endFontWait = () => {};        // settles fontReady now (another font is chosen)
+  let fontFailed = false; // the 'latex' faces could not be loaded, and have not been since (said once)
+  /** Draw in state.paneFont (an unknown value: the default) as soon as its faces are there. */
+  function usePaneFont() {
+    if (!isPaneFont(state.paneFont)) state.paneFont = DEFAULT_PANE_FONT;
+    const name = state.paneFont;
+    const ticket = ++fontTicket;
+    const show = (loaded = true) => {
+      if (disposed || ticket !== fontTicket) return;
+      if (!loaded && !fontFailed) {
+        const text = (tr) => tr('scope.fontError');
+        o.onStatus?.(text(t), text);
+      }
+      if (name === 'latex') fontFailed = !loaded;
+      // Without its faces 'latex' is drawn in the 'times' list (as its own list falls back to it).
+      const family = paneFontFamily(loaded ? name : 'times');
+      if (family === paneFamily) return;
+      paneFamily = family;
+      exPx.clear();     // formulas are sized in ex of the legend font
+      xyz.restyle();    // the 3D views draw their labels again
+      schedule();       // legends, zero levels, XY texts, annotations (layer.render)
+    };
+    endFontWait();
+    if (paneFontLoaded(name)) {
+      show();
+      fontReady = Promise.resolve();
+      endFontWait = () => {};
+    } else {
+      fontReady = Promise.race([loadPaneFont(name).then(show), new Promise((resolve) => { endFontWait = resolve; })]);
+    }
+  }
+
+  /** Settles once the font chosen last is the one drawn (its faces loaded, or they failed to). */
+  async function fontShown() {
+    for (let ready; ready !== fontReady;) {
+      ready = fontReady;
+      await ready;
+    }
+  }
+
+  /**
+   * Choose the pane font ('sans' | 'latex' | 'times'); false for another value (nothing changes).
+   * The font in use again: nothing changes, but faces that could not be loaded are tried again.
+   */
+  function setPaneFont(name) {
+    if (!isPaneFont(name)) return false;
+    const changed = name !== state.paneFont;
+    if (!changed && paneFontLoaded(name)) return true;
+    state.paneFont = name;
+    usePaneFont();
+    if (changed) o.onTraceChange?.(null); // unsaved work, as a legend font size applied in its popover
+    return true;
   }
 
   // ---- descriptor strip --------------------------------------------------------------------
@@ -2126,6 +2197,10 @@ export function createScopeView(container, o) {
       : xyz.contextLost() ? 'xyz.imageLost' : null);
     const lost = (key) => Object.assign(new Error(t(key)), { i18nKey: key });
     if (lostKey()) throw lost(lostKey());
+    // The pane font's faces (New Computer Modern is fetched when first chosen; files that could not
+    // be fetched are tried again now), for the font chosen last: it can change while this waits.
+    if (!paneFontLoaded(state.paneFont)) usePaneFont();
+    await fontShown();
     await prepareLegends(scale);
     if (lostKey()) throw lost(lostKey()); // lost while the formulas were drawn
     const model = stripModel();
@@ -2248,7 +2323,7 @@ export function createScopeView(container, o) {
      * Apply a saved state patch (session/preset, preset.js applySession/applyPreset): grid, panes,
      * visibility, colours, frames, view, aliases, zero levels and legend corners and arrangements
      * (kept only for panes the grid has), legend font size, the grid dots' opacity (`gridDots`;
-     * not valid: the default); then (R15 sessions) the own time
+     * not valid: the default), pane font; then (R15 sessions) the own time
      * windows (`window`: authoritative for the notebook's non-channel traces) and last the zoom
      * traces (`zooms`: the current ones are dropped, these added; a missing frame comes from the
      * source when it loads). A session's `chosenPane` (trace -> pane) and `paneKindsAside` (pane ->
@@ -2270,6 +2345,8 @@ export function createScopeView(container, o) {
       const paneOfBefore = state.paneOf;
       // A session's panes replace the set-aside ones (by those it set aside, when it kept them).
       if (rest.paneKind) paneKindsAside = isObject(aside) ? { ...aside } : {};
+      // The pane font: an unknown name keeps the current one (pane-font.js).
+      if (Object.hasOwn(rest, 'paneFont') && !isPaneFont(rest.paneFont)) delete rest.paneFont;
       Object.assign(state, rest);
       for (const k of NAME_MAPS) if (isObject(rest[k])) state[k] = nameMap(rest[k]);
       // Panes a session set are chosen, unless only moved into its grid (choosePanes); a session
@@ -2324,6 +2401,7 @@ export function createScopeView(container, o) {
       keepZeroLevels();
       keepLegendSettings();
       if (gridDotsOf(state.gridDots) === null) state.gridDots = DEFAULT_GRID_DOTS; // (a preset's or session's is valid)
+      usePaneFont();
       state.paneKind = keepPaneKinds(state.paneKind, state.grid.rows * state.grid.cols, paneKindsAside);
       // A session without panes (saved before pane types) keeps the current kinds: traces it moved
       // onto a last pane that is an XY or 3D pane go to a time pane.
@@ -2338,6 +2416,17 @@ export function createScopeView(container, o) {
       refreshStrip();
       schedule();
     },
+    /**
+     * Font of every text drawn on the panes: 'sans' (Pretendard, the default), 'latex' (New
+     * Computer Modern) or 'times' (Times New Roman), see pane-font.js. setPaneFont(name) applies it
+     * to all panes at once (as soon as its faces are loaded) and returns false for another name;
+     * not undoable, like the legends' font size, and a change is unsaved work (o.onTraceChange).
+     * Sessions and presets set it through applyState({paneFont}).
+     */
+    setPaneFont: (name) => setPaneFont(name),
+    paneFont: () => state.paneFont,
+    /** Settles once the pane font chosen last is the one drawn (its faces loaded, or they failed to). */
+    paneFontReady: () => fontShown(),
     /** Open the editor for a trace (name, scale, center, label). */
     editTrace: (name) => editTrace(name),
     /** Open the settings of pane p's legend (pane type, corner, arrangement, zero levels, font size). */

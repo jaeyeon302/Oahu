@@ -6,7 +6,8 @@ const GRID_COLOR = '#DADDE1';
 const EDGE_COLOR = '#8A9099';
 const TEXT_COLOR = '#212121';
 const WHITE = '#FFFFFF';
-const FONT = '11px "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Helvetica Neue", Arial, sans-serif';
+const FONT_SIZE = 11; // px, axis titles, tick labels and the read-out
+const FONT_FAMILY = '"Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Helvetica Neue", Arial, sans-serif';
 const DEG = Math.PI / 180;
 const POLE = 1e-6;
 const FOV = 35;
@@ -361,6 +362,7 @@ export async function createPlot3D({
   t = (key) => I18N.en[key] ?? key,
   onStateChange,
   onHover,
+  fontFamily = () => FONT_FAMILY, // CSS font family of the labels, asked again by render() (call it after a change)
 }) {
   const [THREE, { OrbitControls }] = await Promise.all([
     import('three'),
@@ -368,6 +370,10 @@ export async function createPlot3D({
   ]);
   const doc = canvas.ownerDocument;
   const win = doc.defaultView;
+  // The labels' canvas font (axis titles, ticks, read-out): FONT_SIZE px in fontFamily(), taken
+  // again by render(). Whatever measures or draws label text sets this one.
+  const labelFont = () => `${FONT_SIZE}px ${fontFamily()}`;
+  let FONT = labelFont();
   const visible = canvas.getContext('2d', { alpha: false });
   if (!visible) throw new Error('The plot canvas must provide a 2D context.');
   const baseCanvas = doc.createElement('canvas');
@@ -981,6 +987,7 @@ export async function createPlot3D({
   }
 
   function render() {
+    FONT = labelFont();
     sceneDirty = true;
     scheduleFrame();
   }
