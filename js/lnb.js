@@ -185,9 +185,11 @@ export async function openLnb(source) {
     entries.push(entry);
   }
 
-  const withExt = (ext) => entries.filter((e) => e.filename.toLowerCase().endsWith(ext));
+  // An entry reaching into the directory stays listed (with its warning) but is never picked.
+  const stored = entries.filter((e) => e.offset + e.size <= header.dirOffset);
+  const withExt = (ext) => stored.filter((e) => e.filename.toLowerCase().endsWith(ext));
   const named = (list, name) => list.find((e) => e.filename.toLowerCase() === name) ?? list[0] ?? null;
-  const traces = entries.filter((e) => e.type === 2 || e.filename.toLowerCase().endsWith('.trc'))
+  const traces = stored.filter((e) => e.type === 2 || e.filename.toLowerCase().endsWith('.trc'))
     .sort((a, b) => compareTraceNames(baseName(a.filename), baseName(b.filename)) || a.index - b.index);
   return {
     source,
@@ -196,18 +198,23 @@ export async function openLnb(source) {
     traces,
     setup: named(withExt('.lss'), 'setup.lss'),
     screenDump: named(withExt('.png'), 'screendump.png'),
-    record: entries.find((e) => e.filename.toLowerCase() === 'xportrecord.xml') ?? null,
+    record: stored.find((e) => e.filename.toLowerCase() === 'xportrecord.xml') ?? null,
     warnings,
   };
 }
 
 /**
- * Bytes of one stored file (exactly entry.size bytes).
+ * Bytes of one stored file (exactly entry.size bytes). Rejects an entry that reaches past the data
+ * area (into the directory of an .lnb, or past the end of a loose-.trc document, whose header is null).
  * @param {import('./types.js').LnbDocument} doc
  * @param {import('./types.js').LnbEntry} entry
  * @returns {Promise<Uint8Array>}
  */
-export function readEntry(doc, entry) {
+export async function readEntry(doc, entry) {
+  const dataEnd = doc.header ? doc.header.dirOffset : doc.source.size;
+  if (entry.offset + entry.size > dataEnd) {
+    throw new Error(`${entry.filename} extends past the end of the data area`);
+  }
   return doc.source.read(entry.offset, entry.size);
 }
 

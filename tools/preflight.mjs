@@ -76,7 +76,7 @@ const exactExists = (abs) => {
 };
 const REF = /(?:import\s[^'"`]*?from\s*|import\s*\(\s*|new URL\(\s*|\b(?:src|href)\s*=\s*)['"](\.{1,2}\/[^'"?#]+)/g;
 const broken = [];
-for (const f of published.filter((x) => /\.(js|mjs|html)$/.test(x) && !x.startsWith('tools/'))) {
+for (const f of published.filter((x) => /\.(js|mjs|html)$/.test(x) && (!x.startsWith('tools/') || x.startsWith('tools/bench/')))) {
   const text = readFileSync(join(ROOT, f), 'utf8');
   for (const m of text.matchAll(REF)) {
     const target = resolve(dirname(join(ROOT, f)), m[1]);

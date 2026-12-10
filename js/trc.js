@@ -108,11 +108,19 @@ function readString(bytes, start, length) {
  * stored as float32; the nominal value avoids a drift of up to ~1 sample over 20 M points.
  */
 function nominalFloat32(f) {
+  if (!Number.isFinite(f) || f === 0) return f;
+  const exponent = Number(f.toExponential().split('e')[1]);
   for (let digits = 1; digits <= 9; digits++) {
-    const v = Number(f.toPrecision(digits));
-    if (Math.fround(v) === f) return v;
+    const nearest = Number(f.toPrecision(digits));
+    if (Math.fround(nearest) === f) return nearest;
+    // At a power of two the float32 rounding interval is asymmetric, so the other adjacent decimal
+    // with the same digit count can round back when the nearest one does not (2^-96 -> 1.2621775e-29).
+    const place = exponent - digits + 1;
+    const coefficient = Math.round(nearest / 10 ** place);
+    const adjacent = Number(`${coefficient + (nearest < f ? 1 : -1)}e${place}`);
+    if (Math.fround(adjacent) === f) return adjacent;
   }
-  return f; // NaN or infinity
+  return f;
 }
 
 function findMarker(bytes) {
@@ -241,6 +249,13 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
 
   const count = h.WAVE_ARRAY_COUNT;
   if (count < 0) fail(`negative WAVE_ARRAY_COUNT (${count})`);
+  // A populated record needs a usable time axis and distinct physical levels.
+  if (count > 0 && (!Number.isFinite(h.HORIZ_INTERVAL) || h.HORIZ_INTERVAL <= 0)) {
+    fail(`HORIZ_INTERVAL must be finite and positive (got ${h.HORIZ_INTERVAL})`);
+  }
+  if (count > 0 && (!Number.isFinite(h.VERTICAL_GAIN) || h.VERTICAL_GAIN === 0)) {
+    fail(`VERTICAL_GAIN must be finite and nonzero (got ${h.VERTICAL_GAIN})`);
+  }
   if (count * bytesPerSample > h.WAVE_ARRAY_1) {
     fail(`WAVE_ARRAY_COUNT ${count} needs ${count * bytesPerSample} bytes, WAVE_ARRAY_1 has ${h.WAVE_ARRAY_1}`);
   }
@@ -272,10 +287,21 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
   if (h.TRIGTIME_ARRAY % TRIGTIME_ENTRY !== 0) {
     warnings.push(`TRIGTIME_ARRAY length ${h.TRIGTIME_ARRAY} is not a multiple of ${TRIGTIME_ENTRY}`);
   }
+  // Each segment of a populated sequence starts at its own trigger offset; HORIZ_OFFSET cannot stand in.
+  const triggerCount = Math.floor(h.TRIGTIME_ARRAY / TRIGTIME_ENTRY);
+  const needsOffsets = count > 0 && segmentCount > 1;
+  if (needsOffsets && triggerCount < segmentCount) {
+    fail(`TRIGTIME_ARRAY has ${triggerCount} entries for ${segmentCount} segments`);
+  }
   const segments = [];
-  for (let s = 0; s < Math.floor(h.TRIGTIME_ARRAY / TRIGTIME_ENTRY); s++) {
+  for (let s = 0; s < triggerCount; s++) {
     const p = trigStart + s * TRIGTIME_ENTRY;
-    segments.push({ triggerTime: dv.getFloat64(p, le), triggerOffset: dv.getFloat64(p + 8, le) });
+    const triggerOffset = dv.getFloat64(p + 8, le);
+    // segmentStart reads these offsets whenever TRIGTIME is present, even for one segment.
+    if (count > 0 && s < segmentCount && !Number.isFinite(triggerOffset)) {
+      fail(`TRIGTIME_ARRAY has a nonfinite trigger offset for segment ${s + 1}`);
+    }
+    segments.push({ triggerTime: dv.getFloat64(p, le), triggerOffset });
   }
   if (segments.length && segments.length !== segmentCount) {
     warnings.push(`TRIGTIME_ARRAY has ${segments.length} segments, SUBARRAY_COUNT says ${segmentCount}`);

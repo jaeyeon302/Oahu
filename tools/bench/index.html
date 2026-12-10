@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LabNotebook benchmark</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body { margin: 2rem auto; padding: 0 1rem; max-width: 88rem; color: #111; background: #fff; font: 1rem system-ui, sans-serif; }
+    #drop { display: block; padding: 1rem; border: 1px dashed #666; }
+    #drop.dragging { background: #eee; }
+    fieldset { margin: 1rem 0; }
+    fieldset label { display: inline-block; margin-right: 1rem; }
+    .table-wrap { overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: .45rem .55rem; border-bottom: 1px solid #ccc; text-align: right; }
+    th:first-child { text-align: left; }
+    tfoot { font-weight: bold; }
+  </style>
+  <script type="module" src="./bench.js"></script>
+</head>
+<body>
+  <h1>LabNotebook benchmark</h1>
+  <form id="controls">
+    <label id="drop">Choose or drop a LabNotebook (.lnb) file
+      <input id="file" type="file" accept=".lnb">
+    </label>
+    <fieldset>
+      <legend>Trace loading</legend>
+      <label><input id="sequential" type="checkbox" checked> Sequential</label>
+      <label><input id="concurrent" type="checkbox" checked> All at once</label>
+    </fieldset>
+    <button id="run" type="submit" disabled>Run benchmark</button>
+  </form>
+  <p id="status" role="status"></p>
+  <p id="notebook"></p>
+  <div id="results"></div>
+</body>
+</html>

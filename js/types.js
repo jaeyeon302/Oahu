@@ -40,10 +40,10 @@
  * An opened LabNotebook. Only the header and the directory are read when opening.
  * @typedef {Object} LnbDocument
  * @property {ByteSource} source
- * @property {LnbHeader} header
+ * @property {LnbHeader|null} header  null for loose .trc files opened as a notebook of traces.
  * @property {LnbEntry[]} entries      Directory order.
- * @property {LnbEntry[]} traces       *.trc entries, natural-sorted by kind then number: C1 < C2 < C10 < F1 < F2 < F10 < M1 < Z1; unknown kinds last, alphabetical.
- * @property {LnbEntry|null} setup     Setup.lss
+ * @property {LnbEntry[]} traces       *.trc entries inside the data area, natural-sorted by kind then number: C1 < C2 < C10 < F1 < F2 < F10 < M1 < Z1; unknown kinds last, alphabetical.
+ * @property {LnbEntry|null} setup     Setup.lss (setup, screenDump and record skip entries reaching into the directory)
  * @property {LnbEntry|null} screenDump ScreenDump.png
  * @property {LnbEntry|null} record    XPortRecord.xml
  * @property {string[]} warnings       e.g. checksum mismatch (never fatal).

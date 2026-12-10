@@ -20,6 +20,10 @@ import './export-dialog.test.js';
 import './descriptors.test.js';
 import './format.test.js';
 import './i18n-lint.test.js';
+import './lnb-edge.test.js';
+import './trc-edge.test.js';
+import './lss-edge.test.js';
+import './lnb-writer.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];
