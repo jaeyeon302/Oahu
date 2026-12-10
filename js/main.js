@@ -883,6 +883,7 @@ function render(s, prev) {
     document.documentElement.lang = s.lang;
     applyI18n(document.body);
     for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === s.lang));
+    $('landing')?.classList.add('is-translated'); // its credit shows once it is in the right language
   }
   setText($('status'), statusText(s));
   if (langChanged || s.errors !== prev.errors || s.gpu !== prev.gpu || Boolean(s.doc) !== Boolean(prev.doc)) renderBanners(s);

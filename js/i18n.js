@@ -173,6 +173,8 @@ export const dictionaries = {
     'unsaved.discard': 'Discard',
     'footer.before': 'This web Labnote viewer was prompted by ', // + the jaeyeonpark.kr link
     'footer.after': ' and implemented by Claude.',
+    'footer.maui.before': 'O‘ahu is an unofficial viewer. Teledyne LeCroy’s official LabNotebook software is ', // + the MAUI Studio link
+    'footer.maui.after': '.',
     'gpu.title': 'GPU acceleration (WebGL 2) is required.',
     'gpu.body': 'WebGL 2 is not available in this browser, so waveforms cannot be drawn. Check that hardware acceleration is turned on in the browser settings, or use one of the browsers below.',
     'gpu.browsers': 'Supported desktop browsers (a current version is recommended):',
@@ -354,6 +356,8 @@ export const dictionaries = {
     'unsaved.discard': '버리기',
     'footer.before': '이 웹 Labnote 뷰어는 ', // + the jaeyeonpark.kr link
     'footer.after': '의 요청으로 Claude가 구현했습니다.',
+    'footer.maui.before': 'O‘ahu는 비공식 뷰어입니다. Teledyne LeCroy의 공식 LabNotebook 소프트웨어는 ', // + the MAUI Studio link
+    'footer.maui.after': '입니다.',
     'gpu.title': 'GPU 가속(WebGL 2)이 필요합니다.',
     'gpu.body': '이 브라우저에서는 WebGL 2를 사용할 수 없어 파형을 그릴 수 없습니다. 브라우저 설정에서 하드웨어 가속이 켜져 있는지 확인하거나 아래 브라우저 중 하나를 사용하세요.',
     'gpu.browsers': '지원하는 데스크톱 브라우저 (최신 버전 권장):',

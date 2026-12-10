@@ -1,5 +1,7 @@
 # O‘ahu
 An independent, browser-based waveform analysis and visualization platform with native support for LeCroy LabNotebook files.
+It is not a Teledyne LeCroy product: Teledyne LeCroy's official software for LabNotebook files is
+[MAUI Studio](https://www.teledynelecroy.com/mauistudio/).
 
 Open the app at <https://www.jaeyeonpark.kr/Oahu/>. It is a static GitHub Pages site: nothing to
 install, and your files stay in your browser (see [Privacy](#privacy)).
