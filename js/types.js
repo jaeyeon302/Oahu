@@ -73,6 +73,8 @@
  * @property {string} hUnit            HORUNIT, e.g. "S".
  * @property {number} nominalBits      NOMINAL_BITS.
  * @property {{triggerTime: number, triggerOffset: number}[]} segments  From TRIGTIME_ARRAY; [] when absent.
+ * @property {boolean} triggerFallback  Some segments had no finite trigger offset (short block or NaN)
+ *   and start at HORIZ_OFFSET instead (with a warning); segments then has one entry per segment.
  * @property {Object<string, (number|string|null|Object)>} header  Every WAVEDESC field by its template name
  *           (e.g. header.PROBE_ATT); TRIGGER_TIME is {seconds, minutes, hours, days, months, year};
  *           decoded helpers such as TIMEBASE_PER_DIV may be null when unknown.

@@ -156,20 +156,38 @@ test('trc edge: a populated record rejects zero or nonfinite VERTICAL_GAIN', () 
   }
 });
 
-test('trc edge: sequence records need a finite trigger offset for each segment', () => {
+test('trc edge: segments with a missing or nonfinite trigger offset start at HORIZ_OFFSET, with a warning', () => {
+  const opts = { name: 'C1.trc' };
+  // Every case is still shown: header and full parse agree, every segment start is finite, the
+  // fallback segments start at t0 (HORIZ_OFFSET), and a warning names TRIGTIME_ARRAY.
+  const check = (bytes, starts, detail) => {
+    const header = parseTrcHeader(bytes, bytes.length, opts);
+    const trace = parseTrc(bytes, opts);
+    for (const tr of [header, trace]) {
+      assert.equal(tr.triggerFallback, true, `${detail}: triggerFallback`);
+      assert.ok(tr.warnings.some((w) => /TRIGTIME_ARRAY/.test(w)), `${detail}: warning`);
+    }
+    const t0 = trace.t0;
+    const got = starts.map((_, s) => timeAt(trace, s * trace.pointsPerSegment));
+    assert.deepEqual(got, starts.map((v) => (v === 't0' ? t0 : v)), `${detail}: segment starts`);
+  };
   const absent = buildTrc({ raw: [1, 2, 3, 4] });
   setDescriptorInt(absent, SUBARRAY_COUNT, 2);
-  assertInvalid(absent, /TRIGTIME_ARRAY/, 'no trigger-time block');
+  check(absent, ['t0', 't0'], 'no trigger-time block');
   const incomplete = buildTrc({ raw: [1, 2, 3, 4], trigTimes: [[0, -1]] });
   setDescriptorInt(incomplete, SUBARRAY_COUNT, 2);
-  assertInvalid(incomplete, /TRIGTIME_ARRAY/, 'one offset for two segments');
+  check(incomplete, [-1, 't0'], 'one offset for two segments');
   const nonfinite = buildTrc({ raw: [1, 2, 3, 4], segments: 2, trigTimes: [[0, -1], [1, NaN]] });
-  assertInvalid(nonfinite, /TRIGTIME_ARRAY/, 'second offset is NaN');
+  check(nonfinite, [-1, 't0'], 'second offset is NaN');
   const single = buildTrc({ raw: [1, 2, 3], trigTimes: [[0, NaN]] });
-  assertInvalid(single, /TRIGTIME_ARRAY/, 'one segment with a NaN offset');
+  check(single, ['t0'], 'one segment with a NaN offset');
   const reset = buildTrc({ raw: [1, 2, 3], trigTimes: [[0, Infinity], [1, 0]] });
   setDescriptorInt(reset, SUBARRAY_COUNT, 2);
-  assertInvalid(reset, /TRIGTIME_ARRAY/, 'SUBARRAY_COUNT reset to one, first offset infinite');
+  check(reset, ['t0'], 'SUBARRAY_COUNT reset to one, first offset infinite');
+  // A complete, finite block needs no fallback.
+  const fine = parseTrc(buildTrc({ raw: [1, 2, 3, 4], segments: 2, trigTimes: [[0, -1], [1, -2]] }), opts);
+  assert.equal(fine.triggerFallback, false);
+  assert.equal(fine.warnings.some((w) => /TRIGTIME_ARRAY/.test(w)), false);
 });
 
 test('trc edge: the shortest nominal decimal can be on the other side of a binary32 boundary', () => {

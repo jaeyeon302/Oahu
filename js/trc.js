@@ -287,24 +287,35 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
   if (h.TRIGTIME_ARRAY % TRIGTIME_ENTRY !== 0) {
     warnings.push(`TRIGTIME_ARRAY length ${h.TRIGTIME_ARRAY} is not a multiple of ${TRIGTIME_ENTRY}`);
   }
-  // Each segment of a populated sequence starts at its own trigger offset; HORIZ_OFFSET cannot stand in.
+  // Each segment of a populated sequence starts at its own trigger offset. When the block is short
+  // or an offset is not finite, the trace is still shown: those segments start at HORIZ_OFFSET
+  // (the record's first time), with a warning (triggerFallback), rather than refusing the trace.
+  // After this, every segment below segmentCount has a finite triggerOffset whenever `segments`
+  // is not empty, so segmentStart, export.js and align.js need no checks of their own.
   const triggerCount = Math.floor(h.TRIGTIME_ARRAY / TRIGTIME_ENTRY);
-  const needsOffsets = count > 0 && segmentCount > 1;
-  if (needsOffsets && triggerCount < segmentCount) {
-    fail(`TRIGTIME_ARRAY has ${triggerCount} entries for ${segmentCount} segments`);
-  }
   const segments = [];
   for (let s = 0; s < triggerCount; s++) {
     const p = trigStart + s * TRIGTIME_ENTRY;
-    const triggerOffset = dv.getFloat64(p + 8, le);
-    // segmentStart reads these offsets whenever TRIGTIME is present, even for one segment.
-    if (count > 0 && s < segmentCount && !Number.isFinite(triggerOffset)) {
-      fail(`TRIGTIME_ARRAY has a nonfinite trigger offset for segment ${s + 1}`);
-    }
-    segments.push({ triggerTime: dv.getFloat64(p, le), triggerOffset });
+    segments.push({ triggerTime: dv.getFloat64(p, le), triggerOffset: dv.getFloat64(p + 8, le) });
   }
-  if (segments.length && segments.length !== segmentCount) {
-    warnings.push(`TRIGTIME_ARRAY has ${segments.length} segments, SUBARRAY_COUNT says ${segmentCount}`);
+  let triggerFallback = false;
+  if (count > 0 && (segmentCount > 1 || triggerCount > 0)) {
+    const missing = Math.max(0, segmentCount - triggerCount);
+    const bad = [];
+    for (let s = 0; s < segmentCount; s++) {
+      if (s >= triggerCount) {
+        segments.push({ triggerTime: 0, triggerOffset: h.HORIZ_OFFSET });
+      } else if (!Number.isFinite(segments[s].triggerOffset)) {
+        bad.push(s + 1);
+        segments[s] = { triggerTime: Number.isFinite(segments[s].triggerTime) ? segments[s].triggerTime : 0, triggerOffset: h.HORIZ_OFFSET };
+      }
+    }
+    if (missing) warnings.push(`TRIGTIME_ARRAY has ${triggerCount} entries for ${segmentCount} segments; the others start at HORIZ_OFFSET`);
+    if (bad.length) warnings.push(`TRIGTIME_ARRAY has a nonfinite trigger offset for segment ${bad.join(', ')}; it starts at HORIZ_OFFSET`);
+    triggerFallback = missing > 0 || bad.length > 0;
+  }
+  if (triggerCount && triggerCount !== segmentCount && !triggerFallback) {
+    warnings.push(`TRIGTIME_ARRAY has ${triggerCount} segments, SUBARRAY_COUNT says ${segmentCount}`);
   }
 
   return {
@@ -324,6 +335,7 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
     hUnit: h.HORUNIT,
     nominalBits: h.NOMINAL_BITS,
     segments,
+    triggerFallback,
     header: h,
     warnings,
   };
