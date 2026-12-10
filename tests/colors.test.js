@@ -14,7 +14,7 @@ test('colors: default palette for C, F, M, Z and other names', () => {
 });
 
 // Synthetic print-colour screen dump: white, a grid line, and a descriptor strip at the bottom.
-function screenDump(boxColors, { selected = -1, cluster = true } = {}) {
+function screenDump(boxColors, { selected = -1, cluster = true, clusterAt = 700 } = {}) {
   const width = 900, height = 200;
   const data = new Uint8Array(width * height * 4).fill(255);
   const fill = (x0, y0, x1, y1, hex) => {
@@ -33,9 +33,22 @@ function screenDump(boxColors, { selected = -1, cluster = true } = {}) {
     fill(x, 160, x + w, 195, i === selected ? '#2B4E6A' : '#444444');
     x += w + 3;
   });
-  if (cluster) { fill(700, 130, 780, 160, '#00FF00'); fill(784, 130, 896, 160, '#C8C8C8'); }
+  if (cluster) {
+    const c = clusterAt ?? x;                               // null: the cluster right after the boxes
+    fill(c, 130, c + 80, 160, '#00FF00'); fill(c + 84, 130, c + 196, 160, '#C8C8C8');
+  }
   return { width, height, data };
 }
+
+test('colors: trace colours equal to the HD badge or Timebase grey do not end the strip', () => {
+  // Real case: a notebook whose C4 is #00FF00 (same as the HD badge) lost all its colours.
+  const boxes = ['#ADAA00', '#FF0080', '#0000FF', '#00FF00', '#C8C8C8', '#FF8000'];
+  const names = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'];
+  const want = Object.fromEntries(names.map((n, i) => [n, boxes[i]]));
+  assert.deepEqual(recoverColors(screenDump(boxes), names), want);
+  // Cluster directly after the last box (no wide gap): its runs are trimmed off the end.
+  assert.deepEqual(recoverColors(screenDump(boxes, { clusterAt: null }), names), want);
+});
 
 test('colors: recover trace colours from the descriptor strip (incl. black and a selected box)', () => {
   const img = screenDump(['#1D966B', '#CD521D', '#000000', '#5C5BFF'], { selected: 2 });

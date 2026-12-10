@@ -42,8 +42,10 @@ function hslToHex(h, s, l) {
 }
 
 const BODY = new Set(['444444', '2B4E6A']);   // descriptor body, normal and selected
-const STOP = new Set(['00FF00', 'C8C8C8']);   // HD badge, Timebase/Trigger headers
+const CLUSTER = new Set(['#00FF00', '#C8C8C8']); // HD badge, Timebase/Trigger headers (right-hand cluster)
 const WHITE = 'FFFFFF';
+/** Trace boxes are 3 px apart; a wider white gap ends the strip (the right-hand cluster follows). */
+const STRIP_GAP = 24;
 
 function px(img, x, y) {
   const i = 4 * (y * img.width + x);
@@ -70,17 +72,20 @@ export function recoverColors(img, visibleNames) {
   while (y > 0 && BODY.has(px(img, x0, y))) y--;
   if (px(img, x0, y) === WHITE) return null;          // no header above the body
   while (y > 0 && px(img, x0, y - 1) !== WHITE) y--;
-  // 3. Runs of one colour (>= 40 px) along the header's top row, until the right-hand cluster.
+  // 3. Runs of one colour (>= 40 px) along the header's top row, until a wide white gap. Trace
+  //    colours may equal the cluster's (a trace drawn in #00FF00 is common), so colours never end
+  //    the strip; if the cluster sits right after the boxes, its runs are trimmed off the end.
   const colors = [];
   let runColor = null, runStart = 0;
   for (let x = 0; x <= img.width; x++) {
     const c = x < img.width ? px(img, x, y) : null;
     if (c === runColor) continue;
     if (runColor && runColor !== WHITE && x - runStart >= 40) colors.push(`#${runColor}`);
-    if (c && STOP.has(c)) break;
+    if (runColor === WHITE && colors.length && x - runStart >= STRIP_GAP) break;
     runColor = c;
     runStart = x;
   }
+  while (colors.length > visibleNames.length && CLUSTER.has(colors[colors.length - 1])) colors.pop();
   if (colors.length !== visibleNames.length) return null;
   const out = {};
   visibleNames.forEach((n, i) => { out[n] = colors[i]; });
