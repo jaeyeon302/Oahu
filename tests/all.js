@@ -11,6 +11,7 @@ import './trc-header.test.js';
 import './export.test.js';
 import './plot3d.test.js';
 import './textbox.test.js';
+import './annotate.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

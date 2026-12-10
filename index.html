@@ -42,7 +42,6 @@
       <header class="nb-header">
         <h1 id="nb-title"></h1>
         <p class="nb-description" id="nb-description"></p>
-        <dl class="nb-meta" id="nb-meta"></dl>
         <ul class="nb-notes" id="nb-notes"></ul>
       </header>
 
@@ -85,7 +84,20 @@
       <section class="panel panel-scope" role="tabpanel" id="panel-scope" aria-labelledby="tab-scope">
         <div class="scope-toolbar">
           <p class="muted scope-hint" data-i18n="scope.hint">Wheel: zoom time · Drag: pan · Double-click: reset</p>
-          <button type="button" class="button" id="scope-export" data-i18n="scope.export">Export PNG</button>
+          <div class="annotate-tools" role="toolbar" aria-label="Annotation tools">
+            <button type="button" class="tool" data-tool="select" aria-pressed="true" data-i18n="annotate.select">Select</button>
+            <button type="button" class="tool" data-tool="arrow" aria-pressed="false" data-i18n="annotate.arrow">Arrow</button>
+            <button type="button" class="tool" data-tool="rect" aria-pressed="false" data-i18n="annotate.rect">Rectangle</button>
+            <button type="button" class="tool" data-tool="text" aria-pressed="false" data-i18n="annotate.text">Text</button>
+            <button type="button" class="tool" data-tool="divlabel" aria-pressed="false" data-i18n="annotate.divlabel">Division label</button>
+            <button type="button" class="tool" id="annotate-undo" data-i18n="annotate.undo">Undo</button>
+            <button type="button" class="tool" id="annotate-redo" data-i18n="annotate.redo">Redo</button>
+          </div>
+          <div class="scope-actions">
+            <label class="scope-layout"><span data-i18n="scope.layout">Layout</span>
+              <select id="scope-layout"></select></label>
+            <button type="button" class="button" id="scope-export" data-i18n="scope.export">Export PNG</button>
+          </div>
         </div>
         <div class="scope-root" id="scope-root"></div>
       </section>
@@ -97,6 +109,8 @@
           <figcaption class="muted" id="screen-caption"></figcaption>
         </figure>
       </section>
+
+      <p class="nb-footer" id="nb-footer"></p>
     </section>
   </main>
 

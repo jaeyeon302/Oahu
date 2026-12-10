@@ -179,22 +179,6 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 }
 .nb-description { max-width: 90ch; margin-top: 6px; font-size: 15px; white-space: pre-line; }
 
-.nb-meta {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-  gap: 12px var(--gutter);
-  margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px solid var(--chrome-line);
-}
-.nb-meta dt {
-  font-size: 11px;
-  color: var(--chrome-muted);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-.nb-meta dd { margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-
 .nb-notes {
   margin-top: 12px;
   padding: 0 0 0 10px;

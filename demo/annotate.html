@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scope annotations</title>
+  <style>
+    :root {
+      color: #212121;
+      background: #fff;
+      font: 14px "Pretendard Variable", "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    }
+    body { margin: 0; }
+    main { max-width: 1080px; margin: 32px auto; padding: 0 16px; }
+    h1 { font-size: 21px; margin: 0 0 16px; }
+    nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    button {
+      font: inherit;
+      padding: 6px 10px;
+      color: inherit;
+      background: #fff;
+      border: 1px solid #9b9b9b;
+      border-radius: 0;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .45; cursor: default; }
+    button[aria-pressed="true"] { color: #fff; background: #212121; border-color: #212121; }
+    button:focus-visible { outline: 2px solid #ff0000; outline-offset: 2px; }
+    #scope { position: relative; height: clamp(420px, 68vh, 680px); }
+    #scope > canvas { display: block; width: 100%; height: 100%; }
+    output { display: block; margin: 8px 0; }
+    output[hidden] { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1 data-i18n="annotate.demo">Scope annotations</h1>
+  <nav>
+    <button type="button" data-tool="select" data-i18n="annotate.select">Select</button>
+    <button type="button" data-tool="arrow" data-i18n="annotate.arrow">Arrow</button>
+    <button type="button" data-tool="rect" data-i18n="annotate.rect">Rectangle</button>
+    <button type="button" data-tool="text" data-i18n="annotate.text">Text</button>
+    <button type="button" data-tool="divlabel" data-i18n="annotate.divlabel">Division label</button>
+    <button type="button" id="undo" data-i18n="annotate.undo">Undo</button>
+    <button type="button" id="redo" data-i18n="annotate.redo">Redo</button>
+    <button type="button" id="zoom-in" data-label="annotate.zoomIn">+</button>
+    <button type="button" id="zoom-out" data-label="annotate.zoomOut">−</button>
+    <button type="button" id="export" data-i18n="annotate.export">Export PNG</button>
+    <button type="button" id="language" data-i18n="annotate.language">EN/KO</button>
+  </nav>
+  <div id="scope"><canvas></canvas></div>
+  <output id="status" hidden></output>
+</main>
+<script type="module">
+  import { anchorToPoint, createAnnotations, importScopeLabels } from '../js/annotate.js';
+  import { createAnnotationLayer, I18N } from '../js/annotate-layer.js';
+  import { paneRects } from '../js/layout.js';
+  import { parseLss } from '../js/lnb.js';
+  import { I18N as TEXTBOX_I18N } from '../js/textbox.js';
+
+  const scope = document.querySelector('#scope');
+  const background = scope.querySelector('canvas');
+  const status = document.querySelector('#status');
+  const tools = [...document.querySelectorAll('[data-tool]')];
+  const undo = document.querySelector('#undo');
+  const redo = document.querySelector('#redo');
+  const save = document.querySelector('#export');
+  const channels = {
+    C1: { center: 0, perDiv: 100, unit: 'V', color: '#1D966B' },
+    C2: { center: 0, perDiv: 100, unit: 'A', color: '#CD521D' },
+  };
+  const syntheticSetup = parseLss([
+    'Set C1 = XStreamDSO.Acquisition.C1',
+    'C1.View = True',
+    'C1.UseGrid = "YT1"',
+    'C1.ViewLabels = True',
+    'C1.LabelsText = "C1 · Voltage"',
+    'C1.LabelsPosition = "-9E-07|(0)"',
+  ].join('\n'));
+  const annotations = createAnnotations([
+    ...importScopeLabels(syntheticSetup, { C1: 0 }, { C1: channels.C1.color }),
+    {
+      kind: 'divlabel', pane: 0, axis: 'x', trace: null, text: null,
+      at: { space: 'pane', pane: 0, x: 0.02, y: 0.88 },
+    },
+    {
+      kind: 'divlabel', pane: 1, axis: 'y', trace: 'C2', text: null,
+      at: { space: 'pane', pane: 1, x: 0.02, y: 0.04 },
+    },
+  ]);
+
+  let language = 'en';
+  let span = 4e-6;
+  const t = key => I18N[language][key] ?? TEXTBOX_I18N[language][key] ?? key;
+
+  function getPanes() {
+    const rects = paneRects({ rows: 2, cols: 1 }, scope.clientWidth, scope.clientHeight, {
+      gap: 12, labelHeight: 0,
+    });
+    return Object.entries(channels).map(([name, trace], index) => ({
+      index, rect: rects[index], view: { tStart: -span / 2, tEnd: span / 2 }, traces: { [name]: trace },
+    }));
+  }
+
+  function valueAt(trace, time) {
+    if (trace === 'C1') return 205 * Math.sin(2 * Math.PI * time / 2e-6 - 0.35);
+    if (trace === 'C2') return 170 * Math.sin(2 * Math.PI * time / 1.6e-6 + 0.8);
+    return null;
+  }
+
+  function paintGrid(canvas, scale) {
+    canvas.width = Math.round(scope.clientWidth * scale);
+    canvas.height = Math.round(scope.clientHeight * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.scale(scale, scale);
+    for (const pane of getPanes()) {
+      const { x, y, w, h } = pane.rect;
+      ctx.strokeStyle = '#B8B8B8';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([1, 4]);
+      ctx.beginPath();
+      for (let i = 0; i <= 10; i++) {
+        const at = x + i * w / 10;
+        ctx.moveTo(at, y);
+        ctx.lineTo(at, y + h);
+      }
+      for (let i = 0; i <= 8; i++) {
+        const at = y + i * h / 8;
+        ctx.moveTo(x, at);
+        ctx.lineTo(x + w, at);
+      }
+      ctx.stroke();
+
+      const [name] = Object.keys(pane.traces);
+      const { tStart, tEnd } = pane.view;
+      ctx.strokeStyle = pane.traces[name].color;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      const columns = Math.ceil(w);
+      for (let i = 0; i <= columns; i++) {
+        const time = tStart + (tEnd - tStart) * (i / columns);
+        const point = anchorToPoint({
+          space: 'data', pane: pane.index, trace: name, t: time, v: valueAt(name, time),
+        }, pane);
+        if (i === 0) ctx.moveTo(point.x, point.y);
+        else ctx.lineTo(point.x, point.y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    return ctx;
+  }
+
+  const layer = createAnnotationLayer(scope, { annotations, getPanes, valueAt, t, onChange: syncToolbar });
+
+  function syncToolbar() {
+    for (const button of tools) button.setAttribute('aria-pressed', button.dataset.tool === layer.getTool());
+    undo.disabled = !annotations.canUndo();
+    redo.disabled = !annotations.canRedo();
+  }
+
+  function draw() {
+    paintGrid(background, window.devicePixelRatio || 1);
+    layer.render();
+  }
+
+  for (const button of tools) {
+    button.addEventListener('click', () => {
+      layer.setTool(button.dataset.tool);
+      syncToolbar();
+    });
+  }
+  undo.addEventListener('click', () => annotations.undo());
+  redo.addEventListener('click', () => annotations.redo());
+
+  function zoom(factor) {
+    span = Math.min(32e-6, Math.max(0.125e-6, span * factor));
+    draw();
+  }
+
+  document.querySelector('#zoom-in').addEventListener('click', () => zoom(0.5));
+  document.querySelector('#zoom-out').addEventListener('click', () => zoom(2));
+
+  function translate() {
+    document.documentElement.lang = language;
+    document.title = t('annotate.demo');
+    for (const element of document.querySelectorAll('[data-i18n]')) {
+      element.textContent = t(element.dataset.i18n);
+    }
+    for (const element of document.querySelectorAll('[data-label]')) {
+      element.setAttribute('aria-label', t(element.dataset.label));
+    }
+    status.textContent = t('annotate.exportError');
+    layer.render();
+  }
+
+  document.querySelector('#language').addEventListener('click', () => {
+    language = language === 'en' ? 'ko' : 'en';
+    translate();
+  });
+
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    status.hidden = true;
+    try {
+      const canvas = document.createElement('canvas');
+      const scale = 2;
+      const ctx = paintGrid(canvas, scale);
+      await layer.drawToCanvas(ctx, scale);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('PNG encoding failed');
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'scope-annotations.png';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch {
+      status.hidden = false;
+    } finally {
+      save.disabled = false;
+    }
+  });
+
+  new ResizeObserver(draw).observe(scope);
+  syncToolbar();
+  translate();
+  draw();
+</script>
+</body>
+</html>

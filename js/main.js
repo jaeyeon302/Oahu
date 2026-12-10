@@ -5,8 +5,10 @@
 import { fromFile, openLnb, readEntry, readText, parseLss, parseXPortRecord, filetimeToDate } from './lnb.js';
 import { parseTrcHeader } from './trc.js';
 import { createStore } from './state.js';
-import { t, getLanguage, setLanguage, applyI18n } from './i18n.js';
+import { t, getLanguage, setLanguage, applyI18n, dictionaries } from './i18n.js';
+import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
 import { createScopeView, screenColors } from './scope.js';
+import { LAYOUT_PRESETS, parsePreset } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -20,6 +22,9 @@ const $ = (id) => document.getElementById(id);
  */
 
 const GPU = hasWebGL2();
+
+// The annotation layer ships its own strings (annotate.*); serve them through the app's t().
+for (const lang of Object.keys(ANNOTATE_I18N)) Object.assign(dictionaries[lang] ??= {}, ANNOTATE_I18N[lang]);
 
 const store = createStore({
   lang: getLanguage(),
@@ -303,17 +308,49 @@ async function syncScope(s) {
     scope = createScopeView($('scope-root'), {
       file: s.blob, doc, lss: s.setup, colors, t,
       onStatus: (detail) => showError('scope.error', { detail }),
+      onAnnotationsChange: renderAnnotateTools,
     });
+    scope.annotations.subscribe(renderAnnotateTools);
+    renderAnnotateTools();
   } catch (e) {
     showError('scope.error', { detail: messageOf(e) });
   }
 }
 
-function exportScopePng() {
+/** Layout menu: the scope's own grid first ("Original (Quattro)"), then the Oahu presets. */
+let layoutDoc = null; // keep the user's choice when only the language changes
+
+function renderLayoutOptions(s) {
+  const keep = s.doc === layoutDoc ? $('scope-layout').value : 'original';
+  layoutDoc = s.doc;
+  const mode = s.setup?.gridMode || 'Auto';
+  const options = [el('option', { value: 'original', textContent: t('scope.layoutOriginal', { mode }) })];
+  for (const p of LAYOUT_PRESETS) options.push(el('option', { value: p, textContent: p.replace('x', ' × ') }));
+  $('scope-layout').replaceChildren(...options);
+  $('scope-layout').value = keep || 'original';
+}
+
+function changeLayout(value) {
+  if (!scope) return;
+  scope.setGrid(value === 'original' ? scope.initialGrid : parsePreset(value));
+}
+
+/** Tool buttons reflect the active tool; Undo/Redo follow the annotation history. */
+function renderAnnotateTools() {
+  const tool = scope?.getTool() ?? 'select';
+  for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.tool === tool));
+    b.disabled = !scope;
+  }
+  $('annotate-undo').disabled = !scope?.annotations.canUndo();
+  $('annotate-redo').disabled = !scope?.annotations.canRedo();
+}
+
+async function exportScopePng() {
   if (!scope) return;
   const s = store.get();
   const base = (s.record?.title || s.file?.names?.[0] || 'oahu').replace(/\.(lnb|trc)$/i, '');
-  scope.exportCanvas(2).toBlob((png) => {
+  (await scope.exportCanvas(2)).toBlob((png) => {
     if (!png) return;
     const a = el('a', { href: URL.createObjectURL(png), download: `${base}.png` });
     a.click();
@@ -489,16 +526,17 @@ function renderNotebookHeader(s) {
   $('nb-description').textContent = description;
   $('nb-description').hidden = !description;
 
-  const meta = [
-    ['nb.file', `${label}, ${formatBytes(file.size)}`],
-    ['nb.reportTime', record?.reportTime],
-    ['nb.instrument', setup?.model],
-    ['nb.firmware', setup?.firmware],
-    ['nb.gridMode', setup?.gridMode],
-    ['nb.traces', String(doc.traces.length)],
-  ].filter(([, value]) => value);
-  $('nb-meta').replaceChildren(...meta.map(([key, value]) =>
-    el('div', {}, [el('dt', { textContent: t(key) }), el('dd', { textContent: value })])));
+  // Notebook facts in one small line at the very bottom: file / report time / instrument /
+  // firmware / traces. The grid mode is not listed: it is the Layout control of the Scope tab.
+  const footer = [
+    `${label} (${formatBytes(file.size)})`,
+    record?.reportTime,
+    setup?.model,
+    setup?.firmware && t('nb.footerFirmware', { version: setup.firmware }),
+    t('nb.footerTraces', { count: doc.traces.length }),
+  ].filter(Boolean);
+  $('nb-footer').textContent = footer.join('  ·  ');
+  renderLayoutOptions(s);
 
   $('nb-notes').replaceChildren(...s.notes.map((n) => el('li', { textContent: t(n.key, n.vars) })));
   $('nb-notes').hidden = !s.notes.length;
@@ -727,6 +765,12 @@ function bindEvents() {
 
   $('screen-image').addEventListener('load', renderScreenCaption);
   $('scope-export').addEventListener('click', exportScopePng);
+  $('scope-layout').addEventListener('change', (e) => changeLayout(e.target.value));
+  for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
+    b.addEventListener('click', () => { scope?.setTool(b.dataset.tool); renderAnnotateTools(); });
+  }
+  $('annotate-undo').addEventListener('click', () => scope?.annotations.undo());
+  $('annotate-redo').addEventListener('click', () => scope?.annotations.redo());
 }
 
 bindEvents();

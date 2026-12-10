@@ -7,6 +7,8 @@ import { TraceStore } from './trace-store.js';
 import { initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes } from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
+import { createAnnotations, importScopeLabels } from './annotate.js';
+import { createAnnotationLayer } from './annotate-layer.js';
 
 /**
  * Trace colours as shown on the scope, recovered from the notebook's ScreenDump.png.
@@ -80,6 +82,47 @@ export function createScopeView(container, o) {
 
   const store = new TraceStore(o.file, { onUpdate: () => schedule() });
 
+  // Annotations (arrows, text, division labels...). The scope's own trace labels
+  // (Setup.lss LabelsText/LabelsPosition) arrive as editable "scopelabel" annotations.
+  const annotations = createAnnotations(o.lss ? importScopeLabels(o.lss, state.paneOf, state.color) : []);
+  const layer = createAnnotationLayer(container.querySelector('.scope-stage'), {
+    annotations,
+    getPanes: paneInfos,
+    valueAt,
+    t,
+    onChange: () => o.onAnnotationsChange?.(),
+  });
+
+  /** Panes as the annotation layer sees them (CSS px inside the stage). */
+  function paneInfos() {
+    return rects().map((rect, index) => {
+      const traces = {};
+      for (const n of names) {
+        if (!state.visible[n] || state.paneOf[n] !== index || !state.frame[n]) continue;
+        traces[n] = { ...state.frame[n], unit: state.data[n]?.vUnit || '', color: state.color[n] };
+      }
+      return { index, rect, view: state.view ?? { tStart: 0, tEnd: 1 }, traces };
+    });
+  }
+
+  /** Physical value of a trace at time t (leader lines and snapping); null outside the record. */
+  function valueAt(name, time) {
+    const d = state.data[name];
+    if (!d) return null;
+    const i = Math.round((time - d.t0) / d.dt);
+    if (!(i >= 0 && i < d.count)) return null;
+    const raw = d.rawRange(i, i + 1);
+    if (raw) return d.gain * raw[0] - d.offset;
+    // Raw not resident: middle of the finest kept min/max block.
+    for (let k = 1; k <= d.pyramid.levelCount; k++) {
+      const lv = d.pyramid.levels[k];
+      if (!lv) continue;
+      const p = Math.floor(i / d.pyramid.factor ** k);
+      return d.gain * (lv[2 * p] + lv[2 * p + 1]) / 2 - d.offset;
+    }
+    return null;
+  }
+
   // Load displayed traces first (channels before math, as listed), then nothing else until asked.
   async function load(name) {
     if (state.data[name] || state.progress[name] !== undefined) return;
@@ -146,6 +189,7 @@ export function createScopeView(container, o) {
       }
       drawPaneLabels(r, inPane);
     });
+    layer.render();
   }
 
   function drawPaneLabels(r, inPane) {
@@ -165,14 +209,6 @@ export function createScopeView(container, o) {
         : f ? `${n} ${formatPerDiv(f.perDiv, state.data[n]?.vUnit || '')}` : n;
       ctx.fillText(text, x, y);
       x += ctx.measureText(text).width + 14;
-    }
-    // Trace labels from the scope (LabelsText), top-left of the pane.
-    let ly = r.y + 16;
-    for (const n of inPane) {
-      if (!state.labels[n]) continue;
-      ctx.fillStyle = state.color[n];
-      ctx.fillText(state.labels[n], r.x + 8, ly);
-      ly += 16;
     }
   }
 
@@ -219,9 +255,18 @@ export function createScopeView(container, o) {
     const r = rs[p >= 0 ? p : 0];
     const f = Math.min(1, Math.max(0, (e.offsetX - r.x) / r.w));
     const span = state.view.tEnd - state.view.tStart;
-    if (e.shiftKey && state.selected && state.frame[state.selected]) {
-      const fr = state.frame[state.selected];         // Shift + wheel: vertical scale of the selected trace
-      state.frame[state.selected] = { ...fr, perDiv: fr.perDiv * Math.exp(e.deltaY * 0.002) };
+    if (e.shiftKey) {
+      // Shift + wheel: vertical scale of the selected trace, or of every trace in the pane under the
+      // cursor. macOS (Safari in particular) turns Shift + vertical wheel into a horizontal scroll,
+      // so the amount may arrive in deltaX instead of deltaY.
+      const delta = e.deltaY || e.deltaX;
+      const names = state.selected && state.frame[state.selected]
+        ? [state.selected]
+        : Object.keys(state.frame).filter((n) => state.visible[n] && state.paneOf[n] === (p >= 0 ? p : 0));
+      for (const n of names) {
+        const fr = state.frame[n];
+        state.frame[n] = { ...fr, perDiv: fr.perDiv * Math.exp(delta * 0.002) };
+      }
       renderStrip();
     } else {
       const tc = state.view.tStart + f * span;
@@ -259,7 +304,7 @@ export function createScopeView(container, o) {
    * GPU image and the label overlay (for PNG export). The WebGL buffer is read in the same task
    * as the draw, so preserveDrawingBuffer is not needed.
    */
-  function exportCanvas(scale = 2) {
+  async function exportCanvas(scale = 2) {
     render(scale);
     const out = document.createElement('canvas');
     out.width = glCanvas.width;
@@ -267,15 +312,22 @@ export function createScopeView(container, o) {
     const g = out.getContext('2d');
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, out.width, out.height);
-    g.drawImage(glCanvas, 0, 0);
+    g.drawImage(glCanvas, 0, 0);    // same task as the draw: no preserveDrawingBuffer needed
     g.drawImage(overlay, 0, 0);
     render();                       // back to the screen resolution
+    await layer.drawToCanvas(g, scale);
     return out;
   }
 
   return {
     state,
     renderer,
+    /** The scope's own grid from Setup.lss (GridMode), for "Original" in the layout menu. */
+    initialGrid: iv.grid,
+    annotations,
+    /** Annotation tool: 'select' | 'arrow' | 'rect' | 'text' | 'divlabel'. */
+    setTool: (tool) => layer.setTool(tool),
+    getTool: () => layer.getTool(),
     render: () => render(),
     exportCanvas,
     /** Change the pane grid; traces on panes that disappear move to the last pane. */
@@ -292,6 +344,7 @@ export function createScopeView(container, o) {
       schedule();
     },
     dispose() {
+      layer.dispose();
       ro.disconnect();
       store.dispose();
       renderer.dispose();
