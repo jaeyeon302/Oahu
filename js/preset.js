@@ -170,9 +170,9 @@ function issue(code, path, value, expected) {
   return out;
 }
 
-/** Trace names come from .trc file names; refuse control characters and "__proto__". */
+/** Trace names come from .trc file names (up to 255 characters); refuse control characters and "__proto__". */
 function isTraceName(name) {
-  return typeof name === 'string' && /^[^\x00-\x1f\x7f]{1,64}$/.test(name) && name !== '__proto__';
+  return typeof name === 'string' && /^[^\x00-\x1f\x7f]{1,255}$/.test(name) && name !== '__proto__';
 }
 
 

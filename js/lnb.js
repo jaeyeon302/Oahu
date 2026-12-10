@@ -104,6 +104,9 @@ function compareTraceNames(a, b) {
 
 const baseName = (filename) => filename.replace(/\.[^.]*$/, '');
 
+/** An Error with an issue {code, vars} for translated messages (js/parser-messages.js). */
+const issueError = (message, code, vars) => Object.assign(new Error(message), { issue: { code, vars } });
+
 /**
  * Open a LabNotebook: read and check the header, then read and parse the directory. File contents
  * are not read (see readEntry). Checksum mismatches become warnings; structural damage throws.
@@ -113,10 +116,10 @@ const baseName = (filename) => filename.replace(/\.[^.]*$/, '');
 export async function openLnb(source) {
   const head = await source.read(0, Math.min(HEADER_LENGTH, source.size));
   if (startsWith(head, ZIP_MAGIC)) {
-    throw new Error('This is a legacy ZIP LabNotebook; legacy ZIP notebooks are not supported yet');
+    throw issueError('This is a legacy ZIP LabNotebook; legacy ZIP notebooks are not supported yet', 'lnb.legacyZip', {});
   }
   if (head.length < HEADER_LENGTH || !startsWith(head, XPCF_MAGIC)) {
-    throw new Error('Not a LabNotebook (.lnb) file');
+    throw issueError('Not a LabNotebook (.lnb) file', 'lnb.notLnb', {});
   }
 
   const view = new DataView(head.buffer, head.byteOffset, HEADER_LENGTH);
@@ -132,28 +135,34 @@ export async function openLnb(source) {
     dataLength: u64(0x48),
   };
   if (header.dirOffset < HEADER_LENGTH || header.dirOffset + header.dirLength !== source.size) {
-    throw new Error(`Damaged or truncated LabNotebook: the directory (${header.dirLength} bytes at ` +
-      `${header.dirOffset}) does not end at the end of the file (${source.size} bytes)`);
+    throw issueError(`Damaged or truncated LabNotebook: the directory (${header.dirLength} bytes at ` +
+      `${header.dirOffset}) does not end at the end of the file (${source.size} bytes)`,
+    'lnb.directoryRange', { length: header.dirLength, offset: header.dirOffset, size: source.size });
   }
 
   const warnings = [];
-  if (header.version !== 1) warnings.push(`Unknown container version ${header.version}`);
+  const issues = []; // issues[i]: {code, vars} of warnings[i]
+  const warn = (text, code, vars) => { warnings.push(text); issues.push({ code, vars }); };
+  if (header.version !== 1) warn(`Unknown container version ${header.version}`, 'lnb.version', { version: header.version });
   // The header checksum is the byte sum of the header with its own 8 bytes (0x10..0x17) left out.
   const headerSum = byteSum(head) - byteSum(head.subarray(0x10, 0x18));
   if (headerSum !== header.headerChecksum) {
-    warnings.push(`Header checksum mismatch (stored ${header.headerChecksum}, computed ${headerSum})`);
+    warn(`Header checksum mismatch (stored ${header.headerChecksum}, computed ${headerSum})`,
+      'lnb.headerChecksum', { stored: header.headerChecksum, computed: headerSum });
   }
   if (header.dataStart + header.dataLength !== header.dirOffset) {
-    warnings.push(`Header data length ${header.dataLength} does not reach the directory at ${header.dirOffset}`);
+    warn(`Header data length ${header.dataLength} does not reach the directory at ${header.dirOffset}`,
+      'lnb.dataLength', { length: header.dataLength, offset: header.dirOffset });
   }
 
   const dirBytes = await source.read(header.dirOffset, header.dirLength);
   const dirSum = byteSum(dirBytes);
   if (dirSum !== header.dirChecksum) {
-    warnings.push(`Directory checksum mismatch (stored ${header.dirChecksum}, computed ${dirSum})`);
+    warn(`Directory checksum mismatch (stored ${header.dirChecksum}, computed ${dirSum})`,
+      'lnb.dirChecksum', { stored: header.dirChecksum, computed: dirSum });
   }
   const dirText = decodeText(dirBytes);
-  if (!/<XPCFDir\b/.test(dirText)) throw new Error('Damaged LabNotebook: no file directory found');
+  if (!/<XPCFDir\b/.test(dirText)) throw issueError('Damaged LabNotebook: no file directory found', 'lnb.noDirectory', {});
 
   const entries = [];
   let position = 0; // 1-based position in the directory, for warnings
@@ -176,11 +185,11 @@ export async function openLnb(source) {
       lastWriteTime: attrs.lastWriteTime ?? '',
     };
     if (!entry.filename || Number.isNaN(entry.offset) || Number.isNaN(entry.size)) {
-      warnings.push(`Skipped directory entry ${position}: missing name, offset or size`);
+      warn(`Skipped directory entry ${position}: missing name, offset or size`, 'lnb.skippedEntry', { position });
       continue;
     }
     if (entry.offset + entry.size > header.dirOffset) {
-      warnings.push(`${entry.filename} extends past the end of the data area`);
+      warn(`${entry.filename} extends past the end of the data area`, 'lnb.pastEnd', { name: entry.filename });
     }
     entries.push(entry);
   }
@@ -200,6 +209,7 @@ export async function openLnb(source) {
     screenDump: named(withExt('.png'), 'screendump.png'),
     record: stored.find((e) => e.filename.toLowerCase() === 'xportrecord.xml') ?? null,
     warnings,
+    issues,
   };
 }
 
@@ -213,7 +223,7 @@ export async function openLnb(source) {
 export async function readEntry(doc, entry) {
   const dataEnd = doc.header ? doc.header.dirOffset : doc.source.size;
   if (entry.offset + entry.size > dataEnd) {
-    throw new Error(`${entry.filename} extends past the end of the data area`);
+    throw issueError(`${entry.filename} extends past the end of the data area`, 'lnb.pastEnd', { name: entry.filename });
   }
   return doc.source.read(entry.offset, entry.size);
 }

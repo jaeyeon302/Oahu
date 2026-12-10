@@ -87,7 +87,7 @@ export function recoverColors(img, visibleNames) {
   }
   while (colors.length > visibleNames.length && CLUSTER.has(colors[colors.length - 1])) colors.pop();
   if (colors.length !== visibleNames.length) return null;
-  const out = {};
+  const out = Object.create(null); // keys are trace names: "__proto__" too
   visibleNames.forEach((n, i) => { out[n] = colors[i]; });
   return out;
 }

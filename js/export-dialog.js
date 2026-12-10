@@ -388,9 +388,12 @@ export function planExport({
     return plan;
   }
   if (format === 'original') {
+    // A trace renamed because another has its name (main.js: "C1 (2).trc") keeps its own file name
+    // unless an earlier file of this export has it; then its trace's name, else a numbered one.
     const taken = new Set();
     for (const entry of originals) {
-      const safe = entry.filename.replace(UNSAFE_FILE_CHARS, '_');
+      const own = (entry.originalFilename ?? entry.filename).replace(UNSAFE_FILE_CHARS, '_');
+      const safe = taken.has(own.toLowerCase()) ? entry.filename.replace(UNSAFE_FILE_CHARS, '_') : own;
       const dot = safe.lastIndexOf('.');
       const [stem, ext] = dot > 0 ? [safe.slice(0, dot), safe.slice(dot)] : [safe, ''];
       plan.files.push({ name: uniqueFileName((suffix) => stem + suffix + ext, taken), size: entry.size, entry });

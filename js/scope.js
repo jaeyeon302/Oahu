@@ -30,6 +30,7 @@ import {
   zoomWindow,
 } from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
+import { issueVars } from './parser-messages.js';
 import { openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openEditor } from './trace-editor.js';
 import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow } from './textbox.js';
 import {
@@ -75,6 +76,13 @@ const ZOOM_AREA_FILL = 'rgba(128,128,128,0.15)';
 /** Line height of a legend: a formula is scaled down to fit it. */
 const lineHeightOf = (size) => Math.round((size * 4) / 3);
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/**
+ * A map keyed by trace names, which come from file names: no inherited members, so a trace named
+ * "constructor", "toString" or "__proto__" is a plain key like any other.
+ */
+const nameMap = (entries = {}) => Object.assign(Object.create(null), entries);
+/** Maps of the state keyed by trace names (nameMap), also when a session or preset replaces one. */
+const NAME_MAPS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame'];
 
 /**
  * Mount a scope view for an opened notebook.
@@ -85,7 +93,8 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
  * @param {import('./types.js').LssSetup|null} o.lss
  * @param {Object<string,string>} [o.colors]  recovered colours by trace name
  * @param {(key:string, vars?:Object) => string} [o.t]  i18n
- * @param {(msg:string) => void} [o.onStatus]
+ * @param {(msg:string, text:(t:Function) => string) => void} [o.onStatus]  a trace could not be
+ *           read: msg, and text(t) that gives it in the language of t
  * @param {() => boolean} [o.keysEnabled]  false while the annotation keys belong elsewhere
  * @param {() => void} [o.onMemory]  once: the traces do not all fit the memory budget (TraceStore)
  * @returns {{setGrid:(g:{rows:number,cols:number})=>void, render:()=>void, dispose:()=>void,
@@ -113,24 +122,25 @@ export function createScopeView(container, o) {
   let names = baseNames;
   const entryOf = Object.fromEntries(o.doc.traces.map((e) => [e.filename.replace(/\.trc$/i, ''), e]));
   const iv = initialView(o.lss, baseNames);
+  const recovered = (n) => (o.colors && Object.hasOwn(o.colors, n) ? o.colors[n] : null);
   const state = {
     grid: iv.grid,
-    paneOf: { ...iv.paneOf },
-    visible: { ...iv.visible },
+    paneOf: nameMap(iv.paneOf),
+    visible: nameMap(iv.visible),
     labels: iv.labels,
-    color: Object.fromEntries(baseNames.map((n) => [n, o.colors?.[n] ?? defaultColor(n)])),
-    frame: {},              // name -> {center, perDiv}
-    lineWidth: {},          // name -> line width in CSS px (absent: 1, line-style.js)
-    lineMode: {},           // name -> 'line' | 'dots' (absent: 'line')
-    data: {},               // name -> TraceData once loaded
-    progress: {},           // name -> 0..1 while loading
+    color: nameMap(Object.fromEntries(baseNames.map((n) => [n, recovered(n) ?? defaultColor(n)]))),
+    frame: nameMap(),       // name -> {center, perDiv}
+    data: nameMap(),        // name -> TraceData once loaded
+    progress: nameMap(),    // name -> 0..1 while loading
+    lineWidth: nameMap(),   // name -> line width in CSS px (absent: 1, line-style.js)
+    lineMode: nameMap(),    // name -> 'line' | 'dots' (absent: 'line')
     view: iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : null,
     homeView: null,
     // Own time windows of non-channel traces (canOwnWindow): name -> {tStart, tEnd}; a trace
     // without one follows `view`. homeWindow: where a double-click returns such a window (the
     // Setup.lss window; absent: homeView).
-    window: {},
-    homeWindow: {},
+    window: nameMap(),
+    homeWindow: nameMap(),
     // Zoom traces made in O‘ahu (R15): Zc name -> {source}, the notebook trace whose samples it
     // shows (a zoom of a zoom shows its root's). A zoom trace has its own paneOf, visible, color,
     // alias, frame, window and homeWindow entries but never one in data or progress: it reuses
@@ -138,7 +148,7 @@ export function createScopeView(container, o) {
     zoom: {},
     selected: null,
     // Signal names: Setup.lss Alias, else the label; the user can rename (LaTeX $...$ allowed).
-    alias: Object.fromEntries(baseNames.map((n) => [n, o.lss?.traces?.[n]?.alias || o.lss?.traces?.[n]?.label || ''])),
+    alias: nameMap(Object.fromEntries(baseNames.map((n) => [n, o.lss?.traces?.[n]?.alias || o.lss?.traces?.[n]?.label || '']))),
     dropTarget: -1,         // pane highlighted while a trace box is dragged
     zeroLevels: [],         // panes (indices, ascending) that show their traces' zero levels
     legendCorners: {},      // pane index -> 'tl' | 'tr' | 'bl' | 'br' of its legend (absent: 'tr')
@@ -533,7 +543,7 @@ export function createScopeView(container, o) {
    * before (default: state.color; applyState has already replaced that map).
    */
   function setColors(next, current = state.color) {
-    const before = {}, after = {};
+    const before = nameMap(), after = nameMap();
     for (const [n, c] of Object.entries(next ?? {})) {
       if (c && current[n] !== c) { before[n] = current[n]; after[n] = c; }
     }
@@ -554,7 +564,7 @@ export function createScopeView(container, o) {
   function paneInfos() {
     return rects().map((rect, index) => {
       const inPane = paneTraces(index);
-      const traces = {};
+      const traces = nameMap();
       for (const n of inPane) {
         if (!state.frame[n]) continue;
         // alias: what a label with empty text shows (the channel name); view: the trace's window.
@@ -630,13 +640,20 @@ export function createScopeView(container, o) {
         if (source === name && !state.frame[z]) state.frame[z] = { ...state.frame[name] };
       }
       if (!state.view) {
-        state.view = traceExtent(d); // a sequence trace: all segments overlaid
+        const extent = traceExtent(d); // a sequence trace: all segments overlaid
+        // An empty trace, or one without a finite time axis, leaves the view to the next trace.
+        if (Number.isFinite(extent.tStart) && Number.isFinite(extent.tEnd) && extent.tEnd > extent.tStart) state.view = extent;
       }
-      // Home is the notebook's own window (Setup.lss, else this first record), never a view an LNB
-      // session set while the traces were still loading.
-      state.homeView ??= iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : traceExtent(d);
+      // Home is the notebook's own window (Setup.lss, else this first record with a time span), never
+      // a view an LNB session set while the traces were still loading.
+      if (!state.homeView) {
+        const home = iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : traceExtent(d);
+        if (Number.isFinite(home.tStart) && Number.isFinite(home.tEnd) && home.tEnd > home.tStart) state.homeView = home;
+      }
     } catch (err) {
-      o.onStatus?.(t('scope.loadError', { name, message: err.message }));
+      // The text, and the same as a function of t: a banner that follows later language changes.
+      const text = (tr) => tr('scope.loadError', issueVars({ name, message: err.message }, err.issue, tr));
+      o.onStatus?.(text(t), text);
     } finally {
       delete state.progress[name];
       refreshStrip();
@@ -1844,6 +1861,7 @@ export function createScopeView(container, o) {
       // Traces of the panes that are gone: onto the last pane, or the last time pane before it.
       ({ paneOf: state.paneOf, paneKind: state.paneKind } = gatherOnTimePane(state.paneOf,
         reassignPanes(state.paneOf, count), keepPaneKinds(state.paneKind, count, paneKindsAside), count));
+      state.paneOf = nameMap(state.paneOf);
       xy.clear();
       keepZeroLevels();
       keepLegendSettings();
@@ -1869,6 +1887,7 @@ export function createScopeView(container, o) {
       const paneOfBefore = state.paneOf;
       if (rest.paneKind) paneKindsAside = {};   // a session's panes replace the set-aside ones
       Object.assign(state, rest);
+      for (const k of NAME_MAPS) if (isObject(rest[k])) state[k] = nameMap(rest[k]);
       // Changed colours (a preset's) as one undo step, so the scope labels follow them: a colour
       // change is undoable wherever it comes from (as in the trace editor); the preset's other
       // display settings are not, so undo right after a preset reverts its colours only.

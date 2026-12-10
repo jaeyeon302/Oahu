@@ -27,6 +27,8 @@ import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
 import { TraceStore } from './trace-store.js';
 import { withUnit } from './format.js';
 import { APP_VERSION } from './version.js';
+import { chooseFiles, skippedReason, uniqueTraceNames } from './open-files.js';
+import { I18N as PARSER_I18N, parserMessage, issueVars, undrawableWarning } from './parser-messages.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -36,6 +38,7 @@ const $ = (id) => document.getElementById(id);
  * @property {'loading'|'ready'|'error'} status
  * @property {Object|null} info      Header values of the trace (see summarize), no samples.
  * @property {string|null} error
+ * @property {{code:string, vars:Object}} [issue]  of the error, for its translation (parser-messages.js)
  * @property {boolean} expanded
  */
 
@@ -43,7 +46,7 @@ const GPU = hasWebGL2();
 
 // Feature modules ship their own strings (annotate.*, export.*, descriptors.*, trace.on/off...);
 // serve them through the app's t().
-for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N]) {
+for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
 
@@ -64,13 +67,13 @@ const store = createStore({
   doc: null,      // LnbDocument; loose .trc files are shown as one (see readTraceFiles)
   setup: null,    // LssSetup | null
   record: null,   // XPortRecord | null
-  notes: [],      // document warnings as {key, vars, dismissible?}
+  notes: [],      // document warnings as {key, vars, dismissible?, issue?} (issue: parser-messages.js)
   traces: [],     // TraceState[]
   blob: null,     // the opened file (or the joined .trc files), read by the scope view
   reading: null,  // {done, total} while Save ▸ Data reads the traces without a scope view
   tab: GPU ? 'scope' : 'traces',  // 'scope' | 'traces' | 'screen'
   screen: { status: 'idle', url: null, error: null },
-  errors: [],     // dismissible banners as {id, key, vars} or {id, text: (t) => string}
+  errors: [],     // dismissible banners as {id, key, vars, issue?} or {id, text: (t) => string}
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -122,7 +125,7 @@ async function readOptional(doc, entry, parse, noteKey, notes) {
   try {
     return parse(await readText(doc, entry));
   } catch (e) {
-    notes.push({ key: noteKey, vars: { detail: messageOf(e) } });
+    notes.push({ key: noteKey, vars: { detail: messageOf(e) }, issue: e?.issue });
     return null;
   }
 }
@@ -141,7 +144,10 @@ async function readDocument(files) {
 
   if (isTruncated(head, file.size)) throw userError('error.truncated');
   const doc = await openLnb(source);
-  const notes = doc.warnings.map((text) => ({ key: 'note.raw', vars: { text } }));
+  const notes = doc.warnings.map((text, i) => ({ key: 'note.raw', vars: { text }, issue: doc.issues?.[i] }));
+  const unique = uniqueTraceNames(doc.traces); // names are the traces' keys everywhere
+  doc.traces = unique.traces;
+  if (unique.renamed.length) notes.push(renamedNote(unique.renamed));
   const setup = await readOptional(doc, doc.setup, parseLss, 'note.setupFailed', notes);
   const record = await readOptional(doc, doc.record, parseXPortRecord, 'note.recordFailed', notes);
   // The trace headers are read right after the table is shown (see readTraceInfos).
@@ -162,11 +168,14 @@ const byTraceName = new Intl.Collator('en', { numeric: true, sensitivity: 'base'
 async function readTraceFiles(files) {
   const sorted = [...files].sort((a, b) => byTraceName(a.name, b.name));
   let offset = 0;
-  const entries = sorted.map((f, index) => {
+  // Files of the same name (e.g. C1.trc from two folders) become "C1", "C1 (2)": names are the
+  // traces' keys everywhere (scope, sessions, export).
+  const unique = uniqueTraceNames(sorted.map((f, index) => {
     const entry = { index, filename: f.name, type: 2, attributes: 0, offset, size: f.size, lastWriteTime: '' };
     offset += f.size;
     return entry;
-  });
+  }));
+  const entries = unique.traces;
   const blob = new Blob(sorted);
   const doc = {
     source: fromFile(blob), header: null, entries, traces: entries,
@@ -177,17 +186,19 @@ async function readTraceFiles(files) {
   const expanded = files.length === 1; // a single waveform is exactly what the user asked to see
   const traces = results.map((r) => (r.status === 'fulfilled'
     ? { status: 'ready', info: r.value, error: null, expanded }
-    : { status: 'error', info: null, error: messageOf(r.reason), expanded }));
+    : { status: 'error', info: null, error: messageOf(r.reason), issue: r.reason?.issue, expanded }));
   const file = { names: sorted.map((f) => f.name), size: offset };
-  // As readTraceInfos does for a notebook's traces: segments drawn from HORIZ_OFFSET are named.
-  const notes = results.flatMap((r, i) => (r.status === 'fulfilled' && r.value.triggerFallback
-    ? [{ key: 'note.triggerFallback', vars: { name: traceName(entries[i]) } }] : []));
+  const notes = unique.renamed.length ? [renamedNote(unique.renamed)] : [];
+  results.forEach((r, i) => {
+    if (r.status === 'fulfilled') notes.push(...traceNotes(traceName(entries[i]), r.value));
+  });
   return { file, kind: 'trc', blob, doc, setup: null, record: null, notes, traces };
 }
 
 let openSeq = 0; // only the most recent open may update the store
 
-async function openFile(files) {
+/** Open `files`; `onOpened` runs once they are shown (not when they cannot be opened). */
+async function openFile(files, onOpened) {
   const seq = ++openSeq;
   const names = files.map((f) => f.name);
   store.set({ opening: names, errors: [] });
@@ -200,16 +211,20 @@ async function openFile(files) {
     disposeDataStore();
     const tab = store.get().gpu ? 'scope' : 'traces';
     store.set({ ...opened, opening: null, tab, screen: { status: 'idle', url: null, error: null } });
+    onOpened?.();
     const pending = opened.traces.flatMap((tr, i) => (tr.status === 'loading' ? [i] : []));
     readTraceInfos(opened.doc, pending);
   } catch (e) {
     if (seq !== openSeq) return;
     store.set({ opening: null });
-    showError(e.key || 'error.readFailed', { name: names.join(', '), detail: messageOf(e) });
+    showError(e.key || 'error.readFailed', { name: names.join(', '), detail: messageOf(e) }, e?.issue);
   }
 }
 
-/** Several .trc files open together; otherwise only the first file opens. */
+/**
+ * Several .trc files open together; of other files only one opens: a notebook first (open-files.js
+ * chooseFiles). When files were left out, a banner says so once the chosen ones are open.
+ */
 function openFiles(fileList) {
   const files = [...fileList];
   if (!files.length) return;
@@ -217,16 +232,32 @@ function openFiles(fileList) {
   // (openFile; a file that cannot be opened leaves both), and nothing opens while it writes a file
   // (its progress is shown, and it has Cancel).
   if (exportDialogStatus() === 'busy') return;
-  if (files.every((f) => isTrcName(f.name))) {
-    openFile(files);
-    return;
-  }
-  openFile([files[0]]); // clears old banners synchronously, before its first await
-  if (files.length > 1) showError('error.oneFile', { name: files[0].name });
+  const chosen = chooseFiles(files);
+  const name = chosen.map((f) => f.name).join(', ');
+  const why = skippedReason(files, chosen);
+  openFile(chosen, why ? () => showError(why === 'other' ? 'error.otherFiles' : 'error.oneFile', { name }) : null);
 }
 
 function messageOf(e) {
   return (e && e.message) || String(e);
+}
+
+/** Note: traces were renamed because others have their names (uniqueTraceNames). */
+const renamedNote = (names) => ({ key: 'note.renamed', vars: { names: names.join(', ') } });
+
+/** Note: some segments of trace `name` start at HORIZ_OFFSET (no valid trigger time). */
+const fallbackNote = (name) => ({ key: 'note.triggerFallback', vars: { name } });
+
+/**
+ * Notes about trace `name` from its header (`info`, summarize): its segments' times are a guess
+ * (triggerFallback), or it has no finite start time or vertical offset, so the Scope tab cannot
+ * draw it (trc.js trc.badStart, trc.badOffset; otherwise only the Traces tab would say why).
+ */
+function traceNotes(name, info) {
+  const notes = info.triggerFallback ? [fallbackNote(name)] : [];
+  const bad = undrawableWarning(info);
+  if (bad) notes.push({ key: 'note.undrawable', vars: { name, detail: bad.text }, issue: bad.issue });
+  return notes;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -264,6 +295,7 @@ function summarize(trace) {
     hUnit: trace.hUnit,
     header: trace.header,
     warnings: trace.warnings,
+    issues: trace.issues,
     triggerFallback: trace.triggerFallback,
   };
 }
@@ -280,15 +312,17 @@ async function readTraceInfos(doc, indices) {
     try {
       patch = { status: 'ready', info: await readTraceInfo(doc, doc.traces[i]), error: null };
     } catch (e) {
-      patch = { status: 'error', info: null, error: messageOf(e) };
+      patch = { status: 'error', info: null, error: messageOf(e), issue: e?.issue };
     }
     if (store.get().doc !== doc) continue;
     updateTraces([i], patch);
-    // Shown on every tab: the trace is drawn, but its segments' times are a guess.
-    if (patch.info?.triggerFallback) {
-      const name = traceName(doc.traces[i]);
-      store.set((s) => (s.notes.some((n) => n.key === 'note.triggerFallback' && n.vars.name === name) ? {}
-        : { notes: [...s.notes, { key: 'note.triggerFallback', vars: { name } }] }));
+    // Shown on every tab (once per trace: a failed read can be tried again, see toggleRow).
+    if (patch.info) {
+      const add = traceNotes(traceName(doc.traces[i]), patch.info);
+      store.set((s) => {
+        const fresh = add.filter((a) => !s.notes.some((n) => n.key === a.key && n.vars?.name === a.vars.name));
+        return fresh.length ? { notes: [...s.notes, ...fresh] } : {};
+      });
     }
   }
 }
@@ -318,7 +352,7 @@ async function loadScreen() {
     }
     store.set({ screen: { status: 'ready', url, error: null } });
   } catch (e) {
-    if (store.get().doc === doc) store.set({ screen: { status: 'error', url: null, error: messageOf(e) } });
+    if (store.get().doc === doc) store.set({ screen: { status: 'error', url: null, error: messageOf(e), issue: e?.issue } });
   }
 }
 
@@ -358,7 +392,9 @@ async function syncScope(s) {
   try {
     scope = createScopeView($('scope-root'), {
       file: s.blob, doc, lss: s.setup, colors, t,
-      onStatus: (detail) => showError('scope.error', { detail }),
+      // text(t): the message in the language of t, so the banner follows later language changes.
+      onStatus: (detail, text) => (text ? showNotice((tr) => tr('scope.error', { detail: text(tr) }))
+        : showError('scope.error', { detail })),
       onAnnotationsChange: renderAnnotateTools,
       keysEnabled: scopeOwnsKeys,
       onMemory: () => addNote(doc, { key: 'note.memory' }),
@@ -504,7 +540,8 @@ async function readAllTraces(doc, blob) {
     try {
       traces.push(await traceStore.load({ offset: e.offset, size: e.size }, e.filename.replace(/\.trc$/i, '')));
     } catch (err) {
-      if (dataStore?.store === traceStore) showError('error.trace', { detail: messageOf(err) });
+      // Name the trace: several may fail, and the translated reader message does not name it.
+      if (dataStore?.store === traceStore) showError('scope.loadError', { name: traceName(e), message: messageOf(err) }, err?.issue);
     }
     if (dataStore?.store === traceStore) store.set({ reading: { done: i + 1, total } });
   }
@@ -665,8 +702,9 @@ async function openJson(file) {
 let errorSeq = 0;
 const openDetails = new Set(); // ids of banners whose Details list the user opened
 
-function showError(key, vars) {
-  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, key, vars }] }));
+/** A banner t(key, vars); `issue`: vars.detail is a file reader's message (parser-messages.js). */
+function showError(key, vars, issue) {
+  store.set((s) => ({ errors: [...s.errors, { id: ++errorSeq, key, vars, issue }] }));
 }
 
 /**
@@ -836,7 +874,8 @@ function renderBanners(s) {
   for (const err of s.errors) {
     const close = el('button', { type: 'button', className: 'button button-quiet', textContent: t('banner.dismiss') });
     close.addEventListener('click', () => dismissError(err.id));
-    const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: err.text ? err.text(t) : t(err.key, err.vars) }), close]);
+    const text = err.text ? err.text(t) : t(err.key, issueVars(err.vars, err.issue, t));
+    const banner = el('section', { className: 'banner banner-error' }, [el('p', { textContent: text }), close]);
     if (err.details) {
       // Rebuilt on every change (language, another banner): a list the user opened stays open.
       const details = el('details', { className: 'banner-details', open: openDetails.has(err.id) }, [
@@ -879,7 +918,7 @@ function renderNotebookHeader(s) {
 /** Notes about the notebook; a dismissible one (the last display preset was applied) has Close. */
 function renderNotes(s) {
   $('nb-notes').replaceChildren(...s.notes.map((n) => {
-    const item = el('li', {}, [t(n.key, n.vars)]);
+    const item = el('li', {}, [t(n.key, issueVars(n.vars, n.issue, t))]);
     if (n.dismissible) {
       const close = el('button', { type: 'button', className: 'button button-quiet nb-note-close', textContent: t('banner.dismiss') });
       close.addEventListener('click', () => store.set((st) => ({ notes: st.notes.filter((x) => x !== n) })));
@@ -941,7 +980,7 @@ function renderTraceRows(s, force) {
     r.row.classList.toggle('is-error', tr.status === 'error');
 
     const label = lss?.label || info?.header?.TRACE_LABEL || '';
-    const warnings = tr.error || (info ? info.warnings.join('; ') : '');
+    const warnings = tr.error ? parserMessage(tr.issue, tr.error, t) : (info ? warningTexts(info).join('; ') : '');
     const values = {
       label,
       points: info ? formatInt(info.count) : (tr.status === 'loading' ? t('cell.reading') : DASH),
@@ -962,6 +1001,11 @@ function renderTraceRows(s, force) {
     r.detail.hidden = !tr.expanded;
     if (tr.expanded) r.detailCell.replaceChildren(traceDetail(entry, s.kind, lss, tr));
   });
+}
+
+/** A trace's header warnings in the page's language (trc.js: issues[i] names warnings[i]). */
+function warningTexts(info) {
+  return info.warnings.map((w, i) => parserMessage(info.issues?.[i], w, t));
 }
 
 /** The Setup.lss entry of a trace, or null (traces is a plain object keyed by file-derived names). */
@@ -988,11 +1032,11 @@ function traceDetail(entry, kind, lss, tr) {
 
   if (tr.status === 'loading') parts.push(el('p', { className: 'muted', textContent: t('cell.reading') }));
   if (tr.status === 'error') {
-    parts.push(el('p', { className: 'error-text', textContent: t('error.trace', { detail: tr.error }) }));
+    parts.push(el('p', { className: 'error-text', textContent: t('error.trace', issueVars({ detail: tr.error }, tr.issue, t)) }));
   }
   if (tr.info) {
     if (tr.info.warnings.length) {
-      parts.push(el('ul', { className: 'detail-warnings' }, tr.info.warnings.map((w) => el('li', { textContent: w }))));
+      parts.push(el('ul', { className: 'detail-warnings' }, warningTexts(tr.info).map((w) => el('li', { textContent: w }))));
     }
     parts.push(el('h3', { textContent: t('detail.wavedesc', { template: tr.info.template }) }));
     parts.push(keyValues(Object.entries(tr.info.header).map(([k, v]) => [k, formatHeaderValue(v)]), 'kv kv-mono'));
@@ -1011,7 +1055,7 @@ function renderScreen(s) {
   const { status, url, error } = s.screen;
   let text = '';
   if (!s.doc.screenDump) text = t('screen.none');
-  else if (status === 'error') text = t('error.screen', { detail: error });
+  else if (status === 'error') text = t('error.screen', issueVars({ detail: error }, s.screen.issue, t));
   else if (status !== 'ready') text = t('status.readingScreen');
   message.textContent = text;
   message.hidden = !text;
@@ -1025,6 +1069,16 @@ function renderScreen(s) {
   if (img.getAttribute('src') !== url) img.src = url;
   img.alt = t('screen.alt');
   renderScreenCaption();
+}
+
+/** The screen image could not be decoded: show error.screen instead of a broken image. */
+function screenImageFailed() {
+  const { screen } = store.get();
+  if (screen.status !== 'ready' || $('screen-image').getAttribute('src') !== screen.url) return;
+  URL.revokeObjectURL(screen.url);
+  store.set({ screen: {
+    status: 'error', url: null, error: 'The image data is damaged or is not a PNG image', issue: { code: 'png.damaged' },
+  } });
 }
 
 function renderScreenCaption() {
@@ -1124,7 +1178,18 @@ function bindEvents() {
     e.preventDefault(); // otherwise the browser navigates to the file
     dragDepth = 0;
     setDragging(false);
-    openFiles(e.dataTransfer.files);
+    // A folder arrives as a File that cannot be read: open the files beside it, and say why the
+    // folder was not opened (its entry is only available during this event).
+    const items = [...(e.dataTransfer.items ?? [])].filter((item) => item.kind === 'file');
+    const folders = items.filter((item) => item.webkitGetAsEntry?.()?.isDirectory);
+    if (!folders.length) {
+      openFiles(e.dataTransfer.files);
+      return;
+    }
+    const rest = items.filter((item) => !folders.includes(item)).map((item) => item.getAsFile()).filter(Boolean);
+    if (rest.length) openFiles(rest); // clears earlier banners (openFile)
+    else store.set({ errors: [] });   // as opening a file would: they were about earlier actions
+    showError('error.folder', { name: folders.map((item) => item.getAsFile()?.name ?? '').join(', ') });
   });
 
   for (const b of document.querySelectorAll('[data-lang]')) {
@@ -1153,6 +1218,7 @@ function bindEvents() {
   });
 
   $('screen-image').addEventListener('load', renderScreenCaption);
+  $('screen-image').addEventListener('error', screenImageFailed);
   $('session-input').addEventListener('change', (e) => openJson(e.target.files[0]));
   $('scope-layout').addEventListener('change', (e) => changeLayout(e.target.value));
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {

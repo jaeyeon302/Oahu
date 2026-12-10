@@ -210,7 +210,8 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
   const bytes = head;
   const name = (opts.name ?? '').replace(/\.trc$/i, '');
   const what = name ? `TRC ${name}` : 'TRC';
-  const fail = (msg) => { throw new Error(`${what}: ${msg}`); };
+  // A thrown Error and every warning also carry an issue {code, vars} (js/parser-messages.js).
+  const fail = (msg, code, vars) => { throw Object.assign(new Error(`${what}: ${msg}`), { issue: { code, vars } }); };
   const needMore = (n) => {
     const e = new Error(`${what}: header needs ${n} bytes, got ${bytes.length}`);
     e.needBytes = n;
@@ -218,74 +219,92 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
   };
 
   const w = findMarker(bytes);
-  if (w < 0) fail(`"${MARKER}" not found in the first ${MARKER_SEARCH_LIMIT} bytes (not a LeCroy waveform)`);
+  if (w < 0) {
+    fail(`"${MARKER}" not found in the first ${MARKER_SEARCH_LIMIT} bytes (not a LeCroy waveform)`,
+      'trc.noMarker', { limit: MARKER_SEARCH_LIMIT });
+  }
   if (totalSize - w < DESC_LEN) {
-    fail(`truncated: the descriptor needs ${DESC_LEN} bytes at offset ${w}, only ${totalSize - w} present`);
+    fail(`truncated: the descriptor needs ${DESC_LEN} bytes at offset ${w}, only ${totalSize - w} present`,
+      'trc.truncatedDescriptor', { need: DESC_LEN, offset: w, have: totalSize - w });
   }
   if (bytes.length - w < DESC_LEN) needMore(w + DESC_LEN);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   // COMM_ORDER is written in its own byte order: 00 00 = HIFIRST, 01 00 = LOFIRST.
   const order = dv.getUint16(w + 34, true);
-  if (order !== 0 && order !== 1) fail(`unsupported COMM_ORDER ${order}`);
+  if (order !== 0 && order !== 1) fail(`unsupported COMM_ORDER ${order}`, 'trc.commOrder', { value: order });
   const le = order === 1;
   const h = readHeader(bytes, dv, w, le);
-  if (h.COMM_TYPE !== 0 && h.COMM_TYPE !== 1) fail(`unsupported COMM_TYPE ${h.COMM_TYPE}`);
+  if (h.COMM_TYPE !== 0 && h.COMM_TYPE !== 1) fail(`unsupported COMM_TYPE ${h.COMM_TYPE}`, 'trc.commType', { value: h.COMM_TYPE });
   const word = h.COMM_TYPE === 1;
   const bytesPerSample = word ? 2 : 1;
 
   const lengths = ['WAVE_DESCRIPTOR', 'USER_TEXT', 'RES_DESC1', 'TRIGTIME_ARRAY', 'RIS_TIME_ARRAY',
     'RES_ARRAY1', 'WAVE_ARRAY_1', 'WAVE_ARRAY_2', 'RES_ARRAY2', 'RES_ARRAY3'];
-  for (const k of lengths) if (h[k] < 0) fail(`negative ${k} (${h[k]})`);
-  if (h.WAVE_DESCRIPTOR < DESC_LEN) fail(`WAVE_DESCRIPTOR ${h.WAVE_DESCRIPTOR} is shorter than ${DESC_LEN} bytes`);
+  for (const k of lengths) if (h[k] < 0) fail(`negative ${k} (${h[k]})`, 'trc.negativeLength', { field: k, value: h[k] });
+  if (h.WAVE_DESCRIPTOR < DESC_LEN) {
+    fail(`WAVE_DESCRIPTOR ${h.WAVE_DESCRIPTOR} is shorter than ${DESC_LEN} bytes`,
+      'trc.shortDescriptor', { value: h.WAVE_DESCRIPTOR, min: DESC_LEN });
+  }
   // Every block follows the previous one; check that the whole section is present.
   const end = lengths.reduce((pos, k) => pos + h[k], w);
   if (end > totalSize) {
-    fail(`truncated: the descriptor declares ${end - w} bytes from offset ${w}, only ${totalSize - w} present`);
+    fail(`truncated: the descriptor declares ${end - w} bytes from offset ${w}, only ${totalSize - w} present`,
+      'trc.truncated', { need: end - w, offset: w, have: totalSize - w });
   }
   const trigStart = w + h.WAVE_DESCRIPTOR + h.USER_TEXT + h.RES_DESC1;
   const dataStart = trigStart + h.TRIGTIME_ARRAY + h.RIS_TIME_ARRAY + h.RES_ARRAY1;
   if (trigStart + h.TRIGTIME_ARRAY > bytes.length) needMore(trigStart + h.TRIGTIME_ARRAY);
 
   const count = h.WAVE_ARRAY_COUNT;
-  if (count < 0) fail(`negative WAVE_ARRAY_COUNT (${count})`);
+  if (count < 0) fail(`negative WAVE_ARRAY_COUNT (${count})`, 'trc.negativeCount', { value: count });
   // A populated record needs a usable time axis and distinct physical levels.
   if (count > 0 && (!Number.isFinite(h.HORIZ_INTERVAL) || h.HORIZ_INTERVAL <= 0)) {
-    fail(`HORIZ_INTERVAL must be finite and positive (got ${h.HORIZ_INTERVAL})`);
+    fail(`HORIZ_INTERVAL must be finite and positive (got ${h.HORIZ_INTERVAL})`, 'trc.badInterval', { value: h.HORIZ_INTERVAL });
   }
   if (count > 0 && (!Number.isFinite(h.VERTICAL_GAIN) || h.VERTICAL_GAIN === 0)) {
-    fail(`VERTICAL_GAIN must be finite and nonzero (got ${h.VERTICAL_GAIN})`);
+    fail(`VERTICAL_GAIN must be finite and nonzero (got ${h.VERTICAL_GAIN})`, 'trc.badGain', { value: h.VERTICAL_GAIN });
   }
   if (count * bytesPerSample > h.WAVE_ARRAY_1) {
-    fail(`WAVE_ARRAY_COUNT ${count} needs ${count * bytesPerSample} bytes, WAVE_ARRAY_1 has ${h.WAVE_ARRAY_1}`);
+    fail(`WAVE_ARRAY_COUNT ${count} needs ${count * bytesPerSample} bytes, WAVE_ARRAY_1 has ${h.WAVE_ARRAY_1}`,
+      'trc.shortData', { count, need: count * bytesPerSample, have: h.WAVE_ARRAY_1 });
   }
 
   const warnings = [];
+  const issues = []; // issues[i]: {code, vars} of warnings[i]
+  const warn = (text, code, vars) => { warnings.push(text); issues.push({ code, vars }); };
   if (!KNOWN_TEMPLATES.includes(h.TEMPLATE_NAME)) {
-    warnings.push(`unknown TEMPLATE_NAME "${h.TEMPLATE_NAME}"; read with the LECROY_2_3 layout`);
+    warn(`unknown TEMPLATE_NAME "${h.TEMPLATE_NAME}"; read with the LECROY_2_3 layout`,
+      'trc.unknownTemplate', { template: h.TEMPLATE_NAME });
   }
   if (count * bytesPerSample < h.WAVE_ARRAY_1) {
-    warnings.push(`WAVE_ARRAY_1 has ${h.WAVE_ARRAY_1 - count * bytesPerSample} bytes beyond WAVE_ARRAY_COUNT; ignored`);
+    warn(`WAVE_ARRAY_1 has ${h.WAVE_ARRAY_1 - count * bytesPerSample} bytes beyond WAVE_ARRAY_COUNT; ignored`,
+      'trc.extraData', { bytes: h.WAVE_ARRAY_1 - count * bytesPerSample });
   }
   if (h.RIS_TIME_ARRAY > 0) {
-    warnings.push(`RIS_TIME_ARRAY present (${h.RIS_TIME_ARRAY} bytes); RIS interleaving is not applied to the time axis`);
+    warn(`RIS_TIME_ARRAY present (${h.RIS_TIME_ARRAY} bytes); RIS interleaving is not applied to the time axis`,
+      'trc.ris', { bytes: h.RIS_TIME_ARRAY });
   }
   if (h.WAVE_ARRAY_2 > 0) {
-    warnings.push(`WAVE_ARRAY_2 present (${h.WAVE_ARRAY_2} bytes, e.g. FFT imaginary part, extrema floor or peak-detect pairs); ignored`);
+    warn(`WAVE_ARRAY_2 present (${h.WAVE_ARRAY_2} bytes, e.g. FFT imaginary part, extrema floor or peak-detect pairs); ignored`,
+      'trc.array2', { bytes: h.WAVE_ARRAY_2 });
   }
   // Saved traces end exactly at `end`. Template 2_4 puts the part of a trace beyond 2 GB in a
   // second "#N" + WAVEDESC2 section after it, which this parser does not read.
   if (end < totalSize) {
-    warnings.push(`${totalSize - end} bytes after the waveform section not read (a template 2_4 trace over 2 GB continues there)`);
+    warn(`${totalSize - end} bytes after the waveform section not read (a template 2_4 trace over 2 GB continues there)`,
+      'trc.trailing', { bytes: totalSize - end });
   }
 
   let segmentCount = h.SUBARRAY_COUNT;
   if (segmentCount < 1 || count % segmentCount !== 0) {
-    warnings.push(`SUBARRAY_COUNT ${segmentCount} does not divide WAVE_ARRAY_COUNT ${count}; read as one segment`);
+    warn(`SUBARRAY_COUNT ${segmentCount} does not divide WAVE_ARRAY_COUNT ${count}; read as one segment`,
+      'trc.segmentCount', { segments: segmentCount, count });
     segmentCount = 1;
   }
   if (h.TRIGTIME_ARRAY % TRIGTIME_ENTRY !== 0) {
-    warnings.push(`TRIGTIME_ARRAY length ${h.TRIGTIME_ARRAY} is not a multiple of ${TRIGTIME_ENTRY}`);
+    warn(`TRIGTIME_ARRAY length ${h.TRIGTIME_ARRAY} is not a multiple of ${TRIGTIME_ENTRY}`,
+      'trc.trigLength', { bytes: h.TRIGTIME_ARRAY, entry: TRIGTIME_ENTRY });
   }
   // Each segment of a populated sequence starts at its own trigger offset. When the block is short
   // or an offset is not finite, the trace is still shown: those segments start at HORIZ_OFFSET
@@ -310,12 +329,30 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
         segments[s] = { triggerTime: Number.isFinite(segments[s].triggerTime) ? segments[s].triggerTime : 0, triggerOffset: h.HORIZ_OFFSET };
       }
     }
-    if (missing) warnings.push(`TRIGTIME_ARRAY has ${triggerCount} entries for ${segmentCount} segments; the others start at HORIZ_OFFSET`);
-    if (bad.length) warnings.push(`TRIGTIME_ARRAY has a nonfinite trigger offset for segment ${bad.join(', ')}; it starts at HORIZ_OFFSET`);
+    if (missing) {
+      warn(`TRIGTIME_ARRAY has ${triggerCount} entries for ${segmentCount} segments; the others start at HORIZ_OFFSET`,
+        'trc.trigMissing', { entries: triggerCount, segments: segmentCount });
+    }
+    if (bad.length) {
+      warn(`TRIGTIME_ARRAY has a nonfinite trigger offset for segment ${bad.join(', ')}; it starts at HORIZ_OFFSET`,
+        'trc.trigBad', { segments: bad.join(', ') });
+    }
     triggerFallback = missing > 0 || bad.length > 0;
   }
   if (triggerCount && triggerCount !== segmentCount && !triggerFallback) {
-    warnings.push(`TRIGTIME_ARRAY has ${triggerCount} segments, SUBARRAY_COUNT says ${segmentCount}`);
+    warn(`TRIGTIME_ARRAY has ${triggerCount} segments, SUBARRAY_COUNT says ${segmentCount}`,
+      'trc.trigCount', { entries: triggerCount, segments: segmentCount });
+  }
+  // Points need a finite start time and offset to be drawn; such a trace is still listed. The
+  // segments of a sequence start at their own trigger offsets: HORIZ_OFFSET only matters for
+  // one segment, or for segments that fell back to it (triggerFallback).
+  if (count > 0 && !Number.isFinite(h.HORIZ_OFFSET) && (segmentCount === 1 || triggerFallback)) {
+    warn(`HORIZ_OFFSET is not finite (${h.HORIZ_OFFSET}); ${segmentCount === 1 ? 'the trace has' : 'the segments that start there have'} no time axis`,
+      'trc.badStart', { value: h.HORIZ_OFFSET });
+  }
+  if (count > 0 && !Number.isFinite(h.VERTICAL_OFFSET)) {
+    warn(`VERTICAL_OFFSET is not finite (${h.VERTICAL_OFFSET}); its values cannot be computed`,
+      'trc.badOffset', { value: h.VERTICAL_OFFSET });
   }
 
   return {
@@ -338,6 +375,7 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
     triggerFallback,
     header: h,
     warnings,
+    issues,
   };
 }
 

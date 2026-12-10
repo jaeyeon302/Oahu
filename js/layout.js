@@ -108,9 +108,9 @@ export function paneRects(grid, width, height, o = {}) {
  * @param {number} paneCount
  */
 export function reassignPanes(paneOf, paneCount) {
-  const out = {};
-  for (const [name, p] of Object.entries(paneOf)) out[name] = p < 0 ? p : Math.min(p, paneCount - 1);
-  return out;
+  // A plain object (preset.js puts it in patches, which are plain); fromEntries keeps a trace
+  // named "__proto__" as an own key. scope.js wraps it in a nameMap.
+  return Object.fromEntries(Object.entries(paneOf).map(([name, p]) => [name, p < 0 ? p : Math.min(p, paneCount - 1)]));
 }
 
 /**
@@ -339,13 +339,14 @@ export function niceStep(v) {
  */
 export function initialView(lss, traceNames) {
   const traces = lss?.traces ?? {};
-  const paneOf = {};
-  const visible = {};
-  const labels = {};
-  const channelFrame = {};
+  // Keyed by trace names, which come from file names: no inherited "constructor" or "__proto__".
+  const paneOf = Object.create(null);
+  const visible = Object.create(null);
+  const labels = Object.create(null);
+  const channelFrame = Object.create(null);
   const used = new Set();
   for (const name of traceNames) {
-    const t = traces[name];
+    const t = Object.hasOwn(traces, name) ? traces[name] : null;
     const idx = t ? gridIndex(t.useGrid) : -1;
     // Without Setup.lss information, show the trace on the first pane.
     visible[name] = t ? !!t.view && idx >= 0 : true;

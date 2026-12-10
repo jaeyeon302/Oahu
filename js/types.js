@@ -34,6 +34,8 @@
  * @property {number} offset           Absolute byte offset in the .lnb file (= dataStart + dataOffset).
  * @property {number} size             Byte length (`dataSize`).
  * @property {string} lastWriteTime    Raw `lastWriteTime` attribute (Windows FILETIME, 100 ns ticks since 1601 UTC).
+ * @property {string} [originalFilename]  Set when main.js renamed the entry because another trace
+ *           has its name (open-files.js uniqueTraceNames): the name in the notebook or folder.
  */
 
 /**
@@ -47,6 +49,8 @@
  * @property {LnbEntry|null} screenDump ScreenDump.png
  * @property {LnbEntry|null} record    XPortRecord.xml
  * @property {string[]} warnings       e.g. checksum mismatch (never fatal).
+ * @property {{code:string, vars:Object}[]} [issues]  issues[i] names warnings[i] for translated
+ *           messages (js/parser-messages.js); thrown Errors carry `issue` the same way.
  */
 
 /**
@@ -79,6 +83,7 @@
  *           (e.g. header.PROBE_ATT); TRIGGER_TIME is {seconds, minutes, hours, days, months, year};
  *           decoded helpers such as TIMEBASE_PER_DIV may be null when unknown.
  * @property {string[]} warnings       Non-fatal issues (RIS data present, WAVE_ARRAY_2 present, unknown template...).
+ * @property {{code:string, vars:Object}[]} issues  issues[i] names warnings[i] (js/parser-messages.js).
  */
 
 /**

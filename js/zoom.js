@@ -41,9 +41,12 @@ export function nextZoomName(taken) {
   return `Zc${k}`;
 }
 
-/** Whether a trace may have its own time window: every trace but the channels C1..C16. */
+/**
+ * Whether a trace may have its own time window: every trace but the channels C1..C16, also as loose
+ * files MAUI saved (C1--Trace--00000, older C1Trace00000) or renamed for a duplicate name (C1 (2)).
+ */
 export function canOwnWindow(name) {
-  return typeof name === 'string' && name !== '' && !/^C\d+$/.test(name);
+  return typeof name === 'string' && name !== '' && !/^C\d+(?:$|--|Trace\d| \(\d+\)$)/.test(name);
 }
 
 /** Whether a horizontal unit (TRC HORUNIT) is seconds ("S", "s", " s "). */
@@ -363,7 +366,7 @@ export function traceCopySpec(name, {
  * @returns {Object<string, TimeWindow>}
  */
 export function lssTraceWindows(lss, names, base) {
-  const out = {};
+  const out = Object.create(null); // keys are trace names: "__proto__" too
   if (!lss?.traces || !lss.values || !isWindow(base)) return out;
   const lower = new Map(Object.entries(lss.values).map(([k, v]) => [k.toLowerCase(), v]));
   const span = base.tEnd - base.tStart;

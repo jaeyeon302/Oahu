@@ -703,7 +703,7 @@ const HEX_UPPER = /^#[0-9A-F]{6}$/;
 const isLineWidth = (v) => typeof v === 'number' && v >= LINE_WIDTH_RANGE.min && v <= LINE_WIDTH_RANGE.max;
 const isFontSize = (v) => Number.isInteger(v) && v >= LEGEND_FONT_RANGE.min && v <= LEGEND_FONT_RANGE.max;
 const isGridSize = (v) => Number.isInteger(v) && v >= 1 && v <= MAX_GRID;
-const isTraceName = (n) => typeof n === 'string' && n.length >= 1 && n.length <= 64 && !/[\x00-\x1f\x7f]/.test(n) &&
+const isTraceName = (n) => typeof n === 'string' && n.length >= 1 && n.length <= 255 && !/[\x00-\x1f\x7f]/.test(n) &&
   n !== '__proto__';
 const plainObject = (v) => isObject(v) && Object.getPrototypeOf(v) === Object.prototype &&
   !Object.hasOwn(v, '__proto__');

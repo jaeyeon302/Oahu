@@ -149,8 +149,8 @@ export function gatherOnTimePane(before, after, kinds, paneCount) {
     delete paneKind[last];
     return { paneOf: after, paneKind };
   }
-  const paneOf = { ...after };
-  for (const n of moved) paneOf[n] = to;
+  // (Built from entries: a trace named "__proto__" stays an own key.)
+  const paneOf = Object.fromEntries(Object.entries(after).map(([n, p]) => [n, moved.includes(n) ? to : p]));
   return { paneOf, paneKind: kinds };
 }
 

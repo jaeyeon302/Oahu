@@ -182,7 +182,9 @@ const own = (obj, key) => (obj && typeof obj === 'object' && Object.hasOwn(obj, 
 const positive = (v) => (typeof v === 'number' && v > 0 && Number.isFinite(v) ? v : null);
 const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
-const isChannel = (name) => /^C\d+$/.test(name);
+// A channel: C1, or a loose file MAUI saved from it (C1--Trace--00000, older C1Trace00000) or one
+// renamed for a duplicate name (C1 (2)); as zoom.js canOwnWindow.
+const isChannel = (name) => /^C\d+(?:$|--|Trace\d| \(\d+\)$)/.test(name);
 
 const lowerKeys = new WeakMap(); // lss.values -> Map(lower-case path -> value)
 
