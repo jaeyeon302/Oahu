@@ -7,9 +7,11 @@
 // iteration, so fuzzInput(target, iteration) rebuilds the input of any failure on its own. No
 // Math.random and no Date (the suite also runs in JavaScriptCore).
 //
-// Sessions also carry the R15 fields (own time windows, zoom traces Zc1..., aliases) and legend
-// arrangements; the states include one with zoom traces, and the round trip plays the scope's part
-// (applyPatch below: the patch's maps replace the state's, then the zoom traces are swapped).
+// Sessions also carry the R15 fields (own time windows, zoom traces Zc1..., aliases, and the
+// horizontal units the windows are in, e.g. an FFT's Hz) and legend arrangements; the states
+// include one with zoom traces, and the round trip plays the scope's part (applyPatch below: the
+// patch's maps replace the state's, then the zoom traces are swapped; the units the scope knows
+// are the session's, an entry that was not a unit (null) none).
 //
 // Bugs found are kept in KNOWN_FAILURES with a minimal reproduction, skipped (skip: true) while
 // unfixed so the suite stays green; every entry is fixed and enforced now. The fuzz loops tolerate
@@ -22,7 +24,7 @@ import {
   validatePreset, validateSession, applyPreset, applySession, presetFromState, sessionFromState,
   sessionMatchesFile, sessionMatchMessage, issueMessage, I18N, PRESET_SCHEMA, SESSION_SCHEMA, LANGUAGES,
   LINE_WIDTH_RANGE, MAX_GRID, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE, MAX_SESSION_ZOOMS,
-  MAX_ALIAS_LENGTH,
+  MAX_ALIAS_LENGTH, MAX_UNIT_LENGTH,
 } from '../js/preset.js';
 import * as presetModule from '../js/preset.js';
 import { createAnnotations, ARROW_HEADS } from '../js/annotate.js';
@@ -199,7 +201,7 @@ const KEYS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty
   'from', 'to', 'at', 'box', 'space', 'pane', 'trace', 't', 'v', 'width', 'heads', 'fill', 'axis', 'text',
   'fontSize', 'hidden', 'boxed', 'stacked', 'dash', 'unit', 'legendArrangements', 'windows', 'zooms', 'source',
   'window', 'home', 'frame', 'alias', 'Zc1', 'Zc2', 'zc2', 'C16', 'C17', 'k'.repeat(200), 'panes', 'z', 'mode',
-  'range', 'chosenPanes', 'panesAside', 'chosen', 'paneFont', 'gridDots'];
+  'range', 'chosenPanes', 'panesAside', 'chosen', 'paneFont', 'gridDots', 'units'];
 
 const PRESET_SCHEMAS = ['oahu.preset/1', ' oahu.preset/1 ', 'oahu.preset/01', 'oahu.preset/2', 'oahu.preset/0',
   'oahu.preset/99999999999999999999', 'OAHU.preset/1', 'oahu.Preset/1', 'oahu.preset/1x', 'oahu.preset/-1',
@@ -308,6 +310,10 @@ const BOUNDARIES = {
     { name: 'Zc2', source: 'TP01', window: { tStart: 0, tEnd: 1, unit: 's' }, home: { tStart: 1, tEnd: 0 },
       visible: 'no', frame: { center: 0, perDiv: 1, name: 'C2' }, pane: 256, color: 'red', alias: 5, note: 'x' }],
   follow: [true, false, 'yes', 'true', 1, null],
+  // Horizontal units of the windows (session units entries): seconds, an FFT's Hz, at the length
+  // limit and past it, blank, control characters, other types.
+  units: ['s', 'S', ' s ', 'Hz', ' Hz ', 'hz', 'V', '', ' ', 'x'.repeat(MAX_UNIT_LENGTH), 'x'.repeat(MAX_UNIT_LENGTH + 1),
+    'a\u0000b', 'Hz\n', 5, true, null, {}, ['Hz']],
   alias: ALIASES,
   aliases: ALIASES,
   // Line modes (preset traces.<n>.mode, session lineModes entries).
@@ -529,6 +535,7 @@ const SESSION_DOCS = [
     plot3d: clone(CAMERA), aliases: { C1: 'V_{in}' }, legendArrangements: { 0: '2xN', 3: '1xN' },
     lineModes: { C1: 'dots', F1: 'line' },
     panes: { 1: { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' }, 3: { kind: 'xyz', x: 't', y: 'C1', z: 'F1', range: 'all' } },
+    units: { C1: 'S', C2: 's', F1: 'Hz', TP01: ' s ' },
     // What a smaller layout hid: the pane each trace goes back to, the kinds of the panes beyond.
     chosenPanes: { C2: 5, TP01: -1, F1: 3, Zc1: 2 },
     panesAside: { 5: { kind: 'xy', x: 'C2', y: 'F1' }, 7: { kind: 'xyz', x: 'Zc1', y: 't', z: 'C1' }, 2: { kind: 'xy', x: 'C1', y: null } },
@@ -540,7 +547,8 @@ const SESSION_DOCS = [
     paneOf: { C1: 0, C2: 1, F1: 2, zc2: 3 }, visible: { C1: true, C2: false, F1: true },
     colors: { C1: '#00DBDB', F1: '#FF0080' }, frames: { C1: { center: 0, perDiv: 1 } }, view: { tStart: -1e-3, tEnd: 1e-3 },
     windows: { F1: { tStart: 0, tEnd: 1e-4 }, C2: { tStart: 0, tEnd: 1 }, zc2: { tStart: -1, tEnd: 1, unit: 's' },
-      Zc1: { tStart: 0, tEnd: 2 } },
+      Zc1: { tStart: 0, tEnd: 2 }, TP01: { tStart: 1000.0000000000001, tEnd: 51000 } },
+    units: { C1: 's', TP01: 'Hz', zc2: 'S', Zc1: 'Hz', C2: '', F9: 'Hz' },
     aliases: { C1: 'V_{in}', C2: '', F1: '$\\alpha$', zc2: 'x'.repeat(MAX_ALIAS_LENGTH), Zc1: 'not here' },
     zooms: [
       { name: 'Zc1', source: 'C1', window: { tStart: 0, tEnd: 1e-6 }, home: { tStart: -1e-6, tEnd: 1e-6 }, visible: true,
@@ -809,9 +817,15 @@ const isPane = (p, count) => Number.isInteger(p) && p >= -1 && p < count;
 const ZOOM_FIELDS = ['name', 'source', 'window', 'home', 'visible', 'frame', 'pane', 'chosen', 'color', 'alias',
   'follow'];
 
+/** A horizontal unit of the session field units: not blank, no control characters, not too long. */
+const isUnit = (u) => typeof u === 'string' && u.trim() !== '' && u.length <= MAX_UNIT_LENGTH && !/[\x00-\x1f\x7f]/.test(u);
+
 /** Property 1 for windows and zooms of a session value (R15). */
 function checkR15Value(v, code) {
   const panes = MAX_GRID * MAX_GRID;
+  // Only when the file had them (sessions saved before, or before any unit was known, have none).
+  // null: an entry that was not a unit (warned; its windows are judged by the trace's own unit).
+  if (Object.hasOwn(v, 'units')) checkTraceMap(v.units, code, 'units', (u) => u === null || isUnit(u));
   if (v.windows !== null) {
     checkTraceMap(v.windows, code, 'windows', isWindow);
     for (const [n, w] of Object.entries(v.windows)) {
@@ -907,7 +921,7 @@ function paneKindsOk(map, count, isName) {
 const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf', 'paneFont', 'gridDots'];
 const SESSION_PATCH_KEYS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame', 'grid', 'view',
   'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize', 'alias', 'window', 'zooms', 'paneKind',
-  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots'];
+  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots', 'units'];
 
 /**
  * The Display options of a patch: always there, the file's (validated) or the defaults (a file
@@ -1055,6 +1069,17 @@ function checkR15Patch(patch, session, state, count) {
       expect(left.length === 0, `${code}-zoom-left`, () => `${key} keeps ${brief(left)}`);
     }
   }
+  // Units of the windows: with the session's units only, those of the file's traces, unchanged.
+  expect(Object.hasOwn(patch, 'units') === !!session.units, code, 'units without session units or the other way');
+  if (patch.units) {
+    expect(plainObject(patch.units), code, 'units');
+    for (const [n, u] of Object.entries(patch.units)) {
+      expect(real.has(n) && u === session.units[n], `${code}-units`, () => `units.${n} = ${brief(u)}`);
+    }
+    for (const n of Object.keys(session.units)) {
+      expect(!real.has(n) || Object.hasOwn(patch.units, n), `${code}-units`, () => `units.${n} lost`);
+    }
+  }
   // Aliases: strings only (scope.js calls state.alias[n].trim()), of the file's traces.
   expect(Object.hasOwn(patch, 'alias') === !!session.aliases, code, 'alias without session aliases or the other way');
   if (patch.alias) checkPatchMap(patch.alias, state, 'alias', code, (a) => typeof a === 'string');
@@ -1105,8 +1130,8 @@ function checkR15Patch(patch, session, state, count) {
  * the patch's (scope.js addZoom). Does not modify its arguments.
  */
 function applyPatch(state, patch) {
-  // chosenPane and paneKindsAside are no state fields (the scope keeps them; sessionFromState o).
-  const { alias, window, zooms, chosenPane, paneKindsAside, ...rest } = patch;
+  // chosenPane, paneKindsAside and units are no state fields (the scope keeps them; sessionFromState o).
+  const { alias, window, zooms, chosenPane, paneKindsAside, units, ...rest } = patch;
   const next = { ...state, ...rest };
   if (alias) next.alias = { ...(state.alias ?? {}), ...alias };
   if (window) next.window = { ...window };
@@ -1262,9 +1287,10 @@ function checkSession(input, rng, stats) {
     const file = rng.pick(FILES);
     // The scope's chosen panes and set-aside kinds after the patch (scope.js applyState).
     const chosen = patch.chosenPane ? { ...(state.paneOf ?? {}), ...patch.chosenPane } : undefined;
+    // The units the scope knows: the session's (a file whose traces have them).
     const o = { file, annotations: v.annotations, plot3d: v.plot3d, version: rng.pick([undefined, '0.1.0']),
       ...(rng.chance(0.5) ? { base: v } : {}), ...(chosen ? { chosen } : {}),
-      ...(patch.paneKindsAside ? { aside: patch.paneKindsAside } : {}) };
+      ...(patch.paneKindsAside ? { aside: patch.paneKindsAside } : {}), ...(patch.units ? { units: patch.units } : {}) };
     const saved = call('session.from-state-throws', () => sessionFromState(next, o));
     expect(snap(next) === nSnap, 'session.from-state-mutates', 'sessionFromState changed the state');
     expect(saved !== null, 'session.from-state-invalid', 'sessionFromState returned null');
@@ -1311,6 +1337,7 @@ function checkSession(input, rng, stats) {
     if (Object.keys(patch.paneKind ?? {}).length) stats.panePatches++;
     if (patch.chosenPane) stats.chosenPatches++;
     if (patch.paneKindsAside) stats.asidePatches++;
+    if (Object.keys(patch.units ?? {}).length) stats.unitPatches++;
     // A chosen pane that is not the pane now is saved; one that is, is not.
     if (chosen) {
       for (const n of realNames(state)) {
@@ -1333,6 +1360,9 @@ function checkR15RoundTrip(v, patch, saved, state, next, lost) {
   const real = realNames(state);
   for (const n of real) {
     if (v.aliases && Object.hasOwn(v.aliases, n) && saved.aliases[n] !== v.aliases[n]) throw lost(`aliases.${n}`);
+    // The unit a window is in (an FFT's Hz) is saved again with it; an entry that was not a unit
+    // (null) claims none, and the scope knows no unit of it here: none is saved.
+    if (v.units && Object.hasOwn(v.units, n) && saved.units?.[n] !== (v.units[n] ?? undefined)) throw lost(`units.${n}`);
     const w = v.windows?.[n];
     if (w && canOwnWindow(n) && Object.hasOwn(v.windows, n) &&
       (saved.windows?.[n]?.tStart !== w.tStart || saved.windows?.[n]?.tEnd !== w.tEnd)) throw lost(`windows.${n}`);
@@ -1574,7 +1604,7 @@ function fuzz(target, check) {
   const seed = SEEDS[target];
   const stats = FUZZ_STATS[target] = { seed, inputs: 0, accepted: 0, refused: 0, warnings: 0, applied: 0,
     annotations: 0, loaded: 0, refusedLoads: 0, zoomPatches: 0, windowPatches: 0, aliasPatches: 0, panePatches: 0,
-    chosenPatches: 0, asidePatches: 0, known: {} };
+    chosenPatches: 0, asidePatches: 0, unitPatches: 0, known: {} };
   const protos = protoNames();
   const run = (label, rebuild, input, rng) => {
     stats.inputs++;
@@ -1616,6 +1646,7 @@ test(`validate-fuzz: sessions: ${ITERATIONS} seeded inputs through validate, app
     `too few patches with zoom traces, own windows, aliases or pane kinds: ${json(stats)}`);
   assert.ok(stats.chosenPatches > 300 && stats.asidePatches > 100,
     `too few patches with chosen panes or pane kinds set aside: ${json(stats)}`);
+  assert.ok(stats.unitPatches > 300, `too few patches with the units of the windows: ${json(stats)}`);
 });
 
 test(`validate-fuzz: annotation lists: ${ITERATIONS} seeded inputs through load, save and load`, () => {

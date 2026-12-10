@@ -15,10 +15,11 @@ export const ARROW_HEADS = Object.freeze(['none', 'end', 'both']);
  * @typedef {{space:'data', pane:number, trace:string, t:number, v:number}} DataAnchor
  * @typedef {{space:'pane', pane:number, x:number, y:number}} PaneAnchor
  * @typedef {DataAnchor|PaneAnchor} Anchor
- * PaneInfo.view is the pane's time window (that of its first trace); a trace's own view, when it
- * has one, places its data anchors and leader lines instead (traceView).
+ * PaneInfo.view is the pane's time window (that of its first trace), in the unit hUnit (default
+ * "s"; an FFT first in its pane: "Hz"); a trace's own view, when it has one, places its data anchors
+ * and leader lines instead (traceView).
  * @typedef {{index:number, rect:{x:number,y:number,w:number,h:number},
- *   view:{tStart:number,tEnd:number},
+ *   view:{tStart:number,tEnd:number}, hUnit?:string,
  *   traces:Object<string,{center:number,perDiv:number,unit:string,color:string,
  *     view?:{tStart:number,tEnd:number}}>}} PaneInfo
  */
@@ -285,7 +286,7 @@ export function pointToAnchor(point, pane, space, trace) {
 export function divLabelText(item, pane) {
   if (item.text !== null) return item.text;
   if (!pane) return '';
-  if (item.axis === 'x') return formatPerDiv((pane.view.tEnd - pane.view.tStart) / 10, 'S');
+  if (item.axis === 'x') return formatPerDiv((pane.view.tEnd - pane.view.tStart) / 10, pane.hUnit || 's');
   const trace = own(pane.traces, item.trace);
   return trace ? formatPerDiv(trace.perDiv, trace.unit) : '';
 }

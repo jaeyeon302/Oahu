@@ -631,6 +631,9 @@ test('division labels use the current time and trace scales or preserve override
   const y = { ...x, axis: 'y' };
   assert.equal(divLabelText(x, scales), '400\u202fns/div');
   assert.equal(divLabelText(x, { ...scales, view: { tStart: 0, tEnd: 2e-6 } }), '200\u202fns/div');
+  // A pane whose first trace is an FFT: its window is in Hz, and so is the label.
+  assert.equal(divLabelText(x, { ...scales, view: { tStart: 0, tEnd: 50000 }, hUnit: 'Hz' }), '5\u202fkHz/div');
+  assert.equal(divLabelText(x, { ...scales, hUnit: 's' }), '400\u202fns/div');
   assert.equal(divLabelText({ ...y, trace: 'C1' }, scales), '100\u202fV/div');
   assert.equal(divLabelText({ ...y, trace: 'C2' }, scales), '100\u202frpm/div');
   assert.equal(divLabelText({ ...y, trace: 'C3' }, scales), '100\u202fA/div');

@@ -183,11 +183,13 @@ export function horizontalDelay(view, origin = 5) {
 
 /**
  * Time window of 10 divisions of `perDiv` seconds centred on `center` (the Timebase editor).
- * null when perDiv is not a positive finite number or center is not finite.
+ * null when perDiv is not a positive finite number or center is not finite, or when the window
+ * would have no width (perDiv too small for numbers that far from 0 to tell its edges apart).
  */
 export function timebaseView(perDiv, center) {
   if (!(perDiv > 0 && Number.isFinite(perDiv)) || !Number.isFinite(center)) return null;
-  return { tStart: center - 5 * perDiv, tEnd: center + 5 * perDiv };
+  const w = { tStart: center - 5 * perDiv, tEnd: center + 5 * perDiv };
+  return w.tEnd > w.tStart ? w : null;
 }
 
 /**

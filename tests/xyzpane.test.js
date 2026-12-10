@@ -97,6 +97,10 @@ test('xyz: data: a helix from sine, cosine and a ramp; other time bases are inte
   // Time on Z: the master's instants; a window outside every trace gives no data.
   const tz = xyzData(xyzPlan(XYZ('C1', 'C2', 't'), () => true), (n) => traces[n], { tStart: 0, tEnd: 0.1 }, { color: 'red' });
   assert.deepEqual([tz.data.z.kind, tz.data.z.label, tz.data.z.unit, tz.data.color, tz.count], ['time', 't', 's', '#212121', 101]);
+  // Its master an FFT: the axis is its frequency (xyview.js horizontalAxisName gives the title).
+  const fz = xyzData(xyzPlan(XYZ('C1', 'C2', 't'), () => true), (n) => traces[n], { tStart: 0, tEnd: 0.1 },
+    { timeUnit: 'Hz', timeLabel: 'f' });
+  assert.deepEqual([fz.data.z.label, fz.data.z.unit], ['f', 'Hz']);
   assert.equal(xyzData(plan, (n) => traces[n], { tStart: 2, tEnd: 3 }).data, null);
   assert.equal(xyzData(plan, (n) => traces[n], { tStart: 2, tEnd: 3 }).count, 0);
   // Not ready: no window, a trace not loaded, an incomplete plan.

@@ -175,9 +175,13 @@
 }
 .zoom-editor select:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
 
-/* Trace editor "Time" section: Time/div and Center time side by side. */
+/* Trace editor "Time" section: Time/div and Center time side by side. For a trace whose axis is
+   not time (Frequency, Horizontal) a "Whole record" button under them, like the action buttons. */
 .trace-editor-time-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
 .trace-editor-time-row input { min-width: 0; }
+.trace-editor-whole { justify-self: start; font: inherit; padding: 4px 10px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
+.trace-editor-whole[hidden] { display: none; }
+.trace-editor-whole:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 /* Trace editor "Line" section (js/trace-editor.js lineSection): width stepper and Line / Dots in one
    row (it wraps rather than widening the popover when a translation is longer). */
 .trace-editor-line-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }

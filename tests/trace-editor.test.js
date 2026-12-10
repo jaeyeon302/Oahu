@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
-import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement, fieldValue, idList,
-  focusLeaveAction, submitForm } from '../js/trace-editor.js';
+import { parseNumber, parseTime, parseQuantity, formatNumber, formatSINumber, popoverPlacement, fieldValue, idList,
+  focusLeaveAction, submitForm, perDivWithin, givesWindow } from '../js/trace-editor.js';
 
 test('trace editor: numbers with SI prefixes', () => {
   assert.equal(parseNumber('0.5'), 0.5);
@@ -44,6 +44,32 @@ test('timebase editor: times with SI prefixes, with or without the unit, and bac
     [1500, '1.5k'], [0.1 + 0.2, '300m'], [2.5e-13, '0.25p'], [NaN, '']];
   for (const [v, want] of cases) assert.equal(formatSINumber(v), want, String(v));
   for (const v of [0.02, -0.03, 2e-7, 1.234567e-5, 1500, 7.5]) assert.close(parseTime(formatSINumber(v)), v, Math.abs(v) * 1e-5);
+});
+
+test('trace editor: a window in Hz (an FFT): SI prefixes, with or without the unit in any case, and back', () => {
+  assert.close(parseQuantity('5k', 'Hz'), 5000, 1e-12);
+  assert.close(parseQuantity('5 kHz', 'Hz'), 5000, 1e-12);
+  assert.close(parseQuantity('5kHz', 'Hz'), 5000, 1e-12);
+  assert.close(parseQuantity('2.5 MHz', 'Hz'), 2.5e6, 1e-12);   // M is mega
+  assert.close(parseQuantity('20 mHz', 'Hz'), 0.02, 1e-15);     // m is milli
+  assert.close(parseQuantity('500 hz', 'Hz'), 500, 1e-12);
+  assert.close(parseQuantity('-1.5e3 HZ', 'Hz'), -1500, 1e-12);
+  assert.close(parseQuantity('3 V', 'V'), 3, 1e-15);
+  assert.close(parseQuantity('3', ''), 3, 1e-15);
+  assert.close(parseQuantity('4 a.u', 'a.u'), 4, 1e-15, 'a unit with a regex character');
+  for (const bad of ['', 'Hz', '5 Hz Hz', '5 s', 'abc']) assert.ok(Number.isNaN(parseQuantity(bad, 'Hz')), bad);
+  assert.close(parseQuantity(formatSINumber(5000), 'Hz'), 5000, 1e-12);
+  assert.close(parseQuantity(formatSINumber(25000), 'Hz'), 25000, 1e-12);
+});
+
+test('timebase editor: a time/div past the zoom-out limit is refused; the limit as shown (rounded) is the limit', () => {
+  assert.equal(perDivWithin(0.5, 2), 0.5);
+  assert.equal(perDivWithin(2, 2), 2);
+  assert.equal(perDivWithin(0.5), 0.5, 'no limit known');
+  assert.equal(perDivWithin(5, Infinity), 5);
+  assert.equal(perDivWithin(1.24, 1.2356), 1.2356, '"1.24 s/div" as shown: the limit itself');
+  assert.ok(Number.isNaN(perDivWithin(1.3, 1.2356)));
+  assert.ok(Number.isNaN(perDivWithin(1e9, 2)));
 });
 
 test('popovers: placed above or below the anchor, beside it when neither fits', () => {
@@ -116,4 +142,18 @@ test('popovers: Enter on a radio button, a list or a slider submits, with or wit
   assert.ok(sent[0] instanceof FakeEvent);
   assert.equal(sent[0].type, 'submit');
   assert.deepEqual(sent[0].init, { bubbles: true, cancelable: true });
+});
+
+test('time fields: a per-div too small to give a window at its centre is refused (givesWindow)', () => {
+  assert.ok(givesWindow(0.02, 0));
+  assert.ok(givesWindow(1e-9, 12500), '1 ns/div at 12.5 kHz: 10 ns, the numbers there tell it apart');
+  assert.ok(givesWindow(1e-15, 0), 'near 0 any positive per-div gives one');
+  // The window's edges are the same number that far from 0: no window (it used to be ignored).
+  assert.ok(!givesWindow(1e-15, 12500), '1 f/div at 12.5 kHz');
+  assert.ok(!givesWindow(1e-18, 1000), '1 a/div at 1 ks');
+  assert.ok(!givesWindow(1e-20, 1000));
+  // As layout.js timebaseView: not positive or not finite is no window either.
+  for (const [p, c] of [[0, 0], [-1, 0], [NaN, 0], [Infinity, 0], [1, NaN], [1, Infinity]]) {
+    assert.ok(!givesWindow(p, c), `${p} at ${c}`);
+  }
 });

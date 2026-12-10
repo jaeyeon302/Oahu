@@ -6,8 +6,12 @@
 // - what dropping a trace box does, and the zoom trace that copies a trace (Alt/Option + drop)
 // - initial own windows of math/memory/zoom traces from Setup.lss (<trace>.Zoom.HorZoom/HorPos),
 //   and which of them go once a trace's horizontal unit turns out not to be seconds
+// - traces whose horizontal axis is not time (an FFT in Hz): their own axis, its whole record, and
+//   what a pane's legend says when its traces have different horizontal scales or one signal name
+// - how far a window may be zoomed out
 
 import { timebaseView } from './layout.js';
+import { overlayWindow, segmentTable } from './segments.js';
 
 /** @typedef {{tStart:number, tEnd:number}} TimeWindow */
 
@@ -57,8 +61,6 @@ export function isSecondsUnit(unit) {
 /**
  * Unit a trace's horizontal scale is shown in (its box, its pane's legend): "s" while its
  * horizontal unit (TRC HORUNIT) is not known yet or is seconds, else that unit (an FFT: "Hz").
- * The scope draws every trace against the numbers of its time window, so a trace in Hz shows
- * span / 10 Hz per division; the trace editor has no time fields for it (no time axis).
  * @param {string|undefined} unit
  * @returns {string}
  */
@@ -66,23 +68,117 @@ export function horizontalUnit(unit) {
   return typeof unit !== 'string' || isSecondsUnit(unit) ? 's' : unit.trim();
 }
 
+/**
+ * Whether a trace has a horizontal axis of its own: its unit (TRC HORUNIT) is known and is not
+ * seconds (an FFT: Hz). Such a trace always has its own window in that unit, at first its whole
+ * record; it never follows the timebase. While the unit is unknown: false (it follows as before).
+ * @param {string|undefined} unit
+ */
+export function hasOwnAxis(unit) {
+  return typeof unit === 'string' && !isSecondsUnit(unit);
+}
+
+/**
+ * What a trace's horizontal axis is, for the trace editor's section about its window: 'time'
+ * (seconds, or not known yet), 'frequency' (Hz) or 'horizontal' (any other unit).
+ * @param {string|undefined} unit
+ * @returns {'time'|'frequency'|'horizontal'}
+ */
+export function axisKind(unit) {
+  if (!hasOwnAxis(unit)) return 'time';
+  return unit.trim().toLowerCase() === 'hz' ? 'frequency' : 'horizontal';
+}
+
+/**
+ * A horizontal unit as units are compared (sameUnit): seconds (also while unknown) "s", Hz in any
+ * letter case "Hz" (as axisKind reads it), any other unit trimmed, its letter case kept (mV is not MV).
+ */
+const unitKey = (unit) => {
+  const u = horizontalUnit(unit);
+  return u.toLowerCase() === 'hz' ? 'Hz' : u;
+};
+
+/**
+ * Whether two horizontal units (TRC HORUNIT, a session's units entry; undefined: unknown, i.e.
+ * seconds) are the same unit: trimmed, seconds and Hz in any letter case ("S" = " s ", "hz" = "Hz"),
+ * other units as written.
+ * @param {string|undefined} a
+ * @param {string|undefined} b
+ */
+export function sameUnit(a, b) {
+  return unitKey(a) === unitKey(b);
+}
+
+/** Traces with these horizontal units (TRC HORUNIT, undefined: unknown) can share a range: all the same (sameUnit). */
+export function sameAxis(units) {
+  const list = [...units].map(unitKey);
+  return list.every((u) => u === list[0]);
+}
+
 const isWindow = (w) => w !== null && typeof w === 'object' && Number.isFinite(w.tStart) &&
   Number.isFinite(w.tEnd) && w.tEnd > w.tStart;
 
 /**
+ * A trace's whole record as a window, from its parsed TRC header (trc.js parseTrcHeader: count,
+ * dt, t0, segmentCount, pointsPerSegment, segments): all segments of a sequence overlaid, as
+ * view.js traceExtent shows them. In the trace's horizontal unit. null without points or without a
+ * finite, positive span.
+ * @param {{count:number, dt:number, t0:number, segmentCount?:number}|null|undefined} h
+ * @returns {TimeWindow|null}
+ */
+export function recordWindow(h) {
+  if (!h || !(h.count > 0) || !(h.dt > 0)) return null;
+  const w = h.segmentCount > 1 ? overlayWindow(segmentTable(h), h.dt) : { tStart: h.t0, tEnd: h.t0 + h.count * h.dt };
+  return isWindow(w) && Number.isFinite(w.tEnd - w.tStart) ? { tStart: w.tStart, tEnd: w.tEnd } : null;
+}
+
+/** How many times its longest record a window may be zoomed out to (maxWindowSpan). */
+export const ZOOM_OUT_LIMIT = 100;
+
+/**
+ * The widest span a window may be zoomed out to: `limit` times the longest of `spans` (the records
+ * it shows, in one unit; spans that are not finite and positive are left out). Infinity when there
+ * is none.
+ * @param {Iterable<number>} spans
+ * @param {number} [limit]
+ */
+export function maxWindowSpan(spans, limit = ZOOM_OUT_LIMIT) {
+  let longest = 0;
+  for (const s of spans) if (Number.isFinite(s) && s > longest) longest = s;
+  return longest > 0 ? longest * limit : Infinity;
+}
+
+/**
+ * Narrowest a window may be relative to where it is (|t| times this): far from 0 (an FFT at 12 kHz)
+ * a span of 1 ps would be below what the numbers there can tell apart, and the window would
+ * collapse to zero width.
+ */
+export const MIN_RELATIVE_SPAN = 1e-12;
+
+/**
  * Zoom a time window by `factor` (> 1 widens, < 1 narrows) keeping the time at fraction f of it
- * (0 = left edge, 1 = right edge) where it is. The span never goes below minSpan.
+ * (0 = left edge, 1 = right edge) where it is. Zooming in never goes below minSpan or
+ * MIN_RELATIVE_SPAN times that time (so the window never collapses), and never makes a window
+ * wider: one narrower than that already (a time/div typed in, a session's) keeps its span. Zooming
+ * out makes it at least that wide (a window that collapsed grows again) and never wider than
+ * maxSpan (maxWindowSpan); a window that is wider already (a session's) does not get wider, and
+ * zooming in narrows it as usual. A factor of 1 changes nothing.
  * @param {TimeWindow} w
  * @param {number} f
  * @param {number} factor
  * @param {number} [minSpan]
+ * @param {number} [maxSpan]
  * @returns {TimeWindow}
  */
-export function zoomWindow(w, f, factor, minSpan = 1e-12) {
+export function zoomWindow(w, f, factor, minSpan = 1e-12, maxSpan = Infinity) {
   const span = w.tEnd - w.tStart;
-  if (factor === 1 && span >= minSpan) return { tStart: w.tStart, tEnd: w.tEnd }; // exact, no rounding
   const at = w.tStart + f * span;
-  const next = Math.max(minSpan, span * factor);
+  const least = Math.max(minSpan, Math.abs(at) * MIN_RELATIVE_SPAN);
+  let next = Math.max(least, span * factor);
+  // Zooming in (or not at all) never widens; unchanged windows stay exact (no rounding).
+  if (factor <= 1 && next >= span) return { tStart: w.tStart, tEnd: w.tEnd };
+  if (next > maxSpan) next = Math.max(maxSpan, Math.min(span, next));
+  if (next === span) return { tStart: w.tStart, tEnd: w.tEnd };
   return { tStart: at - f * next, tEnd: at + (1 - f) * next };
 }
 
@@ -145,6 +241,50 @@ export function windowTargets(inPane, hasOwn) {
  */
 export function paneWindow(inPane, windowOf, view) {
   return (inPane.length ? windowOf(inPane[0]) : null) ?? view;
+}
+
+/**
+ * The horizontal scales a pane's legend shows, from the per-division text (view.js formatPerDiv:
+ * "20 ms/div", "5 kHz/div") of each trace's window in its unit. When the traces read the same
+ * (one window, windows of one width), `text` is that text, on a line of its own as when every
+ * trace follows the timebase (`fallback`, the global view's, when none has a window: an empty
+ * pane), and `own` is empty: the legend is as before own windows existed. When they read
+ * differently (an own window of another width, an FFT beside a time trace), there is no such line
+ * (text null) and `own` gives every trace with a window its text, for its own line after its
+ * vertical scale ("Z1 1 V/div · 2 ms/div"). So a legend has at most one line per trace, plus that
+ * line only when it is the scale of every trace: a short pane (8 x 1) shows as many vertical scales
+ * as before, or more.
+ * @param {{name:string, text:string|null}[]} items  the pane's traces in order, each with the text
+ *        of its window in its unit (null: it has none)
+ * @param {string|null} [fallback]
+ * @returns {{text:string|null, own:Object<string, string>}}
+ */
+export function legendScales(items, fallback = null) {
+  const shown = items.filter((item) => item.text !== null);
+  if (shown.every((item) => item.text === shown[0].text)) return { text: shown.length ? shown[0].text : fallback, own: {} };
+  return { text: null, own: Object.fromEntries(shown.map((item) => [item.name, item.text])) };
+}
+
+/**
+ * The names a pane's legend shows for its traces: each trace's signal name (`label`), except
+ * where traces of the pane share one (a zoom trace beside its source: both "Ia"): those show the
+ * trace name after it ("Ia (Zc1)"), so that each line, and the scale on it, names one trace. The
+ * notebook trace among them keeps the bare signal name when it is the only one that is not a zoom
+ * trace (the original), and so does a trace whose signal name is its own trace name.
+ * @param {{name:string, label:string, zoom?:boolean}[]} entries  the pane's traces in order
+ * @returns {string[]}  the name shown for each entry, in that order
+ */
+export function legendNames(entries) {
+  const all = new Map();
+  const notebook = new Map();
+  for (const { label, zoom } of entries) {
+    all.set(label, (all.get(label) ?? 0) + 1);
+    if (!zoom) notebook.set(label, (notebook.get(label) ?? 0) + 1);
+  }
+  return entries.map(({ name, label, zoom }) => {
+    if (all.get(label) < 2 || label === name || (!zoom && notebook.get(label) === 1)) return label;
+    return `${label} (${name})`;
+  });
 }
 
 /**

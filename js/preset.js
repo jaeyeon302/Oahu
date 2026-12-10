@@ -31,7 +31,20 @@
 //   preset (missing or invalid: the default).
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
 //   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
-//   not listed follows the global view ({} = all follow). aliases: {name: string}.
+//   not listed follows the global view ({} = all follow), except one whose horizontal axis is not
+//   time (an FFT in Hz), which shows its whole record. A window is in its trace's horizontal unit.
+//   aliases: {name: string}.
+//   units: {name: unit} the horizontal unit (TRC HORUNIT as zoom.js horizontalUnit gives it: "s",
+//   "Hz", ...) of the notebook's traces whose unit was known when the session was saved: the unit
+//   their windows and their zoom traces' windows and homes are in. Where the open file's trace has
+//   another unit, those windows are dropped (scope.js settleAxis), so seconds and Hz never mix.
+//   Written by sessions of this version (only when some unit was known); older ones have none. A
+//   trace it does not list (all of them in an older session) has its windows in seconds. Units
+//   compare as zoom.js sameUnit does (trimmed; "s" and "Hz" in any letter case). An entry that is
+//   not a unit is ignored with a warning and becomes null in the validated session (null: no unit
+//   said): that trace's windows are then taken to be in its own unit (kept), not in seconds.
+//   Per-trace maps are written in the notebook's trace order (sessionFromState o.names), whatever
+//   order the traces loaded in, so saving the same state again gives the same file.
 //   zooms: the zoom traces made in O‘ahu (R15), [{name: "Zc1", source, window, home, visible,
 //   frame?, pane?, color?, alias?, lineWidth?, mode?, follow?}]; they appear in no other per-trace map.
 //   follow: true for one that follows the global view (window is then the view it showed when saved,
@@ -477,7 +490,7 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside'];
+  'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
@@ -538,6 +551,31 @@ function viewOf(v) {
 
 const paneIndexOf = (v) => (Number.isInteger(v) && v >= -1 && v < MAX_GRID * MAX_GRID ? v : null);
 const aliasOf = (v) => (typeof v === 'string' && v.length <= MAX_ALIAS_LENGTH ? v : null);
+/** Longest horizontal unit (characters) a session may hold (a TRC HORUNIT has 48 bytes). */
+export const MAX_UNIT_LENGTH = 48;
+/** A horizontal unit of the session field units: "s", "Hz", ...; not blank, no control characters. */
+const unitOf = (v) => (typeof v === 'string' && v.trim() !== '' && v.length <= MAX_UNIT_LENGTH &&
+  !/[\x00-\x1f\x7f]/.test(v) ? v : null);
+
+/**
+ * The units field of a session: like traceMap, but an entry of a trace name whose value is not a
+ * unit (unitOf) is kept as null after its warning (null itself, "no unit", without one, so the
+ * value validates again unchanged): its windows are then judged by the trace's own unit instead of
+ * being taken for seconds (scope.js applyState).
+ */
+function unitsOf(src, warn) {
+  const out = {};
+  for (const [name, v] of Object.entries(src)) {
+    if (!isTraceName(name)) {
+      warn('units', name);
+      continue;
+    }
+    const unit = unitOf(v);
+    if (unit === null && v !== null) warn(`units.${name}`, v);
+    out[name] = unit;
+  }
+  return out;
+}
 
 /** A trace map (traceMap) that may be missing: null when missing or not an object (warned). */
 const optionalMap = (path, v, { optional, warn }, of) =>
@@ -605,6 +643,8 @@ export function validateSession(obj) {
   const chosenPanes = optionalMap('chosenPanes', obj.chosenPanes, w, paneIndexOf);
   const panesAside = optional('panesAside', obj.panesAside,
     (v) => paneKindsOf(v, { warn, isName: isTraceName, path: 'panesAside' }));
+  // Not an object: ignored with a warning, as a session without units (its windows in seconds).
+  const units = optional('units', obj.units, (v) => (isObject(v) ? unitsOf(v, warn) : null));
   const value = {
     schema: SESSION_SCHEMA,
     createdWith: optional('createdWith', obj.createdWith,
@@ -637,6 +677,8 @@ export function validateSession(obj) {
     // the choices then).
     ...(chosenPanes ? { chosenPanes } : {}),
     ...(panesAside && Object.keys(panesAside).length ? { panesAside } : {}),
+    // Only when present: sessions saved before, or before any unit was known, have none.
+    ...(units ? { units } : {}),
     ...extras(obj, SESSION_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -659,10 +701,21 @@ export function validateSession(obj) {
  * @param {Object<string, number>} [o.chosen]  the scope's chosen panes (scope.chosenPanes()):
  *        written as chosenPanes and zoom entries' chosen where they differ from the pane now
  * @param {Object} [o.aside]   pane kinds set aside by a smaller layout (scope.panesAside())
+ * @param {Object<string, string>} [o.units]  horizontal units of the notebook's traces known so
+ *        far (scope.units()): written as units for the file's traces (none known: not written)
+ * @param {string[]} [o.names]  the notebook's traces in order (scope.traceNames()): the order of
+ *        the per-trace maps written (without it, the order of state.color; names in neither come
+ *        last, sorted), so it does not depend on the order the traces loaded in
  */
 export function sessionFromState(state, o = {}) {
   const isZoom = isZoomOf(state);
-  const real = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)));
+  const rank = new Map();
+  for (const n of [...(Array.isArray(o.names) ? o.names : []), ...Object.keys(state.color ?? {})]) {
+    if (!rank.has(n)) rank.set(n, rank.size);
+  }
+  const byRank = ([a], [b]) => (rank.get(a) ?? rank.size) - (rank.get(b) ?? rank.size) || (a < b ? -1 : a > b ? 1 : 0);
+  // The file's traces of a per-trace map, in the notebook's order.
+  const real = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)).sort(byRank));
   const frames = {};
   for (const [n, f] of Object.entries(real(state.frame))) {
     if (f) frames[n] = frameCopy(f);
@@ -672,6 +725,9 @@ export function sessionFromState(state, o = {}) {
     if (w) windows[n] = windowCopy(w);
   }
   const lineModes = real(state.lineMode);
+  // The units known (strings; scope.units() gives no other) of the file's traces.
+  const unitsKnown = Object.fromEntries(Object.entries(real(isObject(o.units) ? o.units : {}))
+    .filter(([, u]) => typeof u === 'string'));
   // The pane a trace goes back to in a larger layout, when it is not the one it is on now.
   const chosenOf = (n) => {
     const p = isObject(o.chosen) && Object.hasOwn(o.chosen, n) ? o.chosen[n] : null;
@@ -733,6 +789,7 @@ export function sessionFromState(state, o = {}) {
     panes: isObject(state.paneKind) ? state.paneKind : null,
     chosenPanes,
     panesAside: isObject(state.paneKind) && isObject(o.aside) && Object.keys(o.aside).length ? o.aside : null,
+    units: Object.keys(unitsKnown).length ? unitsKnown : null,
   }).value;
 }
 
@@ -764,6 +821,11 @@ export function sessionFromState(state, o = {}) {
  *   paneKindsAside  with panes: its panesAside beyond the grid (axes as for paneKind)
  *   chosenPane  with chosenPanes: the chosen pane of each of the file's traces in its paneOf (its
  *           chosenPanes entry, else its pane there); zoom entries carry their own chosen
+ *   units   with units: the session's units of the file's traces, the units its windows (and its
+ *           zoom traces' windows and homes) are in (a trace not listed, or a session without
+ *           units: seconds; null, an entry that was not a unit: the trace's own unit); the scope
+ *           drops those of a trace whose unit turns out to be another (zoom.js sameUnit; no state
+ *           field, like chosenPane)
  * With zooms, no map of the patch (paneOf, visible, color, lineWidth, lineMode, frame, alias, window) has
  * entries of the current zoom traces, so a restored zoom trace that reuses a name (Zc1) never
  * meets its old values. The scope applies zooms last: after the maps and window replace the
@@ -795,6 +857,7 @@ export function applySession(session, state) {
     frame: { ...kept(state.frame), ...mapValues(inFile(session.frames), frameCopy) },
   };
   if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };
+  if (session.units) patch.units = inFile(session.units);
   if (session.windows) {
     const zoomWindows = Object.entries(kept(state.window)).filter(([n]) => isZoom(n));
     const own = Object.entries(inFile(session.windows)).filter(([n]) => canOwnWindow(n)); // channels follow the global view

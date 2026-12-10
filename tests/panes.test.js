@@ -4,7 +4,8 @@ import {
   keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate, gatherOnTimePane,
 } from '../js/panes.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
-import { I18N as XY_I18N } from '../js/xyview.js';
+import { I18N as XY_I18N, horizontalAxisName } from '../js/xyview.js';
+import { I18N as XYZ_I18N } from '../js/xyzpane.js';
 import { createXYPanes } from '../js/xypane.js';
 import { reassignPanes } from '../js/layout.js';
 
@@ -273,6 +274,17 @@ test('panes: read-out values with SI prefixes and a narrow gap before the unit',
   assert.equal(formatValue(2e-3, 'S'), '2 ms');
   assert.equal(formatValue(NaN, 'V'), '—');
   assert.equal(formatValue(1, 'V', ' '), '1 V');
+});
+
+test('panes: the horizontal axis of XY read-outs and 3D Time axes is named by its unit', () => {
+  const t = (k) => ({ 'xyz.time': 'Time', 'xyz.frequency': 'Frequency', 'xyz.horizontal': 'Horizontal' })[k];
+  assert.deepEqual([undefined, 'S', 's', 'Hz', ' hz ', 'V'].map((u) => horizontalAxisName(t, u)),
+    ['Time', 'Time', 'Time', 'Frequency', 'Frequency', 'Horizontal']);
+  assert.deepEqual([undefined, 'S', 'Hz', 'V'].map((u) => horizontalAxisName(t, u, { symbol: true })),
+    ['t', 't', 'f', 'Horizontal']);
+  for (const lang of ['en', 'ko']) {
+    for (const k of ['xyz.time', 'xyz.frequency', 'xyz.horizontal']) assert.ok(XYZ_I18N[lang][k], `${lang} ${k}`);
+  }
 });
 
 test('panes: XY strings exist in English and Korean with the same placeholders', () => {

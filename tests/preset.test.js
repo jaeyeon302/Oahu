@@ -469,6 +469,78 @@ test('preset: bad windows, zoom entries and aliases are dropped with warnings', 
   assert.equal(capped.value.zooms.length, 1000);
   assert.deepEqual(paths(capped.warnings), ['zooms']);
 });
+test('preset: sessions keep an FFT\'s own window in Hz exactly, with the units the windows are in', () => {
+  // F1 is an FFT here: its own window in Hz (the whole record 0..50 kHz zoomed to 10..20 kHz), and
+  // Zc2, a zoom of it, has a window in Hz too. units: the units of the traces known when saved.
+  const state = zoomState();
+  state.window.F1 = { tStart: 10000.000000000002, tEnd: 20000.5 };
+  state.window.Zc2 = { tStart: 12345.678, tEnd: 13456.789 };
+  const units = { C1: 's', C2: 's', F1: 'Hz', Zc2: 'Hz' };
+  const s = sessionFromState(state, { units });
+  assert.deepEqual(s.units, { C1: 's', C2: 's', F1: 'Hz' }, 'the file\'s traces only (a zoom trace has its source\'s)');
+  assert.deepEqual(s.windows.F1, { tStart: 10000.000000000002, tEnd: 20000.5 });
+  assert.deepEqual(validateSession(roundTrip(s)), { ok: true, errors: [], warnings: [], value: s });
+  const patch = applySession(validateSession(roundTrip(s)).value, scopeState());
+  assert.deepEqual(patch.window.F1, { tStart: 10000.000000000002, tEnd: 20000.5 }, 'exact');
+  assert.deepEqual(patch.zooms.find((z) => z.name === 'Zc2').window, { tStart: 12345.678, tEnd: 13456.789 });
+  assert.deepEqual(patch.units, { C1: 's', C2: 's', F1: 'Hz' });
+  // Saved again from the restored state: the same session.
+  const again = sessionFromState({ ...scopeState(), ...patch, zoom: { Zc1: { source: 'C2' }, Zc2: { source: 'F1' } },
+    window: { ...patch.window, Zc1: patch.zooms[0].window, Zc2: patch.zooms[1].window },
+    homeWindow: { Zc1: patch.zooms[0].home, Zc2: patch.zooms[1].home } }, { units: patch.units });
+  assert.deepEqual([again.windows, again.units, again.zooms[1].window], [s.windows, s.units, s.zooms[1].window]);
+  // No unit known, or none given: no units field (sessions of older versions have none either).
+  assert.equal(Object.hasOwn(sessionFromState(state), 'units'), false);
+  assert.equal(Object.hasOwn(sessionFromState(state, { units: {} }), 'units'), false);
+  assert.equal(Object.hasOwn(applySession(validateSession({ schema: 'oahu.session/1' }).value, state), 'units'), false);
+  // Only the open file's traces are patched. A bad unit is ignored with a warning and becomes null
+  // (no unit said: the scope then takes the trace's windows to be in its own unit, not seconds);
+  // null itself is that already (no warning, so the value validates again unchanged).
+  const r = validateSession({ schema: 'oahu.session/1', windows: {},
+    units: { C1: 'S', F1: ' Hz ', F9: 'Hz', C2: '', C3: 5, C4: 'x'.repeat(49), C5: 'a\u0000b', TP01: 'x'.repeat(48),
+      TP02: null, '': 'Hz' } });
+  assert.deepEqual(r.value.units, { C1: 'S', F1: ' Hz ', F9: 'Hz', C2: null, C3: null, C4: null, C5: null,
+    TP01: 'x'.repeat(48), TP02: null });
+  assert.deepEqual(paths(r.warnings).sort(), ['units', 'units.C2', 'units.C3', 'units.C4', 'units.C5']);
+  assert.deepEqual(validateSession(roundTrip(r.value)), { ok: true, errors: [], warnings: [], value: r.value }, 'idempotent');
+  assert.deepEqual(applySession(r.value, scopeState()).units, { C1: 'S', F1: ' Hz ', C2: null, TP01: 'x'.repeat(48) });
+  // A units field that is not an object is ignored as a whole (as a session without units).
+  for (const bad of [['Hz'], 'Hz', 5]) {
+    const v = validateSession({ schema: 'oahu.session/1', units: bad });
+    assert.deepEqual([paths(v.warnings), Object.hasOwn(v.value, 'units')], [['units'], false], JSON.stringify(bad));
+  }
+  // Saving writes only units (scope.units() gives no null): an entry without one is left out.
+  assert.deepEqual(sessionFromState(zoomState(), { units: { C1: 's', C2: null, F1: 'Hz', TP01: 5 } }).units, { C1: 's', F1: 'Hz' });
+});
+
+test('preset: a session lists its traces in the notebook\'s order, whatever order they loaded in', () => {
+  // Frames, windows and units filled in as the traces loaded (F1 first, then TP01, C2, C1).
+  const loaded = { ...scopeState() };
+  loaded.frame = { F1: { center: 0, perDiv: 1 }, TP01: { center: 1, perDiv: 2 }, C2: { center: -1.5, perDiv: 2 },
+    C1: { center: 0, perDiv: 0.5 } };
+  loaded.window = { TP01: { tStart: 0, tEnd: 1 }, F1: { tStart: -1e-3, tEnd: 1e-3 } };
+  loaded.alias = { TP01: '', F1: '$\\alpha$', C2: '', C1: 'Vin' };
+  loaded.lineWidth = { TP01: 2, C1: 3 };
+  loaded.paneOf = { TP01: 2, F1: 3, C1: 0, C2: 1 };
+  const names = ['C1', 'C2', 'F1', 'TP01'];
+  const units = { TP01: 's', F1: 'Hz', C1: 's' };
+  const a = sessionFromState(loaded, { names, units });
+  for (const key of ['paneOf', 'frames', 'windows', 'aliases', 'lineWidths', 'units']) {
+    const keys = Object.keys(a[key]);
+    assert.deepEqual(keys, names.filter((n) => keys.includes(n)), key);
+  }
+  // The same state with its maps filled in another order: the same file.
+  const other = { ...loaded, frame: { C1: loaded.frame.C1, C2: loaded.frame.C2, F1: loaded.frame.F1, TP01: loaded.frame.TP01 },
+    window: { F1: loaded.window.F1, TP01: loaded.window.TP01 }, paneOf: { C1: 0, C2: 1, F1: 3, TP01: 2 } };
+  assert.equal(JSON.stringify(sessionFromState(other, { names, units: { C1: 's', F1: 'Hz', TP01: 's' } })), JSON.stringify(a));
+  // Without names: the order of state.color (the scope fills it in the notebook's order), then
+  // other names sorted; zoom traces stay out of the maps.
+  const b = sessionFromState({ ...zoomState(), frame: { Zc1: { center: 0, perDiv: 1 }, X9: { center: 0, perDiv: 1 },
+    TP01: { center: 0, perDiv: 1 }, A0: { center: 0, perDiv: 1 }, C1: { center: 0, perDiv: 1 } } });
+  assert.deepEqual(Object.keys(b.frames), ['C1', 'TP01', 'A0', 'X9']);
+  assert.deepEqual(Object.keys(sessionFromState(loaded).frames), ['C1', 'C2', 'F1', 'TP01'], 'state.color order');
+});
+
 test('preset: a zoom trace that follows the global view still follows after a session round trip', () => {
   const state = zoomState();
   delete state.window.Zc2; // Zc2 follows state.view

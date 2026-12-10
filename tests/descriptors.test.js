@@ -177,7 +177,7 @@ test('descriptors: a trace whose horizontal unit is not seconds (an FFT in Hz) s
   assert.deepEqual(c3.body, ['5.00\u202fV', '-7.5\u202fV'], 'a channel: V/div and offset');
   assert.deepEqual(f1.body, ['10.0\u202fA', '5\u202fms']);
   assert.deepEqual(f2.body, ['20.0\u202fdB', '100\u202fHz'], 'its own window, in Hz');
-  assert.deepEqual(f3.body, ['10.0\u202fdB/div', '5.00\u202fmHz/div'], 'selected; follows the view: its numbers in Hz');
+  assert.deepEqual(f3.body, ['10.0\u202fdB/div', '—'], 'selected; no window of its own: never the view\'s seconds as Hz');
   assert.deepEqual(zc1.body, ['20.0\u202fdB', '2\u202fµHz']);
   assert.equal(m.timebase.perDiv, '5.00\u202fms/div', 'the Timebase box stays in seconds');
   // Without hUnits (unit not known yet) every box shows seconds, as before.

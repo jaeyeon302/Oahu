@@ -18,7 +18,9 @@
 // Data: the traces are aligned like XY (align.js alignedSeries): the master is the first axis with
 // a trace, its sample instants inside its time window (own window, else the global view; with the
 // toolbar's "All", entry.range 'all': the whole range the traces cover) are kept,
-// the others are interpolated linearly there, inside the range all of them cover. At most
+// the others are interpolated linearly there, inside the range all of them cover. Traces whose
+// horizontal units differ (a time trace and an FFT in Hz) have no common range: nothing is plotted
+// and the legend says so; a Time axis is in the master's unit. At most
 // XYZ_MAX_POINTS points (plot3d.js decimateXYZ would keep extremes beyond its 1 M vertices).
 // A sequence trace gives its first segment only (align.js); the legend says so.
 // A new window (the time panes are zoomed or panned) is applied once it has stopped changing for
@@ -30,8 +32,8 @@
 import { alignedSeries, overlapWindow } from './align.js';
 import { createPlot3D } from './plot3d.js';
 import { formatPerDiv } from './view.js';
-import { horizontalUnit } from './zoom.js';
-import { firstSegmentNote } from './xyview.js';
+import { horizontalUnit, sameAxis } from './zoom.js';
+import { firstSegmentNote, horizontalAxisName } from './xyview.js';
 import { PANE_AXES, TIME_AXIS, paneKindOf, setPaneKind, xyzPlan, xyzSlots, slotAt, camerasOf, createLoadGate } from './panes.js';
 
 /** Most aligned points per 3D pane. */
@@ -54,6 +56,9 @@ export const I18N = {
   en: {
     'xyz.caption': 'X {x} · Y {y} · Z {z}',
     'xyz.time': 'Time',
+    // The Time axis when its master's horizontal axis is not time (xyview.js horizontalAxisName).
+    'xyz.frequency': 'Frequency',
+    'xyz.horizontal': 'Horizontal',
     'xyz.unassigned': '3D: click here to choose X, Y and Z, or drop traces on the axes',
     'xyz.timeTwice': 'Time can be on one axis only',
     'xyz.loading': 'Loading the 3D view…',
@@ -76,6 +81,8 @@ export const I18N = {
   ko: {
     'xyz.caption': 'X {x} · Y {y} · Z {z}',
     'xyz.time': '시간',
+    'xyz.frequency': '주파수',
+    'xyz.horizontal': '가로축',
     'xyz.unassigned': '3D: 여기를 눌러 X, Y, Z를 고르거나 축에 트레이스를 놓으세요',
     'xyz.timeTwice': '시간은 한 축에만 둘 수 있음',
     'xyz.loading': '3D 보기를 불러오는 중…',
@@ -107,6 +114,8 @@ export const I18N = {
  * @param {Object} [o]
  * @param {(name:string) => string} [o.labelOf]  axis title of a trace (default: its name)
  * @param {(name:string) => string} [o.unitOf]   its unit (default: TraceData vUnit)
+ * @param {string} [o.timeUnit]                  unit of a Time axis: the master's horizontal unit (default "s")
+ * @param {string} [o.timeLabel]                 its title: t, f for an FFT (default "t")
  * @param {string} [o.color]                     '#RRGGBB'
  * @param {number} [o.maxPoints]
  */
@@ -129,7 +138,7 @@ export function xyzData(plan, dataOf, window, o = {}) {
   }
   const axis = (a) => {
     const n = plan.axes[a];
-    if (n === TIME_AXIS) return { kind: 'time', label: 't', unit: 's' };
+    if (n === TIME_AXIS) return { kind: 'time', label: o.timeLabel ?? 't', unit: o.timeUnit ?? 's' };
     return {
       kind: 'series', label: o.labelOf?.(n) ?? n,
       unit: o.unitOf ? o.unitOf(n) : (dataOf(n).vUnit || ''), values: values[n],
@@ -216,11 +225,16 @@ export function createXYZPanes(o) {
   const colorOf = (plan) => (HEX.test(state.color[plan.colorOf] ?? '') ? state.color[plan.colorOf] : TEXT);
   /** Axis title in the plot (a canvas cannot typeset $..$: then the trace name). */
   const labelOf = (n) => { const d = o.displayName(n); return d && !d.includes('$') ? d : n; };
-  const axisText = (v) => (v === TIME_AXIS ? o.t('xyz.time') : v);
+  /** Name of the Time axis of a plan: Time, or Frequency when its master is an FFT (horizontalAxisName). */
+  const timeName = (plan, symbol = false) => horizontalAxisName(o.t, o.unitOf?.(plan.master), { symbol });
+  const axisText = (v, plan) => (v === TIME_AXIS ? timeName(plan) : v);
+  /** Its traces have different horizontal units (seconds and Hz): no common range. */
+  const mixedUnits = (plan) => !sameAxis(plan.traces.map((n) => o.unitOf?.(n)));
   /** Time window pane p shows: its master's, or with range 'all' the range all its traces cover. */
   function windowOfPane(p, plan = planOf(p)) {
     if (!plan.master) return null;
     if (kindOf(p).range !== 'all') return o.windowOf(plan.master);
+    if (mixedUnits(plan)) return null;
     const datas = plan.traces.map((n) => o.traceData(n));
     try { return datas.every(Boolean) ? overlapWindow(datas) : null; } catch { return null; }
   }
@@ -422,12 +436,15 @@ export function createXYZPanes(o) {
     if (!view.plot) return;
     const w = windowOfPane(view.pane, plan);
     const color = colorOf(plan);
-    const labels = PANE_AXES.xyz.map((a) => (plan.axes[a] === TIME_AXIS ? TIME_AXIS : `${plan.axes[a]}:${labelOf(plan.axes[a] ?? '')}`));
+    const timeLabel = timeName(plan, true);
+    const labels = PANE_AXES.xyz.map((a) => (plan.axes[a] === TIME_AXIS ? `${TIME_AXIS}:${timeLabel}` : `${plan.axes[a]}:${labelOf(plan.axes[a] ?? '')}`));
     const datas = plan.traces.map((n) => o.traceData(n));
-    const base = { reason: plan.reason, labels: labels.join('|'), color, datas };
+    const mixed = mixedUnits(plan);
+    const hUnits = plan.traces.map((n) => horizontalUnit(o.unitOf?.(n))).join('|'); // their horizontal units
+    const base = { reason: plan.reason, labels: labels.join('|'), color, datas, hUnits };
     const key = w ? `${w.tStart}|${w.tEnd}` : '';
     const shown = view.shown;
-    const sameBase = shown && shown.reason === base.reason && shown.labels === base.labels &&
+    const sameBase = shown && shown.reason === base.reason && shown.labels === base.labels && shown.hUnits === base.hUnits &&
       shown.color === base.color && shown.datas.length === datas.length && shown.datas.every((d, i) => d === datas[i]);
     const now = doc.defaultView.performance.now();
     if (sameBase && shown.key === key) {
@@ -455,9 +472,11 @@ export function createXYZPanes(o) {
     view.wait = null;
     let result = null;
     try {
-      result = xyzData(plan, (n) => o.traceData(n), w, { labelOf, color });
+      const timeUnit = horizontalUnit(o.unitOf?.(plan.master));
+      result = mixed ? null : xyzData(plan, (n) => o.traceData(n), w, { labelOf, color, timeUnit, timeLabel });
     } catch { result = null; }
-    let status = !result ? null : !result.data ? (result.count < 2 ? 'empty' : 'approximate') : result.approximate ? 'approximate' : 'ok';
+    let status = mixed ? 'units' : !result ? null : !result.data ? (result.count < 2 ? 'empty' : 'approximate')
+      : result.approximate ? 'approximate' : 'ok';
     if (result?.data) {
       try { view.plot.setData(result.data); } catch { status = null; }
     }
@@ -508,15 +527,16 @@ export function createXYZPanes(o) {
     const lines = [];
     const w = windowOfPane(p, plan);
     if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, horizontalUnit(o.unitOf?.(plan.master))), color: TEXT, math: false });
-    const name = (a) => (plan.axes[a] === TIME_AXIS ? o.t('xyz.time') : o.displayName(plan.axes[a]));
+    const name = (a) => (plan.axes[a] === TIME_AXIS ? timeName(plan) : o.displayName(plan.axes[a]));
     lines.push({ text: o.t('xyz.caption', { x: name('x'), y: name('y'), z: name('z') }), color: colorOf(plan), math: true });
     const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     const note = failed ? o.t('xy.loadFailed', { name: failed })
       : view?.error ? o.t('xyz.failed', { detail: String(view.error?.message ?? view.error) })
       : contextLost() ? o.t('xyz.contextLost')
       : !view?.plot ? o.t('xyz.loading')
-        : view.status === 'empty' ? o.t('xy.noOverlap')
-          : view.status === 'approximate' ? o.t('xy.approximate') : null;
+        : view.status === 'units' ? o.t('xy.noCommonAxis')
+          : view.status === 'empty' ? o.t('xy.noOverlap')
+            : view.status === 'approximate' ? o.t('xy.approximate') : null;
     if (note) lines.push({ text: note, color: MUTED, math: false });
     if (!failed) {
       for (const n of new Set(plan.traces)) {
@@ -534,7 +554,8 @@ export function createXYZPanes(o) {
    */
   function drawOverlay(p, rect, v) {
     if (v.exporting) return;
-    const { axes } = planOf(p);
+    const plan = planOf(p);
+    const { axes } = plan;
     const ctx = o.ctx;
     const slots = xyzSlots(rect);
     ctx.save();
@@ -561,7 +582,7 @@ export function createXYZPanes(o) {
       ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
       ctx.setLineDash([]);
       const label = axes[axis]
-        ? o.t('xy.slot', { axis: axis.toUpperCase(), name: axisText(axes[axis]) })
+        ? o.t('xy.slot', { axis: axis.toUpperCase(), name: axisText(axes[axis], plan) })
         : o.t('xy.slotEmpty', { axis: axis.toUpperCase() });
       ctx.fillStyle = axes[axis] && axes[axis] !== TIME_AXIS ? (state.color[axes[axis]] ?? TEXT) : axes[axis] ? TEXT : MUTED;
       ctx.fillText(fit(ctx, label, b.w - 8), b.x + 4, b.y + b.h / 2);

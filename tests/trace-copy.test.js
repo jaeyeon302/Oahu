@@ -92,7 +92,8 @@ test('copy of a Setup.lss window made before the unit is known: it goes with the
   assert.deepEqual(staleLssWindows('F2', undefined, w, state), none);
   assert.deepEqual(staleLssWindows('F2', 'S', w, state), none);
   assert.deepEqual(staleLssWindows('F2', 'Hz', undefined, state), none, 'no Setup.lss window');
-  // Hz: F2 and its copies follow the timebase again; the zoom area's Zc3 and F3 (another trace) keep theirs.
+  // Hz: F2 and its copies lose that window (scope.js axisWindows gives them F2's whole record
+  // instead); the zoom area's Zc3 and F3 (another trace) keep theirs.
   assert.deepEqual(staleLssWindows('F2', 'Hz', w, state), { window: ['F2', 'Zc1', 'Zc2'], home: ['F2', 'Zc1', 'Zc2'] });
   // F3 (an edit gave it its own window): only its home goes, with its copy's.
   assert.deepEqual(staleLssWindows('F3', 'Hz', lssWindows.F3, state), { window: [], home: ['F3', 'Zc4'] });

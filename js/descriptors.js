@@ -265,7 +265,8 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  * @param {Object<string, string>} [o.sources]  zoom traces' sources: a zoom trace whose samples are
  *        not loaded yet takes the unit from its source's Setup.lss entry
  * @param {Object<string, string>} [o.hUnits]  unit the box of a non-channel trace shows its
- *        horizontal per-division value in (zoom.js horizontalUnit: an FFT's "Hz"); missing: "s"
+ *        horizontal per-division value in (zoom.js horizontalUnit: an FFT's "Hz"); missing: "s".
+ *        In another unit than "s" it shows only its own window's (none: "—"), never the view's
  * @returns {DescriptorModel}
  */
 export function buildDescriptorModel({
@@ -308,12 +309,13 @@ export function buildDescriptorModel({
       body = [isSelected ? perDivText(perDiv, unit) : formatSI(perDiv ?? NaN, unit), formatOffset(offset ?? NaN, unit)];
     } else {
       const perDiv = positive(frame?.perDiv);
-      // A trace with its own time window (a function's own zoom, a zoom trace) shows its own T/div.
-      const ownWindow = own(windows, name);
-      const ownSpan = ownWindow ? ownWindow.tEnd - ownWindow.tStart : NaN;
-      const tPerDiv = ownSpan > 0 && Number.isFinite(ownSpan) ? ownSpan / 10 : timePerDiv;
       // Its horizontal unit: seconds, or its own when it is known to be another (an FFT in Hz).
       const hUnit = typeof own(hUnits, name) === 'string' ? own(hUnits, name) : 's';
+      // A trace with its own time window (a function's own zoom, a zoom trace) shows its own T/div.
+      // One in another unit never shows the timebase's (in seconds): without a window of its own, "—".
+      const ownWindow = own(windows, name);
+      const ownSpan = ownWindow ? ownWindow.tEnd - ownWindow.tStart : NaN;
+      const tPerDiv = ownSpan > 0 && Number.isFinite(ownSpan) ? ownSpan / 10 : hUnit === 's' ? timePerDiv : NaN;
       body = isSelected
         ? [perDivText(perDiv ?? NaN, unit), perDivText(tPerDiv ?? NaN, hUnit)]
         : [formatSI(perDiv ?? NaN, unit), formatSI(tPerDiv ?? NaN, hUnit, { trim: true })];

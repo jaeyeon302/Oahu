@@ -83,8 +83,10 @@ assigned to it and show again when you choose **Time**.
   window), where both records have samples; Y is interpolated at X's sample times. The legend
   shows the time/div and `X <name> <scale> · Y <name> <scale>`, with a note when the plot is
   approximate (raw samples not read yet), when the traces have no common time range, or when it
-  is decimated (above 262,144 points, 1 in n X samples). Point at the curve to read the X, Y and
-  time of the nearest point. The curve has the Y trace's line width, and is drawn as dots when the
+  is decimated (above 262,144 points, 1 in n X samples). Traces with different horizontal units
+  (a time trace and an FFT in Hz) have no common range: nothing is plotted and the note says
+  **No common horizontal range**. Point at the curve to read the X, Y and
+  time (an FFT: frequency) of the nearest point. The curve has the Y trace's line width, and is drawn as dots when the
   Y trace is set to **Dots** or **Draw dots instead of a line** (in the same settings) is on.
 - In an XY pane the wheel, pans and double-click change the X trace's time window: its own, or
   the timebase window when X follows it (which moves the time panes that follow it too).
@@ -92,6 +94,8 @@ assigned to it and show again when you choose **Time**.
 - **3D**: X, Y and Z are each a trace or **Time** (time on one axis at most), drawn as one line in
   the color of the Z trace (else Y's, else X's). It shows the time window of its first trace (in
   X, Y, Z order), at most 1,000,000 points; the other traces are interpolated at its sample times.
+  As in XY panes, traces with different horizontal units have no common range. When the first
+  trace is an FFT, **Time** is its frequency: the legend says **Frequency** and the axis `f`.
   After a wheel turn or pan in the time panes, the 3D line follows once the window stops changing.
 - In a 3D pane, drag to rotate, use the wheel or a middle-drag to zoom, right-drag or
   `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
@@ -118,31 +122,41 @@ annotation with the others.
 
 | Gesture | Action |
 |---|---|
-| Mouse wheel (or a trackpad pinch) | Zoom time about the pointer. |
+| Mouse wheel (or a trackpad pinch) | Zoom about the pointer (time; an FFT's frequency). |
 | Sideways scroll (two-finger swipe, tilt wheel) | Pan. |
 | `Alt`/`Option`+drag or middle-button drag (touch, **Select** tool: one finger) | Pan. |
 | Drag (**Select** tool) | Draw a zoom area, which makes [zoom traces](#zoom-traces). |
-| Double-click | Go back to the time window the notebook opened with. |
+| Double-click | Go back to the window the notebook opened with (an FFT: its whole record). |
 | `Shift`+wheel | Vertical scale of the selected trace; with no trace selected, of every trace in the pane under the pointer. |
 
 - **Timebase**: click the Timebase box in the descriptor strip to type the time/div and the center
-  time (the time at the middle of the screen). Its **Reset view** puts every time window (the
-  timebase window and every own window) back where it started; a double-click does this for one pane.
+  time (the time at the middle of the screen). Its **Reset view** puts every window (the timebase
+  window and every own window) back where it started; a double-click does this for one pane.
+- Zooming out stops when the timebase window, or an own time window, is 100 times as wide as the
+  longest record, and when an FFT's window is 100 times as wide as its own record. This holds for
+  the wheel and a pinch; the Timebase box takes no larger time/div either. Zooming in works as
+  before.
+- With only traces not in time (an FFT alone, without Setup.lss) there is no timebase window: the
+  Timebase box then only offers **Reset view**.
 - **Own time windows**: every trace except the channels (C1 to C16) can have its own time window.
   Click the trace's box and, under **Time**, clear **Follow the timebase** and type its Time/div and
   Center time (typing clears the check box by itself; clearing it without typing keeps the window
-  shown now). Tick **Follow the timebase** again to go back to the timebase window. A trace whose
-  horizontal axis is not time (for example an FFT, in Hz) has no **Time** section; its box and its
-  pane's legend show the horizontal scale per division in that unit.
+  shown now). Tick **Follow the timebase** again to go back to the timebase window.
+- **Traces not in time** (for example an FFT, in Hz): once its header has been read, such a trace
+  always has its own window in its unit. It opens with its whole record (all segments) and never
+  follows the timebase. Its box shows the scale per division in that unit (for example
+  5 kHz/div). In its editor, **Frequency** (for Hz; **Horizontal** for another unit) takes the
+  place of **Time**: Frequency/div and Center frequency, with SI prefixes (`5k` or `5 kHz`), and
+  **Whole record**, which fills in the whole record. There is no **Follow the timebase**.
 - Math, memory and zoom traces that the scope showed zoomed (Setup.lss `Zoom.HorZoom` and
   `Zoom.HorPos`) open with that window, unless their horizontal axis is not time.
 - The wheel, pans and double-click act on the pane under the pointer: on the timebase window when the
   pane shows a trace that follows it (this moves every such trace, in every pane), and on the own
-  window of each trace in that pane that has one. A double-click sends an own window back to where
-  it started (its Setup.lss zoom, or the zoom area of a zoom trace), or else to the timebase window
-  the notebook opened with.
-- Setting or clearing an own window is an undo step; wheel, pan and double-click are not (see
-  [Undo and redo](#undo-and-redo)).
+  window of each trace in that pane that has one, an FFT's included. A double-click sends an own
+  window back to where it started (its Setup.lss zoom, the zoom area of a zoom trace, or an FFT's
+  whole record), or else to the timebase window the notebook opened with.
+- Setting or clearing an own window, or changing an FFT's window in its editor, is an undo step;
+  wheel, pan and double-click are not (see [Undo and redo](#undo-and-redo)).
 
 ### Zoom traces
 
@@ -162,6 +176,7 @@ already uses is skipped.)
 
 Each zoom trace shows its source's samples: the area's time range becomes its own time window
 (time/div: the area's width / 10) and the area's value range its scale (unit/div: the height / 8).
+For an FFT the area's frequency range becomes its window, in Hz.
 An area narrower than 4 px keeps the source's time window, one lower than 8 px its scale. It takes
 the source's color, line width, drawing mode and signal name. A zoom of a zoom trace shows the
 original trace's samples.
@@ -199,7 +214,8 @@ scrolls into view.
     box there does. XY and 3D panes are listed but cannot be chosen.
   - **Copy scale and center to**: another trace that gets this trace's scale and center, as
     dropping the box on that trace's box does.
-  - **Time** (not for channels): see [own time windows](#time-and-zoom).
+  - **Time** (not for channels; **Frequency** or **Horizontal** for a trace not in time, such as an
+    FFT): see [Time and zoom](#time-and-zoom).
   - **Color**: swatches of the scope's channel colors (**Channels**, C1 to C8; **Channels, dark**,
     C9 to C16) and function colors (**Functions**, F1 to F12), the last 8 colors you applied
     (**Recent**), **Custom** (the browser's color chooser) and **Hex code** (3 or 6 hex digits).
@@ -222,10 +238,16 @@ scrolls into view.
 ### Legends and zero levels
 
 Each pane has a legend inside it: the time/div and each trace's signal name (math included) and
-scale. When a line is too long, the signal name is cut with "…" and the scale stays whole. A trace
-whose samples could not be read shows **read failed** instead of its scale, here and in its box in
-the descriptor strip (its message is shown once; it is read again only when the file is opened
-again). Click the legend to set:
+scale. When the traces of a pane have different horizontal scales (an own window of another width,
+an FFT in Hz beside a time trace), the time/div line goes and each trace's line ends with its own,
+for example `F2 500 mV/div · 5 kHz/div` and `M1 1 V/div · 20 ms/div`, so a legend never has more
+lines than before and a short pane still shows the traces' scales. When traces of a pane have the
+same signal name (a zoom trace beside its source), the trace name follows it:
+`Ia (Zc1) 600 mV/div · 2 ms/div`. When a line is too long, the signal name is cut with "…" and the
+scale stays whole. A trace whose samples could not be read
+shows **read failed** instead of its scale, here and in its box in the descriptor strip (its
+message is shown once; it is read again only when the file is opened again). Click the legend to
+set:
 
 | Setting | Choices |
 |---|---|
@@ -315,7 +337,7 @@ keyboard (drawing a zoom area or an annotation needs a pointer):
 
 | Save ▾ | What you get |
 |---|---|
-| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own time windows, zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
+| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own windows (an FFT's in Hz, with the unit each trace's windows are in; a window saved in another unit than the open file's trace has is left out, a window saved without its unit, as by older versions, counts as seconds, and one whose unit cannot be read is kept in the trace's own unit, with a note that the unit was ignored), zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
 | **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size, the display options (font and grid dots) and the language. Open it with **Open ▾ ▸ Display preset…**. |
 | **Data (.mat, .dat, original files)…** | The export dialog (below). |
 | **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |
@@ -329,7 +351,7 @@ The export dialog:
 | Option | Choices |
 |---|---|
 | Traces | Every trace of the notebook (not the zoom traces), with its point and segment counts; the headers of traces not shown yet are read when the dialog opens. The traces that are on are ticked. A trace whose header cannot be read is listed as "cannot be read: original file only". |
-| Range | Current view (the timebase window, or each trace's own window) or the full record |
+| Range | Current view (the timebase window, or each trace's own window; an FFT: its own window in Hz) or the full record |
 | Format | MATLAB `.mat` (all traces in one file); `.dat` with time and amplitude (the scope's MATLAB format); `.dat` with amplitude only; the notebook's original files (`.trc`, `.lss`, `.png`) |
 | File name | Title and number, as the scope names its files (`C1--Trace--00000.dat`) |
 

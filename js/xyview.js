@@ -16,12 +16,14 @@
 // The pane grid is the renderer's 10 x 8 division grid: call renderer.drawGrid(rect) first.
 
 import { formatPerDiv } from './view.js';
+import { axisKind } from './zoom.js';
 
 export const I18N = {
   en: {
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': 'Approximate: raw samples not loaded',
     'xy.noOverlap': 'No common time range',
+    'xy.noCommonAxis': 'No common horizontal range',
     'xy.decimated': 'Decimated: 1 in {n} samples',
     'xy.loadFailed': 'Trace {name} could not be read',
     'xy.firstSegment': '{name}: segment 1 of {count} only',
@@ -29,7 +31,7 @@ export const I18N = {
     'xy.unassigned': 'XY: click here to choose X and Y, or drop traces on the axes',
     'xy.slot': '{axis}: {name}',
     'xy.slotEmpty': '{axis}: drop a trace here',
-    'xy.readout': 'X {x} · Y {y} · t {t}',
+    'xy.readout': 'X {x} · Y {y} · {axis} {t}',
     'pane.type': 'Pane type',
     'pane.kind.yt': 'Time',
     'pane.kind.xy': 'XY',
@@ -42,6 +44,7 @@ export const I18N = {
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': '근삿값: 원시 샘플을 아직 읽지 않음',
     'xy.noOverlap': '겹치는 시간 구간 없음',
+    'xy.noCommonAxis': '겹치는 가로축 구간 없음',
     'xy.decimated': '샘플 {n}개 중 1개만 표시',
     'xy.loadFailed': '{name} 트레이스를 읽지 못함',
     'xy.firstSegment': '{name}: 세그먼트 {count}개 중 1번만 사용',
@@ -49,7 +52,7 @@ export const I18N = {
     'xy.unassigned': 'XY: 여기를 눌러 X와 Y를 고르거나 축에 트레이스를 놓으세요',
     'xy.slot': '{axis}: {name}',
     'xy.slotEmpty': '{axis}: 트레이스를 놓으세요',
-    'xy.readout': 'X {x} · Y {y} · t {t}',
+    'xy.readout': 'X {x} · Y {y} · {axis} {t}',
     'pane.type': 'Pane 종류',
     'pane.kind.yt': '시간',
     'pane.kind.xy': 'XY',
@@ -202,6 +205,21 @@ function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots) {
  */
 export function xyCaption(t, x, y) {
   return t('xy.caption', { x: x.name, xDiv: formatPerDiv(x.perDiv, x.unit), y: y.name, yDiv: formatPerDiv(y.perDiv, y.unit) });
+}
+
+/**
+ * What the horizontal axis of a trace in `unit` (its TRC HORUNIT, undefined while unknown; zoom.js
+ * axisKind) is called: a 3D pane's Time axis and the XY read-out's third value follow their master,
+ * which may be an FFT. Its word (Time, Frequency, Horizontal), or with `symbol` t or f (another
+ * unit: the word).
+ * @param {(key:string, vars?:Object) => string} t
+ * @param {string|undefined} unit
+ * @param {{symbol?: boolean}} [o]
+ */
+export function horizontalAxisName(t, unit, { symbol = false } = {}) {
+  const kind = axisKind(unit);
+  if (symbol && kind !== 'horizontal') return kind === 'time' ? 't' : 'f';
+  return t(kind === 'time' ? 'xyz.time' : kind === 'frequency' ? 'xyz.frequency' : 'xyz.horizontal');
 }
 
 /**

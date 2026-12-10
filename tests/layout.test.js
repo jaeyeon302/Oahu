@@ -235,7 +235,7 @@ test('layout: Timebase delay of a shown window (inverse of the Setup.lss window)
   assert.close(z.tStart, 0.005, 1e-15);
   assert.close(z.tEnd, 0.055, 1e-15);
   assert.deepEqual(timebaseView(2, -1), { tStart: -11, tEnd: 9 });
-  for (const [perDiv, center] of [[0, 0], [-1, 0], [NaN, 0], [Infinity, 0], [1, NaN], [1, Infinity]]) {
+  for (const [perDiv, center] of [[0, 0], [-1, 0], [NaN, 0], [Infinity, 0], [1, NaN], [1, Infinity], [1e-15, 12445]]) {
     assert.equal(timebaseView(perDiv, center), null, `${perDiv} ${center}`);
   }
   const v = timebaseView(0.01, 0.03);

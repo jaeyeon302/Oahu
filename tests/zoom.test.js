@@ -6,8 +6,13 @@ import { buildDescriptorModel } from '../js/descriptors.js';
 import {
   isZoomName, zoomNumber, sortZoomNames, nextZoomName, canOwnWindow, isSecondsUnit, horizontalUnit, zoomWindow, panWindow,
   sameWindow, wheelDelta, scrollIntent, windowTargets, paneWindow, ownWindowAfterEdit, snapCenter, windowCenter, isZoomDrag, zoomArea,
-  isZoomAreaDrag, zoomFromArea, zoomDialogDefaults, lssTraceWindows, pressAction,
+  isZoomAreaDrag, zoomFromArea, zoomDialogDefaults, lssTraceWindows, pressAction, hasOwnAxis, axisKind, sameAxis,
+  recordWindow, maxWindowSpan, ZOOM_OUT_LIMIT, legendScales, legendNames, MIN_RELATIVE_SPAN, sameUnit,
 } from '../js/zoom.js';
+import { buildTrc } from './fixtures.js';
+import { parseTrcHeader } from '../js/trc.js';
+import { traceExtent, formatPerDiv } from '../js/view.js';
+import { segmentTable } from '../js/segments.js';
 
 const W = (tStart, tEnd) => ({ tStart, tEnd });
 
@@ -45,6 +50,117 @@ test('horizontal unit shown: seconds while unknown or seconds, else the trace\'s
   assert.equal(horizontalUnit(''), '', 'blank: a bare number, not seconds');
 });
 
+test('an axis of its own: a known unit that is not seconds (an FFT in Hz); Frequency or Horizontal', () => {
+  for (const u of [undefined, null, 'S', 's', ' s ', 5]) assert.ok(!hasOwnAxis(u), String(u));
+  for (const u of ['Hz', ' Hz ', 'hz', 'V', '']) assert.ok(hasOwnAxis(u), JSON.stringify(u));
+  assert.equal(axisKind(undefined), 'time', 'unknown: time, as before');
+  assert.equal(axisKind('S'), 'time');
+  assert.equal(axisKind('Hz'), 'frequency');
+  assert.equal(axisKind(' HZ '), 'frequency');
+  assert.equal(axisKind('V'), 'horizontal');
+  assert.equal(axisKind(''), 'horizontal');
+  assert.ok(sameAxis(['S', 's', undefined]), 'seconds and unknown share the time axis');
+  assert.ok(sameAxis(['Hz', ' Hz ']));
+  assert.ok(sameAxis([]));
+  assert.ok(!sameAxis(['S', 'Hz']));
+  assert.ok(!sameAxis([undefined, 'Hz']));
+  assert.ok(!sameAxis(['Hz', 'V']));
+  assert.ok(sameAxis(['Hz', 'hz', ' HZ ']), 'Hz in any letter case, as axisKind reads it');
+});
+
+test('units compare as axisKind reads them: trimmed, seconds and Hz in any letter case', () => {
+  for (const [a, b] of [['s', 'S'], [' s ', 's'], [undefined, 's'], ['Hz', 'hz'], ['Hz', ' HZ '], ['hZ', 'Hz'],
+    ['V', ' V '], ['mV', 'mV']]) {
+    assert.ok(sameUnit(a, b), `${JSON.stringify(a)} = ${JSON.stringify(b)}`);
+  }
+  for (const [a, b] of [['s', 'Hz'], [undefined, 'Hz'], ['hz', 's'], ['V', 'v'], ['mV', 'MV'], ['Hz', 'kHz'], ['', 's'], ['', 'Hz']]) {
+    assert.ok(!sameUnit(a, b), `${JSON.stringify(a)} != ${JSON.stringify(b)}`);
+  }
+  // Every unit axisKind calls frequency is the same unit as Hz.
+  for (const u of ['Hz', 'hz', ' HZ ', 'hZ']) assert.ok(axisKind(u) === 'frequency' && sameUnit(u, 'Hz'), u);
+});
+
+test('whole record of a trace from its header: as view.js traceExtent, all segments', () => {
+  const fft = parseTrcHeader(buildTrc({ raw: new Int16Array(5000), dt: 10, t0: 0, hUnit: 'Hz' }), Infinity);
+  assert.deepEqual(recordWindow(fft), W(0, 50000));
+  const tr = parseTrcHeader(buildTrc({ raw: new Int16Array(100), dt: 1e-6, t0: -2e-5 }), Infinity);
+  assert.deepEqual(recordWindow(tr), traceExtent(tr));
+  // A sequence: from the earliest start to the end of the latest segment (all overlaid).
+  const seq = parseTrcHeader(buildTrc({ raw: new Int16Array(3 * 10), dt: 1, t0: 5, segments: 3,
+    trigTimes: [[0, 5], [1, -2], [2, 7]] }), Infinity);
+  assert.deepEqual(recordWindow(seq), W(-2, 17));
+  assert.deepEqual(recordWindow(seq), traceExtent({ ...seq, segments: segmentTable(seq) }));
+  for (const h of [null, undefined, { count: 0, dt: 1, t0: 0 }, { count: 5, dt: 0, t0: 0 }, { count: 5, dt: 1, t0: NaN },
+    { count: 5, dt: 1e308, t0: -1e308 }]) {
+    assert.equal(recordWindow(h), null, JSON.stringify(h));
+  }
+});
+
+test('zoom-out limit: ZOOM_OUT_LIMIT times the longest record; wheel and pinch stop there', () => {
+  assert.equal(ZOOM_OUT_LIMIT, 100);
+  assert.equal(maxWindowSpan([0.1, 0.25, NaN, -1, Infinity]), 25);
+  assert.equal(maxWindowSpan([]), Infinity, 'no record known: no limit');
+  assert.equal(maxWindowSpan([2], 10), 20);
+  const w = W(-0.5, 0.5);
+  assert.deepEqual(zoomWindow(w, 0.5, 4, 1e-12, 2), W(-1, 1), 'clamped to the limit');
+  assert.deepEqual(zoomWindow(W(-1, 1), 0.5, 4, 1e-12, 2), W(-1, 1), 'at the limit: no wider');
+  assert.deepEqual(zoomWindow(W(-5, 5), 0.25, 1.5, 1e-12, 2), W(-5, 5), 'wider already (a session): not wider');
+  const narrower = zoomWindow(W(-5, 5), 0.5, 0.5, 1e-12, 2);
+  assert.close(narrower.tEnd - narrower.tStart, 5, 1e-15, 'zooming in still narrows a window wider than the limit');
+  const z = zoomWindow(w, 0.5, 0.5, 1e-12, 2);
+  assert.close(z.tEnd - z.tStart, 0.5, 1e-15, 'the limit does not touch zooming in');
+  assert.close(zoomWindow(W(0, 1), 0, 1e-9, 0.01, 2).tEnd, 0.01, 1e-12, 'the zoom-in limit stays');
+});
+
+test('legend scales: one line when the traces read the same, else each on its trace\'s line', () => {
+  const ms20 = formatPerDiv(0.02, 's'), ms5 = formatPerDiv(0.005, 's'), ms2 = formatPerDiv(0.002, 's');
+  assert.deepEqual(legendScales([]), { text: null, own: {} }, 'nothing known: no line');
+  assert.deepEqual(legendScales([], ms20), { text: ms20, own: {} }, 'an empty pane: the global view');
+  assert.deepEqual(legendScales([{ name: 'C1', text: ms20 }, { name: 'Zc1', text: ms20 }], ms20),
+    { text: ms20, own: {} }, 'windows of one width (an own window panned): one line, as before');
+  assert.deepEqual(legendScales([{ name: 'F1', text: ms5 }, { name: 'Z1', text: ms5 }], ms20), { text: ms5, own: {} },
+    'own windows of one width that is not the timebase\'s: that one line');
+  // Two own windows and no FFT (F1 with its Setup.lss zoom, Z1): no time/div line, each on its
+  // trace's line (8 x 1, three lines: both vertical scales shown, as before).
+  assert.deepEqual(legendScales([{ name: 'F1', text: ms5 }, { name: 'Z1', text: ms2 }], ms20),
+    { text: null, own: { F1: ms5, Z1: ms2 } });
+  // A zoom trace beside its source and another trace that follows the timebase: three lines, not four.
+  assert.deepEqual(legendScales([{ name: 'C1', text: ms20 }, { name: 'C2', text: ms20 }, { name: 'Zc1', text: ms2 }], ms20),
+    { text: null, own: { C1: ms20, C2: ms20, Zc1: ms2 } });
+  // A time trace and an FFT (the final check's pane 4: F2 and M1), and a zoom of the FFT.
+  const hz = formatPerDiv(5000, 'Hz');
+  assert.deepEqual(legendScales([{ name: 'F2', text: hz }, { name: 'M1', text: ms20 }, { name: 'Zc1', text: hz }], ms20),
+    { text: null, own: { F2: hz, M1: ms20, Zc1: hz } });
+  // A trace without a window (an FFT without a finite record) shows no horizontal scale.
+  assert.deepEqual(legendScales([{ name: 'F2', text: null }, { name: 'Z1', text: ms2 }], ms20), { text: ms2, own: {} });
+  assert.deepEqual(legendScales([{ name: 'F2', text: null }], ms20), { text: ms20, own: {} });
+  assert.deepEqual(legendScales([{ name: 'F2', text: null }, { name: 'M1', text: ms20 }, { name: 'Z1', text: ms2 }], ms20),
+    { text: null, own: { M1: ms20, Z1: ms2 } });
+  assert.ok(formatPerDiv(0.02, 'Hz') !== ms20, 'the unit tells seconds and Hz apart');
+  // Trace names that are Object.prototype members are plain keys.
+  const odd = legendScales([{ name: '__proto__', text: ms5 }, { name: 'constructor', text: ms2 }], ms20);
+  assert.deepEqual([Object.keys(odd.own), Object.hasOwn(odd.own, '__proto__'), odd.own.constructor], [['__proto__', 'constructor'], true, ms2]);
+});
+
+test('legend names: traces of a pane with one signal name show their trace name', () => {
+  const e = (name, label, zoom = false) => ({ name, label, zoom });
+  assert.deepEqual(legendNames([]), []);
+  assert.deepEqual(legendNames([e('C1', 'Ia'), e('C2', '$i_{b}$')]), ['Ia', '$i_{b}$'], 'all different: signal names');
+  // A zoom trace beside its source (its alias copied): the source keeps its name.
+  assert.deepEqual(legendNames([e('C1', 'Ia'), e('C2', '$i_{b}$'), e('Zc1', 'Ia', true)]), ['Ia', '$i_{b}$', 'Ia (Zc1)']);
+  assert.deepEqual(legendNames([e('C1', 'Ia'), e('Zc1', 'Ia', true), e('Zc2', 'Ia', true)]), ['Ia', 'Ia (Zc1)', 'Ia (Zc2)']);
+  // Zoom traces without their source: none of them is the original.
+  assert.deepEqual(legendNames([e('Zc1', 'Ia', true), e('Zc2', 'Ia', true)]), ['Ia (Zc1)', 'Ia (Zc2)']);
+  // Two notebook traces with one alias: both named.
+  assert.deepEqual(legendNames([e('C1', 'Ia'), e('C2', 'Ia'), e('Zc1', 'Ia', true)]), ['Ia (C1)', 'Ia (C2)', 'Ia (Zc1)']);
+  // A trace whose signal name is its trace name stays as it is; formulas keep their $..$.
+  assert.deepEqual(legendNames([e('C2', 'C2'), e('C1', 'C2')]), ['C2', 'C2 (C1)']);
+  assert.deepEqual(legendNames([e('F1', '$v_{dc}$'), e('Zc3', '$v_{dc}$', true)]), ['$v_{dc}$', '$v_{dc}$ (Zc3)']);
+  // In another pane the copy is alone: its signal name only.
+  assert.deepEqual(legendNames([e('Zc1', 'Ia', true)]), ['Ia']);
+  assert.deepEqual(legendNames([e('constructor', 'x'), e('__proto__', 'x')]), ['x (constructor)', 'x (__proto__)']);
+});
+
 test('window math: zoom about a fraction, minimum span, pan, same', () => {
   const w = W(-0.025, 0.025);
   assert.deepEqual(zoomWindow(w, 0.3, 1), w, 'factor 1: unchanged');
@@ -58,6 +174,31 @@ test('window math: zoom about a fraction, minimum span, pan, same', () => {
   const tiny = zoomWindow(W(0, 1e-11), 0.5, 1e-6);
   assert.close(tiny.tEnd - tiny.tStart, 1e-12, 1e-9, 'minimum span');
   assert.close(zoomWindow(W(0, 1), 0, 1e-9, 0.01).tEnd, 0.01, 1e-12, 'custom minimum span');
+  // Far from 0 (an FFT's window at 12 kHz) the minimum is relative: deep zooming never collapses it.
+  let hz = W(0, 50000);
+  for (let i = 0; i < 60; i++) hz = zoomWindow(hz, 0.25, Math.exp(-1.6), undefined, 5e6);
+  assert.ok(hz.tEnd > hz.tStart, 'never zero width');
+  assert.close(hz.tEnd - hz.tStart, 12500 * MIN_RELATIVE_SPAN, 1e-3, 'the relative minimum');
+  for (let i = 0; i < 30; i++) hz = zoomWindow(hz, 0.25, Math.exp(1.6), undefined, 5e6);
+  assert.ok(hz.tEnd - hz.tStart > 1000, 'zooming out widens it again');
+  const flat = zoomWindow(W(12445, 12445), 0.5, 2);
+  assert.ok(flat.tEnd > flat.tStart, 'a window of zero width (an older state) gets a width again');
+  // Zooming in never widens: a window already narrower than the relative minimum (1 ns/div typed
+  // in at 12.5 kHz: 10 ns < 12.5 kHz x 1e-12 = 12.5 ns) keeps its span; zooming out widens it.
+  const typed = W(12500 - 5e-9, 12500 + 5e-9);
+  for (const factor of [Math.exp(-0.2), 0.5, 1e-6, 1]) {
+    assert.deepEqual(zoomWindow(typed, 0.25, factor, undefined, 5e6), typed, `factor ${factor}: unchanged`);
+  }
+  const out = zoomWindow(typed, 0.25, Math.exp(0.2), undefined, 5e6);
+  assert.ok(out.tEnd - out.tStart >= 12500 * MIN_RELATIVE_SPAN * 0.999, 'zooming out: at least the minimum');
+  // The absolute minimum too: a window of 1e-13 s near 0 is not widened to 1e-12 s by a zoom-in.
+  const below = W(0, 1e-13);
+  assert.deepEqual(zoomWindow(below, 0.5, 0.5), below);
+  assert.ok(zoomWindow(below, 0.5, 2).tEnd - zoomWindow(below, 0.5, 2).tStart >= 1e-12, 'zooming out: at least minSpan');
+  // Just above the minimum, a zoom-in stops at it (never below, never wider than before).
+  const near = W(12500, 12500 + 2e-8);
+  const nz = zoomWindow(near, 0.5, 0.1, undefined, 5e6);
+  assert.ok(nz.tEnd - nz.tStart <= 2e-8 && nz.tEnd - nz.tStart >= 12500 * MIN_RELATIVE_SPAN * 0.99, 'stops at the minimum');
   const p = panWindow(w, 0.1);
   assert.close(p.tStart, -0.02, 1e-15);
   assert.close(p.tEnd - p.tStart, 0.05, 1e-15, 'pan keeps the span');
@@ -336,8 +477,9 @@ test('windowCenter: the middle of a window, 0 when it is only a rounding error a
 test('i18n: the zoom dialog and the toolbar hint (R15 stage 3)', async () => {
   const { dictionaries } = await import('../js/i18n.js');
   const { en, ko } = dictionaries;
-  assert.equal(en['scope.hint'], 'Wheel: zoom time · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace · Double-click: reset');
-  assert.equal(ko['scope.hint'], '휠: 시간 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스의 세로 배율 · 더블클릭: 처음 화면');
+  // (r15-plan.md item 11 had "zoom time"; the wheel also zooms an FFT's frequency now.)
+  assert.equal(en['scope.hint'], 'Wheel: horizontal zoom · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace · Double-click: reset');
+  assert.equal(ko['scope.hint'], '휠: 가로 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스의 세로 배율 · 더블클릭: 처음 화면');
   assert.deepEqual([en['zoom.title'], ko['zoom.title']], ['Zoom', '확대']);
   assert.deepEqual([en['zoom.showIn'], ko['zoom.showIn']], ['Show in', '표시할 Pane']);
   assert.deepEqual([en['zoom.pane'], ko['zoom.pane']], ['Pane {pane}', '{pane}번 Pane']);

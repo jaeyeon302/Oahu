@@ -16,7 +16,7 @@ import {
   accumulate, datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
 } from './export.js';
 import { withUnit } from './format.js';
-import { isSecondsUnit, sameWindow } from './zoom.js';
+import { hasOwnAxis, recordWindow, sameWindow } from './zoom.js';
 
 /** @typedef {import('./types.js').LnbDocument} LnbDocument */
 /** @typedef {import('./types.js').LnbEntry} LnbEntry */
@@ -53,7 +53,7 @@ export const I18N = {
     'export.unreadable': 'cannot be read: original file only',
     'export.range': 'Range',
     'export.range.view': 'Current view, {start} to {end}',
-    'export.range.viewEach': "Current view (each trace's own time window)",
+    'export.range.viewEach': "Current view (each trace's own window)",
     'export.range.full': 'Full record',
     'export.format': 'Format',
     'export.format.mat': 'MATLAB .mat, all traces in one file',
@@ -88,7 +88,7 @@ export const I18N = {
     'export.unreadable': '읽을 수 없음: 원본 파일로만 내보낼 수 있음',
     'export.range': '범위',
     'export.range.view': '현재 화면, {start}부터 {end}까지',
-    'export.range.viewEach': '현재 화면 (트레이스별 시간 창)',
+    'export.range.viewEach': '현재 화면 (트레이스별 표시 범위)',
     'export.range.full': '전체 기록',
     'export.format': '형식',
     'export.format.mat': 'MATLAB .mat, 모든 트레이스를 파일 하나에',
@@ -272,11 +272,13 @@ export function traceEntry(doc, name) {
 }
 
 /**
- * Own time windows for the export's "Current view" (decision #30): the scope's (`own`, by trace
- * name: the Setup.lss windows are in it from the start, scope.js lssWindows, unless the user or a
- * session removed them). A trace whose header says its horizontal axis is not time (an FFT in Hz)
- * loses its Setup.lss window (`lss`, lssTraceWindows): the scope drops it too once it knows the
- * unit (settleUnit), which may be after this export read the header.
+ * Own windows for the export's "Current view" (decision #30): the scope's (`own`, by trace name:
+ * the Setup.lss windows are in it from the start, scope.js lssWindows, unless the user or a
+ * session removed them). A trace whose header says its horizontal axis is not time (zoom.js
+ * hasOwnAxis: an FFT in Hz) exports its own window in that unit, never the timebase's: it loses
+ * its Setup.lss window (`lss`, lssTraceWindows), and without a window of its own it exports its
+ * whole record (zoom.js recordWindow). The scope does the same once it knows the unit (settleAxis),
+ * which may be after this export read the header.
  * @param {Object<string, {tStart:number, tEnd:number}>} own   scope state.window
  * @param {Object<string, {tStart:number, tEnd:number}>} lss   scope lssWindows
  * @param {Object[]} traces   exportTraceList result
@@ -285,8 +287,12 @@ export function traceEntry(doc, name) {
 export function exportWindows(own, lss, traces) {
   const out = Object.assign(Object.create(null), own);
   for (const { header: h } of traces) {
-    if (!h || isSecondsUnit(h.hUnit) || !Object.hasOwn(out, h.name) || !Object.hasOwn(lss, h.name)) continue;
-    if (sameWindow(out[h.name], lss[h.name])) delete out[h.name];
+    if (!h || !hasOwnAxis(h.hUnit)) continue;
+    if (Object.hasOwn(out, h.name) && Object.hasOwn(lss, h.name) && sameWindow(out[h.name], lss[h.name])) delete out[h.name];
+    if (!out[h.name]) {
+      const whole = recordWindow(h);
+      if (whole) out[h.name] = whole;
+    }
   }
   return out;
 }
@@ -716,7 +722,8 @@ const BLOB_TYPE = { mat: 'application/octet-stream', dat: 'text/plain', 'dat-amp
  *          window?:Object<string,{tStart:number,tEnd:number}>}} [o.scopeState]
  *                                  scope state: visible traces are checked first; view is the
  *                                  "Current view" range, window the own windows of traces that
- *                                  have one (R15: they export their own on-screen range)
+ *                                  have one (R15: they export their own on-screen range; an FFT
+ *                                  its own window in Hz, exportWindows)
  * @param {{file?: Blob}} [o.store] TraceStore: with its file, one original file is saved as a
  *                                  Blob slice without being read
  * @param {(key:string, vars?:Object) => string} [o.t]  translation (keys of I18N)

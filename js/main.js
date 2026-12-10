@@ -581,7 +581,8 @@ async function openExport() {
     const traces = await exportTraceList(s.doc, loaded, (entry) => readTraceHeader(s.doc, entry));
     // Another file opened (or is opening) meanwhile: this dialog would export the previous one.
     if (store.get().doc !== s.doc || store.get().opening || scope !== view) return;
-    // The own windows the view shows (a Setup.lss window of a trace not in seconds goes).
+    // The own windows the view shows (a trace not in seconds: its own window in its unit, else its
+    // whole record; never a Setup.lss window or the timebase's).
     const scopeState = view
       ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, traces) }
       : undefined;
@@ -700,6 +701,8 @@ async function saveSession() {
     version: APP_VERSION, base: loadedSession, // its unknown fields only: the known ones come from the state
     // What a smaller layout hides: the panes the traces go back to, the pane types set aside.
     chosen: scope.chosenPanes(), aside: scope.panesAside(),
+    units: scope.units(), // the horizontal units the windows are in (seconds, an FFT's Hz)
+    names: scope.traceNames(), // per-trace maps in this order, whatever order the traces loaded in
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
   unsaved = false;

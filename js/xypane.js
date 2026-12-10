@@ -9,7 +9,8 @@
 //
 // Time window: the X trace's (its own window, else the global view). X is the master whose sample
 // instants are plotted, and its window is what the wheel and pan change in the pane; alignedSeries
-// clips it to the range both traces cover. Scale: the traces' frames (perDiv and center of X across
+// clips it to the range both traces cover. Traces whose horizontal units differ (a time trace and
+// an FFT in Hz) have no common range: nothing is plotted and the legend says so. Scale: the traces' frames (perDiv and center of X across
 // the 10 horizontal divisions, of Y across the 8 vertical ones).
 // The X and Y traces are drawn whether or not they are on in the time panes, and loaded on demand
 // (once per trace until the pane's entry changes: a trace that cannot be read is named in the
@@ -20,9 +21,9 @@
 // an axis gives its first segment only (align.js), and the legend says so.
 
 import { xyPairs } from './align.js';
-import { drawXY, xyCaption, firstSegmentNote } from './xyview.js';
+import { drawXY, xyCaption, firstSegmentNote, horizontalAxisName } from './xyview.js';
 import { formatPerDiv } from './view.js';
-import { horizontalUnit } from './zoom.js';
+import { horizontalUnit, sameAxis } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
 import {
   PANE_KINDS, SELECTABLE_PANE_KINDS, PANE_AXES, TIME_AXIS, paneKindOf, xySlots, slotAt, nearestPoint, xyToPane, formatValue,
@@ -72,6 +73,12 @@ export function createXYPanes(o) {
     return { x: known(e.x) ? e.x : null, y: known(e.y) ? e.y : null };
   }
 
+  /** X and Y of pane p have different horizontal units (seconds and Hz): no common range. */
+  function mixedUnits(p) {
+    const { x, y } = axes(p);
+    return Boolean(x && y) && !sameAxis([o.unitOf?.(x), o.unitOf?.(y)]);
+  }
+
   /** The pane's pairs for this frame, or null (traces missing, unloaded, or unreadable). */
   function pairsOf(p) {
     const { x, y } = axes(p);
@@ -80,7 +87,7 @@ export function createXYPanes(o) {
     gate.need(p, kindOf(p), x, Boolean(dx));
     gate.need(p, kindOf(p), y, Boolean(dy));
     const w = o.windowOf(x);
-    if (!dx || !dy || !w) { cache.delete(p); return null; }
+    if (!dx || !dy || !w || mixedUnits(p)) { cache.delete(p); return null; }
     const hit = cache.get(p);
     if (hit && hit.dx === dx && hit.dy === dy && hit.tStart === w.tStart && hit.tEnd === w.tEnd &&
         hit.pair && !hit.pair.approximate) return hit.pair;
@@ -127,6 +134,7 @@ export function createXYPanes(o) {
     const note = (text) => lines.push({ text, color: MUTED, math: false });
     const failed = [x, y].find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     if (failed) { note(o.t('xy.loadFailed', { name: failed })); return lines; }
+    if (mixedUnits(p)) { note(o.t('xy.noCommonAxis')); return lines; }
     for (const n of new Set([x, y])) {
       const seq = firstSegmentNote(o.t, n, o.traceData(n));
       if (seq) note(seq);
@@ -207,7 +215,9 @@ export function createXYPanes(o) {
     const unit = (n) => o.traceData(n)?.vUnit || '';
     const text = o.t('xy.readout', {
       x: formatValue(pair.xs[i], unit(x), UNIT_SPACE), y: formatValue(pair.ys[i], unit(y), UNIT_SPACE),
-      t: formatValue(pair.t[i], 's', UNIT_SPACE),
+      // X's horizontal axis: t, or f for an FFT (in Hz).
+      axis: horizontalAxisName(o.t, o.unitOf?.(x), { symbol: true }),
+      t: formatValue(pair.t[i], horizontalUnit(o.unitOf?.(x)), UNIT_SPACE),
     });
     ctx.font = o.font(Math.min(size, 12));
     const w = ctx.measureText(text).width + 8;

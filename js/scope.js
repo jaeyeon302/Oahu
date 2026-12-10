@@ -24,10 +24,10 @@ import {
 import { readTrcHeader } from './trc.js';
 import { createHistory } from './history.js';
 import {
-  boxDropAction, canOwnWindow, horizontalUnit, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName,
-  ownWindowAfterEdit, panWindow, paneWindow, pressAction, sameWindow, scrollIntent, snapCenter, sortZoomNames,
-  staleLssWindows, traceCopySpec, wheelDelta, windowCenter, windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea,
-  zoomWindow,
+  axisKind, boxDropAction, canOwnWindow, hasOwnAxis, horizontalUnit, isSecondsUnit, isZoomAreaDrag, isZoomName,
+  legendNames, legendScales, lssTraceWindows, maxWindowSpan, nextZoomName, ownWindowAfterEdit, panWindow, paneWindow,
+  pressAction, recordWindow, sameUnit, sameWindow, scrollIntent, snapCenter, sortZoomNames, staleLssWindows,
+  traceCopySpec, wheelDelta, windowCenter, windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea, zoomWindow,
 } from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
 import { issueVars } from './parser-messages.js';
@@ -145,8 +145,10 @@ export function createScopeView(container, o) {
     view: iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : null,
     homeView: null,
     // Own time windows of non-channel traces (canOwnWindow): name -> {tStart, tEnd}; a trace
-    // without one follows `view`. homeWindow: where a double-click returns such a window (the
-    // Setup.lss window; absent: homeView).
+    // without one follows `view`. A trace whose horizontal axis is not time (zoom.js hasOwnAxis:
+    // an FFT in Hz) always has one once its unit is known, in that unit (settleAxis). homeWindow:
+    // where a double-click returns such a window (the Setup.lss window or a zoom area; absent:
+    // homeView, or the whole record of a trace with an axis of its own, homeOf).
     window: nameMap(),
     homeWindow: nameMap(),
     // Zoom traces made in O‘ahu (R15): Zc name -> {source}, the notebook trace whose samples it
@@ -203,8 +205,9 @@ export function createScopeView(container, o) {
   // <trace>.Zoom.HorZoom/HorPos) open with that window, also while they are off (their box shows
   // it), and it is their home window. It only means time when the trace's horizontal unit is
   // seconds: once its header is read (settleUnit) a trace in another unit (e.g. an FFT in Hz)
-  // loses it again, and so do copies of it made before (zoom.js staleLssWindows). From then on
-  // the window is like any other: an edit or a session decides.
+  // loses it again, and so do copies of it made before (zoom.js staleLssWindows); they show the
+  // whole record in that unit instead (settleAxis). From then on the window is like any other: an
+  // edit or a session decides.
   const lssWindows = lssTraceWindows(o.lss, baseNames, iv.time);
   for (const [n, w] of Object.entries(lssWindows)) {
     state.window[n] = { ...w };
@@ -213,6 +216,28 @@ export function createScopeView(container, o) {
   // Horizontal unit (TRC HORUNIT) of the notebook's traces whose header was read: by load(), or
   // ahead for the non-channel traces (readUnits) so their box and editor are right while they are off.
   const hUnit = nameMap();
+  // The whole record of each of those traces (zoom.js recordWindow, in its unit), or null: where a
+  // trace with an axis of its own starts and goes home, and how far windows may be zoomed out.
+  const records = nameMap();
+  // Horizontal units an LNB session says its windows of a trace (and of its zoom traces) are in
+  // (session field units): checked when the trace's unit is known (settleAxis), then forgotten.
+  let claimedUnit = nameMap();
+
+  // ---- zoom traces: names and data ------------------------------------------------------------
+  /** A zoom trace made here (membership by state.zoom: a notebook may hold a real "Zc1.trc"). */
+  const isZoom = (n) => Object.hasOwn(state.zoom, n);
+  /** The notebook trace whose samples trace n shows (itself unless it is a zoom trace). */
+  const sourceOf = (n) => (isZoom(n) ? state.zoom[n].source : n);
+  /** TraceData trace n is drawn from (a zoom trace: its source's), or undefined. */
+  const dataOf = (n) => state.data[sourceOf(n)];
+  /** Horizontal unit of trace n's samples (a zoom trace: its source's), or undefined while unknown. */
+  const unitOf = (n) => dataOf(n)?.hUnit ?? hUnit[sourceOf(n)];
+  /** Loading progress (0..1) of trace n's samples, or undefined. */
+  const progressOf = (n) => state.progress[sourceOf(n)];
+  /** The notebook's traces, then the zoom traces in numeric order. */
+  function syncNames() {
+    names = [...baseNames, ...sortZoomNames(Object.keys(state.zoom))];
+  }
 
   const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory, onReadError: o.onReadError });
   let disposed = false;
@@ -242,29 +267,34 @@ export function createScopeView(container, o) {
     keysEnabled: o.keysEnabled, // the host: Scope tab shown, no popover or menu open
   });
 
-  // ---- zoom traces: names and data ------------------------------------------------------------
-  /** A zoom trace made here (membership by state.zoom: a notebook may hold a real "Zc1.trc"). */
-  const isZoom = (n) => Object.hasOwn(state.zoom, n);
-  /** The notebook trace whose samples trace n shows (itself unless it is a zoom trace). */
-  const sourceOf = (n) => (isZoom(n) ? state.zoom[n].source : n);
-  /** TraceData trace n is drawn from (a zoom trace: its source's), or undefined. */
-  const dataOf = (n) => state.data[sourceOf(n)];
-  /** Loading progress (0..1) of trace n's samples, or undefined. */
-  const progressOf = (n) => state.progress[sourceOf(n)];
-  /** The notebook's traces, then the zoom traces in numeric order. */
-  function syncNames() {
-    names = [...baseNames, ...sortZoomNames(Object.keys(state.zoom))];
-  }
-
   // ---- time windows ---------------------------------------------------------------------------
   /** The trace has its own time window (else it follows state.view). */
   function hasOwnWindow(n) {
     return Object.hasOwn(state.window, n) && Boolean(state.window[n]);
   }
 
-  /** Time window a trace is drawn with: its own, else the global view (null before any is known). */
+  /** Trace n's horizontal axis is not time (zoom.js hasOwnAxis: an FFT in Hz; a zoom trace: its source's). */
+  function ownAxis(n) {
+    return hasOwnAxis(unitOf(n));
+  }
+
+  /**
+   * Time window a trace is drawn with: its own, else the global view (null before any is known). A
+   * trace with an axis of its own never shows the global view: null while it has no window (a
+   * record without a finite span).
+   */
   function windowOf(n) {
-    return (hasOwnWindow(n) ? state.window[n] : null) ?? state.view;
+    if (hasOwnWindow(n)) return state.window[n];
+    return ownAxis(n) ? null : state.view;
+  }
+
+  /**
+   * Where a double-click or Reset view sends trace n's own window: its home window (Setup.lss, a
+   * zoom area), else the whole record of a trace with an axis of its own, else the global view's home.
+   */
+  function homeOf(n) {
+    if (Object.hasOwn(state.homeWindow, n) && state.homeWindow[n]) return state.homeWindow[n];
+    return ownAxis(n) ? records[sourceOf(n)] ?? null : state.homeView;
   }
 
   /** Visible traces of pane p, in names order (none in an XY pane: it plots its X and Y instead). */
@@ -312,7 +342,8 @@ export function createScopeView(container, o) {
 
   /**
    * Set (null: drop) the own time window of a non-channel trace, as one undo step. Channels and
-   * unchanged windows record nothing.
+   * unchanged windows record nothing. A trace with an axis of its own never follows the timebase:
+   * null (an undo to before its unit was known) gives it its whole record.
    */
   function setOwnWindow(n, next) {
     if (!canOwnWindow(n) || !names.includes(n)) return;
@@ -320,7 +351,8 @@ export function createScopeView(container, o) {
     const after = next ? { tStart: next.tStart, tEnd: next.tEnd } : null;
     if (sameWindow(before, after)) return;
     record((w) => {
-      if (w) state.window[n] = { ...w };
+      const shown = w ?? (ownAxis(n) ? records[sourceOf(n)] : null);
+      if (shown) state.window[n] = { ...shown };
       else delete state.window[n];
       traceChanged(n);
     }, before, after);
@@ -360,7 +392,7 @@ export function createScopeView(container, o) {
    * source: pane, colour, alias (its signal name) and frame (filled when the source loads if it
    * has none yet). A pane beyond the grid becomes the last pane. A spec from before the source's
    * horizontal unit was known (a copy undone then and redone now) loses the source's Setup.lss
-   * window if that unit is not seconds (dropStaleLssWindows).
+   * window if that unit is not seconds, and gets the whole record instead (axisWindows).
    * @param {{name:string, source:string, window?:Object|null, home?:Object|null, frame?:Object|null,
    *          pane?:number, chosen?:number, visible?:boolean, color?:string, alias?:string}} spec
    *          (chosen: the pane a later layout change puts it in, default pane; zoomSpec keeps it)
@@ -388,7 +420,7 @@ export function createScopeView(container, o) {
     else delete state.lineWidth[n];
     if (spec.mode === 'line' || spec.mode === 'dots') state.lineMode[n] = spec.mode;
     else delete state.lineMode[n];
-    dropStaleLssWindows(source);
+    axisWindows(source);
   }
 
   /** Remove a zoom trace from every map of the state (no redraw; see zoomsChanged). */
@@ -597,8 +629,11 @@ export function createScopeView(container, o) {
           view: windowOf(n) ?? { tStart: 0, tEnd: 1 },
         };
       }
+      const first = inPane.length ? windowOf(inPane[0]) : null;
       const view = paneView(index, inPane) ?? { tStart: 0, tEnd: 1 };
-      return { index, rect, view, traces, legend: legendBounds[index] ?? null };
+      // The unit of that window: its first trace's (an FFT: Hz) when it is that trace's, else seconds.
+      const hUnit = first ? horizontalUnit(unitOf(inPane[0])) : 's';
+      return { index, rect, view, hUnit, traces, legend: legendBounds[index] ?? null };
     });
   }
 
@@ -662,21 +697,23 @@ export function createScopeView(container, o) {
       }, { first });
       state.data[name] = d;
       delete state.failed[name];
-      settleUnit(name, d.hUnit);
+      settleUnit(name, d.hUnit, recordWindow(d.header));
       // Keep a frame the user already set in the trace editor.
       state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
       // Zoom traces of it restored without a frame start with its frame.
       for (const [z, { source }] of Object.entries(state.zoom)) {
         if (source === name && !state.frame[z]) state.frame[z] = { ...state.frame[name] };
       }
-      if (!state.view) {
+      // The global view is time: a trace whose axis is not (an FFT) gives neither it nor its home.
+      const timeAxis = !hasOwnAxis(d.hUnit);
+      if (!state.view && timeAxis) {
         const extent = traceExtent(d); // a sequence trace: all segments overlaid
         // An empty trace, or one without a finite time axis, leaves the view to the next trace.
         if (Number.isFinite(extent.tStart) && Number.isFinite(extent.tEnd) && extent.tEnd > extent.tStart) state.view = extent;
       }
       // Home is the notebook's own window (Setup.lss, else this first record with a time span), never
       // a view an LNB session set while the traces were still loading.
-      if (!state.homeView) {
+      if (!state.homeView && (iv.time || timeAxis)) {
         const home = iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : traceExtent(d);
         if (Number.isFinite(home.tStart) && Number.isFinite(home.tEnd) && home.tEnd > home.tStart) state.homeView = home;
       }
@@ -700,35 +737,71 @@ export function createScopeView(container, o) {
   }
 
   /**
-   * The horizontal unit of notebook trace `name` is known: when it is not seconds, the trace and
-   * its zoom traces (copies made before) lose a window and a home window equal to its Setup.lss
-   * window (dropStaleLssWindows). A window an edit or a zoom area gave is not that one, and stays.
-   * Their boxes and legends show their horizontal scale in that unit then (zoom.js horizontalUnit).
+   * The horizontal unit of notebook trace `name` is known (`record`: its whole record, zoom.js
+   * recordWindow, in that unit): its windows and its zoom traces' follow it (settleAxis). Their
+   * boxes and legends show their horizontal scale in that unit then (zoom.js horizontalUnit). No
+   * undo step and no edit for the host: it is what the file says.
    */
-  function settleUnit(name, unit) {
+  function settleUnit(name, unit, record = null) {
     if (typeof unit !== 'string' || Object.hasOwn(hUnit, name)) return;
     hUnit[name] = unit;
-    if (isSecondsUnit(unit)) return;
-    dropStaleLssWindows(name);
-    refreshStrip();
-    schedule();
+    records[name] = record;
+    if (settleAxis(name) || !isSecondsUnit(unit)) {
+      refreshStrip();
+      schedule();
+    }
+  }
+
+  /** Notebook trace `name` and its zoom traces. */
+  const familyOf = (name) => [name, ...Object.keys(state.zoom).filter((z) => state.zoom[z].source === name)];
+
+  /**
+   * Windows of notebook trace `name` and of its zoom traces, once its horizontal unit is known
+   * (nothing before). An LNB session's windows of them said to be in another unit (its units,
+   * claimedUnit) go first; then axisWindows. No redraw. Returns whether a window changed.
+   */
+  function settleAxis(name) {
+    if (!Object.hasOwn(hUnit, name)) return false;
+    let changed = false;
+    if (Object.hasOwn(claimedUnit, name)) {
+      if (!sameUnit(claimedUnit[name], hUnit[name])) {
+        for (const n of familyOf(name)) {
+          if (hasOwnWindow(n)) { delete state.window[n]; changed = true; }
+          if (isZoom(n)) delete state.homeWindow[n]; // its zoom area, in that unit too
+        }
+      }
+      delete claimedUnit[name];
+    }
+    return axisWindows(name) || changed;
   }
 
   /**
-   * Notebook trace `name`'s Setup.lss window where it no longer belongs (zoom.js staleLssWindows:
-   * its unit is known and is not seconds) goes from the trace and its zoom traces, with home
-   * windows equal to it. Nothing while the unit is unknown (settleUnit does it then). No redraw.
-   * Returns whether an own window went.
+   * Notebook trace `name` has an axis of its own (zoom.js hasOwnAxis: its unit is known and is not
+   * seconds, e.g. an FFT's Hz): it and its zoom traces lose its Setup.lss window where they still
+   * show it (zoom.js staleLssWindows: no time window), and each of them without an own window gets
+   * its whole record, so none follows the timebase. A window an edit, a zoom area or a session gave
+   * stays. Nothing for a trace in seconds or of unknown unit. No redraw. Returns whether a window
+   * changed.
    */
-  function dropStaleLssWindows(name) {
-    const stale = staleLssWindows(name, Object.hasOwn(hUnit, name) ? hUnit[name] : undefined, lssWindows[name], state);
+  function axisWindows(name) {
+    if (!Object.hasOwn(hUnit, name) || !hasOwnAxis(hUnit[name])) return false;
+    const stale = staleLssWindows(name, hUnit[name], lssWindows[name], state);
     for (const n of stale.window) delete state.window[n];
     for (const n of stale.home) delete state.homeWindow[n];
-    return stale.window.length > 0;
+    let changed = stale.window.length > 0;
+    const family = familyOf(name);
+    const whole = records[name];
+    for (const n of family) {
+      if (whole && canOwnWindow(n) && !hasOwnWindow(n)) {
+        state.window[n] = { ...whole };
+        changed = true;
+      }
+    }
+    // Its editor showed the timebase's window: no longer its window.
+    if (changed && editorOpen() && editor.kind === 'trace' && family.includes(editor.name)) closeEditor();
+    return changed;
   }
 
-  /** Horizontal unit of trace n's samples (a zoom trace: its source's), or undefined while unknown. */
-  const unitOf = (n) => dataOf(n)?.hUnit ?? hUnit[sourceOf(n)];
 
   /**
    * Read the headers (a few kB each, no samples) of the notebook's non-channel traces that are not
@@ -744,7 +817,7 @@ export function createScopeView(container, o) {
       try {
         const h = await readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
           available, { name });
-        if (!disposed) settleUnit(name, h.hUnit);
+        if (!disposed) settleUnit(name, h.hUnit, recordWindow(h));
       } catch {
         // load() says what is wrong with it
       }
@@ -828,10 +901,15 @@ export function createScopeView(container, o) {
 
   // ---- pane legends -------------------------------------------------------------------------
   // Inside each pane, in the corner chosen for it (default top right): the time/div, then every
-  // trace of the pane as "<signal name> <scale>/div" in its colour. The signal name is the alias,
-  // else the trace name, with $..$ drawn as MathJax (formula images cached by textbox.js, so a
-  // frame draws them without waiting). The items are arranged per pane in one row, two rows or one
-  // column (default; layout.js legendLayout: a table too wide for the pane wraps to more rows).
+  // trace of the pane as "<signal name> <scale>/div" in its colour. When the traces of the pane
+  // have different horizontal scales (an own window of another width, an FFT in Hz), there is no
+  // time/div line and every trace line ends with its own: "Z1 1 V/div · 2 ms/div" (zoom.js
+  // legendScales), so a short pane keeps its vertical scales. Traces of a pane with one signal
+  // name show their trace name too: "Ia (Zc1)" (zoom.js legendNames). The signal name
+  // is the alias, else the trace name, with $..$ drawn as MathJax (formula images cached by
+  // textbox.js, so a frame draws them without waiting). The items are arranged per pane in one
+  // row, two rows or one column (default; layout.js legendLayout: a table too wide for the pane
+  // wraps to more rows).
   // White at 85% behind the text, clipped to the pane; when the pane is too short, the items that
   // fit and then "…". One font size for all legends.
 
@@ -992,20 +1070,32 @@ export function createScopeView(container, o) {
     const lines = special ? special.map((l) => ({
       color: l.color, runs: l.math ? labelRuns(l.text, l.color, dpr, size) : [{ type: 'text', value: l.text }],
     })) : [];
-    const view = special ? null : paneView(p, inPane); // the window of the pane's first trace (own or global)
-    if (view) {
-      const unit = inPane.length ? horizontalUnit(unitOf(inPane[0])) : 's'; // that trace's (an FFT: Hz)
-      lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((view.tEnd - view.tStart) / 10, unit) }] });
+    let own = {};
+    if (!special) {
+      // Each trace's window (own or global) in its horizontal unit (an FFT: Hz): one line when they
+      // all read the same (an empty pane: the global view's time/div), else each on its trace's
+      // line after its vertical scale (zoom.js legendScales).
+      const perDiv = (w, unit) => formatPerDiv((w.tEnd - w.tStart) / 10, unit);
+      const items = inPane.map((n) => {
+        const w = windowOf(n);
+        return { name: n, text: w ? perDiv(w, horizontalUnit(unitOf(n))) : null };
+      });
+      const scales = legendScales(items, state.view ? perDiv(state.view, 's') : null);
+      if (scales.text) lines.push({ color: '#212121', runs: [{ type: 'text', value: scales.text }] });
+      own = scales.own;
     }
-    for (const n of inPane) {
+    // Traces of the pane with one signal name (a zoom trace beside its source) also show their trace name.
+    const shownNames = legendNames(inPane.map((n) => ({ name: n, label: displayName(n), zoom: isZoom(n) })));
+    inPane.forEach((n, i) => {
       const f = state.frame[n];
       const pr = progressOf(n);
       const value = pr !== undefined ? `${Math.round(pr * 100)}%`
         : state.failed[sourceOf(n)] ? t('scope.readFailed')
-          : f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '';
-      const runs = labelRuns(displayName(n), state.color[n], dpr, size);
+          : [f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '', Object.hasOwn(own, n) ? own[n] : '']
+            .filter(Boolean).join(' · ');
+      const runs = labelRuns(shownNames[i], state.color[n], dpr, size);
       lines.push({ color: state.color[n], runs, tail: value ? ` ${value}` : '' });
-    }
+    });
     const widths = lines.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0));
     const box = legendLayout(r, widths, {
       arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
@@ -1362,11 +1452,14 @@ export function createScopeView(container, o) {
     const known = state.frame[n] ?? iv.channelFrame[n];
     const frame = known ?? { center: 0, perDiv: 1 };
     const label = findScopeLabel(annotations.list(), n);
-    // Non-channel traces: their time window (own, or the timebase's they follow). Not for one whose
-    // horizontal unit is not seconds (e.g. an FFT in Hz): its axis is no time.
+    // Non-channel traces: their time window (own, or the timebase's they follow). One whose
+    // horizontal axis is not time (an FFT in Hz) has its own window in that unit instead: a
+    // Frequency or Horizontal section without Follow, with a way back to its whole record.
     const unit = unitOf(n);
-    const shownWindow = canOwnWindow(n) && (unit === undefined || isSecondsUnit(unit)) ? windowOf(n) : null;
+    const axis = axisKind(unit);
+    const shownWindow = canOwnWindow(n) ? windowOf(n) : null;
     const shownFollow = !hasOwnWindow(n);
+    const whole = axis === 'time' ? null : records[sourceOf(n)] ?? null;
     const shownLine = lineStyleOf(state, n);
     editor = openTraceEditor({
       container,
@@ -1382,6 +1475,11 @@ export function createScopeView(container, o) {
         perDiv: (shownWindow.tEnd - shownWindow.tStart) / 10,
         center: windowCenter(shownWindow),
         follow: shownFollow,
+        ...(axis === 'time' ? {} : {
+          axis,
+          unit: horizontalUnit(unit),
+          whole: whole ? { perDiv: (whole.tEnd - whole.tStart) / 10, center: windowCenter(whole) } : undefined,
+        }),
       } : undefined,
       nameFallback: lssAlias(n) || n,
       color: state.color[n],
@@ -1420,7 +1518,9 @@ export function createScopeView(container, o) {
         history.transaction(() => {
           if (color) setColors({ [n]: color });
           // Time section left as shown: no window change (load() may have set one meanwhile).
-          if (time && (time.edited || time.follow !== shownFollow)) {
+          // Whole record (an axis of its own): exactly the record, not its rounded fields.
+          if (time?.whole && whole) setOwnWindow(n, whole);
+          else if (time && (time.edited || time.follow !== shownFollow)) {
             setOwnWindow(n, ownWindowAfterEdit({ current: windowOf(n), hasOwn: hasOwnWindow(n), ...time }));
           }
           if (next) applyLabel(n, next);
@@ -1436,18 +1536,32 @@ export function createScopeView(container, o) {
     });
   }
 
-  /** Timebase box: edit the shown window (time/div and the time at the middle of the screen). */
+  /**
+   * Timebase box: edit the shown window (time/div and the time at the middle of the screen). With no
+   * timebase window but own windows (only traces not in time, e.g. a lone FFT): Reset view only.
+   */
   function editTimebase(el) {
     if (editorOpen() && editor.kind === 'timebase') { editor.focus(); return; }
-    if (!state.view) return;
+    if (!state.view) {
+      if (!names.some(hasOwnWindow)) return;
+      editor = openTimebaseEditor({
+        container, anchor: el.getBoundingClientRect(), anchorElement: el, t,
+        onReset: () => resetWindows(),
+        onClose: () => strip.focus(null),
+      });
+      return;
+    }
     // The centre as the trace editor shows its own window: 0 when only a rounding error away from it.
     const shown = { perDiv: (state.view.tEnd - state.view.tStart) / 10, center: windowCenter(state.view) };
+    // Not wider than the wheel may zoom out (timeLimit); a window wider already may stay.
+    const widest = Math.max(timeLimit(), state.view.tEnd - state.view.tStart);
     editor = openTimebaseEditor({
       container,
       anchor: el.getBoundingClientRect(),
       anchorElement: el,
       perDiv: shown.perDiv,
       center: shown.center,
+      ...(Number.isFinite(widest) ? { maxPerDiv: widest / 10, maxText: formatPerDiv(widest / 10, 's') } : {}),
       t,
       onApply: ({ perDiv, center }) => {
         const view = timebaseView(perDiv, center);
@@ -1464,8 +1578,8 @@ export function createScopeView(container, o) {
   }
 
   /**
-   * Every time window back home (the global view: homeView; own windows: the trace's home window,
-   * else homeView), hidden traces' too; a double-click does this for the windows of one pane.
+   * Every time window back home (the global view: homeView; own windows: homeOf, e.g. an FFT's
+   * whole record), hidden traces' too; a double-click does this for the windows of one pane.
    * Timebase editor ▸ Reset view, the keyboard way. Not undoable and, like the double-click and the
    * wheel, not an edit for the host (it only moves the view).
    */
@@ -1477,13 +1591,14 @@ export function createScopeView(container, o) {
 
   /**
    * The windows in `targets` (the global view and/or own windows, as targetsAt gives them) back
-   * home: the global view to homeView, an own window to the trace's home window, else homeView.
-   * The double-click on a pane and Reset view (resetWindows). Not undoable.
+   * home: the global view to homeView, an own window to homeOf (the trace's home window, else the
+   * whole record of a trace with an axis of its own, else homeView). The double-click on a pane
+   * and Reset view (resetWindows). Not undoable.
    */
   function windowsHome(targets) {
     if (targets.global && state.homeView) state.view = { ...state.homeView };
     for (const n of targets.own) {
-      const home = state.homeWindow[n] ?? state.homeView;
+      const home = homeOf(n);
       if (home) state.window[n] = { ...home };
     }
   }
@@ -1677,10 +1792,33 @@ export function createScopeView(container, o) {
     return rects().findIndex((r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
   }
 
-  /** Apply `change` to the windows in `targets` (the global view and/or own windows). Not undoable. */
+  /**
+   * Widest a time window may be zoomed out to (zoom.js maxWindowSpan): ZOOM_OUT_LIMIT times the
+   * longest record in seconds known so far (the notebook's home window counts as one). Infinity
+   * while none is known.
+   */
+  function timeLimit() {
+    const spans = baseNames.filter((n) => records[n] && isSecondsUnit(hUnit[n]))
+      .map((n) => records[n].tEnd - records[n].tStart);
+    if (state.homeView) spans.push(state.homeView.tEnd - state.homeView.tStart);
+    return maxWindowSpan(spans);
+  }
+
+  /** Widest trace n's own window may be zoomed out to: in a unit of its own, ZOOM_OUT_LIMIT times its record. */
+  function spanLimit(n, time) {
+    if (!ownAxis(n)) return time;
+    const w = records[sourceOf(n)];
+    return maxWindowSpan(w ? [w.tEnd - w.tStart] : []);
+  }
+
+  /**
+   * Apply `change(window, maxSpan)` to the windows in `targets` (the global view and/or own
+   * windows); maxSpan: how wide it may be zoomed out to (timeLimit, spanLimit). Not undoable.
+   */
   function changeWindows(targets, change) {
-    if (targets.global && state.view) state.view = change(state.view);
-    for (const n of targets.own) if (hasOwnWindow(n)) state.window[n] = change(state.window[n]);
+    const time = timeLimit();
+    if (targets.global && state.view) state.view = change(state.view, time);
+    for (const n of targets.own) if (hasOwnWindow(n)) state.window[n] = change(state.window[n], spanLimit(n, time));
   }
 
   // The pane gestures (wheel, pan, zoom area, double-click) are taken on the stage: with an
@@ -1699,7 +1837,8 @@ export function createScopeView(container, o) {
   }
 
   stage.addEventListener('wheel', (e) => {
-    if (!state.view || !onPanes(e)) return;
+    // (Also without a global view: the own windows of an FFT-only notebook.)
+    if (!onPanes(e)) return;
     e.preventDefault();
     const rs = rects();
     const at = stagePoint(e);
@@ -1730,7 +1869,7 @@ export function createScopeView(container, o) {
       const { dx, dy } = wheelDelta(e, r.w);
       changeWindows(targetsAt(p), intent === 'pan'
         ? (w) => panWindow(w, dx / r.w)
-        : (w) => zoomWindow(w, f, Math.exp(dy * 0.002)));
+        : (w, max) => zoomWindow(w, f, Math.exp(dy * 0.002), undefined, max));
     }
     schedule();
   }, { passive: false });
@@ -1745,7 +1884,7 @@ export function createScopeView(container, o) {
   stage.addEventListener('gestureend', (e) => trackpadPinch(e));
   stage.addEventListener('gesturechange', (e) => {
     if (!trackpadPinch(e)) return;
-    if (!state.view || !(e.scale > 0) || !Number.isFinite(e.scale)) return;
+    if (!(e.scale > 0) || !Number.isFinite(e.scale)) return;
     const factor = pinchScale / e.scale; // fingers apart: < 1, a shorter window
     pinchScale = e.scale;
     const at = stagePoint(e);
@@ -1758,7 +1897,7 @@ export function createScopeView(container, o) {
     if (!onPanes(e) && !e.target?.classList?.contains('scope-legend-hit')) return;
     const r = rects()[p >= 0 ? p : 0];
     const f = Math.min(1, Math.max(0, (at.x - r.x) / r.w));
-    changeWindows(targetsAt(p), (w) => zoomWindow(w, f, factor));
+    changeWindows(targetsAt(p), (w, max) => zoomWindow(w, f, factor, undefined, max));
     schedule();
   });
 
@@ -1779,7 +1918,7 @@ export function createScopeView(container, o) {
   stage.addEventListener('auxclick', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
   // (The drag's moves and release come to the overlay, which captures the pointer.)
   stage.addEventListener('pointerdown', (e) => {
-    if (!state.view || drag || !onPanes(e)) return;
+    if (drag || !onPanes(e)) return;
     const at = stagePoint(e);
     const p = paneAt(at.x, at.y);
     const action = pressAction(e, {
@@ -1797,7 +1936,7 @@ export function createScopeView(container, o) {
         id: e.pointerId,
         x: e.clientX,
         w: r.w,
-        view: targets.global ? { ...state.view } : null,
+        view: targets.global && state.view ? { ...state.view } : null,
         own: Object.fromEntries(targets.own.map((n) => [n, { ...state.window[n] }])),
       };
     } else {
@@ -2057,6 +2196,14 @@ export function createScopeView(container, o) {
     paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
     /** Setup.lss own windows by notebook trace name (lssTraceWindows), given in load(). A copy. */
     lssWindows: { ...lssWindows },
+    /**
+     * Horizontal units of the notebook's traces known so far, as their windows are in
+     * ({name: "s" | "Hz" | ...}, zoom.js horizontalUnit), for LNB sessions (preset.js
+     * sessionFromState o.units). A trace whose unit is not known yet: the unit an LNB session said
+     * its windows are in, if one did (claimedUnit).
+     */
+    units: () => Object.fromEntries(baseNames.filter((n) => Object.hasOwn(hUnit, n) || Object.hasOwn(claimedUnit, n))
+      .map((n) => [n, horizontalUnit(Object.hasOwn(hUnit, n) ? hUnit[n] : claimedUnit[n])])),
     /** Set (null: drop) the own time window of a non-channel trace, as one undo step. */
     setOwnWindow: (n, w) => setOwnWindow(n, w),
     /** Every trace with a box: the notebook's, then the zoom traces (Zc1, Zc2, ...). A copy. */
@@ -2116,7 +2263,7 @@ export function createScopeView(container, o) {
     applyState(patch, { preset = false } = {}) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      const { alias, window: windows, zooms, chosenPane: chosen, paneKindsAside: aside, ...rest } = patch;
+      const { alias, window: windows, zooms, units, chosenPane: chosen, paneKindsAside: aside, ...rest } = patch;
       const presetGrid = preset && isObject(rest.grid) ? rest.grid : null;
       if (preset) { delete rest.grid; delete rest.paneOf; }   // changeGrid below
       const colors = state.color;
@@ -2138,6 +2285,21 @@ export function createScopeView(container, o) {
       if (isObject(alias)) {
         for (const [n, a] of Object.entries(alias)) if (typeof a === 'string') state.alias[n] = a;
       }
+      // The units a session says its windows are in replace any earlier claims (checked in settleAxis):
+      // those of the traces it has windows or zoom traces of, in seconds unless its units say
+      // otherwise (a session saved before units, or while a trace's unit was unknown, had them in
+      // seconds: a window from the timebase or Setup.lss). An entry that was not a unit (null, its
+      // warning shown) claims nothing: the windows are taken to be in the trace's own unit.
+      if (isObject(windows) || Array.isArray(zooms)) {
+        const said = isObject(units) ? units : {};
+        const of = [...Object.keys(isObject(windows) ? windows : {}), ...(Array.isArray(zooms) ? zooms.map((z) => z?.source) : [])]
+          .filter((n) => typeof n === 'string' && Object.hasOwn(entryOf, n));
+        const claims = of.flatMap((n) => {
+          if (!Object.hasOwn(said, n)) return [[n, 's']];
+          return typeof said[n] === 'string' ? [[n, said[n]]] : [];
+        });
+        claimedUnit = nameMap(Object.fromEntries(claims));
+      }
       if (isObject(windows)) {
         for (const n of Object.keys(state.window)) if (!isZoom(n)) delete state.window[n];
         for (const [n, w] of Object.entries(windows)) {
@@ -2154,8 +2316,10 @@ export function createScopeView(container, o) {
         syncNames();
       }
       // A session saved while a trace's unit was unknown may hold its Setup.lss window (and its
-      // copies'): it goes again if the unit is known by now and is not seconds.
-      for (const n of baseNames) dropStaleLssWindows(n);
+      // copies'): it goes again if the unit is known by now and is not seconds; a trace with an
+      // axis of its own that the session gave no window (one saved before) shows its whole record;
+      // windows said to be in another unit than the trace's go (settleAxis).
+      for (const n of baseNames) settleAxis(n);
       if (state.selected !== null && !names.includes(state.selected)) state.selected = null;
       keepZeroLevels();
       keepLegendSettings();

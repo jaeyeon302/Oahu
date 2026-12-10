@@ -405,7 +405,7 @@ test('export-dialog: two traces of one name are one row; header and samples come
   assert.deepEqual(originals.files.map((f) => [f.name, f.entry.offset]), [['C1.trc', 0], ['C1(2).trc', parts[0].length]]);
 });
 
-test('export-dialog: exportWindows keeps the windows the view shows; a Setup.lss window of an FFT goes', () => {
+test('export-dialog: exportWindows keeps the windows the view shows; an FFT exports its own window in Hz, else its whole record', () => {
   const w = (tStart, tEnd) => ({ tStart, tEnd });
   // The scope put the Setup.lss windows of F1, F2 and F4 in its state when it opened; the user made
   // F3 follow the timebase again (its window is gone), F2 has a window of its own now.
@@ -425,7 +425,15 @@ test('export-dialog: exportWindows keeps the windows the view shows; a Setup.lss
   const odd = exportWindows({ constructor: w(0, 1) }, { constructor: w(0, 1) }, [{ header: { name: 'constructor', hUnit: 'Hz' } }]);
   assert.deepEqual({ ...odd }, {}, 'a name like an Object member');
   assert.deepEqual({ ...exportWindows(own, {}, traces) }, own, 'no Setup.lss windows');
-  assert.deepEqual({ ...exportWindows({}, lss, traces) }, {}, 'none added');
+  assert.deepEqual({ ...exportWindows({}, lss, traces) }, {}, 'none added (no record known)');
+  // With its record known (5000 bins of 10 Hz from 0 Hz), an FFT without a window of its own, or
+  // with only its Setup.lss window, exports its whole record, never the timebase window; one with
+  // its own window in Hz exports that. A trace in seconds without one still follows the timebase.
+  const fft = (name, more = {}) => ({ header: { name, hUnit: 'Hz', count: 5000, dt: 10, t0: 0, segmentCount: 1, ...more } });
+  const known = [fft('F2'), fft('F4'), fft('F6', { hUnit: ' Hz ' }), { header: { name: 'F7', hUnit: 'S', count: 5000, dt: 1e-6, t0: 0 } },
+    fft('F8', { count: 0 })];
+  assert.deepEqual({ ...exportWindows({ F2: w(1000, 2000), F4: w(8, 9) }, lss, known) },
+    { F2: w(1000, 2000), F4: w(0, 50000), F6: w(0, 50000) });
 });
 
 test('export-dialog: traces without samples in the range are left out', async () => {
@@ -467,8 +475,8 @@ test('export-dialog: a window per trace (R15) gives each trace its own rows; nul
   // One object still applies to every trace.
   const one = planExport({ traces: [traces.C1, traces.F1], format: 'mat', window: view });
   assert.deepEqual(one.items.map((i) => i.rows), [501, 126]);
-  assert.ok(/own time window/.test(I18N.en['export.range.viewEach']));
-  assert.equal(I18N.ko['export.range.viewEach'], '현재 화면 (트레이스별 시간 창)');
+  assert.ok(/own window/.test(I18N.en['export.range.viewEach']));
+  assert.equal(I18N.ko['export.range.viewEach'], '현재 화면 (트레이스별 표시 범위)');
 });
 
 test('export-dialog: large outputs carry a warning', () => {

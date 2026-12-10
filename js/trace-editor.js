@@ -3,7 +3,9 @@
 //                         division, the value at the vertical center of the pane, the label that
 //                         follows the waveform (on/off, its box, its text; empty text shows the
 //                         signal name, else the trace name), for non-channel traces its own time
-//                         window (Time/div, Center time, or "Follow the timebase"), its colour
+//                         window (Time/div, Center time, or "Follow the timebase"; for a trace whose
+//                         horizontal axis is not time, e.g. an FFT, its window in that unit and
+//                         "Whole record" instead), its colour
 //                         (js/color-picker.js) and how it is drawn (line width, line or dots); for a
 //                         zoom trace a "Delete zoom" button. Opened by clicking a trace box.
 //   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
@@ -28,6 +30,7 @@ import {
   LINE_MODES, EDITOR_LINE_WIDTH_RANGE, formatLineWidth, parseLineWidth, stepLineWidth,
 } from './line-style.js';
 import { withUnit } from './format.js';
+import { timebaseView } from './layout.js';
 
 /** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
 const SI = { p: 1e-12, n: 1e-9, u: 1e-6, 'µ': 1e-6, m: 1e-3, k: 1e3, K: 1e3, M: 1e6, G: 1e9 };
@@ -48,6 +51,19 @@ export function parseTime(text) {
 }
 
 /**
+ * A value in `unit`: parseNumber, also with the unit written out after it, in any letter case
+ * ("5k", "5 kHz", "500 hz"); NaN when not a number.
+ * @param {string} text
+ * @param {string} unit
+ */
+export function parseQuantity(text, unit) {
+  const v = parseNumber(text);
+  if (!Number.isNaN(v) || !unit) return v;
+  const u = unit.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return u ? parseNumber(String(text).replace(new RegExp(`\\s*${u}\\s*$`, 'i'), '')) : v;
+}
+
+/**
  * Number of a field on Apply: the exact value it was opened with while its text is unchanged (the
  * text shows 6 digits; parsing it back would move e.g. a deep-zoom centre), else its text parsed.
  * @param {string} text        the field's text now
@@ -57,6 +73,30 @@ export function parseTime(text) {
  */
 export function fieldValue(text, shownText, exact, parse = parseNumber) {
   return text === shownText && Number.isFinite(exact) ? exact : parse(text);
+}
+
+/**
+ * Whether 10 divisions of `perDiv` around `center` give a window (layout.js timebaseView): perDiv
+ * positive and finite, center finite, and perDiv not so small that the window's edges are the
+ * same number that far from 0 (1 fs/div at 12 kHz). The Time and Timebase fields refuse such a
+ * per-div with their usual invalid-value message.
+ * @param {number} perDiv
+ * @param {number} center
+ */
+export function givesWindow(perDiv, center) {
+  return timebaseView(perDiv, center) !== null;
+}
+
+/**
+ * A time/div typed in the Timebase box against the zoom-out limit `max` (s/div; none: Infinity):
+ * up to it, as typed; up to 1% above it, the limit (its text, 3 significant digits, may round it
+ * up); further above, NaN (refused).
+ * @param {number} perDiv
+ * @param {number} [max]
+ */
+export function perDivWithin(perDiv, max = Infinity) {
+  if (!(max > 0) || perDiv <= max) return perDiv;
+  return perDiv <= max * 1.01 ? max : NaN;
 }
 
 /** Short display of a number for an input field (no trailing noise like 0.30000000000000004). */
@@ -304,10 +344,14 @@ function showError(form, input, message) {
  *        a frame and a white background, default false); omit to hide the label section
  * @param {string} [o.nameFallback]  channel name shown when the name field is empty (Setup.lss
  *        alias or the trace name); the label text field shows it as its placeholder
- * @param {{perDiv:number, center:number, follow:boolean}} [o.time]  the trace's time window (s/div,
+ * @param {{perDiv:number, center:number, follow:boolean, axis?:'frequency'|'horizontal', unit?:string,
+ *          whole?:{perDiv:number, center:number}}} [o.time]  the trace's time window (s/div,
  *        s at its middle) and whether it follows the timebase (no own window); omit for channels
  *        (they always follow) to hide the time section. Typing in a time field unticks "Follow the
- *        timebase"; the time fields are checked only when it is unticked
+ *        timebase"; the time fields are checked only when it is unticked.
+ *        axis: the trace's horizontal axis is not time (zoom.js axisKind): its window in `unit`
+ *        (the section is titled Frequency or Horizontal; no Follow, it never follows); whole: its
+ *        whole record, shown with a "Whole record" button that puts it in the fields
  * @param {string} [o.color]  the trace colour '#RRGGBB': shows the colour picker (palette, recent
  *        colours from localStorage 'oahu.recentColors', custom). The choice is a draft: shown on the
  *        trace through o.onColorPreview, applied with the other fields, dropped by Cancel
@@ -327,7 +371,7 @@ function showError(form, input, message) {
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{alias:string, perDiv:number, center:number, frameEdited:boolean,
  *            label?:{on:boolean, text:string, box:boolean},
- *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean},
+ *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean, whole?:true},
  *            color?:string, line?:{width:number, mode:'line'|'dots'}, pane?:number,
  *            copyTo?:string}) => void} o.onApply
  *        pane: only when another pane was chosen; copyTo: the trace to give this trace's scale
@@ -335,7 +379,7 @@ function showError(form, input, message) {
  *        frameEdited: the scale or center field was changed; color: only when another colour was
  *        chosen (it is then also the newest recent colour); time (when o.time was given):
  *        edited = a time field was changed (perDiv/center are NaN when they do not parse and
- *        follow is ticked)
+ *        follow is ticked); whole = the fields show o.time.whole as "Whole record" put it there
  * @param {() => void} [o.onClose]        called when the popover closes (to return the focus)
  * @returns {{kind:'trace', name:string, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
  */
@@ -366,6 +410,7 @@ export function openTraceEditor(o) {
         <label><span data-k="timebase.perDiv"></span><input name="timePerDiv" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
         <label><span data-k="timebase.center"></span><input name="timeCenter" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
       </div>
+      <button type="button" class="trace-editor-whole" data-act="whole" hidden></button>
     </fieldset>
     <fieldset class="trace-editor-color"><legend></legend></fieldset>
     <p class="trace-editor-hint"></p>
@@ -385,9 +430,17 @@ export function openTraceEditor(o) {
   form.querySelector('[data-k="trace.labelText"]').textContent = o.t('trace.labelText');
   form.querySelector('[data-k="trace.pane"]').textContent = o.t('trace.pane');
   form.querySelector('[data-k="trace.copyTo"]').textContent = o.t('trace.copyTo');
-  for (const k of ['trace.time', 'trace.follow', 'timebase.perDiv', 'timebase.center']) {
-    form.querySelector(`.trace-editor-time [data-k="${k}"]`).textContent = o.t(k);
-  }
+  // Time, or (an axis of its own) Frequency in Hz or Horizontal in the trace's unit.
+  const axis = o.time?.axis === 'frequency' || o.time?.axis === 'horizontal' ? o.time.axis : null;
+  const hUnit = axis ? String(o.time.unit ?? '') : 's';
+  const unitVars = { unit: hUnit || '1' };
+  const timeTexts = !axis ? [o.t('trace.time'), o.t('trace.follow'), o.t('timebase.perDiv'), o.t('timebase.center')]
+    : axis === 'frequency'
+      ? [o.t('trace.frequency'), '', o.t('trace.frequencyPerDiv', unitVars), o.t('trace.frequencyCenter', unitVars)]
+      : [o.t('trace.horizontal'), '', o.t('trace.horizontalPerDiv', unitVars), o.t('trace.horizontalCenter', unitVars)];
+  ['trace.time', 'trace.follow', 'timebase.perDiv', 'timebase.center'].forEach((k, i) => {
+    form.querySelector(`.trace-editor-time [data-k="${k}"]`).textContent = timeTexts[i];
+  });
   form.querySelector('.trace-editor-hint').textContent = o.t(o.label ? 'trace.hintLabel' : 'trace.hint');
   form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
   form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
@@ -428,11 +481,13 @@ export function openTraceEditor(o) {
   form.querySelector('.trace-editor-copy').hidden = !copyTargets.length;
   form.copyTo.append(option(o.t('trace.copyNone'), ''), ...copyTargets.map((n) => option(n, n)));
 
-  // Time section (non-channel traces): typing a time unticks "Follow the timebase".
+  // Time section (non-channel traces): typing a time unticks "Follow the timebase". An axis of its
+  // own never follows: no check box; "Whole record" puts the whole record in the fields.
   const timeSet = form.querySelector('.trace-editor-time');
   timeSet.hidden = !o.time;
+  form.follow.closest('label').hidden = Boolean(axis);
   if (o.time) {
-    form.follow.checked = Boolean(o.time.follow);
+    form.follow.checked = !axis && Boolean(o.time.follow);
     form.timePerDiv.value = formatSINumber(o.time.perDiv);
     form.timeCenter.value = formatSINumber(o.time.center);
     for (const input of [form.timePerDiv, form.timeCenter]) {
@@ -440,6 +495,19 @@ export function openTraceEditor(o) {
     }
   }
   const shownTime = { perDiv: form.timePerDiv.value, center: form.timeCenter.value };
+  const whole = axis && o.time.whole && Number.isFinite(o.time.whole.perDiv) && Number.isFinite(o.time.whole.center)
+    ? o.time.whole : null;
+  let wholeText = null; // the fields' texts as "Whole record" set them
+  const wholeButton = form.querySelector('[data-act="whole"]');
+  if (whole) {
+    wholeButton.hidden = false;
+    wholeButton.textContent = o.t('trace.wholeRecord');
+    wholeButton.addEventListener('click', () => {
+      form.timePerDiv.value = formatSINumber(whole.perDiv);
+      form.timeCenter.value = formatSINumber(whole.center);
+      wholeText = { perDiv: form.timePerDiv.value, center: form.timeCenter.value };
+    });
+  }
 
   // Colour: a draft, shown on the trace while the popover is open; Apply keeps it, every other
   // way of closing shows the trace's own colour again (onClosed).
@@ -479,15 +547,27 @@ export function openTraceEditor(o) {
     let time;
     if (o.time) {
       const follow = form.follow.checked;
-      const timePerDiv = fieldValue(form.timePerDiv.value, shownTime.perDiv, o.time.perDiv, parseTime);
-      const timeCenter = fieldValue(form.timeCenter.value, shownTime.center, o.time.center, parseTime);
+      // The whole record while the fields show what "Whole record" put there (exactly, not rounded).
+      const isWhole = Boolean(wholeText) && form.timePerDiv.value === wholeText.perDiv &&
+        form.timeCenter.value === wholeText.center;
+      const parse = axis ? (text) => parseQuantity(text, hUnit) : parseTime;
+      const timePerDiv = isWhole ? whole.perDiv : fieldValue(form.timePerDiv.value, shownTime.perDiv, o.time.perDiv, parse);
+      const timeCenter = isWhole ? whole.center : fieldValue(form.timeCenter.value, shownTime.center, o.time.center, parse);
       if (!follow && !(timePerDiv > 0 && Number.isFinite(timePerDiv))) {
-        showError(form, form.timePerDiv, o.t('timebase.invalidPerDiv'));
+        showError(form, form.timePerDiv, o.t(axis ? 'trace.invalidScale' : 'timebase.invalidPerDiv'));
         return;
       }
-      if (!follow && !Number.isFinite(timeCenter)) { showError(form, form.timeCenter, o.t('timebase.invalidCenter')); return; }
+      if (!follow && !Number.isFinite(timeCenter)) {
+        showError(form, form.timeCenter, o.t(axis ? 'trace.invalidNumber' : 'timebase.invalidCenter'));
+        return;
+      }
+      // Too small to give a window at that centre: refused like any other invalid per-div.
+      if (!follow && !givesWindow(timePerDiv, timeCenter)) {
+        showError(form, form.timePerDiv, o.t(axis ? 'trace.invalidScale' : 'timebase.invalidPerDiv'));
+        return;
+      }
       const edited = form.timePerDiv.value !== shownTime.perDiv || form.timeCenter.value !== shownTime.center;
-      time = { follow, perDiv: timePerDiv, center: timeCenter, edited };
+      time = { follow, perDiv: timePerDiv, center: timeCenter, edited, ...(isWhole ? { whole: true } : {}) };
     }
     const label = o.label
       ? { on: form.labelOn.checked, text: form.labelText.value.trim(), box: form.labelBox.checked }
@@ -589,10 +669,14 @@ function lineSection(form, o) {
  * @param {HTMLElement} o.container
  * @param {DOMRect} o.anchor
  * @param {HTMLElement} [o.anchorElement]
- * @param {number} o.perDiv   s/div shown now
- * @param {number} o.center   s, middle of the screen now
+ * @param {number} [o.perDiv]   s/div shown now; none when there is no timebase window (only traces
+ *        not in time, such as an FFT): then the popover only says so and offers Reset view
+ * @param {number} [o.center]   s, middle of the screen now
+ * @param {number} [o.maxPerDiv]  the largest s/div (the wheel's zoom-out limit): more is refused
+ *        with o.maxText in the message, a little more (the text rounds it) is that limit
+ * @param {string} [o.maxText]    maxPerDiv as shown, e.g. "2 s/div"
  * @param {(key:string, vars?:Object) => string} o.t
- * @param {(v:{perDiv:number, center:number}) => void} o.onApply
+ * @param {(v:{perDiv:number, center:number}) => void} [o.onApply]
  * @param {() => void} [o.onReset]  shows a "Reset view" button (the keyboard way to the double-click
  *        on the panes): closes the popover, the focus back on the anchor, and calls this
  * @param {() => void} [o.onClose]
@@ -621,16 +705,30 @@ export function openTimebaseEditor(o) {
   form.querySelector('.trace-editor-hint').textContent = o.t('timebase.hint');
   form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
   form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
-  form.perDiv.value = formatSINumber(o.perDiv);
-  form.center.value = formatSINumber(o.center);
+  // No timebase window: no fields and no Apply, a note and Reset view (the keyboard's way back).
+  const timeless = o.perDiv === undefined;
+  if (timeless) {
+    for (const input of [form.perDiv, form.center]) input.closest('label').hidden = true;
+    form.querySelector('[data-act="apply"]').hidden = true;
+    form.querySelector('.trace-editor-hint').textContent = o.t('timebase.noTime');
+  } else {
+    form.perDiv.value = formatSINumber(o.perDiv);
+    form.center.value = formatSINumber(o.center);
+  }
   const shown = { perDiv: form.perDiv.value, center: form.center.value };
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    const perDiv = fieldValue(form.perDiv.value, shown.perDiv, o.perDiv, parseTime);
+    if (timeless) return;
+    let perDiv = fieldValue(form.perDiv.value, shown.perDiv, o.perDiv, parseTime);
     const center = fieldValue(form.center.value, shown.center, o.center, parseTime);
     if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
     if (!Number.isFinite(center)) { showError(form, form.center, o.t('timebase.invalidCenter')); return; }
+    // Too small to give a window at that centre: refused like any other invalid time/div.
+    if (!givesWindow(perDiv, center)) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
+    // Not wider than the zoom-out limit (maxText may round it up a little: that is the limit).
+    perDiv = perDivWithin(perDiv, o.maxPerDiv);
+    if (Number.isNaN(perDiv)) { showError(form, form.perDiv, o.t('timebase.tooWide', { max: o.maxText ?? '' })); return; }
     handle.close();
     o.onApply({ perDiv, center });
   });
@@ -646,7 +744,8 @@ export function openTimebaseEditor(o) {
     });
   }
 
-  const handle = mountPopover(o, form, form.perDiv, { kind: 'timebase' });
+  const first = !timeless ? form.perDiv : form.querySelector(o.onReset ? '[data-act="reset"]' : '[data-act="cancel"]');
+  const handle = mountPopover(o, form, first, { kind: 'timebase' });
   return handle;
 }
 
