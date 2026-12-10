@@ -42,7 +42,7 @@ function screenDump(boxColors, { selected = -1, cluster = true, clusterAt = 700 
 
 test('colors: trace colours equal to the HD badge or Timebase grey do not end the strip', () => {
   // Real case: a notebook whose C4 is #00FF00 (same as the HD badge) lost all its colours.
-  const boxes = ['#ADAA00', '#FF0080', '#0000FF', '#00FF00', '#C8C8C8', '#FF8000'];
+  const boxes = ['#3A7D44', '#B0306A', '#2850C8', '#00FF00', '#C8C8C8', '#D07020'];
   const names = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'];
   const want = Object.fromEntries(names.map((n, i) => [n, boxes[i]]));
   assert.deepEqual(recoverColors(screenDump(boxes), names), want);
