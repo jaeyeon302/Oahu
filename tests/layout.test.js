@@ -3,7 +3,7 @@ import { buildLss } from './fixtures.js';
 import { parseLss, decodeText } from '../js/lnb.js';
 import {
   gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, choosePanes, wantedPanes,
-  initialView,
+  initialView, timePaneTraces,
   lssTimeWindow, headerVerticalFrame, niceStep, LAYOUT_PRESETS, copyFrame, horizontalDelay, timebaseView,
   zeroLevelMarkers, legendBox, legendLayout, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
   LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT, layoutChoice, legendLineRoom,
@@ -67,6 +67,34 @@ test('layout: a hand-made placement survives a layout round trip (chosen panes)'
   assert.deepEqual(restorePanes(at4x4, chosen, 4), chosen);            // back to Original: kept
   const at1x1 = restorePanes(at4x4, chosen, 1);
   assert.deepEqual(restorePanes(at1x1, chosen, 4), chosen);            // 1x1 and back: kept too
+});
+
+test('layout: the traces a pane shows as a time pane, also while a smaller layout sets it aside', () => {
+  const names = ['C1', 'C2', 'F1', 'Zc1', 'X'];
+  const on = { C1: true, C2: true, F1: true, Zc1: true, X: false };
+  // Quattro: F1 dragged to pane 3, Zc1 made there; X (off) chosen there too.
+  const chosen = { C1: 0, C2: 1, F1: 3, Zc1: 3, X: 3 };
+  const quattro = { C1: 0, C2: 1, F1: 3, Zc1: 3, X: 3 };
+  assert.deepEqual(timePaneTraces(names, on, quattro, chosen, 3, 4), ['F1', 'Zc1']);
+  // 1x1: all in pane 0 (what it shows now); pane 3 is set aside and gets F1 and Zc1 back.
+  const single = restorePanes(quattro, chosen, 1);
+  assert.deepEqual(timePaneTraces(names, on, single, chosen, 0, 1), ['C1', 'C2', 'F1', 'Zc1']);
+  assert.deepEqual(timePaneTraces(names, on, single, chosen, 3, 1), ['F1', 'Zc1']);
+  assert.deepEqual(timePaneTraces(names, on, single, chosen, 1, 1), ['C2']);
+  // ... and they are the ones Original puts there.
+  const back = restorePanes(single, chosen, 4);
+  assert.deepEqual(timePaneTraces(names, on, back, chosen, 3, 4), ['F1', 'Zc1']);
+  // A trace with no chosen pane comes back to its pane now; a pane no trace is chosen for: none.
+  assert.deepEqual(timePaneTraces(['C1', 'Zc2'], { C1: true, Zc2: true }, { C1: 0, Zc2: 5 }, { C1: 0 }, 5, 2), ['Zc2']);
+  assert.deepEqual(timePaneTraces(names, on, single, chosen, 2, 1), []);
+  // In the grid, the traces placed there, also in an XY or 3D pane (they show again with it as a time pane).
+  assert.deepEqual(timePaneTraces(names, on, { ...quattro, C2: 3 }, chosen, 3, 4), ['C2', 'F1', 'Zc1']);
+  // Prototype names are trace names like any other; a missing entry is not there.
+  const odd = ['__proto__', 'constructor'];
+  const map = (entries) => Object.fromEntries(entries);
+  assert.deepEqual(timePaneTraces(odd, map([['__proto__', true], ['constructor', true]]),
+    map([['__proto__', 0], ['constructor', 0]]), map([['__proto__', 2]]), 2, 1), ['__proto__']);
+  assert.deepEqual(timePaneTraces(odd, {}, {}, {}, 0, 1), []);
 });
 
 test('layout: a session or preset changes the chosen panes only where it is more than a clamp', () => {

@@ -127,6 +127,25 @@ export function wantedPanes(paneOf, chosen) {
 }
 
 /**
+ * The traces pane p shows as a time pane, in the order of `names` (those turned on): in a pane of
+ * the grid (`paneCount` panes) the traces in it (`paneOf`; an XY or 3D pane keeps them, not drawn,
+ * until it is a time pane again); in a pane the grid does not have (a smaller layout set it aside)
+ * the traces whose chosen pane it is (wantedPanes), which a layout that has the pane puts there.
+ * @param {string[]} names
+ * @param {Object<string, boolean>} visible
+ * @param {Object<string, number>} paneOf   trace name -> pane index now
+ * @param {Object<string, number>} chosen
+ * @param {number} p
+ * @param {number} paneCount
+ * @returns {string[]}
+ */
+export function timePaneTraces(names, visible, paneOf, chosen, p, paneCount) {
+  const panes = p < paneCount ? paneOf : wantedPanes(paneOf, chosen);
+  return names.filter((name) => Object.hasOwn(visible, name) && Boolean(visible[name]) &&
+    Object.hasOwn(panes, name) && panes[name] === p);
+}
+
+/**
  * The chosen panes (see wantedPanes) after a session set the panes to `paneOf` in a grid of
  * `paneCount` panes: a trace whose new pane is only its chosen pane moved into that grid
  * (reassignPanes; e.g. a session saved in a 1x1 layout) keeps its choice; any other new pane is its

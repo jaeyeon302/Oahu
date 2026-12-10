@@ -1,6 +1,6 @@
 import {
-  anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, followTraces, leaderLine, pointToAnchor,
-  scopeLabelText, stackLabels, traceView,
+  anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, followTraces, freeAnchorAt, leaderLine,
+  paneAnchorAt, pointToAnchor, scopeLabelText, stackLabels, timeAnchorAt, traceView,
 } from './annotate.js';
 import { withUnit } from './format.js';
 import {
@@ -370,24 +370,52 @@ function inside(point, pane) {
   return { x: clamp(point.x, x, x + w), y: clamp(point.y, y, y + h) };
 }
 
-function paneAnchor(point, pane) {
-  const anchor = pointToAnchor(point, pane, 'pane');
-  return { ...anchor, x: clamp(anchor.x, 0, 1), y: clamp(anchor.y, 0, 1) };
-}
-
-function anchored(point, pane, valueAt) {
+/**
+ * Anchor of a point the user places (pointer kept inside `pane`): on the waveform within 12 px
+ * (data), else on the time axis of a time pane (time, following the pane's window) or, in an XY
+ * or 3D pane, fixed in the pane (pane): freeAnchorAt.
+ */
+export function anchored(point, pane, valueAt) {
   const bounded = inside(point, pane);
   const nearest = nearestTrace(bounded, pane, valueAt);
-  return nearest?.distance <= 12 ? nearest.anchor : paneAnchor(bounded, pane);
+  return nearest?.distance <= 12 ? nearest.anchor : freeAnchorAt(bounded, pane);
+}
+
+/** An anchor of the same kind as `anchor` (same trace or window) at a point (layer px) of `pane`. */
+function anchorLike(anchor, point, pane) {
+  if (anchor.space === 'data') return pointToAnchor(point, pane, 'data', anchor.trace);
+  if (anchor.space === 'time') return timeAnchorAt(point, pane, anchor.window);
+  return paneAnchorAt(point, pane);
+}
+
+/**
+ * Anchor of the end of an arrow, a line, a rectangle or an ellipse that its handle drops at
+ * `point` in `pane` (Shift not held): on a waveform within 12 px (data); else of the kind of the
+ * shape's first point not on a waveform (`fixed`, the end that stays, then `dragged`, the end
+ * before the drag), so the whole shape keeps one rule when time is zoomed or panned: pane anchors
+ * (an older shape) stay pane anchors, and a time anchor in the same pane keeps the window it
+ * follows. Otherwise (both on waveforms, or a time anchor in another pane) as a new point: anchored.
+ * @param {{x:number, y:number}} point  the pointer (layer px)
+ * @param {PaneInfo} pane               the pane under the pointer
+ * @param {Anchor} fixed
+ * @param {Anchor} dragged
+ * @param {(trace:string, t:number) => number|null} valueAt
+ */
+export function resizedAnchor(point, pane, fixed, dragged, valueAt) {
+  const placed = anchored(point, pane, valueAt);
+  const like = [fixed, dragged].find(anchor => anchor.space !== 'data');
+  if (placed.space === 'data' || !like) return placed;
+  if (like.space === 'pane') return paneAnchorAt(inside(point, pane), pane);
+  return (like.pane === pane.index && timeAnchorAt(inside(point, pane), pane, like.window)) || placed;
 }
 
 /**
  * Shift held while an ellipse is drawn or resized: the corner opposite `fixed` such that the box is
  * a square (a circle), as large as the pointer asks and inside the pane of `fixed`. Anchored like
- * `fixed` (to its trace, else to the pane) and not snapped, so the circle stays round. null when
- * `fixed` is not shown.
+ * `fixed` (to its trace, to the time axis in the same window, or to the pane) and not snapped, so
+ * the circle stays round. null when `fixed` is not shown.
  */
-function squareCorner(fixed, point, panes) {
+export function squareCorner(fixed, point, panes) {
   const pane = panes.get(fixed.pane);
   const start = anchorToPoint(fixed, pane);
   if (!start) return null;
@@ -399,11 +427,22 @@ function squareCorner(fixed, point, panes) {
   const room = Math.min(sx > 0 ? x + w - start.x : start.x - x, sy > 0 ? y + h - start.y : start.y - y);
   const side = Math.max(0, Math.min(Math.max(Math.abs(dx), Math.abs(dy)), room));
   const corner = { x: start.x + sx * side, y: start.y + sy * side };
-  const data = fixed.space === 'data' ? pointToAnchor(corner, pane, 'data', fixed.trace) : null;
-  return data ?? paneAnchor(corner, pane);
+  return anchorLike(fixed, corner, pane) ?? paneAnchorAt(corner, pane);
 }
 
-function moveItem(item, dx, dy, panes) {
+/**
+ * `item` moved by (dx, dy) px, each anchor kept of its kind (the same trace or window). Points that
+ * are not on a waveform (pane and time anchors) and are inside their pane stay inside it: the move
+ * is cut short for all of them together. A time anchor that zoom or pan put outside its pane moves
+ * freely, but not past the pane's far edge, so a shape wider than its pane still moves sideways;
+ * and when all of the item's points in a pane are out on one side, not farther out that way. Pure.
+ * @param {Object} item
+ * @param {number} dx
+ * @param {number} dy
+ * @param {Map<number, PaneInfo>} panes  by pane index
+ * @returns {Object}  the moved item (`item` itself when it does not move)
+ */
+export function moveItem(item, dx, dy, panes) {
   const anchors = item.from ? [item.from, item.to] : [item.at];
   const points = anchors.map(anchor => anchorToPoint(anchor, panes.get(anchor.pane)));
   if (points.some(point => !point)) return item;
@@ -413,24 +452,35 @@ function moveItem(item, dx, dy, panes) {
   let xMax = Infinity;
   let yMin = -Infinity;
   let yMax = Infinity;
+  const outside = new Map(); // pane -> whether all the item's points there are left, right, above, below it
   anchors.forEach((anchor, i) => {
-    if (anchor.space !== 'pane') return;
+    if (anchor.space === 'data') return;
     const { x, y, w, h } = panes.get(anchor.pane).rect;
     const point = points[i];
-    xMin = Math.max(xMin, x - point.x);
-    xMax = Math.min(xMax, x + w - point.x);
-    yMin = Math.max(yMin, y - point.y);
-    yMax = Math.min(yMax, y + h - point.y);
+    // Inside the pane: to its edges. Outside it (only a time anchor can be): up to the far edge.
+    const left = x - point.x;
+    const right = x + w - point.x;
+    const top = y - point.y;
+    const bottom = y + h - point.y;
+    xMin = Math.max(xMin, left > 0 ? -Infinity : left);
+    xMax = Math.min(xMax, right < 0 ? Infinity : right);
+    yMin = Math.max(yMin, top > 0 ? -Infinity : top);
+    yMax = Math.min(yMax, bottom < 0 ? Infinity : bottom);
+    const sides = outside.get(anchor.pane) ?? [true, true, true, true];
+    outside.set(anchor.pane, [sides[0] && left > 0, sides[1] && right < 0, sides[2] && top > 0, sides[3] && bottom < 0]);
   });
+  for (const [left, right, above, below] of outside.values()) {
+    if (left) xMin = Math.max(xMin, 0);
+    if (right) xMax = Math.min(xMax, 0);
+    if (above) yMin = Math.max(yMin, 0);
+    if (below) yMax = Math.min(yMax, 0);
+  }
   dx = clamp(dx, xMin, xMax);
   dy = clamp(dy, yMin, yMax);
   if (!dx && !dy) return item;
 
-  const moved = anchors.map((anchor, i) => {
-    const point = shift(points[i], dx, dy);
-    const pane = panes.get(anchor.pane);
-    return anchor.space === 'pane' ? paneAnchor(point, pane) : pointToAnchor(point, pane, 'data', anchor.trace);
-  });
+  const moved = anchors.map((anchor, i) => anchorLike(anchor, shift(points[i], dx, dy), panes.get(anchor.pane)));
+  if (moved.some(anchor => !anchor)) return item;
   if (item.from) return { ...item, from: moved[0], to: moved[1] };
   if (item.kind === 'scopelabel') {
     // Dragged by hand: the label stays where it is put (no longer stacked; false is the default
@@ -448,9 +498,10 @@ function moveItem(item, dx, dy, panes) {
 /**
  * Where Duplicate puts the copy of `item` (as drawn): `offset` px below and to the right, else
  * above and to the left. moveItem keeps pane anchors in their pane by moving less, so a copy fits
- * only when it moved the whole offset on both axes and every point stays in its pane. When neither
- * fits, the one of them that stays in its panes and moved farther (a copy 3 px from the original
- * would all but cover it); when neither stays, the one below and to the right. Pure.
+ * only when it moved the whole offset on both axes and every point that is in its pane stays there
+ * (one that zoom or pan put outside may stay outside). When neither fits, the one of them that
+ * stays in its panes and moved farther (a copy 3 px from the original would all but cover it); when
+ * neither stays, the one below and to the right. Pure.
  * @param {Object} item                  arrow, line, rect, ellipse or text box
  * @param {Map<number, PaneInfo>} panes  by pane index
  * @param {number} [offset]              px
@@ -459,13 +510,15 @@ function moveItem(item, dx, dy, panes) {
 export function duplicatePlacement(item, panes, offset = DUPLICATE_OFFSET) {
   const anchorsOf = copy => [copy.at, copy.from, copy.to].filter(Boolean);
   const pointOf = anchor => anchorToPoint(anchor, panes.get(anchor.pane));
+  const inPane = anchor => {
+    const point = pointOf(anchor);
+    return Boolean(point) && contains(panes.get(anchor.pane).rect, point);
+  };
   const start = pointOf(anchorsOf(item)[0]);
+  const was = anchorsOf(item).map(inPane);
   const tries = [offset, -offset].map(d => {
     const copy = moveItem(item, d, d, panes);
-    const shown = copy !== item && anchorsOf(copy).every(anchor => {
-      const point = pointOf(anchor);
-      return point && contains(panes.get(anchor.pane).rect, point);
-    });
+    const shown = copy !== item && anchorsOf(copy).every((anchor, i) => (was[i] ? inPane(anchor) : Boolean(pointOf(anchor))));
     const end = shown ? pointOf(anchorsOf(copy)[0]) : null;
     const dx = start && end ? Math.abs(end.x - start.x) : 0;
     const dy = start && end ? Math.abs(end.y - start.y) : 0;
@@ -475,6 +528,28 @@ export function duplicatePlacement(item, panes, offset = DUPLICATE_OFFSET) {
   if (fits) return fits.copy;
   const shown = tries.filter(attempt => attempt.shown);
   return shown.length ? shown.reduce((a, b) => (b.distance > a.distance ? b : a)).copy : tries[0].copy;
+}
+
+/**
+ * The part of `bounds` (layer px) that its panes show (they clip what they draw): the box around
+ * its parts inside each of `frames`, or null when none of it is inside them (zoom or pan moved it
+ * out of view). A side of zero (a level or upright line) still shows. Pure.
+ * @param {{x:number, y:number, w:number, h:number}} bounds
+ * @param {Array<{rect:{x:number, y:number, w:number, h:number}}>} frames
+ * @returns {{x:number, y:number, w:number, h:number}|null}
+ */
+export function visibleBounds(bounds, frames) {
+  let box = null; // [left, top, right, bottom]
+  for (const { rect } of frames) {
+    const left = Math.max(bounds.x, rect.x);
+    const top = Math.max(bounds.y, rect.y);
+    const right = Math.min(bounds.x + bounds.w, rect.x + rect.w);
+    const bottom = Math.min(bounds.y + bounds.h, rect.y + rect.h);
+    if (right < left || bottom < top) continue;
+    box = box ? [Math.min(box[0], left), Math.min(box[1], top), Math.max(box[2], right), Math.max(box[3], bottom)]
+      : [left, top, right, bottom];
+  }
+  return box && { x: box[0], y: box[1], w: box[2] - box[0], h: box[3] - box[1] };
 }
 
 /**
@@ -760,26 +835,34 @@ export function createAnnotationLayer(container, {
     for (const sync of syncProperties) sync(item);
   }
 
+  /**
+   * The focus outline and the properties bar of the selection, around (above, else below) the part
+   * of it its panes show: a shape that zoom made wider than its pane does not reach over the next
+   * pane or past the page. While none of it shows (zoom or pan moved it out of view), neither does:
+   * the selection stays and they come back with it.
+   */
   function positionProperties() {
     if (!selection) return;
     const { focus, vector, geometry } = selection;
-    let bounds;
+    const drawn = drawnBounds(vector, focus, geometry);
+    let bounds = visibleBounds(drawn, geometry.frames);
     if (vector) {
-      const { x, y, width, height } = vector.getBBox();
+      const { x, y, w: width, h: height } = drawn;
       const pad = Math.max(2, ...geometry.paths.map(path => (path.width ?? 0) / 2));
       // At least as tall (wide) as a horizontal (vertical) arrow's, so the focus outline of a
       // horizontal or vertical line runs around it instead of covering it.
       const padX = Math.max(pad, (MIN_FOCUS - width) / 2);
       const padY = Math.max(pad, (MIN_FOCUS - height) / 2);
-      bounds = { x: x - padX, y: y - padY, w: width + 2 * padX, h: height + 2 * padY };
+      bounds &&= visibleBounds({ x: x - padX, y: y - padY, w: width + 2 * padX, h: height + 2 * padY }, geometry.frames);
+      // Out of view: kept (it has the focus) but not shown, and inside the layer.
+      const box = bounds ?? { ...geometry.frames[0].rect, w: 0, h: 0 };
       Object.assign(focus.style, {
-        left: `${bounds.x}px`, top: `${bounds.y}px`, width: `${bounds.w}px`, height: `${bounds.h}px`,
+        left: `${box.x}px`, top: `${box.y}px`, width: `${box.w}px`, height: `${box.h}px`,
+        opacity: bounds ? '' : '0',
       });
-    } else {
-      const { width, height } = focus.getBoundingClientRect();
-      bounds = { ...geometry.at, w: width, h: height };
     }
-    if (properties.hidden) return;
+    properties.style.visibility = bounds ? '' : 'hidden';
+    if (properties.hidden || !bounds) return;
     const { offsetWidth: width, offsetHeight: height } = properties;
     const above = bounds.y - height - 4;
     const top = above >= 0 ? above : bounds.y + bounds.h + 4;
@@ -1201,7 +1284,7 @@ export function createAnnotationLayer(container, {
       const constrained = event.shiftKey && (item.kind === 'ellipse' ? squareCorner(fixed, point, panes)
         : item.kind === 'arrow' ? angledAnchor(fixed, point, panes) : null);
       if (constrained) gesture.preview = { ...item, [handle]: constrained };
-      else if (pane) gesture.preview = { ...item, [handle]: anchored(point, pane, valueAt) };
+      else if (pane) gesture.preview = { ...item, [handle]: resizedAnchor(point, pane, fixed, item[handle], valueAt) };
     } else if (item) {
       gesture.preview = moveItem(item, dx, dy, panes);
     } else if (from) {
@@ -1285,11 +1368,11 @@ export function createAnnotationLayer(container, {
    * Duplicate (Ctrl/⌘+D, the properties bar): a copy of the selected arrow, line, shape or text box,
    * DUPLICATE_OFFSET px below and to the right (above and to the left when that leaves its pane,
    * duplicatePlacement), as one undo step; the copy is selected. false when nothing that can be
-   * copied is selected.
+   * copied is selected, or while zoom or pan has moved the selection out of view (selectionInView).
    */
   function duplicateSelected() {
     const shown = tool === 'select' && selectedId ? shownItems.get(selectedId) : null;
-    if (!shown || !DUPLICABLE.has(shown.kind)) return false;
+    if (!shown || !DUPLICABLE.has(shown.kind) || !selectionInView()) return false;
     const { id: _, ...item } = shown;
     let copy = duplicatePlacement(item, paneMap());
     if (copy.kind === 'text') {
@@ -1353,17 +1436,27 @@ export function createAnnotationLayer(container, {
       }
     } else if (duplicate) {
       if (!duplicateSelected()) return;
-    } else if ((key === 'delete' || key === 'backspace') && tool === 'select' && selectedId) {
-      // Only a selection that is shown (the Select tool's) is deleted.
+    } else if ((key === 'delete' || key === 'backspace') && tool === 'select' && selectionInView()) {
+      // Only a selection that is shown (the Select tool's, in view) is deleted.
       const onItem = selection && event.target === selection.focus;
       annotations.remove(selectedId);
       // Deleted from the keyboard: the focus stays on the annotations (nothing selected).
       if (onItem && root.tabIndex === 0) root.focus({ preventScroll: true });
     } else if (stepKey(event) && (event.target === root || (selection && event.target === selection.focus))) {
+      const n = drawnIds.length;
       const i = drawnIds.indexOf(selectedId);
       const step = stepKey(event);
-      selectByKey(drawnIds[i < 0 ? (step > 0 ? 0 : drawnIds.length - 1) : (i + step + drawnIds.length) % drawnIds.length]);
-    } else if ((key === 'enter' || key === 'f2') && selection && event.target === selection.focus) {
+      const start = i >= 0 ? i : step > 0 ? -1 : n;
+      // The next one that shows (zoom or pan can move annotations out of view).
+      for (let k = 1; k <= n; k++) {
+        const id = drawnIds[(((start + step * k) % n) + n) % n];
+        if (inView(id)) {
+          selectByKey(id);
+          break;
+        }
+      }
+    } else if ((key === 'enter' || key === 'f2') && selection && event.target === selection.focus && selectionInView()) {
+      // Not while it is out of view: its editor would open off screen (and widen the page).
       const item = annotations.get(selectedId);
       if (item?.kind === 'text') {
         keyEdit = item.id;
@@ -1377,6 +1470,39 @@ export function createAnnotationLayer(container, {
       return;
     }
     event.preventDefault();
+  }
+
+  /**
+   * Where a drawn annotation is (layer px, as if its panes did not clip it): a shape's SVG group
+   * (`vector`), else a text box (`element`) at its corner.
+   */
+  function drawnBounds(vector, element, geometry) {
+    if (vector) {
+      const { x, y, width, height } = vector.getBBox();
+      return { x, y, w: width, h: height };
+    }
+    const { width, height } = element.getBoundingClientRect();
+    return { ...geometry.at, w: width, h: height };
+  }
+
+  /**
+   * Whether the selection shows, at least in part. While zoom or pan has moved it out of view it
+   * stays selected (it comes back with its focus outline and properties bar, positionProperties),
+   * but Delete, Duplicate, Enter and F2 leave it alone: they would act on something not seen.
+   */
+  function selectionInView() {
+    return Boolean(selectedId) && inView(selectedId);
+  }
+
+  /** Whether drawn annotation `id` shows, at least in part (zoom or pan can move it out of view). */
+  function inView(id) {
+    const item = shownItems.get(id);
+    const geometry = item && describe(item, paneMap(), measure, valueAt, typeset);
+    if (!geometry) return false;
+    const text = item.kind === 'text';
+    const vector = text ? null : [...svg.children].find(child => child.dataset.annotationId === id);
+    const element = text ? textViews.get(id)?.editor.element : null;
+    return Boolean((vector || element) && visibleBounds(drawnBounds(vector, element, geometry), geometry.frames));
   }
 
   /** The focus on the selection, else on the layer when it is a tab stop (nothing selected). */

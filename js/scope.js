@@ -13,13 +13,13 @@ import { TraceStore } from './trace-store.js';
 import {
   initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, wantedPanes, choosePanes, copyFrame,
   timebaseView, zeroLevelMarkers, legendLayout, legendLineRoom, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
-  LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
+  LEGEND_FONT_RANGE, LEGEND_FONT_SIZE, timePaneTraces,
 } from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
 import {
   createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit, scopeLabelRecolor, detachTraceEdits,
-  annotationTraces, followTraces,
+  annotationTraces, followTraces, followedWindow,
 } from './annotate.js';
 import { readTrcHeader } from './trc.js';
 import { createHistory } from './history.js';
@@ -321,6 +321,14 @@ export function createScopeView(container, o) {
   }
 
   /**
+   * The trace whose own window annotation points placed in a time pane with traces `inPane` follow,
+   * or null: the timebase (annotate.js followedWindow).
+   */
+  function followedTrace(inPane) {
+    return followedWindow(inPane, hasOwnWindow);
+  }
+
+  /**
    * Windows a wheel turn, a pan or a double-click at pane p acts on (between panes: the global view;
    * over a 3D pane they act on its camera instead: onPanes, xyz.wheel, xyz.reset).
    */
@@ -552,10 +560,12 @@ export function createScopeView(container, o) {
   }
 
   /**
-   * Delete zoom trace n with its labels, as one undo step (annotations anchored on it become pane
-   * anchors where its window and frame put them; see detachTraceEdits); the XY and 3D axes that
-   * plot it become empty (undo puts it back on those still empty); the focus goes to its source's
-   * box. Returns whether it was deleted.
+   * Delete zoom trace n with its labels, as one undo step (annotation points on it, or following
+   * its window, stay where they are on screen and follow their pane's window from then on: that of
+   * the traces the pane shows as a time pane, also in an XY or 3D pane or a pane the layout has set
+   * aside, where they show once it is a time pane of the layout again; see detachTraceEdits); the
+   * XY and 3D axes that plot it become empty (undo puts it back on those still empty); the focus
+   * goes to its source's box. Returns whether it was deleted.
    */
   function deleteZoom(n) {
     if (!isZoom(n)) return false;
@@ -575,7 +585,21 @@ export function createScopeView(container, o) {
           const placed = followTraces(item, panes);
           if (placed !== item && ['at', 'from', 'to'].some((k) => item[k]?.trace === n)) annotations.update(item.id, placed);
         }
-        for (const edit of detachTraceEdits(annotations.list(), n, { window: windowOf(n), frame: state.frame[n] ?? null })) {
+        // The window each pane an annotation point is in follows once n is gone (followedTrace): of
+        // the traces it shows as a time pane (timePaneTraces: an XY or 3D pane keeps its time
+        // traces, a pane the layout has set aside gets back those whose chosen pane it is).
+        const count = state.grid.rows * state.grid.cols;
+        const follow = new Map();
+        for (const item of annotations.list()) {
+          for (const p of ['at', 'from', 'to'].map((k) => item[k]?.pane)) {
+            if (!Number.isInteger(p) || follow.has(p)) continue;
+            const inPane = timePaneTraces(names, state.visible, state.paneOf, chosenPane, p, count);
+            const name = followedTrace(inPane.filter((m) => m !== n));
+            follow.set(p, { window: name, view: name === null ? state.view : state.window[name] });
+          }
+        }
+        const detach = { window: windowOf(n), frame: state.frame[n] ?? null, panes: follow };
+        for (const edit of detachTraceEdits(annotations.list(), n, detach)) {
           if (edit.remove) annotations.remove(edit.remove);
           else annotations.update(edit.id, edit.patch);
         }
@@ -622,8 +646,15 @@ export function createScopeView(container, o) {
     });
   }
 
-  /** Panes as the annotation layer sees them (CSS px inside the stage); legend: stack labels around it. */
+  /**
+   * Panes as the annotation layer sees them (CSS px inside the stage); legend: stack labels around
+   * it. time: false for XY and 3D panes; timebase, follows and windows place the time anchors
+   * (annotate.js PaneInfo).
+   */
   function paneInfos() {
+    const timebase = state.view ?? { tStart: 0, tEnd: 1 };
+    const windows = nameMap();
+    for (const n of names) if (hasOwnWindow(n)) windows[n] = state.window[n];
     return rects().map((rect, index) => {
       const inPane = paneTraces(index);
       const traces = nameMap();
@@ -639,7 +670,10 @@ export function createScopeView(container, o) {
       const view = paneView(index, inPane) ?? { tStart: 0, tEnd: 1 };
       // The unit of that window: its first trace's (an FFT: Hz) when it is that trace's, else seconds.
       const hUnit = first ? horizontalUnit(unitOf(inPane[0])) : 's';
-      return { index, rect, view, hUnit, traces, legend: legendBounds[index] ?? null };
+      return {
+        index, rect, view, hUnit, traces, legend: legendBounds[index] ?? null,
+        time: isTimePane(state.paneKind, index), timebase, follows: followedTrace(inPane), windows,
+      };
     });
   }
 

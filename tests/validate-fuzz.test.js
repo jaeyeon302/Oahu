@@ -183,7 +183,7 @@ const STRINGS = ['', ' ', 'C1', ' C1 ', 'c1', 'C2', 'TP01', 'Z9', '전압', 'a\u
   'x'.repeat(65), '__proto__', 'constructor', 'toString', 'hasOwnProperty', 'en', 'ko', 'EN', 'fr', ' ko ', '4x1',
   '4X1', ' 2×2 ', '04x2', '0x1', '17x1', '16x16', '4x', 'quad', 'tl', 'tr', 'bl', 'br', 'TL', 'middle',
   'oahu.preset/1', 'oahu.session/1', 'oahu.annotations/1', 'oahu.textbox/1', 'end', 'both', 'none', 'start', 'pane',
-  'data', 'x', 'y', 'arrow', 'rect', 'ellipse', 'text', 'divlabel', 'scopelabel', 'line', '\u{1F600}', '{path}',
+  'data', 'time', 'x', 'y', 'arrow', 'rect', 'ellipse', 'text', 'divlabel', 'scopelabel', 'line', '\u{1F600}', '{path}',
   'null', '0', '-1', '1e3', 'NaN', 'Infinity', LONG, `${' '.repeat(300)}x`, `${'x'.repeat(199)}\u{1F600}z`,
   'run 12.lnb', 'a'.repeat(64).toUpperCase(), 'Zc1', 'Zc2', 'Zc10', 'zc1', 'ZC1', 'Zc0', 'Zc01', '1xN', '2xN',
   'Nx1', '1xn'];
@@ -281,7 +281,7 @@ const BOUNDARIES = {
   v: [NaN, 1e308, -0, '1'],
   heads: [...ARROW_HEADS, 'start', 'None', '', null],
   axis: ['x', 'y', 'X', 'z', null],
-  space: ['pane', 'data', 'Pane', '', null],
+  space: ['pane', 'data', 'time', 'Pane', 'Time', '', null],
   fill: [null, '#33669980', '#336699', '#3366998', 'transparent', ''],
   color: ['#212121', 'red', '', ' ', '#12345', 0, null],
   createdWith: ['', 'x'.repeat(200), 'x'.repeat(201), 0],
@@ -486,6 +486,8 @@ const CAMERA = { 0: { v: 1, target: [0, 0, 0], azimuth: 0.5, polar: 1, viewHeigh
   equalAspect: false, drawMode: 'line' } };
 const paneAt = (x, y, pane = 0) => ({ space: 'pane', pane, x, y });
 const dataAt = (t, v, trace = 'C1', pane = 0) => ({ space: 'data', pane, trace, t, v });
+// Points not on a waveform in a time pane: a time and a height, in the timebase or a trace's own window.
+const timeAt = (t, y, window = null, pane = 0) => ({ space: 'time', pane, window, t, y });
 const TEXT_BOX = serializeBox(makeTextBox({ id: 'box', x: 0, y: 0, text: '전압 $v(t)$', fontSize: 28, border: null }));
 
 function annotationItems() {
@@ -498,6 +500,10 @@ function annotationItems() {
     { id: 'annotation-1', kind: 'ellipse', from: paneAt(0, 0, 1), to: paneAt(1, 1, 1), fill: null,
       color: '#1D966B', width: 2 },
     { kind: 'text', at: dataAt(0.01, 2), box: clone(TEXT_BOX) },
+    { kind: 'rect', from: timeAt(-0.0123, 0.1), to: timeAt(0.0049, 0.9, 'F1'), fill: null },
+    { kind: 'arrow', heads: 'none', from: timeAt(-1e-9, 0, 'Zc1', 1), to: dataAt(0.002, -1) },
+    { kind: 'text', at: timeAt(0.3, 1, '__proto__', 2), box: clone(TEXT_BOX) },
+    { kind: 'ellipse', from: timeAt(0, 0.5), to: paneAt(0.4, 0.6), fill: '#1D966B1F' },
     { kind: 'divlabel', pane: 0, axis: 'x', trace: null, at: paneAt(0.05, 0.9), text: null },
     { kind: 'divlabel', pane: 1, axis: 'y', trace: 'C1', at: paneAt(0.05, 0.5, 1), text: ' 0.5 pu/div ',
       fontSize: 8, color: '#FF0000' },
@@ -1401,6 +1407,10 @@ const isAnnotateError = (e) => e instanceof Error && typeof e.message === 'strin
 function anchorOk(a, paneOnly = false) {
   if (!plainObject(a) || !Number.isInteger(a.pane) || a.pane < 0) return false;
   if (a.space === 'pane') return sameKeys(a, ['space', 'pane', 'x', 'y']) && isFraction(a.x) && isFraction(a.y);
+  if (a.space === 'time') {
+    return !paneOnly && sameKeys(a, ['space', 'pane', 'window', 't', 'y']) && Number.isFinite(a.t) && isFraction(a.y) &&
+      (a.window === null || nonEmpty(a.window));
+  }
   return !paneOnly && a.space === 'data' && sameKeys(a, ['space', 'pane', 'trace', 't', 'v']) && nonEmpty(a.trace) &&
     Number.isFinite(a.t) && Number.isFinite(a.v);
 }
@@ -1455,6 +1465,7 @@ function checkAnnotationsLoad(doc, stats) {
   stats[loaded ? 'loaded' : 'refusedLoads']++;
   if (!loaded) return false;
   const saved = model.serialize();
+  if (saved.items.some((item) => ['at', 'from', 'to'].some((k) => item[k]?.space === 'time'))) stats.timeAnchors++;
   expect(isObject(saved) && saved.schema === 'oahu.annotations/1' && Array.isArray(saved.items),
     'annotations.item-shape', 'serialize');
   const ids = new Set();
@@ -1603,8 +1614,8 @@ const protoNames = () => [Object.prototype, Array.prototype, Function.prototype,
 function fuzz(target, check) {
   const seed = SEEDS[target];
   const stats = FUZZ_STATS[target] = { seed, inputs: 0, accepted: 0, refused: 0, warnings: 0, applied: 0,
-    annotations: 0, loaded: 0, refusedLoads: 0, zoomPatches: 0, windowPatches: 0, aliasPatches: 0, panePatches: 0,
-    chosenPatches: 0, asidePatches: 0, unitPatches: 0, known: {} };
+    annotations: 0, loaded: 0, refusedLoads: 0, timeAnchors: 0, zoomPatches: 0, windowPatches: 0, aliasPatches: 0,
+    panePatches: 0, chosenPatches: 0, asidePatches: 0, unitPatches: 0, known: {} };
   const protos = protoNames();
   const run = (label, rebuild, input, rng) => {
     stats.inputs++;
@@ -1653,6 +1664,8 @@ test(`validate-fuzz: annotation lists: ${ITERATIONS} seeded inputs through load,
   const stats = fuzz('annotations', checkAnnotations);
   assert.ok(stats.loaded > ITERATIONS / 5 && stats.refusedLoads > ITERATIONS / 5,
     `too few loaded or refused: ${json(stats)}`);
+  // Lists with time anchors (points not on a waveform that follow the time axis) load and round-trip.
+  assert.ok(stats.timeAnchors > ITERATIONS / 10, `too few lists with time anchors: ${json(stats)}`);
 });
 
 test('validate-fuzz: the generators are deterministic', () => {

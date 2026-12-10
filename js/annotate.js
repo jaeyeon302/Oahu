@@ -12,16 +12,33 @@ const HEX_COLOR = /^#[\da-f]{6}$/i;
 export const ARROW_HEADS = Object.freeze(['none', 'end', 'both']);
 
 /**
+ * Where an annotation point is anchored:
+ *   data  on a waveform: its trace, time and value (it follows the trace's time window and scale)
+ *   time  not on a waveform, in a time pane: horizontally a time t in the window it follows, the
+ *         own window of trace `window` while that trace has one, else (window null, a trace that
+ *         follows the timebase or no longer exists) the timebase; vertically a fraction y of the
+ *         pane's height. It moves and stretches with the waveforms when time is zoomed or panned.
+ *   pane  fixed on screen, fractions x and y of the pane: points in XY and 3D panes (no time
+ *         axis), labels, and points saved before time anchors existed
  * @typedef {{space:'data', pane:number, trace:string, t:number, v:number}} DataAnchor
+ * @typedef {{space:'time', pane:number, window:string|null, t:number, y:number}} TimeAnchor
  * @typedef {{space:'pane', pane:number, x:number, y:number}} PaneAnchor
- * @typedef {DataAnchor|PaneAnchor} Anchor
+ * @typedef {DataAnchor|TimeAnchor|PaneAnchor} Anchor
  * PaneInfo.view is the pane's time window (that of its first trace), in the unit hUnit (default
  * "s"; an FFT first in its pane: "Hz"); a trace's own view, when it has one, places its data anchors
- * and leader lines instead (traceView).
+ * and leader lines instead (traceView). The optional fields place
+ * time anchors (missing: a time pane whose window is view, see anchorWindow and paneFollows):
+ *   time      false for an XY or 3D pane (no time axis: its time anchors are not drawn)
+ *   timebase  the timebase window (the global view)
+ *   follows   the trace whose own window points placed in the pane follow (its first trace, when
+ *             every trace it shows has an own window), or null: the timebase
+ *   windows   the own windows of all traces that have one (in any pane, shown or not)
  * @typedef {{index:number, rect:{x:number,y:number,w:number,h:number},
  *   view:{tStart:number,tEnd:number}, hUnit?:string,
  *   traces:Object<string,{center:number,perDiv:number,unit:string,color:string,
- *     view?:{tStart:number,tEnd:number}}>}} PaneInfo
+ *     view?:{tStart:number,tEnd:number}}>,
+ *   time?:boolean, timebase?:{tStart:number,tEnd:number}, follows?:string|null,
+ *   windows?:Object<string,{tStart:number,tEnd:number}>}} PaneInfo
  */
 
 function requireValue(condition, message) {
@@ -41,6 +58,13 @@ function normalizeAnchor(anchor, paneOnly = false) {
     const { x, y } = anchor;
     requireValue(isFraction(x) && isFraction(y), 'pane coordinates must be between 0 and 1');
     return { space, pane, x, y };
+  }
+  if (space === 'time' && !paneOnly) {
+    // window: the trace whose own window it follows, null (or missing) for the timebase.
+    const { t, y, window = null } = anchor;
+    requireValue(Number.isFinite(t) && isFraction(y), 'invalid time anchor');
+    requireValue(window === null || isString(window), 'invalid time anchor window');
+    return { space, pane, window, t, y };
   }
   requireValue(!paneOnly && space === 'data', 'invalid anchor space');
   const { trace, t, v } = anchor;
@@ -250,11 +274,65 @@ export function traceView(pane, trace) {
   return isWindow(view) ? view : pane?.view;
 }
 
+/** Whether a pane has a time axis (PaneInfo.time: false for XY and 3D panes). */
+export function hasTimeAxis(pane) {
+  return Boolean(pane) && pane.time !== false;
+}
+
+/**
+ * Time window a time anchor that follows trace `name` (null: the timebase) is placed with in
+ * `pane`: the trace's own window (pane.windows) while it has one, else the timebase (pane.timebase;
+ * the pane's view when the host gives none). A name no trace has, or a prototype name, gives the
+ * timebase.
+ * @param {PaneInfo} pane
+ * @param {string|null} name
+ */
+export function anchorWindow(pane, name) {
+  const timebase = isWindow(pane?.timebase) ? pane.timebase : pane?.view;
+  const view = typeof name === 'string' ? own(pane?.windows, name) : undefined;
+  return isWindow(view) ? view : timebase;
+}
+
+/**
+ * The window a point placed now in `pane` (not on a waveform) follows, as a time anchor's `window`:
+ * the trace pane.follows names, when that trace has an own window in pane.windows (the host names
+ * one only when every trace the pane shows has an own window), else null: the timebase.
+ * @param {PaneInfo} pane
+ * @returns {string|null}
+ */
+export function paneFollows(pane) {
+  const name = pane?.follows;
+  return isString(name) && isWindow(own(pane.windows, name)) ? name : null;
+}
+
+/**
+ * The trace whose own time window points placed in a time pane showing traces `inPane` (in order)
+ * follow, as PaneInfo.follows: its first trace when every one of them has an own window; null (the
+ * timebase) when one follows the timebase or the pane shows none, as a wheel turn there then acts
+ * on the timebase (zoom.js windowTargets).
+ * @param {string[]} inPane
+ * @param {(name:string) => boolean} hasOwn  the trace has its own time window
+ * @returns {string|null}
+ */
+export function followedWindow(inPane, hasOwn) {
+  return inPane.length > 0 && inPane.every(name => hasOwn(name)) ? inPane[0] : null;
+}
+
 export function anchorToPoint(anchor, pane) {
   if (!pane || anchor.pane !== (pane.index ?? 0)) return null;
   const { rect, traces } = pane;
   if (anchor.space === 'pane') {
     return { x: rect.x + anchor.x * rect.w, y: rect.y + anchor.y * rect.h };
+  }
+  if (anchor.space === 'time') {
+    // XY and 3D panes have no time axis: not drawn there (like a data anchor's hidden trace).
+    if (!hasTimeAxis(pane)) return null;
+    const view = anchorWindow(pane, anchor.window);
+    if (!isWindow(view)) return null;
+    return {
+      x: rect.x + (anchor.t - view.tStart) / (view.tEnd - view.tStart) * rect.w,
+      y: rect.y + anchor.y * rect.h,
+    };
   }
   requireValue(anchor.space === 'data', 'invalid anchor space');
   const trace = own(traces, anchor.trace);
@@ -266,6 +344,11 @@ export function anchorToPoint(anchor, pane) {
   };
 }
 
+/**
+ * The anchor of a point (layer px) in `pane`: 'pane' (fractions, not clamped), 'data' on `trace`,
+ * or 'time' following the window of `trace` (a time anchor's window: null for the timebase; y not
+ * clamped). null when the pane does not show the trace (data) or has no time axis (time).
+ */
 export function pointToAnchor(point, pane, space, trace) {
   if (!pane) return null;
   const { rect, traces } = pane;
@@ -273,6 +356,12 @@ export function pointToAnchor(point, pane, space, trace) {
   const x = (point.x - rect.x) / rect.w;
   const y = (point.y - rect.y) / rect.h;
   if (space === 'pane') return { space, pane: index, x, y };
+  if (space === 'time') {
+    const window = typeof trace === 'string' ? trace : null;
+    const view = hasTimeAxis(pane) ? anchorWindow(pane, window) : null;
+    if (!isWindow(view)) return null;
+    return { space, pane: index, window, t: view.tStart + x * (view.tEnd - view.tStart), y };
+  }
   requireValue(space === 'data', 'invalid anchor space');
   const frame = own(traces, trace);
   if (!frame) return null;
@@ -404,26 +493,45 @@ export function findScopeLabel(items, trace) {
  * The annotation changes that let a trace go away (a zoom trace is deleted), so nothing points at
  * it any more and a later trace reusing its name inherits nothing:
  *   {remove: id}      its scope labels
- *   {id, patch}       items with a data anchor on it: that anchor becomes a pane anchor (same pane)
- *                     where the trace's window and frame put it, clamped to the pane; a division
- *                     label that showed its scale shows no trace's
+ *   {id, patch}       items with a data anchor on it, or a time anchor that follows its window:
+ *                     that anchor stays where the trace's window (and, for a data anchor, its
+ *                     frame, clamped to the pane's height) puts it on screen now. It becomes a time
+ *                     anchor (same pane) that follows the window `panes` gives for its pane from
+ *                     then on (the scope gives one for every pane: that of the traces it shows
+ *                     as a time pane, also for an XY or 3D pane or one the layout has set aside);
+ *                     in a pane `panes` does not give, a pane anchor, clamped to the pane. A
+ *                     division label that showed the trace's scale shows no trace's
  * Items the user drew are never removed: one that was hidden (the trace is off, or in another pane
  * than the anchor's) shows again at that place.
  * @param {Object[]} items      annotations (annotations.list())
  * @param {string} trace
- * @param {{window?:{tStart:number,tEnd:number}|null, frame?:{center:number,perDiv:number}|null}} [o]
- *   the trace's time window and vertical frame (missing: the anchor goes to the middle)
+ * @param {{window?:{tStart:number,tEnd:number}|null, frame?:{center:number,perDiv:number}|null,
+ *   panes?:Map<number,{window:string|null, view:{tStart:number,tEnd:number}}>}} [o]
+ *   the trace's time window and vertical frame (missing: the anchor goes to the middle), and the
+ *   window each pane follows once the trace is gone (a time anchor's window and where it is)
  * @returns {Array<{remove:string}|{id:string, patch:Object}>}
  */
-export function detachTraceEdits(items, trace, { window = null, frame = null } = {}) {
+export function detachTraceEdits(items, trace, { window = null, frame = null, panes = null } = {}) {
   const span = isWindow(window) ? window.tEnd - window.tStart : NaN;
   const framed = isObject(frame) && Number.isFinite(frame.center) && Number.isFinite(frame.perDiv) && frame.perDiv > 0;
-  const toPane = anchor => {
+  const detach = anchor => {
     const x = span > 0 ? (anchor.t - window.tStart) / span : 0.5;
-    const y = framed ? 0.5 - (anchor.v - frame.center) / frame.perDiv / 8 : 0.5;
-    return { space: 'pane', pane: anchor.pane, x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
+    const y = clamp(anchor.space === 'time' ? anchor.y
+      : framed ? 0.5 - (anchor.v - frame.center) / frame.perDiv / 8 : 0.5, 0, 1);
+    const follow = panes instanceof Map ? panes.get(anchor.pane) : null;
+    if (isObject(follow) && isWindow(follow.view) && (follow.window === null || isString(follow.window))) {
+      // Where it is on screen now (also outside the pane: it is clipped as before).
+      const { tStart, tEnd } = follow.view;
+      const t = tStart + x * (tEnd - tStart);
+      return {
+        space: 'time', pane: anchor.pane, window: follow.window,
+        t: Number.isFinite(t) ? t : tStart + clamp(x, 0, 1) * (tEnd - tStart), y,
+      };
+    }
+    return { space: 'pane', pane: anchor.pane, x: clamp(x, 0, 1), y };
   };
-  const onTrace = anchor => isObject(anchor) && anchor.space === 'data' && anchor.trace === trace;
+  const onTrace = anchor => isObject(anchor) && ((anchor.space === 'data' && anchor.trace === trace) ||
+    (anchor.space === 'time' && anchor.window === trace));
   const out = [];
   for (const item of items) {
     if (item.kind === 'scopelabel') {
@@ -436,14 +544,15 @@ export function detachTraceEdits(items, trace, { window = null, frame = null } =
     }
     const keys = ['at', 'from', 'to'].filter(key => onTrace(item[key]));
     if (!keys.length) continue;
-    out.push({ id: item.id, patch: Object.fromEntries(keys.map(key => [key, toPane(item[key])])) });
+    out.push({ id: item.id, patch: Object.fromEntries(keys.map(key => [key, detach(item[key])])) });
   }
   return out;
 }
 
 /**
  * Names of the traces annotations point at: scope labels, division labels showing a trace's
- * scale, data anchors. A new trace must not take one of these names (it would inherit them).
+ * scale, data anchors, time anchors following a trace's window. A new trace must not take one of
+ * these names (it would inherit them).
  * @param {Object[]} items
  * @returns {Set<string>}
  */
@@ -455,6 +564,7 @@ export function annotationTraces(items) {
     for (const key of ['at', 'from', 'to']) {
       const anchor = item[key];
       if (isObject(anchor) && anchor.space === 'data' && isString(anchor.trace)) out.add(anchor.trace);
+      if (isObject(anchor) && anchor.space === 'time' && isString(anchor.window)) out.add(anchor.window);
     }
   }
   return out;
@@ -463,8 +573,9 @@ export function annotationTraces(items) {
 /**
  * An item as drawn after the traces it points at moved to other panes (a layout change, a trace
  * box dragged, a session or preset): each data anchor goes to the pane that now shows its trace,
- * and the item's pane anchors in the pane it left go along, so the item keeps pointing at the same
- * place on the waveform. Anchors on a trace shown in their own pane, or nowhere (off), stay.
+ * and the item's pane and time anchors in the pane it left go along (a time anchor keeps the window
+ * it follows), so the item keeps pointing at the same place on the waveform. Anchors on a trace
+ * shown in their own pane, or nowhere (off), stay.
  * Scope labels have their own rule (the layer's placeLabel). Returns `item` itself when nothing
  * moves; the stored item is not changed.
  * @param {Object} item
@@ -487,7 +598,9 @@ export function followTraces(item, panes) {
   if (!moved.size) return item;
   for (const key of keys) {
     const anchor = item[key];
-    if (anchor.space === 'pane' && moved.has(anchor.pane)) out[key] = { ...anchor, pane: moved.get(anchor.pane) };
+    if ((anchor.space === 'pane' || anchor.space === 'time') && moved.has(anchor.pane)) {
+      out[key] = { ...anchor, pane: moved.get(anchor.pane) };
+    }
   }
   return out;
 }
@@ -498,7 +611,8 @@ export function followTraces(item, panes) {
  * does not have (they could never be drawn, and would be saved again with this notebook), plus
  * this notebook's scope labels of the traces in `keepFor` that the session has no label for (the
  * banner says only traces with the same names are restored). A kept label whose id the session
- * also uses gets a new one (no id: the list assigns it).
+ * also uses gets a new one (no id: the list assigns it). A time anchor that follows the window of a
+ * trace this file does not have stays: it follows the timebase (anchorWindow).
  * @param {Object[]} current           annotations.list() of the open notebook
  * @param {Object[]} incoming          the session's items, normalised (createAnnotations().load)
  * @param {Iterable<string>} traces    the file's traces after the session is applied
@@ -709,9 +823,11 @@ const paneAt = (panes, point) => [...panes.values()].find(({ rect }) => inRect(r
  * the pane of `fixed` or the pane under the pointer; anywhere else (between or outside the panes,
  * or in a third pane the snapped direction crosses) it is cut back along the same direction to the
  * edge of the pane of `fixed` (limitToRect). Anchored like `fixed`: to its trace when the end's
- * pane shows that trace, else to the pane (not snapped to a trace), so a horizontal or vertical
- * line stays so when the view changes. null when `fixed` is not shown, or when the end would have
- * to be cut back but `fixed` lies outside its pane: the caller then places the end freely.
+ * pane shows that trace; else (not snapped to a trace) a pane anchor when `fixed` is one or the
+ * end's pane has no time axis, otherwise a time anchor following the window of `fixed` (in its
+ * pane) or of the end's pane (timeAnchorAt), so a horizontal or vertical line stays so when the
+ * view changes. null when `fixed` is not shown, or when the end would have to be cut back but
+ * `fixed` lies outside its pane: the caller then places the end freely.
  * @param {Anchor} fixed                      the end that stays
  * @param {{x:number, y:number}} point        the pointer (layer px)
  * @param {Map<number, PaneInfo>} panes       by pane index
@@ -730,8 +846,36 @@ export function angledAnchor(fixed, point, panes) {
   }
   const data = fixed.space === 'data' ? pointToAnchor(end, pane, 'data', fixed.trace) : null;
   if (data) return data;
-  const anchor = pointToAnchor(end, pane, 'pane');
+  if (fixed.space !== 'pane' && hasTimeAxis(pane)) {
+    return timeAnchorAt(end, pane, fixed.space === 'time' && pane === home ? fixed.window : paneFollows(pane));
+  }
+  return paneAnchorAt(end, pane);
+}
+
+/** A pane anchor of a point (layer px) in `pane`, clamped to the pane. */
+export function paneAnchorAt(point, pane) {
+  const anchor = pointToAnchor(point, pane, 'pane');
   return { ...anchor, x: clamp(anchor.x, 0, 1), y: clamp(anchor.y, 0, 1) };
+}
+
+/**
+ * A time anchor of a point (layer px) in time pane `pane`, following the window of trace `window`
+ * (null: the timebase): its time where the point is (also outside the pane: not clamped), its
+ * height clamped to the pane. null when the pane has no time axis.
+ * @returns {TimeAnchor|null}
+ */
+export function timeAnchorAt(point, pane, window) {
+  const anchor = pointToAnchor(point, pane, 'time', window);
+  return anchor && { ...anchor, y: clamp(anchor.y, 0, 1) };
+}
+
+/**
+ * Anchor of a point (layer px) that is not on a waveform: in a time pane a time anchor following
+ * the pane's window (paneFollows), in an XY or 3D pane (no time axis) a pane anchor.
+ * @returns {TimeAnchor|PaneAnchor}
+ */
+export function freeAnchorAt(point, pane) {
+  return timeAnchorAt(point, pane, paneFollows(pane)) ?? paneAnchorAt(point, pane);
 }
 
 /** Smallest distance (px) between the two ends of an arrow, a line, a rectangle or an ellipse. */

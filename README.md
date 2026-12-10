@@ -185,7 +185,7 @@ original trace's samples.
   box gets the focus. It works like any other box: click it to edit it (its own time window under
   **Time** included), move it, turn it off, drop it on an XY or 3D axis.
 - **Delete zoom** in its editor deletes it with its labels; annotations attached to it stay where
-  they are, attached to the pane. The focus goes to its source's box.
+  they are and follow the pane's time window from then on. The focus goes to its source's box.
 - **Copy a trace**: hold `Alt` (`Option` on a Mac) as you drop a trace box onto a time pane. The
   trace stays where it is, and a copy shows in that pane too: a zoom trace with the trace's time
   window, scale, color, line width, drawing mode and signal name (without one, the trace's name; a
@@ -278,6 +278,16 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   behind the text, or none) for texts; **Duplicate** (`Ctrl+D` or `⌘D`) for arrows, lines,
   rectangles, circles and texts: a copy 10 px down and to the right (up and to the left at a pane
   edge), selected.
+- **What annotations follow**: a point placed on a waveform (within 12 px of it) stays on that
+  waveform, also when its trace moves to another pane. A point placed elsewhere in a time pane
+  follows the time axis: when you zoom or pan in time, the annotation moves and stretches with the
+  waveforms, and its height in the pane stays. It follows the time window of its pane when it was
+  placed: the timebase when the pane showed a trace that follows the timebase (or no trace), else
+  the own time window of the pane's first trace. Points in XY and 3D panes stay where they are in
+  the pane, and so do trace labels and, in sessions saved by older versions, the points that are
+  not on a waveform. An annotation on the time axis is hidden while its pane is an XY or 3D pane.
+  While a selected annotation is out of view, its properties bar is hidden and `Delete`,
+  Duplicate, `Enter` and `F2` leave it alone; it stays selected.
 - **Trace labels**: the labels the scope showed on its traces (Setup.lss `LabelsText`) arrive as
   editable labels. When the scope saved a position for a label (`LabelsPosition`), it points at its
   trace with a leader line that ends in a dot at both ends; other labels are stacked at the top left
@@ -285,12 +295,12 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   properties bar).
 - Division labels saved by older versions still load; double-click one to edit it. No tool makes them.
 - **Keyboard**: with the **Select** tool, `Tab` reaches the annotations as one stop. The arrow keys
-  select one and go to the next or previous one (its properties bar shows), `Enter` or `F2` edits a
-  text or division label, and `Delete` deletes it. An annotation selected this way is unselected
-  when the focus moves on. `Ctrl+D` or `⌘D` duplicates it. Undo and Redo pressed there keep the
-  focus on the annotations: an annotation the step brings back is selected, otherwise the focus
-  stays on the selected one, or on the layer when the step removed it. A text edit finished with
-  `Esc` or `Shift`/`Ctrl`/`⌘`+`Enter` gives the focus back to the text. See also
+  select one and go to the next or previous one in view (its properties bar shows), `Enter` or
+  `F2` edits a text or division label, and `Delete` deletes it. An annotation selected this way is
+  unselected when the focus moves on. `Ctrl+D` or `⌘D` duplicates it. Undo and Redo pressed there
+  keep the focus on the annotations: an annotation the step brings back is selected, otherwise the
+  focus stays on the selected one, or on the layer when the step removed it. A text edit finished
+  with `Esc` or `Shift`/`Ctrl`/`⌘`+`Enter` gives the focus back to the text. See also
   [Keyboard](#keyboard).
 - Annotation changes can be undone: see [Undo and redo](#undo-and-redo).
 
@@ -452,7 +462,7 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | 9 | Click a box: choose a color, line width `3`, Dots; Apply; Undo. | The trace shows the color while you choose, then is drawn as dots in it; Undo puts back the color only. |
 | 10 | Click a legend: Pane type XY; in another pane, 3D. Drop trace boxes on their axis slots; in the 3D pane drag, wheel, the view buttons, double-click. | The XY pane plots Y against X with a read-out under the pointer; the 3D pane loads, rotates, zooms (one step per wheel step), turns to each view and back to ISO, and the time panes do not move. |
 | 11 | Open a notebook or `.trc` with a sequence (segmented) record; wheel in and out. | Each segment starts at its own trigger time on one time axis and is not joined to the next; with more than 64 segments in view they show as one band. |
-| 12 | Annotate: arrow, line, rectangle, circle, text with `$…$` and Korean; move, change properties, delete; Undo, Redo. | Each step works and undoes. Korean input is not cut off. |
+| 12 | Annotate: arrow, line, rectangle, circle, text with `$…$` and Korean; move, change properties, delete; Undo, Redo. Draw a rectangle around a pulse, then wheel and pan in time. | Each step works and undoes. Korean input is not cut off. The rectangle stays around the pulse. |
 | 13 | Click a legend: corner, arrangement, zero levels, font size. | The legend moves and changes; zero levels appear. |
 | 14 | Save ▾ ▸ Image (PNG, 2×). | The PNG matches the screen, XY and 3D panes and strip included (without the 3D view buttons, the read-outs and empty axis slots). |
 | 15 | Save ▾ ▸ Data (.mat, .dat, original files)…: `.mat`, `.dat`, original files; current view and full record. | The files open in MATLAB or SciPy; several files come as one ZIP. A trace range over 256 MiB of samples asks for Current view instead. |
