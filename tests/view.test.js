@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import { formatPerDiv } from '../js/view.js';
-import { watchPixelRatio } from '../js/plot.js';
+import { watchPixelRatio, dotsPerDivision, gridGeometry } from '../js/plot.js';
 
 test('view: per-division labels use SI prefixes like MAUI ("400 ns/div", "100 V/div")', () => {
   assert.equal(formatPerDiv(400e-9, 'S'), '400\u202fns/div');
@@ -58,4 +58,22 @@ test('plot: watchPixelRatio reports a device pixel ratio change and watches the 
   stop();
   assert.equal(queries[2].listeners.size, 0, 'stopped');
   assert.equal(typeof watchPixelRatio({}, () => {}), 'function', 'no matchMedia: nothing to watch');
+});
+
+test('plot: dotted division lines keep their dots at least 6 CSS px apart, on tenths, fifths or halves', () => {
+  assert.equal(dotsPerDivision(80), 10);
+  assert.equal(dotsPerDivision(60), 10);
+  assert.equal(dotsPerDivision(59), 5);
+  assert.equal(dotsPerDivision(30), 5);
+  assert.equal(dotsPerDivision(29), 2);
+  assert.equal(dotsPerDivision(11), 1, 'a very small pane: one dot per division');
+  assert.equal(dotsPerDivision(80, 5), 5, 'at most max');
+  // 800 x 640 CSS px at dpr 2: 80 CSS px per division both ways -> 10 dots per division.
+  const g = gridGeometry(10, 8, 10, 1600, 1280, 2, 3);
+  // 8 vertical and 6 horizontal division lines (the centre axes are solid).
+  assert.equal(g.dots.length / 2, 8 * (8 * 10 + 1) + 6 * (10 * 10 + 1));
+  // A dot of 3 device px is centred on the line's pixel: its centre is the pixel's centre.
+  const x = g.dots[0];
+  const px = ((x + 1) / 2) * 1600;
+  assert.ok(Math.abs(px - (Math.floor(0.1 * 1600) + 0.5)) < 1e-3, `dot centre ${px}`);
 });

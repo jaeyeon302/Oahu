@@ -126,31 +126,51 @@ function uniforms(gl, p, names) {
 const TICK_HALF_CSS = 2;
 /** Fewest device px between two 1/5-division ticks; closer ticks would merge into a bar (8x1, 4x4). */
 const TICK_MIN_SPACING = 4;
+/** Fewest CSS px between two dots of a dotted division line (closer, it reads as a solid line). */
+const DOT_SPACING_CSS = 6;
+/** Dotted division lines: darker than the frame, dots of about 1.5 CSS px (2 device px at least). */
+const DOT_COLOR = '#444444';
+const dotSizeFor = (dpr) => Math.max(2, Math.round(1.5 * dpr));
+
+/**
+ * Dots per division of a dotted division line `cssPerDiv` CSS px long: 10, 5 or 2 (so the dots
+ * stay on tenths, fifths or halves of a division), the most that keeps them DOT_SPACING_CSS apart
+ * and at most `max`; 1 in a very small pane.
+ */
+export function dotsPerDivision(cssPerDiv, max = 10) {
+  for (const n of [10, 5, 2]) if (n <= max && cssPerDiv / n >= DOT_SPACING_CSS) return n;
+  return 1;
+}
 
 /**
  * Grid geometry in clip space for a 10 x 8 division MAUI-style grid, snapped to the device pixels
  * of a w x h viewport so every line is exactly one pixel wide (unsnapped lines straddle two pixel
- * rows and look thick and grey). Returns three ranges: dots, frame + centre axes, ticks.
+ * rows and look thick and grey). Returns three ranges: dots, frame + centre axes, ticks. `sub`: the
+ * most dots per division (dotsPerDivision picks fewer in a small pane); dotSize device px, centred
+ * on the division line's pixel.
  */
 export function gridGeometry(divX, divY, sub, w, h, dpr = 1, dotSize = 1) {
   const col = (f) => Math.min(w - 1, Math.max(0, Math.floor(f * w)));   // pixel column at fraction f
   const row = (f) => Math.min(h - 1, Math.max(0, Math.floor(f * h)));
   const X = (px) => (2 * px) / w - 1;                                     // pixel edge -> clip
   const Y = (px) => (2 * px) / h - 1;
-  const dot = (p) => p + dotSize / 2;            // centre of a dotSize-pixel point starting at p
+  // Centre of a dotSize-pixel point covering pixel p (and as many on each side as fit).
+  const dot = (p) => p - Math.floor((dotSize - 1) / 2) + dotSize / 2;
   const dots = [];
   const lines = [];
   const ticks = [];
-  // Dotted division lines (except the centre axes), dots every 1/sub division.
+  // Dotted division lines (except the centre axes), dots every 1/n division along each line.
+  const nY = dotsPerDivision(h / dpr / divY, sub); // along the vertical lines
+  const nX = dotsPerDivision(w / dpr / divX, sub); // along the horizontal lines
   for (let i = 1; i < divX; i++) {
     if (i * 2 === divX) continue;
     const x = X(dot(col(i / divX)));
-    for (let k = 0; k <= divY * sub; k++) dots.push(x, Y(dot(row(k / (divY * sub)))));
+    for (let k = 0; k <= divY * nY; k++) dots.push(x, Y(dot(row(k / (divY * nY)))));
   }
   for (let j = 1; j < divY; j++) {
     if (j * 2 === divY) continue;
     const y = Y(dot(row(j / divY)));
-    for (let k = 0; k <= divX * sub; k++) dots.push(X(dot(col(k / (divX * sub)))), y);
+    for (let k = 0; k <= divX * nX; k++) dots.push(X(dot(col(k / (divX * nX)))), y);
   }
   // Frame and solid centre axes: one pixel column/row each, edge to edge.
   const vline = (c) => lines.push(X(c + 0.5), -1, X(c + 0.5), 1);
@@ -364,15 +384,15 @@ export function createPlotRenderer(canvas, opts = {}) {
     },
 
     /** Draw the 10 x 8 division grid of one pane. */
-    drawGrid(rect, color = hexToRgba('#666666'), tickColor = hexToRgba('#B0B0B0')) {
+    drawGrid(rect, color = hexToRgba('#666666'), tickColor = hexToRgba('#B0B0B0'), dotColor = hexToRgba(DOT_COLOR)) {
       gl.enable(gl.SCISSOR_TEST);
       const w = usePane(rect);
       const h = paneH;
-      const dotSize = Math.max(1, Math.round(dpr));
+      const dotSize = dotSizeFor(dpr);
       const key = `${w}x${h}@${dpr}`;
       gl.bindVertexArray(gridVao);
       if (key !== gridKey) {
-        grid = gridGeometry(10, 8, 5, w, h, dpr, dotSize);
+        grid = gridGeometry(10, 8, 10, w, h, dpr, dotSize);
         gridKey = key;
         const data = new Float32Array(grid.dots.length + grid.lines.length + grid.ticks.length);
         data.set(grid.dots, 0);
@@ -382,10 +402,11 @@ export function createPlotRenderer(canvas, opts = {}) {
         gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
       }
       gl.useProgram(gridProg);
-      gl.uniform4fv(gridU.u_color, color);
+      gl.uniform4fv(gridU.u_color, dotColor);
       gl.uniform1f(gridU.u_pointSize, dotSize);
       const nDots = grid.dots.length / 2, nLines = grid.lines.length / 2;
       gl.drawArrays(gl.POINTS, 0, nDots);
+      gl.uniform4fv(gridU.u_color, color);
       gl.drawArrays(gl.LINES, nDots, nLines);
       gl.uniform4fv(gridU.u_color, tickColor);
       gl.drawArrays(gl.LINES, nDots + nLines, grid.ticks.length / 2);
