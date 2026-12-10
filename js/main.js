@@ -239,6 +239,7 @@ function summarize(trace) {
     hUnit: trace.hUnit,
     header: trace.header,
     warnings: trace.warnings,
+    triggerFallback: trace.triggerFallback,
   };
 }
 
@@ -256,7 +257,14 @@ async function readTraceInfos(doc, indices) {
     } catch (e) {
       patch = { status: 'error', info: null, error: messageOf(e) };
     }
-    if (store.get().doc === doc) updateTraces([i], patch);
+    if (store.get().doc !== doc) continue;
+    updateTraces([i], patch);
+    // Shown on every tab: the trace is drawn, but its segments' times are a guess.
+    if (patch.info?.triggerFallback) {
+      const name = traceName(doc.traces[i]);
+      store.set((s) => (s.notes.some((n) => n.key === 'note.triggerFallback' && n.vars.name === name) ? {}
+        : { notes: [...s.notes, { key: 'note.triggerFallback', vars: { name } }] }));
+    }
   }
 }
 
@@ -571,7 +579,9 @@ function render(s, prev) {
 
   if (s.doc !== prev.doc) buildTraceRows(s.doc);
   if (langChanged || s.doc !== prev.doc) {
-    document.title = `${filesLabel(s.file.names)} - O‘ahu`;
+    // The tab title stays the app's name: analytics (index.html) reports page titles, and file
+    // names must not leave the browser.
+    document.title = 'O‘ahu';
     renderNotebookHeader(s);
   }
   renderTabs(s);

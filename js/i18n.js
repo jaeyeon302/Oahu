@@ -34,6 +34,7 @@ export const dictionaries = {
     'note.raw': '{text}',
     'note.setupFailed': 'Setup.lss could not be read: {detail}',
     'note.recordFailed': 'XPortRecord.xml could not be read: {detail}',
+    'note.triggerFallback': '{name}: some segments have no valid trigger time, so they are shown from the record’s start time (HORIZ_OFFSET).',
 
     'tab.scope': 'Scope',
     'tab.traces': 'Traces',
@@ -127,6 +128,7 @@ export const dictionaries = {
     'screen.caption': '{name}, {width} × {height}\u202fpx', // narrow gap before a unit (format.js)
 
     'banner.dismiss': 'Close',
+    'footer.credit': 'This web Labnote viewer was made by Claude.',
     'gpu.title': 'GPU acceleration (WebGL 2) is required.',
     'gpu.body': 'WebGL 2 is not available in this browser, so waveforms cannot be drawn. Check that hardware acceleration is turned on in the browser settings, or use one of the browsers below.',
     'gpu.browsers': 'Supported desktop browsers (a current version is recommended):',
@@ -170,6 +172,7 @@ export const dictionaries = {
     'note.raw': '{text}',
     'note.setupFailed': 'Setup.lss 파일을 읽지 못했습니다: {detail}',
     'note.recordFailed': 'XPortRecord.xml 파일을 읽지 못했습니다: {detail}',
+    'note.triggerFallback': '{name}: 일부 세그먼트의 트리거 시각이 없거나 잘못되어 기록 시작 시각(HORIZ_OFFSET)부터 표시합니다.',
 
     'tab.scope': '파형',
     'tab.traces': '트레이스',
@@ -262,6 +265,7 @@ export const dictionaries = {
     'screen.caption': '{name}, {width} × {height} 픽셀',
 
     'banner.dismiss': '닫기',
+    'footer.credit': '이 웹 Labnote 뷰어는 Claude가 만들었습니다.',
     'gpu.title': 'GPU 가속(WebGL 2)이 필요합니다.',
     'gpu.body': '이 브라우저에서는 WebGL 2를 사용할 수 없어 파형을 그릴 수 없습니다. 브라우저 설정에서 하드웨어 가속이 켜져 있는지 확인하거나 아래 브라우저 중 하나를 사용하세요.',
     'gpu.browsers': '지원하는 데스크톱 브라우저 (최신 버전 권장):',

@@ -224,6 +224,13 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 
 .main { padding: 0 var(--gutter) 48px; }
 
+/* Credit at the very bottom of the page, centred. */
+.site-footer { padding: 0 var(--gutter) 24px; text-align: center; font-size: 12px; line-height: 1.6; color: var(--chrome-muted); }
+.site-footer p { margin: 0; }
+.site-footer a { color: inherit; }
+.site-footer a:hover { color: var(--chrome-fg); }
+.site-footer a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 .empty {
   display: flex;
   flex-direction: column;
