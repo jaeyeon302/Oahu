@@ -1,5 +1,5 @@
 import { test, assert } from './harness.js';
-import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement } from '../js/trace-editor.js';
+import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement, fieldValue } from '../js/trace-editor.js';
 
 test('trace editor: numbers with SI prefixes', () => {
   assert.equal(parseNumber('0.5'), 0.5);
@@ -64,4 +64,16 @@ test('popovers: placed above or below the anchor, beside it when neither fits', 
   // No room anywhere: as low as the view allows, never above its top.
   assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, view), { left: 10, top: 461 });
   assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, { width: 1000, height: 300 }), { left: 10, top: 4 });
+});
+
+test('trace editor: an untouched field keeps its exact value, a typed one is parsed', () => {
+  const center = 0.0123456789;
+  const shown = formatSINumber(center);
+  assert.equal(shown, '12.3457m');
+  assert.equal(fieldValue(shown, shown, center, parseTime), center, 'not rounded to the 6 digits shown');
+  assert.close(fieldValue('50n', shown, center, parseTime), 5e-8, 1e-22);
+  assert.close(fieldValue('12.3457m', '12.3456m', 0.0123456, parseTime), 0.0123457, 1e-15, 'typed: parsed');
+  assert.ok(Number.isNaN(fieldValue('x', shown, center, parseTime)));
+  assert.equal(fieldValue('0.5', '0.5', 0.5000001), 0.5000001, 'parseNumber by default');
+  assert.ok(Number.isNaN(fieldValue('', '', NaN)), 'no exact value: the text is parsed');
 });

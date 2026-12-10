@@ -15,6 +15,11 @@ import {
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
 import { createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit } from './annotate.js';
+import { createHistory } from './history.js';
+import {
+  canOwnWindow, isSecondsUnit, lssTraceWindows, ownWindowAfterEdit, panWindow, paneWindow, sameWindow,
+  scrollIntent, wheelDelta, windowTargets, zoomWindow,
+} from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
 import { openTraceEditor, openTimebaseEditor, openLegendEditor, openEditor } from './trace-editor.js';
 import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow } from './textbox.js';
@@ -97,6 +102,11 @@ export function createScopeView(container, o) {
     progress: {},           // name -> 0..1 while loading
     view: iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : null,
     homeView: null,
+    // Own time windows of non-channel traces (canOwnWindow): name -> {tStart, tEnd}; a trace
+    // without one follows `view`. homeWindow: where a double-click returns such a window (the
+    // Setup.lss window; absent: homeView).
+    window: {},
+    homeWindow: {},
     selected: null,
     // Signal names: Setup.lss Alias, else the label; the user can rename (LaTeX $...$ allowed).
     alias: Object.fromEntries(names.map((n) => [n, o.lss?.traces?.[n]?.alias || o.lss?.traces?.[n]?.label || ''])),
@@ -109,6 +119,12 @@ export function createScopeView(container, o) {
   /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
   const legendBounds = [];
 
+  // Math, memory and zoom traces the scope showed with their own horizontal zoom (Setup.lss
+  // <trace>.Zoom.HorZoom/HorPos) get that window in load(), once the trace's header shows that its
+  // horizontal unit is seconds (not e.g. an FFT in Hz). Until then (also while it is off) the
+  // trace follows the timebase.
+  const lssWindows = lssTraceWindows(o.lss, names, iv.time);
+
   const store = new TraceStore(o.file, { onUpdate: () => schedule() });
   let disposed = false;
 
@@ -117,9 +133,14 @@ export function createScopeView(container, o) {
     if (el.getAttribute(name) !== value) el.setAttribute(name, value);
   }
 
+  // One undo timeline (Ctrl/⌘+Z, the toolbar's Undo/Redo) for the annotations and the scope's own
+  // undoable commands (a trace's own time window). Not undoable: wheel, pan, double-click,
+  // visibility, pane moves, frames and names.
+  const history = createHistory();
+
   // Annotations (arrows, lines, text...). The scope's own trace labels
   // (Setup.lss LabelsText/LabelsPosition) arrive as editable "scopelabel" annotations.
-  const annotations = createAnnotations(o.lss ? importScopeLabels(o.lss, state.paneOf, state.color) : []);
+  const annotations = createAnnotations(o.lss ? importScopeLabels(o.lss, state.paneOf, state.color) : [], { history });
   const layer = createAnnotationLayer(container.querySelector('.scope-stage'), {
     annotations,
     getPanes: paneInfos,
@@ -129,16 +150,81 @@ export function createScopeView(container, o) {
     isReserved: (point) => legendAt(point.x, point.y) >= 0, // a legend opens its settings instead
   });
 
+  // ---- time windows ---------------------------------------------------------------------------
+  /** The trace has its own time window (else it follows state.view). */
+  function hasOwnWindow(n) {
+    return Object.hasOwn(state.window, n) && Boolean(state.window[n]);
+  }
+
+  /** Time window a trace is drawn with: its own, else the global view (null before any is known). */
+  function windowOf(n) {
+    return (hasOwnWindow(n) ? state.window[n] : null) ?? state.view;
+  }
+
+  /** Visible traces of pane p, in names order. */
+  function paneTraces(p) {
+    return names.filter((n) => state.visible[n] && state.paneOf[n] === p);
+  }
+
+  /** A pane's time window (legend time/div, annotation pane view): that of its first visible trace. */
+  function paneView(p, inPane = paneTraces(p)) {
+    return paneWindow(inPane, windowOf, state.view);
+  }
+
+  /** Windows a wheel turn, a pan or a double-click at pane p acts on (between panes: the global view). */
+  function targetsAt(p) {
+    return p >= 0 ? windowTargets(paneTraces(p), hasOwnWindow) : { global: true, own: [] };
+  }
+
+  /**
+   * One undoable scope command: `apply(after)` now, and a step in the shared timeline that applies
+   * `before` (undo) or `after` (redo). apply redraws what it changed.
+   */
+  function record(apply, before, after) {
+    apply(after);
+    history.push({ undo: () => apply(before), redo: () => apply(after) });
+  }
+
+  /** Something a scope command changed about trace n: redraw, and tell the host. */
+  function traceChanged(n) {
+    // Its editor shows values that may no longer hold (undo/redo while it is open): close it.
+    if (editorOpen() && editor.kind === 'trace' && editor.name === n) closeEditor();
+    refreshStrip();
+    schedule();
+    o.onTraceChange?.(n);
+  }
+
+  /**
+   * Set (null: drop) the own time window of a non-channel trace, as one undo step. Channels and
+   * unchanged windows record nothing.
+   */
+  function setOwnWindow(n, next) {
+    if (!canOwnWindow(n) || !names.includes(n)) return;
+    const before = hasOwnWindow(n) ? { ...state.window[n] } : null;
+    const after = next ? { tStart: next.tStart, tEnd: next.tEnd } : null;
+    if (sameWindow(before, after)) return;
+    record((w) => {
+      if (w) state.window[n] = { ...w };
+      else delete state.window[n];
+      traceChanged(n);
+    }, before, after);
+  }
+
   /** Panes as the annotation layer sees them (CSS px inside the stage); legend: stack labels around it. */
   function paneInfos() {
     return rects().map((rect, index) => {
+      const inPane = paneTraces(index);
       const traces = {};
-      for (const n of names) {
-        if (!state.visible[n] || state.paneOf[n] !== index || !state.frame[n]) continue;
-        // alias: what a label with empty text shows (the channel name).
-        traces[n] = { ...state.frame[n], unit: state.data[n]?.vUnit || '', color: state.color[n], alias: aliasOf(n) };
+      for (const n of inPane) {
+        if (!state.frame[n]) continue;
+        // alias: what a label with empty text shows (the channel name); view: the trace's window.
+        traces[n] = {
+          ...state.frame[n], unit: state.data[n]?.vUnit || '', color: state.color[n], alias: aliasOf(n),
+          view: windowOf(n) ?? { tStart: 0, tEnd: 1 },
+        };
       }
-      return { index, rect, view: state.view ?? { tStart: 0, tEnd: 1 }, traces, legend: legendBounds[index] ?? null };
+      const view = paneView(index, inPane) ?? { tStart: 0, tEnd: 1 };
+      return { index, rect, view, traces, legend: legendBounds[index] ?? null };
     });
   }
 
@@ -191,6 +277,12 @@ export function createScopeView(container, o) {
         schedule();
       });
       state.data[name] = d;
+      // A Setup.lss own window only means time when the trace's horizontal unit is seconds. An own
+      // window set in the trace editor before the data came is kept.
+      if (Object.hasOwn(lssWindows, name) && isSecondsUnit(d.hUnit)) {
+        state.homeWindow[name] ??= { ...lssWindows[name] };
+        if (!hasOwnWindow(name)) state.window[name] = { ...lssWindows[name] };
+      }
       // Keep a frame the user already set in the trace editor.
       state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
       if (!state.view) {
@@ -247,7 +339,8 @@ export function createScopeView(container, o) {
       const inPane = names.filter((n) => state.visible[n] && state.paneOf[n] === p);
       for (const n of inPane) {
         const d = state.data[n];
-        if (d && state.view) drawTrace(renderer, r, d, state.view, state.frame[n], hexToRgba(state.color[n]));
+        const w = windowOf(n); // its own time window, else the global view
+        if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]));
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
@@ -405,8 +498,9 @@ export function createScopeView(container, o) {
     const lineHeight = lineHeightOf(size);
     ctx.font = legendFont(size);
     const lines = [];
-    if (state.view) {
-      lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((state.view.tEnd - state.view.tStart) / 10, 'S') }] });
+    const view = paneView(p, inPane); // the window of the pane's first trace (own or global)
+    if (view) {
+      lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((view.tEnd - view.tStart) / 10, 'S') }] });
     }
     for (const n of inPane) {
       const f = state.frame[n];
@@ -660,7 +754,7 @@ export function createScopeView(container, o) {
     return buildDescriptorModel({
       names, lss: o.lss, visible: state.visible, traces: state.data, frames: state.frame,
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
-      progress: state.progress,
+      progress: state.progress, windows: state.window,
     });
   }
 
@@ -685,6 +779,9 @@ export function createScopeView(container, o) {
     const known = state.frame[n] ?? iv.channelFrame[n];
     const frame = known ?? { center: 0, perDiv: 1 };
     const label = findScopeLabel(annotations.list(), n);
+    // Non-channel traces: their time window (own, or the timebase's they follow).
+    const shownWindow = canOwnWindow(n) ? windowOf(n) : null;
+    const shownFollow = !hasOwnWindow(n);
     editor = openTraceEditor({
       container,
       anchor: box.getBoundingClientRect(),
@@ -695,14 +792,27 @@ export function createScopeView(container, o) {
       perDiv: frame.perDiv,
       center: frame.center,
       label: { on: Boolean(label && !label.hidden), text: label?.text ?? '', box: label?.boxed === true },
+      time: shownWindow ? {
+        perDiv: (shownWindow.tEnd - shownWindow.tStart) / 10,
+        center: (shownWindow.tStart + shownWindow.tEnd) / 2,
+        follow: shownFollow,
+      } : undefined,
       nameFallback: lssAlias(n) || n,
       t,
-      onApply: ({ alias, perDiv, center, frameEdited, label: next }) => {
+      onApply: ({ alias, perDiv, center, frameEdited, label: next, time }) => {
         state.alias[n] = alias;
         // A trace that was never loaded has no frame yet: the placeholder 1/div around 0 is kept
         // only when typed in, so the header frame is used when the trace is turned on.
         if (known || frameEdited) state.frame[n] = { center, perDiv };
-        if (next) applyLabel(n, next);
+        // One Apply = one undo step: the time window and the label change together. The window
+        // first, so a new label's leader lands inside it.
+        history.transaction(() => {
+          // Time section left as shown: no window change (load() may have set one meanwhile).
+          if (time && (time.edited || time.follow !== shownFollow)) {
+            setOwnWindow(n, ownWindowAfterEdit({ current: windowOf(n), hasOwn: hasOwnWindow(n), ...time }));
+          }
+          if (next) applyLabel(n, next);
+        });
         refreshStrip();
         schedule();
         o.onTraceChange?.(n);
@@ -737,7 +847,7 @@ export function createScopeView(container, o) {
   /** The editor's label section, as one annotation change (one undo step). */
   function applyLabel(n, { on, text, box }) {
     const edit = scopeLabelEdit(annotations.list(), {
-      trace: n, on, text, boxed: box === true, pane: state.paneOf[n], paneOf: state.paneOf, view: state.view,
+      trace: n, on, text, boxed: box === true, pane: state.paneOf[n], paneOf: state.paneOf, view: windowOf(n),
       color: state.color[n],
     });
     if (edit?.add) annotations.add(edit.add);
@@ -835,6 +945,12 @@ export function createScopeView(container, o) {
     return rects().findIndex((r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h);
   }
 
+  /** Apply `change` to the windows in `targets` (the global view and/or own windows). Not undoable. */
+  function changeWindows(targets, change) {
+    if (targets.global && state.view) state.view = change(state.view);
+    for (const n of targets.own) if (hasOwnWindow(n)) state.window[n] = change(state.window[n]);
+  }
+
   overlay.addEventListener('wheel', (e) => {
     if (!state.view) return;
     e.preventDefault();
@@ -842,8 +958,8 @@ export function createScopeView(container, o) {
     const p = paneAt(e.offsetX, e.offsetY);
     const r = rs[p >= 0 ? p : 0];
     const f = Math.min(1, Math.max(0, (e.offsetX - r.x) / r.w));
-    const span = state.view.tEnd - state.view.tStart;
-    if (e.shiftKey) {
+    const intent = scrollIntent(e);
+    if (intent === 'scale') {
       // Shift + wheel: vertical scale of the selected trace, or of every trace in the pane under the
       // cursor. macOS (Safari in particular) turns Shift + vertical wheel into a horizontal scroll,
       // so the amount may arrive in deltaX instead of deltaY.
@@ -856,30 +972,62 @@ export function createScopeView(container, o) {
         state.frame[n] = { ...fr, perDiv: fr.perDiv * Math.exp(delta * 0.002) };
       }
     } else {
-      const tc = state.view.tStart + f * span;
-      const ns = Math.max(1e-12, span * Math.exp(e.deltaY * 0.002));
-      state.view = { tStart: tc - f * ns, tEnd: tc + (1 - f) * ns };
+      // A sideways scroll (two-finger swipe, tilt wheel) pans; the wheel zooms about the cursor.
+      // Both act on the global view when the pane shows a trace that follows it, and on the own
+      // window of each trace of the pane that has one (the same relative change).
+      const { dx, dy } = wheelDelta(e, r.w);
+      changeWindows(targetsAt(p), intent === 'pan'
+        ? (w) => panWindow(w, dx / r.w)
+        : (w) => zoomWindow(w, f, Math.exp(dy * 0.002)));
     }
     schedule();
   }, { passive: false });
 
+  // Pan: Alt/Option + left drag or middle drag (touch: one finger), on the windows the wheel would
+  // change there. R15 stage 1: a plain left drag still pans too (stage 3 makes it the zoom area).
   let drag = null;
+  const isPanPress = (e) => e.button === 1 || (e.button === 0 && (e.altKey || e.pointerType === 'touch'));
+  // A middle press must not start the browser's autoscroll (Windows) or paste (Linux).
+  overlay.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
+  overlay.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
   overlay.addEventListener('pointerdown', (e) => {
-    if (!state.view || legendAt(e.offsetX, e.offsetY) >= 0) return; // a legend is not panned
-    const r = rects()[Math.max(0, paneAt(e.offsetX, e.offsetY))];
-    drag = { x: e.clientX, v: { ...state.view }, w: r.w };
+    if (!state.view || drag || legendAt(e.offsetX, e.offsetY) >= 0) return; // a legend is not panned
+    if (!isPanPress(e) && e.button !== 0) return;
+    if (isPanPress(e)) e.preventDefault();
+    const p = paneAt(e.offsetX, e.offsetY);
+    const r = rects()[Math.max(0, p)];
+    const targets = targetsAt(p);
+    drag = {
+      id: e.pointerId,
+      x: e.clientX,
+      w: r.w,
+      view: targets.global ? { ...state.view } : null,
+      own: Object.fromEntries(targets.own.map((n) => [n, { ...state.window[n] }])),
+    };
     overlay.setPointerCapture(e.pointerId);
   });
   overlay.addEventListener('pointermove', (e) => {
-    if (!drag) return;
-    const dt = ((e.clientX - drag.x) / drag.w) * (drag.v.tEnd - drag.v.tStart);
-    state.view = { tStart: drag.v.tStart - dt, tEnd: drag.v.tEnd - dt };
+    if (!drag || e.pointerId !== drag.id) return;
+    const fraction = -(e.clientX - drag.x) / drag.w;
+    if (drag.view) state.view = panWindow(drag.view, fraction);
+    for (const [n, w] of Object.entries(drag.own)) if (hasOwnWindow(n)) state.window[n] = panWindow(w, fraction);
     schedule();
   });
-  overlay.addEventListener('pointerup', () => { drag = null; });
+  const endDrag = (e) => { if (drag && e.pointerId === drag.id) drag = null; };
+  overlay.addEventListener('pointerup', endDrag);
+  overlay.addEventListener('pointercancel', endDrag);
+  overlay.addEventListener('lostpointercapture', endDrag);
+  // Double-click: the windows the wheel would change there go back home (global: homeView; own:
+  // the trace's home window, else homeView). Not undoable.
   overlay.addEventListener('dblclick', (e) => {
     if (legendAt(e.offsetX, e.offsetY) >= 0) return; // (the legend's button normally takes it)
-    if (state.homeView) { state.view = { ...state.homeView }; schedule(); }
+    const targets = targetsAt(paneAt(e.offsetX, e.offsetY));
+    if (targets.global && state.homeView) state.view = { ...state.homeView };
+    for (const n of targets.own) {
+      const home = state.homeWindow[n] ?? state.homeView;
+      if (home) state.window[n] = { ...home };
+    }
+    schedule();
   });
 
   // The stage, not only the view: it shrinks when the strip grows (e.g. its scroll bar appears).
@@ -946,6 +1094,17 @@ export function createScopeView(container, o) {
     /** The scope's own grid from Setup.lss (GridMode), for "Original" in the layout menu. */
     initialGrid: iv.grid,
     annotations,
+    /**
+     * The undo timeline shared by the annotations and the scope's commands (own time windows):
+     * undo(), redo(), canUndo(), canRedo(), clear(), subscribe(fn), transaction(fn), push(step).
+     */
+    history,
+    /** Time window trace n is drawn with (its own, else the global view; a copy), or null. */
+    windowOf: (n) => { const w = windowOf(n); return w ? { ...w } : null; },
+    /** Time window of pane p (its first visible trace's), or null. */
+    paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
+    /** Set (null: drop) the own time window of a non-channel trace, as one undo step. */
+    setOwnWindow: (n, w) => setOwnWindow(n, w),
     /** Annotation tool: 'select' | 'arrow' | 'line' | 'rect' | 'ellipse' | 'text'. */
     setTool: (tool) => layer.setTool(tool),
     getTool: () => layer.getTool(),

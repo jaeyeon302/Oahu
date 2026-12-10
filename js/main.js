@@ -333,7 +333,8 @@ async function syncScope(s) {
       onStatus: (detail) => showError('scope.error', { detail }),
       onAnnotationsChange: renderAnnotateTools,
     });
-    scope.annotations.subscribe(renderAnnotateTools);
+    // Undo/Redo follow the scope's one timeline (annotations and own time windows).
+    scope.history.subscribe(renderAnnotateTools);
     renderAnnotateTools();
     syncFileMenus();
     rememberFile(s);
@@ -360,15 +361,15 @@ function changeLayout(value) {
   scope.setGrid(value === 'original' ? scope.initialGrid : parsePreset(value));
 }
 
-/** Tool buttons reflect the active tool; Undo/Redo follow the annotation history. */
+/** Tool buttons reflect the active tool; Undo/Redo follow the scope's undo timeline (scope.history). */
 function renderAnnotateTools() {
   const tool = scope?.getTool() ?? 'select';
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
     b.setAttribute('aria-pressed', String(b.dataset.tool === tool));
     b.disabled = !scope;
   }
-  $('annotate-undo').disabled = !scope?.annotations.canUndo();
-  $('annotate-redo').disabled = !scope?.annotations.canRedo();
+  $('annotate-undo').disabled = !scope?.history.canUndo();
+  $('annotate-redo').disabled = !scope?.history.canRedo();
 }
 
 /** Save ▸ Data: the export dialog (.mat, .dat, original files) for the loaded traces. */
@@ -456,6 +457,7 @@ async function openJson(file) {
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
   scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
   if (v.value.annotations) scope.annotations.load(v.value.annotations);
+  scope.history.clear(); // a restored session starts a new undo timeline
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -913,8 +915,8 @@ function bindEvents() {
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
     b.addEventListener('click', () => { scope?.setTool(b.dataset.tool); renderAnnotateTools(); });
   }
-  $('annotate-undo').addEventListener('click', () => scope?.annotations.undo());
-  $('annotate-redo').addEventListener('click', () => scope?.annotations.redo());
+  $('annotate-undo').addEventListener('click', () => scope?.history.undo());
+  $('annotate-redo').addEventListener('click', () => scope?.history.redo());
   window.addEventListener('keydown', toolShortcut);
 }
 

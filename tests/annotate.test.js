@@ -1,7 +1,7 @@
 import {
   anchorToPoint, angledAnchor, ARROW_HEADS, createAnnotations, divLabelText, findScopeLabel, importScopeLabels,
   limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelText, shortcutTool,
-  isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall,
+  isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall, traceView,
 } from '../js/annotate.js';
 import { I18N } from '../js/annotate-layer.js';
 import { decodeText, parseLss } from '../js/lnb.js';
@@ -477,6 +477,29 @@ test('pointToAnchor inverts the data and pane maps with nonzero pane index and t
   assert.equal(recovered.pane, 2);
   assert.close(recovered.x, fraction.x, 1e-9);
   assert.close(recovered.y, fraction.y, 1e-9);
+});
+
+test('data anchors use their trace own time window when it has one (R15), else the pane view', () => {
+  // F1 has its own window 0..0.01 s; C1 follows the pane view (-0.1..0.1 s).
+  const mixed = {
+    ...pane,
+    traces: {
+      C1: pane.traces.C1,
+      F1: { center: 0, perDiv: 5, unit: 'A', color: '#1D966B', view: { tStart: 0, tEnd: 0.01 } },
+      F2: { center: 0, perDiv: 5, unit: 'A', color: '#1D966B', view: { tStart: 1, tEnd: 1 } }, // invalid
+    },
+  };
+  assert.deepEqual(traceView(mixed, 'F1'), { tStart: 0, tEnd: 0.01 });
+  assert.deepEqual(traceView(mixed, 'C1'), pane.view);
+  assert.deepEqual(traceView(mixed, 'F2'), pane.view, 'an invalid own view falls back to the pane');
+  assert.deepEqual(traceView(mixed, 'C9'), pane.view);
+  assert.deepEqual(anchorToPoint(dataAt(0.005, 0, 'F1'), mixed), { x: 510, y: 420 });
+  assert.deepEqual(anchorToPoint(dataAt(0.005, 0, 'C1'), mixed), { x: 535, y: 420 });
+  const back = pointToAnchor({ x: 760, y: 420 }, mixed, 'data', 'F1');
+  assert.close(back.t, 0.0075, 1e-12);
+  assert.close(pointToAnchor({ x: 760, y: 420 }, mixed, 'data', 'C1').t, 0.05, 1e-12);
+  assert.close(pointToAnchor({ x: 760, y: 420 }, mixed, 'data', 'F2').t, 0.05, 1e-12);
+  assert.deepEqual(pointToAnchor({ x: 510, y: 420 }, mixed, 'pane'), paneAt(0.5, 0.5), 'pane anchors: no time');
 });
 
 test('anchor mapping handles missing panes and traces', () => {

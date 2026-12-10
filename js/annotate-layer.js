@@ -1,6 +1,6 @@
 import {
   anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, leaderLine, pointToAnchor, scopeLabelText,
-  stackLabels,
+  stackLabels, traceView,
 } from './annotate.js';
 import { withUnit } from './format.js';
 import {
@@ -416,7 +416,8 @@ function moveItem(item, dx, dy, panes) {
     const label = { ...item, at: moved[0], stacked: false };
     if (item.t === null) return label;
     const pane = panes.get(item.pane);
-    const { tStart, tEnd } = pane.view;
+    // Its leader point is on its trace, drawn with the trace's own time window when it has one.
+    const { tStart, tEnd } = traceView(pane, item.trace);
     return { ...label, t: item.t + dx / pane.rect.w * (tEnd - tStart) };
   }
   return { ...item, at: moved[0] };

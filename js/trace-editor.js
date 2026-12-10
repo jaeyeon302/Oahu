@@ -1,8 +1,9 @@
 // Small popovers of the scope view:
 //   openTraceEditor()     one trace: its signal name (LaTeX $...$ allowed), vertical scale per
-//                         division, the value at the vertical center of the pane, and the label that
+//                         division, the value at the vertical center of the pane, the label that
 //                         follows the waveform (on/off, its box, its text; empty text shows the
-//                         channel name). Opened by clicking a trace box.
+//                         channel name) and, for non-channel traces, its own time window (Time/div,
+//                         Center time, or "Follow the timebase"). Opened by clicking a trace box.
 //   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
 //                         the screen. Opened by clicking the Timebase box.
 //   openLegendEditor()    a pane's legend: its corner, its arrangement (one row, two rows, one
@@ -27,6 +28,18 @@ export function parseNumber(text) {
 export function parseTime(text) {
   const v = parseNumber(text);
   return Number.isNaN(v) ? parseNumber(String(text).replace(/\s*s\s*$/, '')) : v;
+}
+
+/**
+ * Number of a field on Apply: the exact value it was opened with while its text is unchanged (the
+ * text shows 6 digits; parsing it back would move e.g. a deep-zoom centre), else its text parsed.
+ * @param {string} text        the field's text now
+ * @param {string} shownText   its text when the popover opened
+ * @param {number} exact       the value that text was made from
+ * @param {(text:string) => number} [parse]
+ */
+export function fieldValue(text, shownText, exact, parse = parseNumber) {
+  return text === shownText && Number.isFinite(exact) ? exact : parse(text);
 }
 
 /** Short display of a number for an input field (no trailing noise like 0.30000000000000004). */
@@ -168,10 +181,19 @@ function showError(form, input, message) {
  *        a frame and a white background, default false); omit to hide the label section
  * @param {string} [o.nameFallback]  channel name shown when the name field is empty (Setup.lss
  *        alias or the trace name); the label text field shows it as its placeholder
+ * @param {{perDiv:number, center:number, follow:boolean}} [o.time]  the trace's time window (s/div,
+ *        s at its middle) and whether it follows the timebase (no own window); omit for channels
+ *        (they always follow) to hide the time section. Typing in a time field unticks "Follow the
+ *        timebase"; the time fields are checked only when it is unticked
+ * @param {() => void} [o.onDelete]  shows a "Delete zoom" button (zoom traces): closes the popover
+ *        and calls this
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{alias:string, perDiv:number, center:number, frameEdited:boolean,
- *            label?:{on:boolean, text:string, box:boolean}}) => void} o.onApply
- *        frameEdited: the scale or center field was changed
+ *            label?:{on:boolean, text:string, box:boolean},
+ *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean}}) => void} o.onApply
+ *        frameEdited: the scale or center field was changed; time (when o.time was given):
+ *        edited = a time field was changed (perDiv/center are NaN when they do not parse and
+ *        follow is ticked)
  * @param {() => void} [o.onClose]        called when the popover closes (to return the focus)
  * @returns {{kind:'trace', name:string, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
  */
@@ -193,9 +215,16 @@ export function openTraceEditor(o) {
       <label class="trace-editor-check"><input name="labelBox" type="checkbox"><span data-k="trace.labelBox"></span></label>
       <label><span data-k="trace.labelText"></span><input name="labelText" type="text" autocomplete="off" spellcheck="false"></label>
     </fieldset>
+    <fieldset class="trace-editor-time">
+      <legend data-k="trace.time"></legend>
+      <label class="trace-editor-check"><input name="follow" type="checkbox"><span data-k="trace.follow"></span></label>
+      <label><span data-k="timebase.perDiv"></span><input name="timePerDiv" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+      <label><span data-k="timebase.center"></span><input name="timeCenter" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+    </fieldset>
     <p class="trace-editor-hint"></p>
     <p class="trace-editor-error" role="alert" hidden></p>
     <div class="trace-editor-actions">
+      <button type="button" class="trace-editor-delete" data-act="delete" hidden></button>
       <button type="button" data-act="cancel"></button>
       <button type="submit" class="primary" data-act="apply"></button>
     </div>`;
@@ -207,6 +236,9 @@ export function openTraceEditor(o) {
   form.querySelector('[data-k="trace.labelShow"]').textContent = o.t('trace.labelShow');
   form.querySelector('[data-k="trace.labelBox"]').textContent = o.t('trace.labelBox');
   form.querySelector('[data-k="trace.labelText"]').textContent = o.t('trace.labelText');
+  for (const k of ['trace.time', 'trace.follow', 'timebase.perDiv', 'timebase.center']) {
+    form.querySelector(`.trace-editor-time [data-k="${k}"]`).textContent = o.t(k);
+  }
   form.querySelector('.trace-editor-hint').textContent = o.t(o.label ? 'trace.hintLabel' : 'trace.hint');
   form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
   form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
@@ -224,18 +256,56 @@ export function openTraceEditor(o) {
   form.alias.addEventListener('input', showFallback);
   const shown = { perDiv: form.perDiv.value, center: form.center.value };
 
+  // Time section (non-channel traces): typing a time unticks "Follow the timebase".
+  const timeSet = form.querySelector('.trace-editor-time');
+  timeSet.hidden = !o.time;
+  if (o.time) {
+    form.follow.checked = Boolean(o.time.follow);
+    form.timePerDiv.value = formatSINumber(o.time.perDiv);
+    form.timeCenter.value = formatSINumber(o.time.center);
+    for (const input of [form.timePerDiv, form.timeCenter]) {
+      input.addEventListener('input', () => { form.follow.checked = false; });
+    }
+  }
+  const shownTime = { perDiv: form.timePerDiv.value, center: form.timeCenter.value };
+
+  const remove = form.querySelector('[data-act="delete"]');
+  if (o.onDelete) {
+    remove.hidden = false;
+    remove.textContent = o.t('trace.deleteZoom');
+    remove.addEventListener('click', () => {
+      handle.close({ restoreFocus: false });
+      o.onDelete();
+    });
+  }
+
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    const perDiv = parseNumber(form.perDiv.value);
-    const center = parseNumber(form.center.value);
+    const perDiv = fieldValue(form.perDiv.value, shown.perDiv, o.perDiv);
+    const center = fieldValue(form.center.value, shown.center, o.center);
     if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('trace.invalidScale')); return; }
     if (!Number.isFinite(center)) { showError(form, form.center, o.t('trace.invalidNumber')); return; }
+    let time;
+    if (o.time) {
+      const follow = form.follow.checked;
+      const timePerDiv = fieldValue(form.timePerDiv.value, shownTime.perDiv, o.time.perDiv, parseTime);
+      const timeCenter = fieldValue(form.timeCenter.value, shownTime.center, o.time.center, parseTime);
+      if (!follow && !(timePerDiv > 0 && Number.isFinite(timePerDiv))) {
+        showError(form, form.timePerDiv, o.t('timebase.invalidPerDiv'));
+        return;
+      }
+      if (!follow && !Number.isFinite(timeCenter)) { showError(form, form.timeCenter, o.t('timebase.invalidCenter')); return; }
+      const edited = form.timePerDiv.value !== shownTime.perDiv || form.timeCenter.value !== shownTime.center;
+      time = { follow, perDiv: timePerDiv, center: timeCenter, edited };
+    }
     const label = o.label
       ? { on: form.labelOn.checked, text: form.labelText.value.trim(), box: form.labelBox.checked }
       : undefined;
     const frameEdited = form.perDiv.value !== shown.perDiv || form.center.value !== shown.center;
     handle.close();
-    o.onApply({ alias: form.alias.value.trim(), perDiv, center, frameEdited, ...(label ? { label } : {}) });
+    o.onApply({
+      alias: form.alias.value.trim(), perDiv, center, frameEdited, ...(label ? { label } : {}), ...(time ? { time } : {}),
+    });
   });
 
   const handle = mountPopover(o, form, form.perDiv, { kind: 'trace', name: o.name });
@@ -280,11 +350,12 @@ export function openTimebaseEditor(o) {
   form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
   form.perDiv.value = formatSINumber(o.perDiv);
   form.center.value = formatSINumber(o.center);
+  const shown = { perDiv: form.perDiv.value, center: form.center.value };
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    const perDiv = parseTime(form.perDiv.value);
-    const center = parseTime(form.center.value);
+    const perDiv = fieldValue(form.perDiv.value, shown.perDiv, o.perDiv, parseTime);
+    const center = fieldValue(form.center.value, shown.center, o.center, parseTime);
     if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
     if (!Number.isFinite(center)) { showError(form, form.center, o.t('timebase.invalidCenter')); return; }
     handle.close();

@@ -24,6 +24,8 @@ import './lnb-edge.test.js';
 import './trc-edge.test.js';
 import './lss-edge.test.js';
 import './lnb-writer.test.js';
+import './history.test.js';
+import './zoom.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

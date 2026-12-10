@@ -1,10 +1,10 @@
 import { deserialize as deserializeBox, serialize as serializeBox } from './textbox.js';
 import { formatPerDiv } from './view.js';
+import { createHistory } from './history.js';
 
 const SCHEMA = 'oahu.annotations/1';
 const COLOR = '#212121';
 const WIDTH = 1.5;
-const HISTORY_LIMIT = 200;
 const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 const FILL = /^#[\da-f]{8}$/i;
 /** Arrow heads, in the order the properties bar offers them: none (a line), at the end, at both ends. */
@@ -14,9 +14,12 @@ export const ARROW_HEADS = Object.freeze(['none', 'end', 'both']);
  * @typedef {{space:'data', pane:number, trace:string, t:number, v:number}} DataAnchor
  * @typedef {{space:'pane', pane:number, x:number, y:number}} PaneAnchor
  * @typedef {DataAnchor|PaneAnchor} Anchor
+ * PaneInfo.view is the pane's time window (that of its first trace); a trace's own view, when it
+ * has one, places its data anchors and leader lines instead (traceView).
  * @typedef {{index:number, rect:{x:number,y:number,w:number,h:number},
  *   view:{tStart:number,tEnd:number},
- *   traces:Object<string,{center:number,perDiv:number,unit:string,color:string}>}} PaneInfo
+ *   traces:Object<string,{center:number,perDiv:number,unit:string,color:string,
+ *     view?:{tStart:number,tEnd:number}}>}} PaneInfo
  */
 
 function requireValue(condition, message) {
@@ -117,11 +120,16 @@ function copyItem(item) {
   return { ...item, from: { ...item.from }, to: { ...item.to } };
 }
 
-export function createAnnotations(items = []) {
+/**
+ * The annotation list with undo. Every change is one step in `history` (history.js), which the
+ * host may share with its own undoable commands (the scope view does): undo() and redo() then act
+ * on the most recent step of either kind. Without one, a private 200-step history is used.
+ * @param {Object[]} [items]
+ * @param {{history?: ReturnType<typeof createHistory>}} [o]
+ */
+export function createAnnotations(items = [], { history = createHistory() } = {}) {
   let nextId = 1;
   const listeners = new Set();
-  const past = [];
-  const future = [];
 
   function assignId(usedIds) {
     let id;
@@ -150,20 +158,17 @@ export function createAnnotations(items = []) {
     for (const listener of [...listeners]) listener();
   }
 
-  function commit(next) {
-    past.push(current);
-    if (past.length > HISTORY_LIMIT) past.shift();
-    current = next;
-    future.length = 0;
+  function set(items) {
+    current = items;
     notify();
   }
 
-  function restore(from, to) {
-    if (!from.length) return false;
-    to.push(current);
-    current = from.pop();
+  function commit(next) {
+    const before = current;
+    current = next;
+    // Recorded before the listeners run, so they see canUndo() already true.
+    history.push({ undo: () => set(before), redo: () => set(next) });
     notify();
-    return true;
   }
 
   return {
@@ -199,16 +204,16 @@ export function createAnnotations(items = []) {
     clear() {
       if (current.length) commit([]);
     },
-    undo: () => restore(past, future),
-    redo: () => restore(future, past),
-    canUndo: () => past.length > 0,
-    canRedo: () => future.length > 0,
+    // The shared timeline: the most recent step may be another kind of change (see above).
+    undo: () => history.undo(),
+    redo: () => history.redo(),
+    canUndo: () => history.canUndo(),
+    canRedo: () => history.canRedo(),
     serialize: () => ({ schema: SCHEMA, items: current.map(copyItem) }),
     load(json) {
       requireValue(isObject(json) && json.schema === SCHEMA, 'unsupported schema');
       current = readItems(json.items);
-      past.length = 0;
-      future.length = 0;
+      history.clear(); // a loaded session starts a new timeline (scope steps included)
       notify();
     },
     subscribe(fn) {
@@ -219,15 +224,30 @@ export function createAnnotations(items = []) {
   };
 }
 
+const isWindow = view => isObject(view) && Number.isFinite(view.tStart) && Number.isFinite(view.tEnd) &&
+  view.tEnd > view.tStart;
+
+/**
+ * Time window a trace of a pane is drawn with: its own (traces[name].view, a trace with its own
+ * time window) when valid, else the pane's.
+ * @param {PaneInfo} pane
+ * @param {string} trace
+ */
+export function traceView(pane, trace) {
+  const view = own(pane?.traces, trace)?.view;
+  return isWindow(view) ? view : pane?.view;
+}
+
 export function anchorToPoint(anchor, pane) {
   if (!pane || anchor.pane !== (pane.index ?? 0)) return null;
-  const { rect, view, traces } = pane;
+  const { rect, traces } = pane;
   if (anchor.space === 'pane') {
     return { x: rect.x + anchor.x * rect.w, y: rect.y + anchor.y * rect.h };
   }
   requireValue(anchor.space === 'data', 'invalid anchor space');
   const trace = own(traces, anchor.trace);
   if (!trace) return null;
+  const view = traceView(pane, anchor.trace);
   return {
     x: rect.x + (anchor.t - view.tStart) / (view.tEnd - view.tStart) * rect.w,
     y: rect.y + rect.h / 2 - (anchor.v - trace.center) / trace.perDiv * (rect.h / 8),
@@ -236,7 +256,7 @@ export function anchorToPoint(anchor, pane) {
 
 export function pointToAnchor(point, pane, space, trace) {
   if (!pane) return null;
-  const { rect, view, traces } = pane;
+  const { rect, traces } = pane;
   const index = pane.index ?? 0;
   const x = (point.x - rect.x) / rect.w;
   const y = (point.y - rect.y) / rect.h;
@@ -244,6 +264,7 @@ export function pointToAnchor(point, pane, space, trace) {
   requireValue(space === 'data', 'invalid anchor space');
   const frame = own(traces, trace);
   if (!frame) return null;
+  const view = traceView(pane, trace);
   return {
     space, pane: index, trace, t: view.tStart + x * (view.tEnd - view.tStart),
     v: frame.center + (0.5 - y) * 8 * frame.perDiv,

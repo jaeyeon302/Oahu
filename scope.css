@@ -46,6 +46,8 @@
 .trace-editor-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .trace-editor-actions button { font: inherit; padding: 4px 10px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; cursor: pointer; }
 .trace-editor-actions .primary { background: #212121; border-color: #212121; color: #fff; }
+.trace-editor-actions .trace-editor-delete { margin-right: auto; }
+.trace-editor-actions .trace-editor-delete[hidden] { display: none; }
 .trace-editor-actions button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 
 /* Pane legends (js/scope.js draws them on the overlay canvas): one transparent button over each,

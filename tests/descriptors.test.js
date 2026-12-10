@@ -139,6 +139,29 @@ test('descriptors: trace boxes of a Quad notebook read like the scope screen', (
   assert.deepEqual(f5.body, ['—', '5\u202fms']);                  // not loaded yet: no frame
 });
 
+test('descriptors: a non-channel trace with its own time window shows its own T/div (R15)', () => {
+  const m = quadModel({
+    names: ['C3', 'F1', 'F2', 'F3', 'Zc1'],
+    windows: {
+      F1: { tStart: 0, tEnd: 0.001 }, // 100 us/div
+      F3: { tStart: -0.01, tEnd: 0.01 }, // selected: 2 ms/div
+      Zc1: { tStart: 0, tEnd: 2e-5 },
+      C3: { tStart: 0, tEnd: 1 },      // channels always follow the timebase
+      F2: { tStart: 1, tEnd: 1 },      // not a window: follows
+    },
+    frames: { C3: { center: 7.4618, perDiv: 5 }, F1: { center: 0, perDiv: 10 }, F3: { center: 0, perDiv: 10 },
+      Zc1: { center: 1, perDiv: 0.5 } },
+    traces: { F1: amps, F3: amps, Zc1: amps },
+  });
+  const [c3, f1, f2, f3, zc1] = m.traces;
+  assert.deepEqual(c3.body, ['5.00\u202fV', '-7.5\u202fV']);
+  assert.deepEqual(f1.body, ['10.0\u202fA', '100\u202fµs']);
+  assert.deepEqual(f2.body, ['—', '5\u202fms']);
+  assert.deepEqual(f3.body, ['10.0\u202fA/div', '2.00\u202fms/div']);
+  assert.deepEqual(zc1.body, ['500\u202fmA', '2\u202fµs']);
+  assert.equal(m.timebase.perDiv, '5.00\u202fms/div', 'the Timebase box keeps the global view');
+});
+
 test('descriptors: HD, Timebase and Trigger of a SetMaximumMemory notebook', () => {
   const m = quadModel();
   assert.deepEqual(m.hd, { title: 'HD', body: '12\u202fBits' });

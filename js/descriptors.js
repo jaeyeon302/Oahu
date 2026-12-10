@@ -246,11 +246,13 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  * @param {Object<string, boolean>|null} [o.visible]  shown traces; a name missing from the map is
  *        off. null (default): every trace is on
  * @param {Object<string, number>} [o.progress]  0..1 for traces that are loading
+ * @param {Object<string, {tStart:number, tEnd:number}>} [o.windows]  own time windows of non-channel
+ *        traces: such a box shows its own time/div (span / 10) instead of the view's
  * @returns {DescriptorModel}
  */
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
-  visible = null, progress = {},
+  visible = null, progress = {}, windows = {},
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -287,9 +289,13 @@ export function buildDescriptorModel({
       body = [isSelected ? perDivText(perDiv, unit) : formatSI(perDiv ?? NaN, unit), formatOffset(offset ?? NaN, unit)];
     } else {
       const perDiv = positive(frame?.perDiv);
+      // A trace with its own time window (a function's own zoom, a zoom trace) shows its own T/div.
+      const ownWindow = own(windows, name);
+      const ownSpan = ownWindow ? ownWindow.tEnd - ownWindow.tStart : NaN;
+      const tPerDiv = ownSpan > 0 && Number.isFinite(ownSpan) ? ownSpan / 10 : timePerDiv;
       body = isSelected
-        ? [perDivText(perDiv ?? NaN, unit), perDivText(timePerDiv ?? NaN, 's')]
-        : [formatSI(perDiv ?? NaN, unit), formatSI(timePerDiv ?? NaN, 's', { trim: true })];
+        ? [perDivText(perDiv ?? NaN, unit), perDivText(tPerDiv ?? NaN, 's')]
+        : [formatSI(perDiv ?? NaN, unit), formatSI(tPerDiv ?? NaN, 's', { trim: true })];
     }
     // While the samples load, the body shows how far (the old strip did the same).
     const p = finite(own(progress, name));

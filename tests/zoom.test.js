@@ -1,0 +1,235 @@
+import { test, assert } from './harness.js';
+import { buildLss } from './fixtures.js';
+import { decodeText, parseLss } from '../js/lnb.js';
+import { lssTimeWindow } from '../js/layout.js';
+import {
+  isZoomName, zoomNumber, sortZoomNames, nextZoomName, canOwnWindow, isSecondsUnit, zoomWindow, panWindow,
+  sameWindow, wheelDelta, scrollIntent, windowTargets, paneWindow, ownWindowAfterEdit, isZoomDrag, zoomArea,
+  zoomFromArea, zoomDialogDefaults, lssTraceWindows,
+} from '../js/zoom.js';
+
+const W = (tStart, tEnd) => ({ tStart, tEnd });
+
+test('zoom names: Zc1, Zc2, ... in numeric order; other names rejected', () => {
+  for (const n of ['Zc1', 'Zc2', 'Zc10', 'Zc123']) assert.ok(isZoomName(n), n);
+  for (const n of ['Z1', 'zc1', 'ZC1', 'Zc0', 'Zc01', 'Zc', 'Zc1a', 'F1', '', null, 1]) assert.ok(!isZoomName(n), String(n));
+  assert.equal(zoomNumber('Zc12'), 12);
+  assert.ok(Number.isNaN(zoomNumber('Z12')));
+  assert.deepEqual(sortZoomNames(['Zc10', 'Zc2', 'F1', 'Zc1', 'zc3', 'Zc2']), ['Zc1', 'Zc2', 'Zc10']);
+});
+
+test('zoom names: the lowest free number, gaps filled, real traces skipped, no upper limit', () => {
+  assert.equal(nextZoomName([]), 'Zc1');
+  assert.equal(nextZoomName(['C1', 'F1', 'Z1', 'Z2']), 'Zc1');
+  assert.equal(nextZoomName(['Zc1', 'Zc2', 'Zc4']), 'Zc3');
+  assert.equal(nextZoomName(['zc1', 'ZC2']), 'Zc3', 'a notebook trace called zc1/ZC2 is skipped');
+  const many = Array.from({ length: 1000 }, (_, i) => `Zc${i + 1}`);
+  assert.equal(nextZoomName(many), 'Zc1001');
+  assert.equal(nextZoomName(new Set(['Zc1'])), 'Zc2');
+});
+
+test('own windows: every trace but the channels; seconds unit', () => {
+  for (const n of ['C1', 'C9', 'C16']) assert.equal(canOwnWindow(n), false, n);
+  for (const n of ['F1', 'M1', 'Z1', 'TP01', 'Zc1', 'ACInSync', 'Cx']) assert.equal(canOwnWindow(n), true, n);
+  assert.equal(canOwnWindow(''), false);
+  assert.equal(canOwnWindow(undefined), false);
+  for (const u of ['S', 's', ' s ']) assert.equal(isSecondsUnit(u), true, u);
+  for (const u of ['Hz', '', 'ms', 'V', null]) assert.equal(isSecondsUnit(u), false, String(u));
+});
+
+test('window math: zoom about a fraction, minimum span, pan, same', () => {
+  const w = W(-0.025, 0.025);
+  assert.deepEqual(zoomWindow(w, 0.3, 1), w, 'factor 1: unchanged');
+  const z = zoomWindow(w, 0.3, 0.5);
+  const at = (v, f) => v.tStart + f * (v.tEnd - v.tStart);
+  assert.close(at(z, 0.3), at(w, 0.3), 1e-15, 'the time under the pointer stays');
+  assert.close(z.tEnd - z.tStart, 0.025, 1e-15);
+  const back = zoomWindow(z, 0.3, 2);
+  assert.close(back.tStart, w.tStart, 1e-15);
+  assert.close(back.tEnd, w.tEnd, 1e-15);
+  const tiny = zoomWindow(W(0, 1e-11), 0.5, 1e-6);
+  assert.close(tiny.tEnd - tiny.tStart, 1e-12, 1e-9, 'minimum span');
+  assert.close(zoomWindow(W(0, 1), 0, 1e-9, 0.01).tEnd, 0.01, 1e-12, 'custom minimum span');
+  const p = panWindow(w, 0.1);
+  assert.close(p.tStart, -0.02, 1e-15);
+  assert.close(p.tEnd - p.tStart, 0.05, 1e-15, 'pan keeps the span');
+  assert.ok(panWindow(w, -0.5).tStart < w.tStart, 'negative: earlier');
+  assert.ok(sameWindow(null, undefined));
+  assert.ok(sameWindow(W(1, 2), W(1, 2)));
+  assert.ok(!sameWindow(W(1, 2), null));
+  assert.ok(!sameWindow(W(1, 2), W(1, 3)));
+});
+
+test('wheel: amounts in px by deltaMode; intent (Safari Shift+wheel arrives in deltaX)', () => {
+  assert.deepEqual(wheelDelta({ deltaX: 2, deltaY: -3, deltaMode: 0 }, 500), { dx: 2, dy: -3 });
+  assert.deepEqual(wheelDelta({ deltaX: 0, deltaY: 3, deltaMode: 1 }, 500), { dx: 0, dy: 48 });
+  assert.deepEqual(wheelDelta({ deltaX: 1, deltaY: 0, deltaMode: 2 }, 500), { dx: 500, dy: 0 });
+  assert.deepEqual(wheelDelta({ deltaY: 4 }, 500), { dx: 0, dy: 4 });
+  assert.equal(scrollIntent({ deltaX: 0, deltaY: 100, shiftKey: true }), 'scale');
+  assert.equal(scrollIntent({ deltaX: 100, deltaY: 0, shiftKey: true }), 'scale', 'Shift with only deltaX');
+  assert.equal(scrollIntent({ deltaX: 30, deltaY: 4 }), 'pan');
+  assert.equal(scrollIntent({ deltaX: -30, deltaY: 4 }), 'pan');
+  assert.equal(scrollIntent({ deltaX: 4, deltaY: -30 }), 'zoom');
+  assert.equal(scrollIntent({ deltaX: 5, deltaY: 5 }), 'zoom', 'diagonal: zoom');
+  assert.equal(scrollIntent({}), 'zoom');
+});
+
+test('wheel targets and the pane window', () => {
+  const own = new Set(['F1', 'Zc1']);
+  const hasOwn = (n) => own.has(n);
+  assert.deepEqual(windowTargets([], hasOwn), { global: true, own: [] }, 'empty pane: global only');
+  assert.deepEqual(windowTargets(['C1', 'F2'], hasOwn), { global: true, own: [] });
+  assert.deepEqual(windowTargets(['C1', 'F1'], hasOwn), { global: true, own: ['F1'] }, 'mixed');
+  assert.deepEqual(windowTargets(['F1', 'Zc1'], hasOwn), { global: false, own: ['F1', 'Zc1'] }, 'own only');
+  const windows = { F1: W(0, 1) };
+  const windowOf = (n) => windows[n] ?? null;
+  const view = W(-5, 5);
+  assert.deepEqual(paneWindow(['F1', 'C1'], windowOf, view), W(0, 1), 'first trace');
+  assert.deepEqual(paneWindow(['C1', 'F1'], windowOf, view), view, 'first trace follows');
+  assert.deepEqual(paneWindow([], windowOf, view), view, 'empty pane');
+  assert.equal(paneWindow([], windowOf, null), null);
+});
+
+test('trace editor time section: follow, edits, freezing the shown window', () => {
+  const view = W(-0.025, 0.025);
+  assert.equal(ownWindowAfterEdit({ current: view, follow: true, perDiv: 1, center: 0, edited: true }), null);
+  assert.equal(ownWindowAfterEdit({ current: W(0, 1), hasOwn: true, follow: true }), null, 'tick follow: own window dropped');
+  const edited = ownWindowAfterEdit({ current: view, follow: false, perDiv: 0.001, center: 0.002, edited: true });
+  assert.close(edited.tStart, -0.003, 1e-15);
+  assert.close(edited.tEnd, 0.007, 1e-15);
+  const frozen = ownWindowAfterEdit({ current: view, hasOwn: false, follow: false, perDiv: 0.005, center: 0 });
+  assert.deepEqual(frozen, view, 'follow unticked without edits: the shown window');
+  assert.ok(frozen !== view, 'a copy');
+  const same = ownWindowAfterEdit({ current: W(1, 2), hasOwn: true, follow: false, perDiv: 0.1, center: 1.5 });
+  assert.deepEqual(same, W(1, 2), 'own window, nothing changed');
+  assert.equal(ownWindowAfterEdit({ current: null, follow: false }), null, 'no window yet');
+  assert.deepEqual(ownWindowAfterEdit({ current: W(1, 2), follow: false, perDiv: -1, center: 0, edited: true }), W(1, 2),
+    'invalid edit keeps the current window');
+});
+
+test('zoom area: click threshold, clamped to the pane, any direction', () => {
+  assert.equal(isZoomDrag({ x: 10, y: 10 }, { x: 13, y: 10 }), false);
+  assert.equal(isZoomDrag({ x: 10, y: 10 }, { x: 14, y: 10 }), true);
+  assert.equal(isZoomDrag({ x: 10, y: 10 }, { x: 12, y: 12 }, 2), true);
+  const rect = { x: 100, y: 50, w: 400, h: 200 };
+  const a = zoomArea(rect, { x: 200, y: 100 }, { x: 300, y: 150 });
+  assert.deepEqual(a, { x: 200, y: 100, w: 100, h: 50, fx0: 0.25, fx1: 0.5, fy0: 0.25, fy1: 0.5 });
+  assert.deepEqual(zoomArea(rect, { x: 300, y: 150 }, { x: 200, y: 100 }), a, 'dragged up and left');
+  const c = zoomArea(rect, { x: 450, y: 200 }, { x: 900, y: 900 });
+  assert.deepEqual([c.x, c.y, c.w, c.h, c.fx1, c.fy1], [450, 200, 50, 50, 1, 1], 'clamped right and bottom');
+  const d = zoomArea(rect, { x: 150, y: 80 }, { x: -50, y: -50 });
+  assert.deepEqual([d.x, d.y, d.fx0, d.fy0], [100, 50, 0, 0], 'clamped left and top');
+});
+
+test('zoom from area: window from the source window, frame from the value range', () => {
+  const source = { window: W(-0.025, 0.025), frame: { center: 0, perDiv: 2 } };
+  const area = { w: 100, h: 50, fx0: 0.25, fx1: 0.5, fy0: 0.25, fy1: 0.5 };
+  const z = zoomFromArea(area, source);
+  assert.close(z.window.tStart, -0.0125, 1e-15);
+  assert.close(z.window.tEnd, 0, 1e-15);
+  assert.close((z.window.tEnd - z.window.tStart) / 10, 0.00125, 1e-15, 'T/div = (t2 - t1) / 10');
+  // Values: top of the area = 0 + (0.5 - 0.25) * 8 * 2 = 4, bottom = 0.
+  assert.close(z.frame.perDiv, 0.5, 1e-15);
+  assert.close(z.frame.center, 2, 1e-15);
+  const flat = zoomFromArea({ ...area, h: 7 }, source);
+  assert.deepEqual(flat.frame, source.frame, 'under 8 px tall: source frame kept');
+  assert.ok(flat.frame !== source.frame);
+  const narrow = zoomFromArea({ ...area, w: 3 }, source);
+  assert.deepEqual(narrow.window, source.window, 'under 4 px wide: source window kept');
+  assert.equal(zoomFromArea(area, { window: W(0, 1), frame: null }).frame, null);
+  const own = zoomFromArea({ w: 50, h: 50, fx0: 0.5, fx1: 1, fy0: 0, fy1: 1 }, { window: W(10, 20), frame: { center: 1, perDiv: 1 } });
+  assert.deepEqual(own.window, W(15, 20), 'the source own window, not the global view');
+  assert.deepEqual(own.frame, { center: 1, perDiv: 1 }, 'full height: same frame');
+});
+
+test('zoom dialog defaults: checked trace and target pane', () => {
+  assert.deepEqual(zoomDialogDefaults({ inPane: ['C1'], paneCount: 4, occupied: [0], sourcePane: 0 }),
+    { checked: ['C1'], target: 1 });
+  assert.deepEqual(zoomDialogDefaults({ inPane: ['C1', 'F1'], selected: 'F1', paneCount: 4, occupied: [0, 1], sourcePane: 1 }),
+    { checked: ['F1'], target: 2 });
+  assert.deepEqual(zoomDialogDefaults({ inPane: ['C1', 'F1'], selected: 'C3', paneCount: 2, occupied: [0, 1], sourcePane: 1 }),
+    { checked: ['C1'], target: 1 }, 'selected elsewhere: the first; every pane busy: the source pane');
+  assert.deepEqual(zoomDialogDefaults({ inPane: [], paneCount: 1, occupied: new Set([0]), sourcePane: 0 }),
+    { checked: [], target: 0 });
+});
+
+/** Setup.lss with a 5 ms/div timebase centred on 0 and the given extra lines (synthetic values). */
+function lss(extra, traces = { C1: {}, F1: {}, F2: {} }) {
+  return parseLss(decodeText(buildLss({
+    traces,
+    extra: [
+      'Set Horizontal = Acquisition.Horizontal',
+      'Horizontal.HorScale = 0.005',
+      'Horizontal.HorOffset = 0',
+      'Horizontal.HorOffsetOrigin = 5',
+      ...extra,
+    ],
+  })));
+}
+
+test('Setup.lss own windows: T/div = base / HorZoom, centre = base centre + HorPos x span', () => {
+  const setup = lss([
+    'Set F1Zoom = F1.Zoom',
+    'F1Zoom.HorZoom = 10',
+    'F1Zoom.HorPos = 0.25',
+    'f2.zoom.horzoom = 4',          // case-insensitive keys; HorPos missing = 0
+    'C1.Zoom.HorZoom = 10',         // channels never get one
+  ]);
+  const base = lssTimeWindow(setup.values);
+  assert.deepEqual([base.tStart, base.tEnd], [-0.025, 0.025]);
+  const w = lssTraceWindows(setup, ['C1', 'F1', 'F2'], base);
+  assert.deepEqual(Object.keys(w), ['F1', 'F2']);
+  assert.close((w.F1.tEnd - w.F1.tStart) / 10, 0.0005, 1e-15);
+  assert.close((w.F1.tStart + w.F1.tEnd) / 2, 0.0125, 1e-15);
+  assert.close((w.F2.tEnd - w.F2.tStart) / 10, 0.00125, 1e-15);
+  assert.close((w.F2.tStart + w.F2.tEnd) / 2, 0, 1e-15);
+});
+
+test('Setup.lss own windows: skipped when trivial, invalid, or without a base window', () => {
+  const base = W(-0.025, 0.025);
+  const pick = (lines) => lssTraceWindows(lss(lines), ['C1', 'F1', 'F2'], base);
+  assert.deepEqual(pick(['F1.Zoom.HorZoom = 1', 'F1.Zoom.HorPos = 0']), {}, 'not zoomed');
+  assert.deepEqual(Object.keys(pick(['F1.Zoom.HorZoom = 1', 'F1.Zoom.HorPos = -0.5'])), ['F1'], 'only moved');
+  assert.deepEqual(pick(['F1.Zoom.HorZoom = 0', 'F2.Zoom.HorZoom = -2']), {}, 'HorZoom <= 0');
+  assert.deepEqual(pick(['F1.Zoom.HorZoom = "abc"', 'F2.Zoom.HorPos = 0.2']), {}, 'HorZoom not a number or missing');
+  assert.deepEqual(pick(['F1.Zoom.HorZoom = 5', 'F1.Zoom.HorPos = "x"']), {}, 'HorPos not a number');
+  assert.deepEqual(lssTraceWindows(lss(['F1.Zoom.HorZoom = 5']), ['F1'], null), {}, 'no base window');
+  assert.deepEqual(lssTraceWindows(null, ['F1'], base), {});
+  assert.deepEqual(lssTraceWindows(lss(['F1.Zoom.HorZoom = 5']), ['F2'], base), {}, 'only the given names');
+});
+
+test('Setup.lss own windows: memory and zoom objects too', () => {
+  const setup = parseLss(decodeText(buildLss({
+    extra: [
+      'Set Memory = XStreamDSO.Memory',
+      'Set M1 = Memory.M1',
+      'M1.View = True',
+      'M1.UseGrid = "YT1"',
+      'M1.Zoom.HorZoom = 2',
+      'Set Zoom = XStreamDSO.Zoom',
+      'Set Z1 = Zoom.Z1',
+      'Z1.View = True',
+      'Z1.UseGrid = "YT1"',
+      'Z1.Zoom.HorZoom = 5',
+      'Z1.Zoom.HorPos = -0.1',
+    ],
+  })));
+  const w = lssTraceWindows(setup, ['M1', 'Z1'], W(0, 1));
+  assert.close(w.M1.tEnd - w.M1.tStart, 0.5, 1e-15);
+  assert.close(w.Z1.tEnd - w.Z1.tStart, 0.2, 1e-15);
+  assert.close((w.Z1.tStart + w.Z1.tEnd) / 2, 0.4, 1e-15);
+});
+
+test('i18n: the R15 strings exist in English and Korean; both dictionaries have the same keys', async () => {
+  const { dictionaries } = await import('../js/i18n.js');
+  const { en, ko } = dictionaries;
+  assert.deepEqual(Object.keys(ko).filter((k) => !Object.hasOwn(en, k)), []);
+  assert.deepEqual(Object.keys(en).filter((k) => !Object.hasOwn(ko, k)), []);
+  for (const k of ['trace.time', 'trace.follow', 'trace.deleteZoom', 'timebase.perDiv', 'timebase.center', 'scope.hint']) {
+    assert.ok(typeof en[k] === 'string' && en[k].trim() && typeof ko[k] === 'string' && ko[k].trim(), k);
+  }
+  assert.ok(/Alt\+drag/.test(en['scope.hint']) && /sideways scroll/.test(en['scope.hint']));
+  assert.ok(/Alt\+드래그/.test(ko['scope.hint']) && /가로 스크롤/.test(ko['scope.hint']));
+  assert.equal(ko['trace.follow'], '타임베이스 따르기');
+  assert.equal(ko['trace.deleteZoom'], '확대 파형 삭제');
+});

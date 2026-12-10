@@ -181,7 +181,9 @@ export function buildLnb(files, o = {}) {
 /**
  * Minimal Setup.lss text in the shape MAUI writes (CRLF, VBScript).
  * @param {{model?: string, firmware?: string, gridMode?: string,
- *          traces?: Object<string, {view?: boolean, useGrid?: string, label?: string, verScale?: number, verOffset?: number}>}} [o]
+ *          traces?: Object<string, {view?: boolean, useGrid?: string, label?: string, verScale?: number, verOffset?: number}>,
+ *          extra?: string[]}} [o]  extra: further VBScript lines appended as they are (e.g. Horizontal
+ *          settings, "F1.Zoom.HorZoom = 10")
  */
 export function buildLss(o = {}) {
   const lines = [
@@ -209,6 +211,7 @@ export function buildLss(o = {}) {
       `${name}.VerOffset = ${t.verOffset ?? 0}`,
     );
   }
+  lines.push(...(o.extra ?? []));
   return ascii(lines.join('\r\n') + '\r\n');
 }
 
