@@ -19,6 +19,7 @@ import './preset.test.js';
 import './export-dialog.test.js';
 import './descriptors.test.js';
 import './format.test.js';
+import './i18n-lint.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];
