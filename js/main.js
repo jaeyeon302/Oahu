@@ -22,6 +22,8 @@ import {
   fileFingerprint, presetFileName, sessionFileName, imageFileName, downloadJson, readJsonFile, issueMessage,
 } from './preset.js';
 import { createScopeView, screenColors } from './scope.js';
+import { openDisplayEditor } from './trace-editor.js';
+import { PANE_FONT_NAMES, DEFAULT_PANE_FONT, GRID_DOTS_RANGE } from './display-options.js';
 import { createAnnotations, labelTracesKept, mergeSessionAnnotations, shortcutTool } from './annotate.js';
 import { createMenus, isMenuOpen } from './menu.js';
 import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
@@ -381,6 +383,7 @@ let scope = null;
 let scopeDoc = null;
 
 function disposeScope() {
+  closeDisplay();
   scope?.dispose();
   scope = null;
   scopeDoc = null;
@@ -389,6 +392,7 @@ function disposeScope() {
   unsaved = false;
   syncFileMenus();
   renderAnnotateTools(); // disabled until the next scope view (never without WebGL 2)
+  syncDisplayButton();
 }
 
 async function syncScope(s) {
@@ -414,6 +418,7 @@ async function syncScope(s) {
     scope.history.subscribe(() => { if (scope?.history.canUndo()) markEdited(); });
     applyLastPreset(doc);
     syncLayoutSelect();
+    syncDisplayButton();
     renderAnnotateTools();
     syncFileMenus();
     fileReady = rememberFile(s);
@@ -480,6 +485,64 @@ function changeLayout(value) {
   if (!scope) return;
   scope.setGrid(value === 'original' ? scope.initialGrid : parsePreset(value));
   markEdited();
+}
+
+// Display ▾ (Scope tab toolbar): the display options of all panes in a popover, each change shown
+// at once on every pane (js/trace-editor.js openDisplayEditor). The font is the scope's
+// setPaneFont/paneFont (js/pane-font.js), the grid dots' opacity its setGridDots/gridDots. Like
+// the legends' font size, a change is no undo step but is unsaved work, and both are kept in LNB
+// sessions and display presets.
+
+let displayEditor = null; // the open popover
+
+/** The font on the panes of a scope view (the default when it has no paneFont). */
+const fontIn = (view) => view.paneFont?.() ?? DEFAULT_PANE_FONT;
+
+/** Display ▾ works while there is a scope view. */
+function syncDisplayButton() {
+  $('scope-display').disabled = !scope;
+  if (!scope) closeDisplay();
+}
+
+/** Close the popover (another file, another language, a preset or session applied meanwhile). */
+function closeDisplay() {
+  displayEditor?.close({ restoreFocus: false });
+}
+
+function toggleDisplay() {
+  if (displayEditor) { displayEditor.close(); return; }
+  const view = scope;
+  if (!view) return;
+  const button = $('scope-display');
+  displayEditor = openDisplayEditor({
+    container: button.parentElement,
+    anchor: button.getBoundingClientRect(),
+    anchorElement: button,
+    placement: 'below',
+    align: 'end',
+    paneFonts: PANE_FONT_NAMES,
+    paneFont: fontIn(view),
+    gridDots: view.gridDots(),
+    gridDotsRange: GRID_DOTS_RANGE,
+    t,
+    onPaneFont: (name) => {
+      if (view !== scope) return;
+      const before = fontIn(view);
+      view.setPaneFont?.(name);
+      if (fontIn(view) !== before) markEdited();
+    },
+    onGridDots: (percent) => {
+      if (view !== scope) return;
+      const before = view.gridDots();
+      if (view.setGridDots(percent) !== before) markEdited();
+    },
+    onClose: () => button.focus(),
+    onClosed: () => {
+      displayEditor = null;
+      button.setAttribute('aria-expanded', 'false');
+    },
+  });
+  button.setAttribute('aria-expanded', 'true');
 }
 
 /** Tool buttons reflect the active tool; Undo/Redo follow the scope's undo timeline (scope.history). */
@@ -690,6 +753,7 @@ async function openJson(file) {
   const v = kind === 'preset' ? validatePreset(r.value) : validateSession(r.value);
   if (!v.ok) { showNotice((tr) => issueMessage(v.errors[0], tr), undefined, from); return; }
   if (kind === 'preset') {
+    closeDisplay();
     scope.applyState(applyPreset(v.value, scope.state), { preset: true });
     syncLayoutSelect();
     if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
@@ -714,6 +778,7 @@ async function openJson(file) {
   clearNotices(from);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr), undefined, from);
   showIgnored(v.warnings, from);
+  closeDisplay();
   scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
   scope.plot3d.load(v.value.plot3d);                     // 3D cameras, after the pane kinds
   syncLayoutSelect();
@@ -908,7 +973,10 @@ function render(s, prev) {
   if (langChanged || s.doc !== prev.doc || s.notes !== prev.notes) renderNotes(s);
   renderTabs(s);
   syncScope(s);
-  if (langChanged) scope?.refresh(); // the scope stays; its strip and labels are translated in place
+  if (langChanged) {
+    closeDisplay(); // written in the previous language
+    scope?.refresh(); // the scope stays; its strip and labels are translated in place
+  }
   if (langChanged || s.traces !== prev.traces) renderTraceRows(s, langChanged);
   if (langChanged || s.screen !== prev.screen || s.doc !== prev.doc) renderScreen(s);
 }
@@ -1355,6 +1423,7 @@ function bindEvents() {
   $('screen-image').addEventListener('error', screenImageFailed);
   $('session-input').addEventListener('change', (e) => openJson(e.target.files[0]));
   $('scope-layout').addEventListener('change', (e) => changeLayout(e.target.value));
+  $('scope-display').addEventListener('click', toggleDisplay);
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
     b.addEventListener('click', () => { scope?.setTool(b.dataset.tool); renderAnnotateTools(); });
   }
@@ -1386,7 +1455,7 @@ function toolShortcut(e) {
 /**
  * The Scope tab's keys (tool shortcuts, annotation Delete and Undo/Redo) work only while the
  * Scope tab is shown and no file menu, dialog (export) or popover (trace, Timebase or legend
- * editor) is open: otherwise the keys belong to it, or the selection they would act on is hidden.
+ * editor, Display ▾) is open: otherwise the keys belong to it, or the selection they would act on is hidden.
  */
 function scopeOwnsKeys() {
   if (!scope || store.get().tab !== 'scope' || $('notebook').hidden || isMenuOpen()) return false;

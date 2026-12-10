@@ -41,6 +41,7 @@ import {
 } from './panes.js';
 import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
+import { DEFAULT_GRID_DOTS, gridDotsOf, snapGridDots } from './display-options.js';
 
 /**
  * Trace colours as shown on the scope, recovered from the notebook's ScreenDump.png.
@@ -162,6 +163,7 @@ export function createScopeView(container, o) {
     legendArrangements: {}, // pane index -> '1xN' | '2xN' | 'Nx1' of its legend (absent: 'Nx1')
     legendFontSize: LEGEND_FONT_SIZE, // px, every pane legend and the zero-level names
     paneKind: {},           // pane index -> {kind: 'xy', x, y} (panes.js); absent: a time pane
+    gridDots: DEFAULT_GRID_DOTS, // % opacity of the dotted division lines of time and XY panes (display-options.js)
   };
   /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
   const legendBounds = [];
@@ -789,7 +791,7 @@ export function createScopeView(container, o) {
     // zoom traces share one tile cache, so their windows must not evict each other's tiles.
     const frameTiles = new Map();
     rs.forEach((r, p) => {
-      if (!glLost) renderer.drawGrid(r);
+      if (!glLost) renderer.drawGrid(r, { dotOpacity: gridDots() / 100 });
       const inPane = paneTraces(p);
       if (xy.isXY(p) && !glLost) xy.draw(p, r);     // an XY pane: Y against X instead of time traces
       for (const n of inPane) {
@@ -1173,6 +1175,26 @@ export function createScopeView(container, o) {
     if (!(Number.isInteger(size) && size >= LEGEND_FONT_RANGE.min && size <= LEGEND_FONT_RANGE.max)) {
       state.legendFontSize = LEGEND_FONT_SIZE;
     }
+  }
+
+  // ---- display options ----------------------------------------------------------------------
+  // Scope tab toolbar ▸ Display ▾ (js/main.js): the opacity of the dotted division lines of the
+  // time and XY panes (display-options.js), applied at once to every pane. Like the legends' font
+  // size it is not undoable and is kept in display presets and LNB sessions.
+
+  /** Opacity of the dotted division lines in % (0..100 in steps of 5). */
+  function gridDots() {
+    return gridDotsOf(state.gridDots) ?? DEFAULT_GRID_DOTS;
+  }
+
+  /** Set it (any number: kept within 0..100 and rounded to a step of 5); returns the value in use. */
+  function setGridDots(percent) {
+    const v = snapGridDots(percent);
+    if (v !== null && v !== gridDots()) {
+      state.gridDots = v;
+      schedule();
+    }
+    return gridDots();
   }
 
   // ---- zero levels --------------------------------------------------------------------------
@@ -2078,7 +2100,8 @@ export function createScopeView(container, o) {
     /**
      * Apply a saved state patch (session/preset, preset.js applySession/applyPreset): grid, panes,
      * visibility, colours, frames, view, aliases, zero levels and legend corners and arrangements
-     * (kept only for panes the grid has), legend font size; then (R15 sessions) the own time
+     * (kept only for panes the grid has), legend font size, the grid dots' opacity (`gridDots`;
+     * not valid: the default); then (R15 sessions) the own time
      * windows (`window`: authoritative for the notebook's non-channel traces) and last the zoom
      * traces (`zooms`: the current ones are dropped, these added; a missing frame comes from the
      * source when it loads). A session's `chosenPane` (trace -> pane) and `paneKindsAside` (pane ->
@@ -2136,6 +2159,7 @@ export function createScopeView(container, o) {
       if (state.selected !== null && !names.includes(state.selected)) state.selected = null;
       keepZeroLevels();
       keepLegendSettings();
+      if (gridDotsOf(state.gridDots) === null) state.gridDots = DEFAULT_GRID_DOTS; // (a preset's or session's is valid)
       state.paneKind = keepPaneKinds(state.paneKind, state.grid.rows * state.grid.cols, paneKindsAside);
       // A session without panes (saved before pane types) keeps the current kinds: traces it moved
       // onto a last pane that is an XY or 3D pane go to a time pane.
@@ -2158,6 +2182,13 @@ export function createScopeView(container, o) {
     paneKind: (p) => ({ ...xy.kindOf(p) }),
     /** Make pane p a time, XY or 3D pane (see paneKind; 3D axes may be 't', time). Not undoable. */
     setPaneKind: (p, entry) => setPaneType(p, entry),
+    /**
+     * Opacity of the dotted division lines of the time and XY panes, in % (0: hidden, 100: the
+     * default); setGridDots keeps it within 0..100 and rounds it to a step of 5, redraws every
+     * pane at once and returns the value in use. Not undoable (as the legends' font size).
+     */
+    gridDots: () => gridDots(),
+    setGridDots: (percent) => setGridDots(percent),
     /**
      * Cameras of the 3D panes, the session field plot3d: serialize() -> {pane: state} or null;
      * load(plot3d) after applyState(applySession(...)) (bad entries are ignored).

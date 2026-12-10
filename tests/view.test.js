@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import { formatPerDiv } from '../js/view.js';
-import { watchPixelRatio, dotsPerDivision, gridGeometry } from '../js/plot.js';
+import { watchPixelRatio, dotsPerDivision, gridGeometry, gridDotColor, hexToRgba } from '../js/plot.js';
 
 test('view: per-division labels use SI prefixes like MAUI ("400 ns/div", "100 V/div")', () => {
   assert.equal(formatPerDiv(400e-9, 'S'), '400\u202fns/div');
@@ -58,6 +58,18 @@ test('plot: watchPixelRatio reports a device pixel ratio change and watches the 
   stop();
   assert.equal(queries[2].listeners.size, 0, 'stopped');
   assert.equal(typeof watchPixelRatio({}, () => {}), 'function', 'no matchMedia: nothing to watch');
+});
+
+test('plot: the grid dots\' opacity mixes their colour with the panes\' white', () => {
+  assert.deepEqual(gridDotColor(1), hexToRgba('#444444'), '100 %: as before');
+  assert.deepEqual(gridDotColor(0), [1, 1, 1, 1], '0 %: white (drawGrid then leaves them out)');
+  const half = gridDotColor(0.5);
+  const dark = 0x44 / 255;
+  for (const c of half.slice(0, 3)) assert.ok(Math.abs(c - (1 + dark) / 2) < 1e-12, String(c));
+  assert.equal(half[3], 1, 'opaque: the renderer does not blend');
+  assert.deepEqual(gridDotColor(2), gridDotColor(1), 'kept within 0..1');
+  assert.deepEqual(gridDotColor(-1), gridDotColor(0));
+  assert.deepEqual(gridDotColor(NaN), gridDotColor(1), 'not a number: the full look');
 });
 
 test('plot: dotted division lines keep their dots at least 6 CSS px apart, on tenths, fifths or halves', () => {

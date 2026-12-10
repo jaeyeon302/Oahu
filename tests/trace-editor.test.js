@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
 import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement, fieldValue, idList,
-  focusLeaveAction } from '../js/trace-editor.js';
+  focusLeaveAction, submitForm } from '../js/trace-editor.js';
 
 test('trace editor: numbers with SI prefixes', () => {
   assert.equal(parseNumber('0.5'), 0.5);
@@ -65,6 +65,10 @@ test('popovers: placed above or below the anchor, beside it when neither fits', 
   // No room anywhere: as low as the view allows, never above its top.
   assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, view), { left: 10, top: 461 });
   assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, { width: 1000, height: 300 }), { left: 10, top: 4 });
+  // A button at the right end of a toolbar (Display ▾): below it, right edges aligned, kept inside.
+  assert.deepEqual(popoverPlacement(rect(900, 40, 70, 24), size, view, 'below', 'end'), { left: 750, top: 70 });
+  assert.deepEqual(popoverPlacement(rect(20, 40, 70, 24), size, view, 'below', 'end'), { left: 4, top: 70 });
+  assert.deepEqual(popoverPlacement(rect(900, 40, 70, 24), size, view, 'below'), { left: 776, top: 70 }, 'start: left edges');
 });
 
 test('trace editor: an untouched field keeps its exact value, a typed one is parsed', () => {
@@ -96,4 +100,20 @@ test('popovers: where the focus went decides whether one closes', () => {
   assert.equal(leave({ onAnchor: true, tabbing: true }), 'close');  // Shift+Tab onto the anchor: focus is there
   assert.equal(leave({ tabbing: true }), 'back');                   // Tab past the last field
   assert.equal(leave({}), 'close');                                 // a click elsewhere: the focus stays there
+});
+
+test('popovers: Enter on a radio button, a list or a slider submits, with or without form.requestSubmit', () => {
+  // Chrome, Edge, Firefox, Safari 16+: requestSubmit (the submit handler runs).
+  const calls = [];
+  submitForm({ requestSubmit: () => calls.push('requestSubmit'), dispatchEvent: () => calls.push('event') });
+  assert.deepEqual(calls, ['requestSubmit']);
+  // Safari 15 has no requestSubmit: a submit event that bubbles and can be cancelled, from the
+  // form's own window.
+  class FakeEvent { constructor(type, init) { this.type = type; this.init = init; } }
+  const sent = [];
+  submitForm({ ownerDocument: { defaultView: { Event: FakeEvent } }, dispatchEvent: (e) => sent.push(e) });
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0] instanceof FakeEvent);
+  assert.equal(sent[0].type, 'submit');
+  assert.deepEqual(sent[0].init, { bubbles: true, cancelable: true });
 });

@@ -6,16 +6,19 @@
 //         travels between files and computers.
 //   { schema: "oahu.preset/1", name, language: "en"|"ko"|null,
 //     traces: { C1: { color: "#RRGGBB", lineWidth, mode? } }, defaultLayout: "4x1"|null,
-//     legendFontSize?: 8..24 }
+//     legendFontSize?: 8..24, paneFont?: "sans"|"latex"|"times", gridDots?: 0..100 }
 //   lineWidth: CSS px (line-style.js LINE_WIDTH_RANGE); mode: "line" | "dots" (a trace without
 //   one, as in presets saved before modes existed, keeps the app's). legendFontSize: font size
-//   (px) of the pane legends; only written when set.
+//   (px) of the pane legends; only written when set. paneFont and gridDots: the Display options
+//   (display-options.js), the font of every text on the panes and the opacity (%, a multiple of 5)
+//   of the dotted division lines; a preset without one (saved before they existed) or with an
+//   invalid one gives the default ("sans", 100).
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
 //   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
 //     grid: {rows, cols}, paneOf, visible, colors, lineWidths, lineModes?, frames: {name: {center, perDiv}},
 //     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
-//     legendArrangements: {pane index: arrangement}, legendFontSize, annotations, plot3d, windows,
-//     zooms, aliases }
+//     legendArrangements: {pane index: arrangement}, legendFontSize, paneFont, gridDots, annotations,
+//     plot3d, windows, zooms, aliases }
 //   lineWidths, lineModes: {name: px}, {name: "line" | "dots"} of the traces that are not drawn as
 //   the default 1 px line; lineModes is only written when some trace has one. Both are
 //   authoritative for the file's traces: one not listed goes back to the default (sessions saved
@@ -24,7 +27,8 @@
 //   legendCorners: where each pane's legend is: "tl" | "tr" | "bl" | "br" (a pane not listed has
 //   it top right); legendArrangements: how each pane's legend items are laid out: "1xN" one row |
 //   "2xN" two rows | "Nx1" one column (a pane not listed has one column); legendFontSize: as in
-//   the preset. Corners and arrangements are not in presets.
+//   the preset. Corners and arrangements are not in presets. paneFont and gridDots: as in the
+//   preset (missing or invalid: the default).
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
 //   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
 //   not listed follows the global view ({} = all follow). aliases: {name: string}.
@@ -59,6 +63,9 @@ import {
   DEFAULT_LINE_WIDTH, DEFAULT_LINE_MODE, LINE_WIDTH_RANGE, LINE_MODES, lineWidthOf, lineModeOf,
 } from './line-style.js';
 import { paneKindsOf, keepPaneKinds, keepPaneTraces, MAX_PANES } from './panes.js';
+import {
+  PANE_FONT_NAMES, DEFAULT_PANE_FONT, GRID_DOTS_RANGE, DEFAULT_GRID_DOTS, paneFontOf, gridDotsOf,
+} from './display-options.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
 export const SESSION_SCHEMA = 'oahu.session/1';
@@ -226,6 +233,8 @@ const isSize = (v) => Number.isSafeInteger(v) && v >= 0;
 
 /** Pane legend font sizes (px), corners and arrangements (layout.js). */
 export { LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE };
+/** Display options of all panes: the font of their text, the grid dots' opacity (display-options.js). */
+export { PANE_FONT_NAMES, DEFAULT_PANE_FONT, GRID_DOTS_RANGE, DEFAULT_GRID_DOTS };
 
 function legendFontSizeOf(v) {
   return Number.isInteger(v) && v >= LEGEND_FONT_RANGE.min && v <= LEGEND_FONT_RANGE.max ? v : null;
@@ -296,7 +305,7 @@ function warner() {
 // ---------------------------------------------------------------------------------------------
 // Preset
 
-const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize'];
+const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'paneFont', 'gridDots'];
 const PRESET_TRACE_KEYS = ['color', 'lineWidth', 'mode'];
 
 /**
@@ -327,6 +336,8 @@ export function validatePreset(obj) {
   });
 
   const legendFontSize = optional('legendFontSize', obj.legendFontSize, legendFontSizeOf);
+  const paneFont = optional('paneFont', obj.paneFont, paneFontOf);
+  const gridDots = optional('gridDots', obj.gridDots, gridDotsOf);
   const value = {
     schema: PRESET_SCHEMA,
     name,
@@ -334,6 +345,8 @@ export function validatePreset(obj) {
     traces,
     defaultLayout: optional('defaultLayout', obj.defaultLayout, layoutOf),
     ...(legendFontSize !== null ? { legendFontSize } : {}),
+    ...(paneFont !== null ? { paneFont } : {}),
+    ...(gridDots !== null ? { gridDots } : {}),
     ...extras(obj, PRESET_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -341,7 +354,8 @@ export function validatePreset(obj) {
 
 /**
  * Build a preset from the scope view state (js/scope.js: state.color, optional state.lineWidth,
- * state.grid, state.legendFontSize). With `base` (a validated preset, e.g. the one loaded earlier), its traces that are
+ * state.grid, state.legendFontSize, state.paneFont, state.gridDots: the last two are written when
+ * the state has them). With `base` (a validated preset, e.g. the one loaded earlier), its traces that are
  * not in this file and its unknown fields are kept, so one lab preset can grow across notebooks.
  * @param {Object} state           scope state
  * @param {string} lang            UI language ('en' | 'ko')
@@ -371,17 +385,21 @@ export function presetFromState(state, lang, o = {}) {
     traces,
     defaultLayout: grid ? `${grid.rows}x${grid.cols}` : null,
     legendFontSize: legendFontSizeOf(state.legendFontSize) ?? base?.legendFontSize ?? null,
+    // The state's, never the base's: a preset without them gives the defaults.
+    paneFont: paneFontOf(state.paneFont),
+    gridDots: gridDotsOf(state.gridDots),
   }).value;
 }
 
 /**
  * Patch for the scope state that applies a validated preset: colours, line widths and line modes
  * of the traces in the open file (not of zoom traces made in O‘ahu, even one called like a preset
- * entry), the pane legends' font size, and (unless o.layout is false) the default
+ * entry), the pane legends' font size, the font on the panes and the grid dots' opacity (a preset
+ * without them gives the defaults), and (unless o.layout is false) the default
  * layout, with traces moved off panes that no longer exist. Does not modify `state`.
  * preset.language (null = keep) is for the caller to pass to setLanguage.
- * @returns {{color:Object, lineWidth:Object, lineMode:Object, legendFontSize?:number, grid?:{rows:number,cols:number},
- *            paneOf?:Object}}
+ * @returns {{color:Object, lineWidth:Object, lineMode:Object, legendFontSize?:number, paneFont:string,
+ *            gridDots:number, grid?:{rows:number,cols:number}, paneOf?:Object}}
  */
 export function applyPreset(preset, state, o = {}) {
   const color = { ...(state.color ?? {}) };
@@ -397,6 +415,8 @@ export function applyPreset(preset, state, o = {}) {
   }
   const patch = { color, lineWidth, lineMode };
   if (legendFontSizeOf(preset.legendFontSize) !== null) patch.legendFontSize = preset.legendFontSize;
+  patch.paneFont = paneFontOf(preset.paneFont) ?? DEFAULT_PANE_FONT;
+  patch.gridDots = gridDotsOf(preset.gridDots) ?? DEFAULT_GRID_DOTS;
   if (o.layout !== false && preset.defaultLayout) {
     const grid = parsePreset(preset.defaultLayout);
     patch.grid = grid;
@@ -406,11 +426,14 @@ export function applyPreset(preset, state, o = {}) {
 }
 
 /**
- * Whether `preset` changes anything in `state` when applied: a layout, a legend font size, or a
- * colour or line width for a trace in this file (not a zoom trace).
+ * Whether `preset` changes anything in `state` when applied: a layout, a legend font size, a font
+ * on the panes or grid dots' opacity other than the state's, or a colour or line width for a trace
+ * in this file (not a zoom trace).
  */
 export function presetApplies(preset, state) {
   if (preset.defaultLayout || legendFontSizeOf(preset.legendFontSize) !== null) return true;
+  if ((paneFontOf(preset.paneFont) ?? DEFAULT_PANE_FONT) !== (paneFontOf(state.paneFont) ?? DEFAULT_PANE_FONT)) return true;
+  if ((gridDotsOf(preset.gridDots) ?? DEFAULT_GRID_DOTS) !== (gridDotsOf(state.gridDots) ?? DEFAULT_GRID_DOTS)) return true;
   const isZoom = isZoomOf(state);
   return Object.entries(preset.traces ?? {}).some(([n, entry]) =>
     Object.hasOwn(state.color ?? {}, n) && !isZoom(n) && Boolean(entry?.color || entry?.lineWidth));
@@ -454,7 +477,7 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside'];
+  'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
@@ -602,6 +625,8 @@ export function validateSession(obj) {
     legendArrangements: optional('legendArrangements', obj.legendArrangements,
       (v) => perPaneOf(v, 'legendArrangements', LEGEND_ARRANGEMENTS, warn)),
     legendFontSize: optional('legendFontSize', obj.legendFontSize, legendFontSizeOf),
+    paneFont: optional('paneFont', obj.paneFont, paneFontOf),
+    gridDots: optional('gridDots', obj.gridDots, gridDotsOf),
     annotations: obj.annotations ?? null,
     plot3d: obj.plot3d ?? null,
     windows: optionalMap('windows', obj.windows, w, viewOf),
@@ -620,7 +645,7 @@ export function validateSession(obj) {
 /**
  * Build a session from the scope view state (js/scope.js: grid, paneOf, visible, color,
  * optional lineWidth, lineMode, frame, view, zeroLevels, legendCorners, legendArrangements, legendFontSize,
- * alias, and from R15 window, homeWindow, zoom). Zoom traces (keys of state.zoom) are left out of
+ * alias, and from R15 window, homeWindow, zoom; paneFont, gridDots). Zoom traces (keys of state.zoom) are left out of
  * every per-trace map and written as full entries of `zooms` instead. windows and zooms are
  * written only by a state that has them (R15: state.window, state.zoom), so a session saved
  * before per-trace windows existed never says "every trace follows the global view".
@@ -698,6 +723,8 @@ export function sessionFromState(state, o = {}) {
     legendCorners: isObject(state.legendCorners) ? { ...state.legendCorners } : null,
     legendArrangements: isObject(state.legendArrangements) ? { ...state.legendArrangements } : null,
     legendFontSize: legendFontSizeOf(state.legendFontSize),
+    paneFont: paneFontOf(state.paneFont),
+    gridDots: gridDotsOf(state.gridDots),
     annotations: o.annotations ?? null,
     plot3d: o.plot3d ?? null,
     windows: isObject(state.window) ? windows : null,
@@ -718,6 +745,8 @@ export function sessionFromState(state, o = {}) {
  * lineWidth and lineMode are the session's for the file's traces (a trace not listed, or a
  * session without lineModes, gives the default 1 px line), plus the kept zoom traces' own.
  * Zoom entries carry their own lineWidth and mode for the scope to apply.
+ * paneFont and gridDots (the Display options) are always in the patch: the session's, else the
+ * defaults, as a session saved before they existed was drawn.
  * A session field that is missing (null) gives no patch key, so pre-R15 sessions change nothing
  * of the following:
  *   alias   {...state.alias, ...the session's aliases of the file's traces}
@@ -806,6 +835,9 @@ export function applySession(session, state) {
       Object.entries(session.legendArrangements).filter(([p]) => Number(p) < count));
   }
   if (session.legendFontSize) patch.legendFontSize = session.legendFontSize;
+  // The Display options: the session's, or the defaults (sessions saved before they existed).
+  patch.paneFont = paneFontOf(session.paneFont) ?? DEFAULT_PANE_FONT;
+  patch.gridDots = gridDotsOf(session.gridDots) ?? DEFAULT_GRID_DOTS;
   // Pane kinds of panes the grid has (moved like paneOf); an axis naming a trace that is neither
   // the file's nor a zoom trace of the session (or of the state, without zooms) has none.
   if (session.panes) {

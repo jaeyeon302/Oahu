@@ -133,6 +133,17 @@ const DOT_COLOR = '#444444';
 const dotSizeFor = (dpr) => Math.max(2, Math.round(1.5 * dpr));
 
 /**
+ * Colour of the dotted division lines at `opacity` (0..1, Display ▸ Grid dots): DOT_COLOR over the
+ * panes' white, mixed here (the grid is drawn first, on white, and the renderer does not blend).
+ * @returns {number[]} rgba 0..1, alpha 1
+ */
+export function gridDotColor(opacity) {
+  const a = Math.min(1, Math.max(0, Number.isFinite(opacity) ? opacity : 1));
+  const full = hexToRgba(DOT_COLOR);
+  return a === 1 ? full : full.map((c, i) => (i === 3 ? 1 : 1 - (1 - c) * a));
+}
+
+/**
  * Dots per division of a dotted division line `cssPerDiv` CSS px long: 10, 5 or 2 (so the dots
  * stay on tenths, fifths or halves of a division), the most that keeps them DOT_SPACING_CSS apart
  * and at most `max`; 1 in a very small pane.
@@ -383,8 +394,13 @@ export function createPlotRenderer(canvas, opts = {}) {
       return Math.max(1, Math.round((rect.x + rect.w) * dpr) - Math.round(rect.x * dpr));
     },
 
-    /** Draw the 10 x 8 division grid of one pane. */
-    drawGrid(rect, color = hexToRgba('#666666'), tickColor = hexToRgba('#B0B0B0'), dotColor = hexToRgba(DOT_COLOR)) {
+    /**
+     * Draw the 10 x 8 division grid of one pane: the frame, the solid centre axes with their 1/5
+     * ticks, and the dotted division lines at `dotOpacity` (0..1; 0 leaves them out).
+     */
+    drawGrid(rect, { dotOpacity = 1 } = {}) {
+      const color = hexToRgba('#666666');
+      const tickColor = hexToRgba('#B0B0B0');
       gl.enable(gl.SCISSOR_TEST);
       const w = usePane(rect);
       const h = paneH;
@@ -402,10 +418,12 @@ export function createPlotRenderer(canvas, opts = {}) {
         gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
       }
       gl.useProgram(gridProg);
-      gl.uniform4fv(gridU.u_color, dotColor);
       gl.uniform1f(gridU.u_pointSize, dotSize);
       const nDots = grid.dots.length / 2, nLines = grid.lines.length / 2;
-      gl.drawArrays(gl.POINTS, 0, nDots);
+      if (dotOpacity > 0) {
+        gl.uniform4fv(gridU.u_color, gridDotColor(dotOpacity));
+        gl.drawArrays(gl.POINTS, 0, nDots);
+      }
       gl.uniform4fv(gridU.u_color, color);
       gl.drawArrays(gl.LINES, nDots, nLines);
       gl.uniform4fv(gridU.u_color, tickColor);

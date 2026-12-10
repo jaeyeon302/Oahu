@@ -50,6 +50,21 @@ parts, missing trigger times) appear at the top of the notebook.
   line (**3D**). Choose it in the pane's legend settings (click the legend); see
   [XY and 3D panes](#xy-and-3d-panes).
 
+#### Display options
+
+**Display ▾** (Scope tab toolbar, next to **Layout**) sets the look of all panes at once. Each
+change shows on every pane while you click or drag; there is no Apply button, and `Esc`, `Enter` or
+a click outside closes it.
+
+| Option | Choices |
+|---|---|
+| Font | The font of every text drawn on the panes: legends, zero-level names, trace labels, texts and other annotations, XY and 3D axis labels and read-outs. **Sans-serif (Pretendard)** (the default); **LaTeX (New Computer Modern)**, the font of LaTeX documents, which matches the math (`$…$`) in signal names and texts; **Times New Roman** (where it is not installed: Times, Liberation Serif or Tinos). With LaTeX and Times New Roman, Korean text uses a Korean serif font of the system (AppleMyungjo, Batang or Noto Serif CJK KR). Menus, dialogs, the descriptor strip and the rest of the page keep their font. |
+| Grid dots | The opacity of the dotted division lines of time and XY panes, from 0 % (hidden) to 100 % (the default) in steps of 5 %. The frame, the solid center axes and their ticks stay as they are. |
+
+Both are kept in LNB sessions and display presets (one saved before they existed gives the
+defaults) and show in **Save ▾ ▸ Image**. Like the legends' font size they are not undo steps, but
+they count as unsaved work.
+
 ### XY and 3D panes
 
 Click a pane's legend and choose **XY** or **3D** under **Pane type**, with a trace for each axis
@@ -271,8 +286,9 @@ focus and no menu, dialog or editor is open. Undo steps are:
   back the colors only).
 
 Not undo steps: wheel, pan, double-click, the Timebase box, on/off, scales and centers, signal
-names, line widths and drawing modes, pane moves, pane types and axes, legend settings and the
-layout. Opening a notebook or an LNB session starts a new history.
+names, line widths and drawing modes, pane moves, pane types and axes, legend settings, the
+display options (**Display ▾**) and the layout. Opening a notebook or an LNB session starts a new
+history.
 
 ### Keyboard
 
@@ -286,6 +302,11 @@ keyboard (drawing a zoom area or an annotation needs a pointer):
 - In an editor or a legend's settings, `Enter` applies (also on a check box, a radio button or a
   closed list) and `Esc` closes it without changes. Moving the focus out of it with `Tab` or
   `Shift`+`Tab` closes it too, and the focus goes back to its box or legend.
+- **Display ▾** follows **Layout** in the `Tab` order; `Enter` or `Space` opens it with the focus on
+  the font in use. The arrow keys choose another font, `Tab` goes to **Grid dots**, where the arrow
+  keys move 5 % at a time, `Page Up`/`Page Down` 10 % and `Home`/`End` go to 0 % and 100 %; each
+  change shows at once. `Enter`, `Esc` or `Tab` out of it closes it, and the focus goes back to the
+  button.
 - The tool keys, `Ctrl+D`/`⌘D` (duplicate the selected annotation) and Undo/Redo: see
   [Annotations](#annotations) and [Undo and redo](#undo-and-redo). Like the tool keys, `Ctrl`/`⌘`
   with Z, Y or D follows the physical key.
@@ -294,8 +315,8 @@ keyboard (drawing a zoom area or an annotation needs a pointer):
 
 | Save ▾ | What you get |
 |---|---|
-| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own time windows, zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
-| **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size and the language. Open it with **Open ▾ ▸ Display preset…**. |
+| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own time windows, zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
+| **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size, the display options (font and grid dots) and the language. Open it with **Open ▾ ▸ Display preset…**. |
 | **Data (.mat, .dat, original files)…** | The export dialog (below). |
 | **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |
 
@@ -346,8 +367,8 @@ say so, they stay blank until it is restored, and **Save ▾ ▸ Image** says wh
 - Run locally (`localhost` or `127.0.0.1`), the page loads no analytics.
 - Fonts and libraries (Pretendard, MathJax for math, three.js for 3D panes, only once a 3D pane
   opens) come from the jsDelivr CDN. These requests carry nothing from your files. fflate, which
-  writes the ZIP files of **Save ▾ ▸ Data**, is served from this site (`vendor/`, see
-  [vendor/README.md](vendor/README.md)).
+  writes the ZIP files of **Save ▾ ▸ Data**, and New Computer Modern, the LaTeX font of
+  **Display ▾**, are served from this site (`vendor/`, see [vendor/README.md](vendor/README.md)).
 - The browser's local storage keeps only your language, the last display preset you saved or
   opened, and the last 8 trace colors you applied.
 - A saved LNB session contains the notebook's file name, size and a fingerprint (a hash of its first
@@ -414,11 +435,12 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | 14 | Save ▾ ▸ Image (PNG, 2×). | The PNG matches the screen, XY and 3D panes and strip included (without the 3D view buttons, the read-outs and empty axis slots). |
 | 15 | Save ▾ ▸ Data (.mat, .dat, original files)…: `.mat`, `.dat`, original files; current view and full record. | The files open in MATLAB or SciPy; several files come as one ZIP. A trace range over 256 MiB of samples asks for Current view instead. |
 | 16 | Save ▾ ▸ LNB session; reload, open the notebook, Open ▾ ▸ LNB session. | Layout, scales, names, the timebase window, own time windows, zoom traces, XY and 3D panes and annotations come back. |
-| 17 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. Then open a third notebook. | Colors, line widths, layout, legend font size and language are applied, and the Layout menu shows the new layout. The third notebook opens with the preset applied and a note that says so. |
+| 17 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. Then open a third notebook. | Colors, line widths, layout, legend font size, display options and language are applied, and the Layout menu shows the new layout. The third notebook opens with the preset applied and a note that says so. |
 | 18 | Switch to 한국어; reload. | The menus, tabs, editors and dialogs are in Korean (instrument terms such as Timebase stay as on the scope); the choice is kept. |
 | 19 | Open several `.trc` files at once. | They open together as one notebook. |
 | 20 | Without the mouse: `Tab` through the legends, the annotations (arrow keys), the trace boxes and power buttons and the Timebase box; `Enter` on a trace box, choose another **Pane**, `Enter`. | Each stop shows a red focus ring; the trace moves; `Tab` or `Shift`+`Tab` out of an editor closes it. |
 | 21 | Draw an arrow, then drop another notebook; **Cancel**; drop it again and **Discard**. | O‘ahu asks first; Cancel keeps the notebook and the arrow, Discard opens the other one. |
+| 22 | **Display ▾**: choose each font; drag **Grid dots** to 0 %, 50 % and 100 %; Save ▾ ▸ Image; Save ▾ ▸ LNB session, change both, open the session. | Every text on the panes (legends, labels, texts with Korean and math, XY and 3D labels) changes font at once, the menus do not; the dotted division lines fade and go, the frame and center axes stay; the PNG shows the same; the session brings both back. |
 
 ## Development
 

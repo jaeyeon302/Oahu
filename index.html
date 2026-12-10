@@ -172,6 +172,11 @@
           <div class="scope-actions">
             <label class="scope-layout"><span data-i18n="scope.layout">Layout</span>
               <select id="scope-layout"></select></label>
+            <!-- Display options of all panes (js/main.js; popover: js/trace-editor.js openDisplayEditor). -->
+            <div class="scope-display">
+              <button type="button" class="scope-display-button" id="scope-display" aria-haspopup="dialog" aria-expanded="false"
+                      disabled title="Display options of all panes: font and grid dots" data-i18n-title="display.buttonTitle"><span data-i18n="display.button">Display</span><span class="menu-caret" aria-hidden="true">▾</span></button>
+            </div>
           </div>
         </div>
         <div class="scope-root" id="scope-root"></div>

@@ -14,8 +14,11 @@
 //                         legend. Opened by clicking the legend.
 //   openZoomEditor()      a zoom area dragged on a pane (R15): the waveforms to zoom and the time
 //                         pane to show them in (XY and 3D panes are listed but cannot be chosen).
-// Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing. Only one popover
-// is open at a time.
+//   openDisplayEditor()   the display options of all panes (Scope toolbar ▸ Display ▾): the font of
+//                         the text on the panes and the grid dots' opacity, applied at once.
+// Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing (the Display
+// options have neither: each change applies at once, Escape or Enter closes). Only one popover is
+// open at a time.
 
 import { parseMath, inlineSvgNow } from './textbox.js';
 import {
@@ -83,11 +86,12 @@ export function openEditor() {
 /**
  * Where a popover of size {w, h} goes next to its anchor (viewport px, {left, top, right, bottom}):
  * above it (placement 'below': below it first), else on the other side, else beside it (right,
- * then left) so the anchor stays in sight, else as low as the viewport allows. Kept 4 px inside
- * the viewport {width, height}.
+ * then left) so the anchor stays in sight, else as low as the viewport allows. Above or below it,
+ * its left edge is the anchor's (align 'end': its right edge is the anchor's, for a button at the
+ * right end of a toolbar). Kept 4 px inside the viewport {width, height}.
  * @returns {{left:number, top:number}}
  */
-export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, placement = 'above') {
+export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, placement = 'above', align = 'start') {
   const M = 4, G = 6;
   const x = (left) => Math.max(M, Math.min(left, vw - w - M));
   const y = (top) => Math.max(M, Math.min(top, vh - h - M));
@@ -95,7 +99,7 @@ export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, pl
   const below = anchor.bottom + G;
   const sides = [[above >= M, above], [below + h <= vh - M, below]];
   if (placement === 'below') sides.reverse();
-  for (const [fits, top] of sides) if (fits) return { left: x(anchor.left), top };
+  for (const [fits, top] of sides) if (fits) return { left: x(align === 'end' ? anchor.right - w : anchor.left), top };
   if (anchor.right + G + w <= vw - M) return { left: anchor.right + G, top: y(anchor.top) };
   if (anchor.left - G - w >= M) return { left: anchor.left - G - w, top: y(anchor.top) };
   return { left: x(anchor.left), top: Math.max(M, vh - h - M) };
@@ -104,6 +108,18 @@ export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, pl
 /** True when two rectangles {left, top, right, bottom} share some area. */
 function overlaps(a, b) {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+/**
+ * Submit a popover's form from a key (Enter on a radio button, a closed list, a slider), as Enter
+ * in a text field does: its submit handler runs. form.requestSubmit only came with Safari 16, so
+ * Safari 15 gets a cancelable submit event instead (each handler here calls preventDefault; such an
+ * event never sends the form anyway). The popovers have no constraints for the browser to check.
+ */
+export function submitForm(form) {
+  if (typeof form.requestSubmit === 'function') { form.requestSubmit(); return; }
+  const { Event } = form.ownerDocument.defaultView;
+  form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 }
 
 /**
@@ -132,7 +148,7 @@ function mountPopover(o, form, first, info) {
     const vw = doc.documentElement.clientWidth || win.innerWidth;
     const vh = doc.documentElement.clientHeight || win.innerHeight;
     const { left, top } = popoverPlacement(anchor, { w: form.offsetWidth, h: form.offsetHeight },
-      { width: vw, height: vh }, o.placement);
+      { width: vw, height: vh }, o.placement, o.align);
     const host = o.container.getBoundingClientRect();
     form.style.left = `${left - host.left - o.container.clientLeft}px`;
     form.style.top = `${top - host.top - o.container.clientTop}px`;
@@ -160,7 +176,7 @@ function mountPopover(o, form, first, info) {
   let composing = false;
   form.addEventListener('compositionstart', () => { composing = true; });
   form.addEventListener('compositionend', () => { composing = false; });
-  form.querySelector('[data-act="cancel"]').addEventListener('click', () => close());
+  form.querySelector('[data-act="cancel"]')?.addEventListener('click', () => close()); // (Display: none)
   let tabbing = false; // a Tab key is moving the focus now: it leaves by keyboard
   form.addEventListener('keydown', (e) => {
     e.stopPropagation(); // keep scope/annotation shortcuts out of the form
@@ -175,7 +191,7 @@ function mountPopover(o, form, first, info) {
     // so does Enter on the form itself: Safari (WebKit) does not focus a check box, radio button or
     // button that is clicked, the form (tabIndex -1) gets the focus instead.
     const choice = /^(checkbox|radio)$/.test(e.target.type) || (e.target.type === 'select-one' && !e.defaultPrevented);
-    if (e.key === 'Enter' && (choice || e.target === form)) { e.preventDefault(); form.requestSubmit(); }
+    if (e.key === 'Enter' && (choice || e.target === form)) { e.preventDefault(); submitForm(form); }
   });
   const outside = (e) => {
     if (form.contains(e.target) || o.anchorElement?.contains(e.target)) return;
@@ -900,7 +916,7 @@ export function openZoomEditor(o) {
   select.value = String(o.target >= 0 && o.target < o.paneCount ? o.target : 0);
   // Enter on the closed list applies, as in a text field (an open list takes its own keys).
   select.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitForm(form); }
   });
 
   const error = form.querySelector('.trace-editor-error');
@@ -923,5 +939,98 @@ export function openZoomEditor(o) {
 
   const first = boxes.find((b) => b.checked) ?? boxes[0] ?? select;
   const handle = mountPopover(o, form, first, { kind: 'zoom' });
+  return handle;
+}
+
+/**
+ * Display options of all panes (Scope tab toolbar ▸ Display ▾): the font of the text drawn on the
+ * panes (radio buttons) and the opacity of their dotted division lines (a slider in steps of
+ * gridDotsRange.step %). No Apply and no Cancel: a choice is applied at once (onPaneFont), and so
+ * is every step of the slider while it is dragged or moved with the keys (onGridDots). Escape, Enter,
+ * a press outside or the focus leaving close it.
+ * @param {Object} o
+ * @param {HTMLElement} o.container       element to position the popover in (position: relative)
+ * @param {DOMRect} o.anchor              the Display button (viewport coordinates)
+ * @param {HTMLElement} [o.anchorElement] the Display button: pressing it does not close the popover
+ *        (its own click does: the host toggles it)
+ * @param {'above'|'below'} [o.placement]
+ * @param {'start'|'end'} [o.align]       'end': right-aligned with the button
+ * @param {string[]} o.paneFonts          the font names, in order ('sans', 'latex', 'times')
+ * @param {string} o.paneFont             the one in use
+ * @param {number} o.gridDots             % in use
+ * @param {{min:number, max:number, step:number}} o.gridDotsRange
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(name:string) => void} o.onPaneFont
+ * @param {(percent:number) => void} o.onGridDots
+ * @param {() => void} [o.onClose]   it closed and the focus is to go back (to the button)
+ * @param {() => void} [o.onClosed]  it closed
+ * @returns {{kind:'display', close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
+ *   reposition: (anchor: DOMRect) => void}}
+ */
+export function openDisplayEditor(o) {
+  const doc = o.container.ownerDocument;
+  const { min, max, step } = o.gridDotsRange;
+  const id = 'display-editor';
+  const form = doc.createElement('form');
+  form.className = 'trace-editor display-editor';
+  form.noValidate = true;
+  form.setAttribute('role', 'dialog');
+  form.setAttribute('aria-labelledby', `${id}-title`);
+  form.innerHTML = `
+    <p class="trace-editor-title" id="${id}-title" data-k="display.title"></p>
+    <fieldset class="display-fonts" aria-describedby="${id}-font-note">
+      <legend data-k="display.font"></legend>${o.paneFonts.map((name) => `
+      <label class="trace-editor-check"><input type="radio" name="paneFont" value="${name}"><span></span></label>`).join('')}
+      <p class="trace-editor-hint" id="${id}-font-note" data-k="display.fontNote"></p>
+    </fieldset>
+    <div class="display-dots">
+      <label for="${id}-dots" data-k="display.gridDots"></label>
+      <div class="display-dots-row">
+        <input id="${id}-dots" name="gridDots" type="range" min="${min}" max="${max}" step="${step}">
+        <output for="${id}-dots" aria-hidden="true"></output>
+      </div>
+    </div>`;
+  for (const node of form.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
+
+  const radios = [...form.querySelectorAll('input[name="paneFont"]')];
+  for (const r of radios) r.nextElementSibling.textContent = o.t(`display.font.${r.value}`);
+  const current = radios.find((r) => r.value === o.paneFont) ?? radios[0];
+  current.checked = true;
+  let font = current.value;
+  form.addEventListener('change', (e) => {
+    if (e.target.name !== 'paneFont' || !e.target.checked || e.target.value === font) return;
+    font = e.target.value;
+    o.onPaneFont(font);
+  });
+
+  const slider = form.gridDots;
+  const output = form.querySelector('output');
+  const show = (v) => {
+    const text = o.t('display.percent', { value: v });
+    output.textContent = text;
+    slider.setAttribute('aria-valuetext', text);
+  };
+  slider.value = String(o.gridDots);
+  let dots = Number(slider.value); // the browser keeps it on a step within the range
+  show(dots);
+  // 'input': every step while the thumb is dragged or moved with the arrow, Page and Home/End keys.
+  slider.addEventListener('input', () => {
+    const v = Number(slider.value);
+    if (!Number.isFinite(v) || v === dots) return;
+    dots = v;
+    show(v);
+    o.onGridDots(v);
+  });
+  // Enter closes it there too, as on a radio button (mountPopover).
+  slider.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitForm(form); }
+  });
+
+  // Everything is applied already: submitting (Enter) only closes it, the focus back on the button.
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    handle.close();
+  });
+  const handle = mountPopover(o, form, current, { kind: 'display' });
   return handle;
 }

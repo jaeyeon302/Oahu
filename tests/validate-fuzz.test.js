@@ -35,6 +35,14 @@ import { isZoomName, zoomNumber, canOwnWindow } from '../js/zoom.js';
 /** Trace line modes (presets traces.<n>.mode, sessions lineModes, patches lineMode), or null. */
 const LINE_MODES = presetModule.LINE_MODES ?? null;
 /**
+ * The Display options (paneFont, gridDots in presets, sessions and patches: the font on the panes
+ * and the grid dots' opacity, display-options.js), or null.
+ */
+const DISPLAY = presetModule.PANE_FONT_NAMES ? {
+  fonts: presetModule.PANE_FONT_NAMES, font: presetModule.DEFAULT_PANE_FONT, dots: presetModule.DEFAULT_GRID_DOTS,
+  isDots: (v) => Number.isInteger(v) && v >= 0 && v <= 100 && v % 5 === 0 && !Object.is(v, -0),
+} : null;
+/**
  * Whether the session validator knows zooms[i].follow (R15 stage 2: a zoom trace that follows the
  * global view). Before that it keeps follow as an unknown field, so a bad value stays.
  */
@@ -191,7 +199,7 @@ const KEYS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty
   'from', 'to', 'at', 'box', 'space', 'pane', 'trace', 't', 'v', 'width', 'heads', 'fill', 'axis', 'text',
   'fontSize', 'hidden', 'boxed', 'stacked', 'dash', 'unit', 'legendArrangements', 'windows', 'zooms', 'source',
   'window', 'home', 'frame', 'alias', 'Zc1', 'Zc2', 'zc2', 'C16', 'C17', 'k'.repeat(200), 'panes', 'z', 'mode',
-  'range', 'chosenPanes', 'panesAside', 'chosen'];
+  'range', 'chosenPanes', 'panesAside', 'chosen', 'paneFont', 'gridDots'];
 
 const PRESET_SCHEMAS = ['oahu.preset/1', ' oahu.preset/1 ', 'oahu.preset/01', 'oahu.preset/2', 'oahu.preset/0',
   'oahu.preset/99999999999999999999', 'OAHU.preset/1', 'oahu.Preset/1', 'oahu.preset/1x', 'oahu.preset/-1',
@@ -252,6 +260,8 @@ const BOUNDARIES = {
   language: ['en', 'ko', 'EN', ' ko', 'fr', '', null],
   defaultLayout: ['1x1', '4x1', '16x16', '17x1', '0x1', '4X1', ' 2×2 ', '04x02', '1x1x1', '100x1', null],
   legendFontSize: [7, 8, 24, 25, 12.5, '12', -0, null],
+  paneFont: ['sans', 'latex', 'times', 'Times', ' latex', 'serif', '', 0, null, '__proto__'],
+  gridDots: [0, -0, 5, 50, 95, 100, 105, -5, 3, 2.5, 100.0000001, '50', Infinity, NaN, null],
   fontSize: [5, 6, 7, 8, 72, 73, 96, 97, 8.5, '8'],
   lineWidth: [0.24, 0.25, 16, 16.01, -0, '1'],
   width: [0, -0, 5e-324, -1, 1e308, '2'],
@@ -498,6 +508,7 @@ const PRESET_DOCS = [
   () => ({ schema: 'oahu.preset/1', name: 'My lab default', language: 'en',
     traces: { C1: { color: '#00DBDB', lineWidth: 1.25 } }, defaultLayout: '4x1' }),
   () => ({ schema: 'oahu.preset/1', name: 'Bench 3', language: 'ko', defaultLayout: '2x2', legendFontSize: 18,
+    paneFont: 'latex', gridDots: 35,
     traces: { C1: { color: '#00DBDB', lineWidth: 1 }, C2: { color: '#CCCC00', lineWidth: 2.5, mode: 'dots' },
       F1: { color: '#FF0080', lineWidth: 1 }, TP01: { color: '#336699', lineWidth: 16 } } }),
   () => ({ schema: ' oahu.preset/1 ', name: ' 실험실 기본 ', defaultLayout: ' 2×2 ', markers: { size: 3 }, traces: {
@@ -514,6 +525,7 @@ const SESSION_DOCS = [
     colors: { C1: '#00DBDB', C2: '#CCCC00', F1: '#FF0080', TP01: '#336699' }, lineWidths: { C1: 2 },
     frames: { C1: { center: 0, perDiv: 0.5 }, C2: { center: -1.5, perDiv: 2 } }, view: { tStart: -5e-3, tEnd: 5e-3 },
     zeroLevels: [0, 2], legendCorners: { 0: 'tl', 2: 'br' }, legendFontSize: 15, annotations: annotationDoc(),
+    paneFont: 'times', gridDots: 0,
     plot3d: clone(CAMERA), aliases: { C1: 'V_{in}' }, legendArrangements: { 0: '2xN', 3: '1xN' },
     lineModes: { C1: 'dots', F1: 'line' },
     panes: { 1: { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' }, 3: { kind: 'xyz', x: 't', y: 'C1', z: 'F1', range: 'all' } },
@@ -771,6 +783,10 @@ function checkPresetValue(v) {
   expect(v.defaultLayout === null || isLayout(v.defaultLayout), code, () => `defaultLayout ${brief(v.defaultLayout)}`);
   expect(!Object.hasOwn(v, 'legendFontSize') || isFontSize(v.legendFontSize), code,
     () => `legendFontSize ${brief(v.legendFontSize)}`);
+  if (DISPLAY) {
+    expect(!Object.hasOwn(v, 'paneFont') || DISPLAY.fonts.includes(v.paneFont), code, () => `paneFont ${brief(v.paneFont)}`);
+    expect(!Object.hasOwn(v, 'gridDots') || DISPLAY.isDots(v.gridDots), code, () => `gridDots ${brief(v.gridDots)}`);
+  }
 }
 
 const isPaneList = (v, count) => Array.isArray(v) &&
@@ -848,6 +864,10 @@ function checkSessionValue(v) {
   if (v.legendCorners !== null) checkCorners(v.legendCorners, panes, code);
   expect(v.legendFontSize === null || isFontSize(v.legendFontSize), code,
     () => `legendFontSize ${brief(v.legendFontSize)}`);
+  if (DISPLAY) {
+    expect(v.paneFont === null || DISPLAY.fonts.includes(v.paneFont), code, () => `paneFont ${brief(v.paneFont)}`);
+    expect(v.gridDots === null || DISPLAY.isDots(v.gridDots), code, () => `gridDots ${brief(v.gridDots)}`);
+  }
   expect(v.annotations !== undefined && v.plot3d !== undefined, code, 'annotations or plot3d undefined');
   if (v.legendArrangements !== null) checkCorners(v.legendArrangements, panes, code, 'legendArrangements', LEGEND_ARRANGEMENTS);
   expect(v.panes === null || paneKindsOk(v.panes, panes, isTraceName), code, () => `panes ${brief(v.panes)}`);
@@ -882,11 +902,24 @@ function paneKindsOk(map, count, isName) {
 // ---------------------------------------------------------------------------------------------
 // Properties of applyPreset / applySession patches (property 2) and of the round trip (property 3)
 
-// lineMode: line modes (lines track); paneKind: the session's pane kinds (panes track).
-const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf'];
+// lineMode: line modes (lines track); paneKind: the session's pane kinds (panes track); paneFont
+// and gridDots: the Display options.
+const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf', 'paneFont', 'gridDots'];
 const SESSION_PATCH_KEYS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame', 'grid', 'view',
   'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize', 'alias', 'window', 'zooms', 'paneKind',
-  'chosenPane', 'paneKindsAside'];
+  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots'];
+
+/**
+ * The Display options of a patch: always there, the file's (validated) or the defaults (a file
+ * saved before they existed).
+ */
+function checkDisplayPatch(patch, file, code) {
+  if (!DISPLAY) return;
+  expect(patch.paneFont === (file.paneFont ?? DISPLAY.font) && DISPLAY.fonts.includes(patch.paneFont), code,
+    () => `paneFont ${brief(patch.paneFont)} for ${brief(file.paneFont)}`);
+  expect(patch.gridDots === (file.gridDots ?? DISPLAY.dots) && DISPLAY.isDots(patch.gridDots), code,
+    () => `gridDots ${brief(patch.gridDots)} for ${brief(file.gridDots)}`);
+}
 
 const isZoomOf = (state) => (n) => Object.hasOwn(state.zoom ?? {}, n);
 /** The file's own traces: keys of state.color that are not zoom traces. */
@@ -931,6 +964,7 @@ function checkPresetPatch(patch, preset, state) {
   const font = Object.hasOwn(patch, 'legendFontSize');
   expect(font === Object.hasOwn(preset, 'legendFontSize') && (!font || patch.legendFontSize === preset.legendFontSize),
     code, 'legendFontSize');
+  checkDisplayPatch(patch, preset, code);
   const layout = !!preset.defaultLayout;
   expect(Object.hasOwn(patch, 'grid') === layout && Object.hasOwn(patch, 'paneOf') === layout, code, 'layout');
   if (patch.grid) {
@@ -1001,6 +1035,7 @@ function checkSessionPatch(patch, session, state) {
   if (patch.legendCorners) checkCorners(patch.legendCorners, count, code);
   expect(Object.hasOwn(patch, 'legendFontSize') === !!session.legendFontSize &&
     (!patch.legendFontSize || isFontSize(patch.legendFontSize)), code, 'legendFontSize');
+  checkDisplayPatch(patch, session, code);
   expect(Object.hasOwn(patch, 'legendArrangements') === !!session.legendArrangements, code, 'legendArrangements');
   if (patch.legendArrangements) {
     checkCorners(patch.legendArrangements, count, code, 'legendArrangements', LEGEND_ARRANGEMENTS);
@@ -1133,7 +1168,7 @@ function checkBothValidators(input, kind, stats, before = snap(input)) {
 }
 
 const FILES = [undefined, { name: 'run 12.lnb', size: 123456789, fingerprint: FP }, { name: 'C1.trc', size: 5 }];
-const PRESET_FIELDS = ['name', 'language', 'traces', 'defaultLayout', 'legendFontSize'];
+const PRESET_FIELDS = ['name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'paneFont', 'gridDots'];
 
 function checkPreset(input, rng, stats) {
   const before = snap(input);
@@ -1168,6 +1203,10 @@ function checkPreset(input, rng, stats) {
     if (saved.name !== (base ? v.name : '') || saved.language !== lang) throw lost('name or language');
     if (v.defaultLayout && saved.defaultLayout !== v.defaultLayout) throw lost('defaultLayout');
     if (Object.hasOwn(v, 'legendFontSize') && saved.legendFontSize !== v.legendFontSize) throw lost('legendFontSize');
+    // The Display options: the preset's, or the defaults it gave.
+    if (DISPLAY && (saved.paneFont !== (v.paneFont ?? DISPLAY.font) || saved.gridDots !== (v.gridDots ?? DISPLAY.dots))) {
+      throw lost('paneFont or gridDots');
+    }
     for (const [n, e] of Object.entries(v.traces)) {
       const s = saved.traces[n];
       if (Object.hasOwn(state.color, n)) {
@@ -1253,6 +1292,9 @@ function checkSession(input, rng, stats) {
     if (v.grid && (saved.grid?.rows !== v.grid.rows || saved.grid?.cols !== v.grid.cols)) throw lost('grid');
     if (v.view && (saved.view?.tStart !== v.view.tStart || saved.view?.tEnd !== v.view.tEnd)) throw lost('view');
     if (v.legendFontSize && saved.legendFontSize !== v.legendFontSize) throw lost('legendFontSize');
+    if (DISPLAY && (saved.paneFont !== (v.paneFont ?? DISPLAY.font) || saved.gridDots !== (v.gridDots ?? DISPLAY.dots))) {
+      throw lost('paneFont or gridDots');
+    }
     if (v.zeroLevels && json(saved.zeroLevels) !== json(v.zeroLevels.filter((p) => p < count))) {
       throw lost('zeroLevels');
     }

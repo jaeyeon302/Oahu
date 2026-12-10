@@ -1,10 +1,15 @@
 /* Oscilloscope view (js/scope.js). White plots, MAUI-like descriptor strip. */
 .panel-scope { display: flex; flex-direction: column; gap: 8px; }
-/* Hint on the left; the annotation tools right-aligned, next to the Layout control. */
-.scope-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 16px; }
-.scope-hint { margin: 0 auto 0 0; font-size: 12px; }
+/* Hint on the left; the annotation tools right-aligned, next to the Layout control. The controls
+   are placed first, from the right (row-reverse; order: Layout and Display, then the tools), so
+   they keep one row together. The hint takes the width left beside them and wraps there (two
+   lines, e.g. in English at 1366 px, are no taller than the buttons: the panes stay put), or,
+   with less than 32em left, gets a row of its own above them (wrap-reverse). On screen the order
+   is still the document's: hint, tools, Layout, Display. */
+.scope-toolbar { display: flex; flex-flow: row-reverse wrap-reverse; align-items: center; justify-content: flex-start; gap: 8px 16px; }
+.scope-hint { order: 2; flex: 1 1 32em; margin: 0; font-size: 12px; line-height: 1.125; }
 .scope-actions { display: flex; align-items: center; gap: 12px; }
-.annotate-tools { display: flex; flex-wrap: wrap; gap: 4px; }
+.annotate-tools { order: 1; display: flex; flex-wrap: wrap; gap: 4px; }
 .annotate-tools .tool { font: inherit; font-size: 12px; padding: 4px 8px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
 .annotate-tools .tool[aria-pressed="true"] { background: #212121; color: #fff; border-color: #212121; }
 .annotate-tools .tool:disabled { color: #a0a0a0; cursor: default; }
@@ -14,6 +19,15 @@
 .scope-layout { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .scope-layout select { font: inherit; padding: 4px 6px; border: 1px solid #8a8a8a; border-radius: 0; background: #fff; }
 .scope-layout select:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+/* Display ▾ (js/main.js): looks like the Layout list beside it; its popover is placed in .scope-display. */
+.scope-display { position: relative; }
+.scope-display-button {
+  display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; padding: 4px 8px;
+  border: 1px solid #8a8a8a; border-radius: 0; background: #fff; color: #212121; cursor: pointer;
+}
+.scope-display-button[aria-expanded="true"] { background: #212121; border-color: #212121; color: #fff; }
+.scope-display-button:disabled { color: #a0a0a0; border-color: #d5d5d5; cursor: default; }
+.scope-display-button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 /* Notebook facts at the very bottom, about 7.5 pt. */
 .nb-footer { margin: 8px 0 0; font-size: 10px; line-height: 1.4; color: #707070; font-variant-numeric: tabular-nums; }
 /* Two classes so this wins over `.scope { height: 100% }` below (the view adds .scope to the root). */
@@ -133,6 +147,17 @@
 .legend-font-row input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .legend-font-row input[type="number"]::-webkit-inner-spin-button,
 .legend-font-row input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+
+/* Display options (js/trace-editor.js openDisplayEditor): the font as radio buttons, the grid dots'
+   opacity as a slider with its value. */
+.display-editor { width: 250px; }
+.trace-editor .display-fonts { gap: 4px; }
+.trace-editor .display-fonts input[type="radio"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: #212121; }
+.display-dots { display: grid; gap: 3px; }
+.trace-editor .display-dots > label { display: block; }
+.display-dots-row { display: flex; align-items: center; gap: 8px; }
+.trace-editor .display-dots-row input[type="range"] { flex: 1 1 auto; min-width: 0; margin: 0; padding: 0; border: 0; accent-color: #212121; }
+.display-dots-row output { flex: 0 0 auto; min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
 
 /* Zoom dialog (js/trace-editor.js openZoomEditor): one check box per waveform of the pane, in a
    list with thin lines that scrolls when long, then the pane to show the zooms in. */
