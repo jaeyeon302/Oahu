@@ -3,7 +3,8 @@
 //   - a click opens a menu (not hover); while one is open, moving the pointer onto another menu
 //     button of the group opens that one instead
 //   - the button has aria-haspopup="menu" and aria-expanded; the list is role="menu" with
-//     role="menuitem" items (aria-disabled items can be reached but do nothing)
+//     role="menuitem" items, or "menuitemcheckbox" ones with aria-checked (a 3D pane's view
+//     menu, xyzpane.js); aria-disabled items can be reached but do nothing
 //   - ArrowDown / ArrowUp / Home / End move between items, ArrowLeft / ArrowRight go to the
 //     neighbouring menu, Enter / Space activate (items are buttons), Escape closes and returns the
 //     focus to the button, Tab leaves the menu (and closes it), a press outside closes it
@@ -11,6 +12,9 @@
 
 /** @type {{close: (o?: {restoreFocus?: boolean}) => void}|null} */
 let current = null;
+
+/** The items of a menu. */
+const ITEM = '[role="menuitem"], [role="menuitemcheckbox"]';
 
 /** Whether a menu of any group is open (e.g. to keep tool shortcuts out while it is). */
 export function isMenuOpen() {
@@ -29,14 +33,14 @@ export function isMenuOpen() {
 export function createMenus(entries, o = {}) {
   const doc = entries[0].button.ownerDocument;
   let openIndex = -1;
-  const items = (i) => [...entries[i].menu.querySelectorAll('[role="menuitem"]')];
+  const items = (i) => [...entries[i].menu.querySelectorAll(ITEM)];
   const disabled = (item) => item.getAttribute('aria-disabled') === 'true';
 
   for (const { button, menu } of entries) {
     button.setAttribute('aria-haspopup', 'menu');
     button.setAttribute('aria-expanded', 'false');
     menu.hidden = true;
-    for (const item of menu.querySelectorAll('[role="menuitem"]')) item.tabIndex = -1;
+    for (const item of menu.querySelectorAll(ITEM)) item.tabIndex = -1;
   }
 
   function focusItem(i, which) {
@@ -86,7 +90,7 @@ export function createMenus(entries, o = {}) {
       if (e.pointerType !== 'touch' && openIndex >= 0 && openIndex !== i) open(i);
     });
     menu.addEventListener('click', (e) => {
-      const item = e.target.closest('[role="menuitem"]');
+      const item = e.target.closest(ITEM);
       if (!item || !menu.contains(item)) return;
       if (disabled(item)) { item.focus({ preventScroll: true }); return; }
       close({ restoreFocus: true });

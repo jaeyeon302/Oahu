@@ -298,6 +298,65 @@ export function camerasOf(v) {
 
 // ---- XY pane geometry -------------------------------------------------------------------------
 
+/** Distance (CSS px) between the plot area of an XY or 3D pane and what is drawn beside it. */
+export const PLOT_GAP = 4;
+/**
+ * How much larger (plotArea's measure) a plot must be with a box in a column at the pane's side
+ * than with all boxes in bands across the pane, to take the column (a wide, low pane).
+ */
+export const SIDE_GAIN = 1.25;
+
+/**
+ * Where the legend of an XY or 3D pane may go (CSS px; layout.js legendLayout lays it out in a
+ * corner of this rect): the pane, so that the legend keeps all its lines (its caption and notes;
+ * the plot area leaves it out, plotArea), without `reserve` px at the top on the side opposite the
+ * legend's corner when the legend is at the top (a 3D pane's view menu, xyzpane.js).
+ * @param {{x:number, y:number, w:number, h:number}} rect   the pane
+ * @param {string} corner   'tl' | 'tr' | 'bl' | 'br'
+ * @param {{reserve?:number}} [o]
+ */
+export function legendRoom(rect, corner, { reserve = 0 } = {}) {
+  const top = corner !== 'bl' && corner !== 'br';
+  const cut = top ? Math.max(0, Math.min(reserve, rect.w - 1)) : 0;
+  return { x: corner === 'tl' ? rect.x : rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h };
+}
+
+/**
+ * Plot area of an XY or 3D pane (CSS px): the pane without the boxes the app draws over it (its
+ * legend, a 3D pane's toolbar), PLOT_GAP px away from them, so that none of them covers the plot.
+ * Each box is left out with a band across the pane at its top or bottom (the half its middle is
+ * in), or with a column at its left or right side; of these, the largest plot by `measure`
+ * (default its area; a 3D pane: what sets the size of its box, xyzpane.js), a column only
+ * when it makes the plot SIDE_GAIN times larger (a wide, low pane), so that the plot keeps the
+ * pane's width when it can. The pane itself without boxes; never less than 1 px wide or high.
+ * @param {{x:number, y:number, w:number, h:number}} rect   the pane
+ * @param {({x:number, y:number, w:number, h:number}|null)[]} boxes
+ * @param {{measure?: (a:{w:number, h:number}) => number}} [o]
+ * @returns {{x:number, y:number, w:number, h:number}}
+ */
+export function plotArea(rect, boxes, { measure = (a) => a.w * a.h } = {}) {
+  const list = boxes.filter((b) => b && b.w > 0 && b.h > 0);
+  const right = rect.x + rect.w, end = rect.y + rect.h;
+  let best = null, bestScore = -Infinity;
+  // Bit i of `sides`: box i in a column (else a band); 0 first, so that a tie keeps the bands.
+  for (let sides = 0; sides < 1 << list.length; sides++) {
+    let x0 = rect.x, x1 = right, y0 = rect.y, y1 = end;
+    list.forEach((b, i) => {
+      if (sides & (1 << i)) {
+        if (b.x + b.w / 2 < rect.x + rect.w / 2) x0 = Math.max(x0, b.x + b.w + PLOT_GAP);
+        else x1 = Math.min(x1, b.x - PLOT_GAP);
+      } else if (b.y + b.h / 2 < rect.y + rect.h / 2) y0 = Math.max(y0, b.y + b.h + PLOT_GAP);
+      else y1 = Math.min(y1, b.y - PLOT_GAP);
+    });
+    x0 = Math.min(x0, right - 1);
+    y0 = Math.min(y0, end - 1);
+    const a = { x: x0, y: y0, w: Math.min(right, Math.max(x1, x0 + 1)) - x0, h: Math.min(end, Math.max(y1, y0 + 1)) - y0 };
+    const score = measure(a) / (sides ? SIDE_GAIN : 1);
+    if (score > bestScore) { best = a; bestScore = score; }
+  }
+  return best;
+}
+
 /** Size of an axis slot (CSS px); smaller panes get smaller slots. */
 const SLOT = { w: 150, h: 22, inset: 6 };
 

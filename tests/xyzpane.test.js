@@ -2,7 +2,7 @@ import { test, assert } from './harness.js';
 import {
   TIME_AXIS, paneKindsOf, keepPaneTraces, setPaneKind, assignAxis, defaultXYZAxes, xyzPlan, xyzSlots, slotAt, camerasOf,
 } from '../js/panes.js';
-import { xyzData, XYZ_MAX_POINTS, I18N, wheelInit } from '../js/xyzpane.js';
+import { xyzData, XYZ_MAX_POINTS, I18N, wheelInit, pressInit, toolbarPlace } from '../js/xyzpane.js';
 import { I18N as PLOT3D_I18N } from '../js/plot3d.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
 
@@ -70,6 +70,30 @@ test('xyz: slots X, Y, Z side by side at the bottom, inside the pane, hit-tested
   assert.equal(slotAt(r, r.x + r.w / 2, r.y + r.h / 2, 'xyz'), null);
   const tiny = xyzSlots({ x: 0, y: 0, w: 90, h: 40 });
   assert.ok(tiny.z.x + tiny.z.w <= 90 && tiny.x.x >= 0, JSON.stringify(tiny));
+});
+
+test('xyz: the toolbar goes at the top, beside the legend when its row fits there, else the view menu', () => {
+  const r = { x: 10, y: 20, w: 870, h: 340 };
+  const sizes = { bar: { w: 300, h: 18 }, more: { w: 50, h: 18 } };
+  // Legend at the top right, 350 px wide: the row fits on its left.
+  const tr = { x: 10 + 870 - 4 - 350, y: 24, w: 350, h: 38 };
+  assert.deepEqual(toolbarPlace(r, tr, sizes, 'tl'), { compact: false, x: 14, y: 24, w: 300, h: 18 });
+  // A wider legend: the view menu instead (the legend left room for it).
+  const wide = { x: 10 + 870 - 4 - 600, y: 24, w: 600, h: 38 };
+  assert.deepEqual(toolbarPlace(r, wide, sizes, 'tl'), { compact: true, x: 14, y: 24, w: 50, h: 18 });
+  // Legend at the top left: the toolbar at the top right.
+  const tl = { x: 14, y: 24, w: 350, h: 38 };
+  assert.deepEqual(toolbarPlace(r, tl, sizes, 'tr'), { compact: false, x: 10 + 870 - 4 - 300, y: 24, w: 300, h: 18 });
+  // Never over the legend.
+  for (const [box, side] of [[tr, 'tl'], [wide, 'tl'], [tl, 'tr']]) {
+    const at = toolbarPlace(r, box, sizes, side);
+    assert.ok(at.x + at.w <= box.x || at.x >= box.x + box.w, JSON.stringify([at, box]));
+  }
+  // Legend at the bottom (or none): the row across the top when the pane is wide enough.
+  const bottom = { x: 500, y: 300, w: 350, h: 38 };
+  assert.equal(toolbarPlace(r, bottom, sizes, 'tl').compact, false);
+  assert.equal(toolbarPlace(r, null, sizes, 'tl').compact, false);
+  assert.equal(toolbarPlace({ ...r, w: 250 }, null, sizes, 'tl').compact, true, 'a narrow pane');
 });
 
 test('xyz: data: a helix from sine, cosine and a ramp; other time bases are interpolated', () => {
@@ -159,4 +183,20 @@ test('xyz: a wheel turn forwarded to the 3D canvas keeps its amounts and keys an
   assert.equal(init.clientX, 120);
   assert.equal(init.shiftKey, true);
   assert.ok(!Object.hasOwn(init, 'target'));
+});
+
+test('xyz: a press around the plot is copied for its canvas: the same pointer, buttons, place and keys', () => {
+  const e = {
+    pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 2, buttons: 2, clientX: 40, clientY: 12,
+    screenX: 140, screenY: 112, shiftKey: true, ctrlKey: false, width: 1, height: 1, pressure: 0.5, target: {}, deltaY: 3,
+  };
+  const init = pressInit(e);
+  assert.equal(init.bubbles, false, 'the press itself goes on up');
+  assert.equal(init.cancelable, true);
+  // OrbitControls captures this pointer (pointerId) and starts from this place.
+  for (const k of ['pointerId', 'pointerType', 'isPrimary', 'button', 'buttons', 'clientX', 'clientY', 'shiftKey', 'ctrlKey']) {
+    assert.equal(init[k], e[k], k);
+  }
+  assert.ok(!Object.hasOwn(init, 'target') && !Object.hasOwn(init, 'deltaY'));
+  assert.ok(!Object.hasOwn(pressInit({ pointerId: 1 }), 'altKey'), 'only the fields the event has');
 });

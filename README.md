@@ -99,13 +99,19 @@ assigned to it and show again when you choose **Time**.
   After a wheel turn or pan in the time panes, the 3D line follows once the window stops changing.
 - In a 3D pane, drag to rotate, use the wheel or a middle-drag to zoom, right-drag or
   `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
-  finger rotates, two fingers zoom and pan, a double-tap goes back). These move only the 3D view,
-  not the time window; with a drawing tool, the wheel and double-click still act on the 3D view.
-  Point at the line to read the values of the nearest point. The buttons at its top (under the
-  legend when a small pane has no room beside it): **XY**, **XZ**, **YZ** and **ISO** views,
-  **Perspective** (off: orthographic), **Dots**, **1:1** (the same scale on all three axes, when
-  they share a unit) and **All** (instead of the time window, the whole time range that all its
-  traces cover; of a sequence trace, its first segment).
+  finger rotates, two fingers zoom and pan, a double-tap goes back). This works anywhere in the
+  pane; off the plot, the wheel zooms about its middle. These move only the 3D view, not the time
+  window; with a drawing tool, the wheel and double-click still act on the 3D view.
+  Point at the line to read the values of the nearest point. The buttons at its top, beside the
+  legend (in a narrow pane, one **View ▾** menu holds them): **XY**, **XZ**, **YZ** and **ISO**
+  views, **Perspective** (off: orthographic), **Dots**, **1:1** (the same scale on all three
+  axes, when they share a unit) and **All** (instead of the time window, the whole time range
+  that all its traces cover; of a sequence trace, its first segment). Until you move it, each
+  view is framed so that the axis labels fit, again when the pane changes size. In a very small
+  pane the labels that do not fit are left out.
+- In XY and 3D panes the legend and the 3D buttons have room of their own beside the plot, so they
+  never cover it: a strip above the plot (below it for a legend in a bottom corner), or in a wide,
+  low pane a column at its side.
 - Of a sequence (segmented) trace, XY and 3D panes use the first segment only; the legend says so.
 - 3D panes use three.js, which is loaded the first time a 3D pane opens.
 - Pane types stay with their panes when the layout changes; a pane that disappears gets its type

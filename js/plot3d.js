@@ -14,6 +14,10 @@ const FOV = 35;
 const ORTHO_HEIGHT = 4;
 const MIN_ORTHO_DISTANCE = 4;
 const HOVER_RADIUS = 8;
+const FIT_PAD = 4;          // px between the framed box with its labels and the view's edges
+const LABEL_LINE = 12;      // px a line of label text takes (FONT)
+const LABEL_GAP = 2;        // px at least between two label texts side by side
+const LABEL_TEXT = 10;      // px high a label's digits and letters are (FONT), for its overlaps
 const REFINE_LIMIT = 10000;
 const VIEWS = {
   xy: [POLE, -Math.PI / 2],
@@ -213,6 +217,77 @@ export function distanceFromViewHeight(viewHeight, fovDeg) {
   return viewHeight / (2 * Math.tan(fovDeg * DEG / 2));
 }
 
+/**
+ * View height of a framing (pure): `base`, or larger (the box smaller) up to `most` x `base` so
+ * that the box and its labels fit the view. `fit(viewHeight)` says 'fit', 'over' (something
+ * sticks out) or 'lost' (the box is so small that an axis loses its labels); a larger height goes
+ * from 'over' to 'fit' to 'lost'. The smallest height that fits (bisected to `steps` halvings);
+ * `base` when none does (the labels cannot all fit the view: the box keeps its size, and the
+ * labels that do not fit are left out).
+ * @param {number} base
+ * @param {(viewHeight:number) => ('fit'|'over'|'lost')} fit
+ */
+export function fitViewHeight(base, fit, { most = 2, steps = 16 } = {}) {
+  if (fit(base) !== 'over') return base;
+  let lo = base, hi = base * most;
+  let state = fit(hi);
+  if (state === 'over') return base;
+  for (let k = 0; k < steps; k++) {
+    const mid = (lo + hi) / 2;
+    const at = fit(mid);
+    if (at === 'over') lo = mid;
+    else { hi = mid; state = at; }
+  }
+  return state === 'fit' ? hi : base;
+}
+
+/**
+ * The rectangle {x0, y0, x1, y1} around points ({x, y}) and centred texts ({x, y, w}: the middle of
+ * a line `lineHeight` px high and w px wide).
+ */
+export function extentOf(points, texts, lineHeight = 0) {
+  const e = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+  const add = (x0, y0, x1, y1) => {
+    e.x0 = Math.min(e.x0, x0); e.y0 = Math.min(e.y0, y0);
+    e.x1 = Math.max(e.x1, x1); e.y1 = Math.max(e.y1, y1);
+  };
+  for (const p of points) add(p.x, p.y, p.x, p.y);
+  for (const t of texts) add(t.x - t.w / 2, t.y - lineHeight / 2, t.x + t.w / 2, t.y + lineHeight / 2);
+  return e;
+}
+
+/**
+ * The least move (px) that brings the span lo..hi inside 0..size, `pad` px from its ends; one
+ * longer than the room is centred. The part keep[0]..keep[1] of it (the box without its labels)
+ * stays inside whatever the rest does; when that part alone is longer than the room, it is
+ * centred.
+ */
+export function shiftInto(lo, hi, size, pad = 0, keep = [lo, hi]) {
+  if (!(hi >= lo)) return 0;
+  const [k0, k1] = keep;
+  if (!(k1 >= k0)) return shiftInto(lo, hi, size, pad);
+  if (k1 - k0 > size - 2 * pad) return size / 2 - (k0 + k1) / 2;
+  const move = hi - lo > size - 2 * pad ? size / 2 - (lo + hi) / 2
+    : lo < pad ? pad - lo : hi > size - pad ? size - pad - hi : 0;
+  return Math.min(size - pad - k1, Math.max(pad - k0, move));
+}
+
+/**
+ * Columns of the hovered point's read-out (pure): its lines (`widths` px wide, `lineHeight` px
+ * apart) in one column when they fit `height` px with `pad` px above and below, else in as many
+ * columns as needed (a short view), `gap` px apart, top to bottom then left to right.
+ * @returns {{rows:number, cols:number, colWidths:number[], w:number, h:number}}  w and h without
+ *          the padding
+ */
+export function readoutLayout(widths, height, { lineHeight = 15, pad = 5, gap = 12 } = {}) {
+  const n = widths.length;
+  const fit = Math.max(1, Math.floor((height - 2 * pad) / lineHeight));
+  const cols = Math.max(1, Math.ceil(n / fit));
+  const rows = Math.ceil(n / cols);
+  const colWidths = Array.from({ length: cols }, (_, c) => Math.max(0, ...widths.slice(c * rows, (c + 1) * rows)));
+  return { rows, cols, colWidths, w: colWidths.reduce((a, b) => a + b, 0) + gap * (cols - 1), h: rows * lineHeight };
+}
+
 function validateData(data) {
   if (!data || !(data.t instanceof Float64Array) || data.t.length < 2 ||
       typeof data.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(data.color) ||
@@ -394,6 +469,9 @@ export async function createPlot3D({
   const perspective = new THREE.PerspectiveCamera(FOV, 1, 1e-4, 1e6);
   ortho.up.set(0, 0, 1);
   perspective.up.set(0, 0, 1);
+  // Copies posed by framedPose to try view heights without moving the view.
+  const fitOrtho = ortho.clone();
+  const fitPerspective = perspective.clone();
   const viewProjection = new THREE.Matrix4();
   const screenProjection = new THREE.Matrix4();
   const offset = new THREE.Vector3();
@@ -432,6 +510,11 @@ export async function createPlot3D({
   let hovered = null;
   let touch = null;
   let lastTap = null;
+  // The view (VIEWS) the camera is framed for (framedPose) until a gesture moves it: framed again
+  // when the canvas's size, the data or the box changes (reframe). Kept in the camera state
+  // (getState `framed`), so that a view mounted again or a session opened in another window is
+  // framed for its own size.
+  let framing = 'iso';
 
   function translate(key, fields) {
     return t(`plot3d.${key}`).replace(/\{(\w+)\}/g, (match, name) => fields[name] ?? match);
@@ -459,6 +542,7 @@ export async function createPlot3D({
         : viewHeightFromDistance(Math.hypot(horizontal, offset.z), FOV),
       equalAspect: options.equalAspect,
       drawMode: options.drawMode,
+      ...(framing ? { framed: framing } : {}),
     };
   }
 
@@ -501,6 +585,7 @@ export async function createPlot3D({
     const position = camera.position.clone();
     const orientation = camera.quaternion.clone();
     controls = new OrbitControls(camera, canvas);
+    canvas.style.cursor = originalCursor; // (OrbitControls sets 'auto', over the page's own cursor)
     controls.target.fromArray(target);
     camera.position.copy(position);
     camera.quaternion.copy(orientation);
@@ -523,6 +608,8 @@ export async function createPlot3D({
       queueState();
     });
     controls.addEventListener('change', () => {
+      // The user moved the camera (a press alone does not): it stays where they leave it.
+      if (gesture) framing = null;
       damping = true;
       stateChanged();
       render();
@@ -616,6 +703,7 @@ export async function createPlot3D({
     rebuildGuides();
     updateTrajectory(true, true);
     clearHover();
+    reframe(); // new labels
     render();
   }
 
@@ -636,6 +724,7 @@ export async function createPlot3D({
     }
     if (remap) rebuildGuides();
     if (remap || reduce || modeChanged) updateTrajectory(reduce, remap);
+    if (projectionChanged || remap) reframe();
     if (projectionChanged || remap || modeChanged) stateChanged();
     if (projectionChanged || remap || reduce || modeChanged) render();
   }
@@ -644,6 +733,9 @@ export async function createPlot3D({
     validateState(state);
     const before = getState();
     transition = null;
+    // A framed camera (an older state has no `framed`, an unknown one counts as none) is framed
+    // again for this view's size.
+    framing = typeof state.framed === 'string' && Object.hasOwn(VIEWS, state.framed) ? state.framed : null;
     const remap = options.equalAspect !== state.equalAspect;
     const modeChanged = options.drawMode !== state.drawMode;
     options = {
@@ -656,6 +748,7 @@ export async function createPlot3D({
     applyPose(state);
     if (remap) rebuildGuides();
     if (remap || modeChanged) updateTrajectory(false, remap);
+    if (framing) applyPose(framedPose(framing));
     stateChanged();
     render();
   }
@@ -663,20 +756,89 @@ export async function createPlot3D({
   function cancelTransition() {
     if (!transition) return;
     transition = null;
+    framing = null; // left half-way
     stateChanged();
   }
 
+  /** `cam` (fitOrtho or fitPerspective) at `pose` for a view of aspect `aspect`, as applyPose would. */
+  function poseCamera(cam, { target, azimuth, polar, viewHeight }, aspect) {
+    const phi = Math.max(POLE, Math.min(Math.PI - POLE, polar));
+    const distance = cam === fitOrtho ? 4 * MIN_ORTHO_DISTANCE : distanceFromViewHeight(viewHeight, FOV);
+    const radius = distance * Math.sin(phi);
+    cam.position.set(target[0] + radius * Math.cos(azimuth), target[1] + radius * Math.sin(azimuth),
+      target[2] + distance * Math.cos(phi));
+    cam.lookAt(target[0], target[1], target[2]);
+    if (cam === fitOrtho) {
+      cam.left = -ORTHO_HEIGHT * aspect / 2;
+      cam.right = ORTHO_HEIGHT * aspect / 2;
+      cam.zoom = ORTHO_HEIGHT / viewHeight;
+    } else {
+      cam.aspect = aspect;
+    }
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+  }
+
+  /**
+   * The camera pose of view `name`: the box in the middle, as large as before in a large view;
+   * in a small one smaller, so that the box, its tick labels and axis titles (fixed px) fit inside
+   * the view (fitViewHeight), FIT_PAD px from its edges, and moved as little as needed to bring
+   * them in (the target leaves the box's centre then: shiftInto). In a view too small for that
+   * (the box would have to be less than half as large, or an axis would lose its labels), the box
+   * as large as before, inside the view, and moved to bring in as many labels as it can: the
+   * others are left out (labelLayout `inside`).
+   */
   function framedPose(name) {
     const [polar, azimuth] = VIEWS[name];
-    const aspect = canvas.clientWidth / (canvas.clientHeight || 1) || 1;
-    const viewHeight = 2.7 * Math.hypot(...BOX_EXTENTS) / Math.min(1, aspect);
-    return { target: [0, 0, 0], polar, azimuth, viewHeight };
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const aspect = w / (h || 1) || 1;
+    const pose = { target: [0, 0, 0], polar, azimuth, viewHeight: 2.7 * Math.hypot(...BOX_EXTENTS) / Math.min(1, aspect) };
+    if (!(w > 0 && h > 0)) return pose;
+    const cam = options.projection === 'perspective' ? fitPerspective : fitOrtho;
+    const widths = new Map();
+    base.font = FONT;
+    const measure = (text) => {
+      if (!widths.has(text)) widths.set(text, base.measureText(text).width);
+      return widths.get(text);
+    };
+    const corners = [];
+    for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) corners.push([x * extents[0], y * extents[1], z * extents[2]]);
+    let labeled = -1; // axes with labels at the base framing
+    const extentAt = (viewHeight) => {
+      poseCamera(cam, { ...pose, viewHeight }, aspect);
+      const labels = labelLayout(w, h, cam, measure);
+      const box = corners.map((c) => project(c, w, h, cam));
+      return { labels, box: extentOf(box, []), e: extentOf(box, labels.texts, LABEL_LINE) };
+    };
+    pose.viewHeight = fitViewHeight(pose.viewHeight, (viewHeight) => {
+      const { labels, e } = extentAt(viewHeight);
+      if (labeled < 0) labeled = labels.axes;
+      if (labels.axes < labeled) return 'lost';
+      return e.x1 - e.x0 <= w - 2 * FIT_PAD && e.y1 - e.y0 <= h - 2 * FIT_PAD ? 'fit' : 'over';
+    });
+    // Move the view (its target, in the screen's plane) so that the labels are inside, the box
+    // in any case.
+    const { e, box } = extentAt(pose.viewHeight);
+    const scale = h / pose.viewHeight; // px per unit at the target
+    const right = -shiftInto(e.x0, e.x1, w, FIT_PAD, [box.x0, box.x1]) / scale;
+    const up = shiftInto(e.y0, e.y1, h, FIT_PAD, [box.y0, box.y1]) / scale;
+    const m = cam.matrixWorld.elements; // columns: the camera's right, up
+    pose.target = [0, 1, 2].map((i) => right * m[i] + up * m[4 + i]);
+    return pose;
+  }
+
+  /** The camera framed again for its view (framing) when nothing has moved it. */
+  function reframe() {
+    if (!framing || transition) return;
+    applyPose(framedPose(framing));
+    stateChanged();
   }
 
   function setView(name, { animate = true } = {}) {
     if (!Object.hasOwn(VIEWS, name)) throw new TypeError('Unknown plot view.');
     const from = getState();
     const to = framedPose(name);
+    framing = name;
     reconnectControls(from.target);
     if (animate) {
       const delta = to.azimuth - from.azimuth;
@@ -698,8 +860,8 @@ export async function createPlot3D({
     const { from, to, turn, start } = transition;
     const progress = Math.max(0, (now - start) / 300);
     if (progress >= 1) {
-      applyPose(to);
       transition = null;
+      applyPose(framing ? framedPose(framing) : to); // (the view may have changed size meanwhile)
       stateChanged();
       return;
     }
@@ -738,8 +900,8 @@ export async function createPlot3D({
       0, 0, pixelWidth, pixelHeight);
   }
 
-  function project([x, y, z], w, h) {
-    labelPoint.set(x, y, z).project(camera);
+  function project([x, y, z], w, h, cam = camera) {
+    labelPoint.set(x, y, z).project(cam);
     return {
       x: (1 + labelPoint.x) * w / 2,
       y: (1 - labelPoint.y) * h / 2,
@@ -747,29 +909,25 @@ export async function createPlot3D({
     };
   }
 
-  function drawLabels(context, w, h) {
-    context.font = FONT;
-    context.fillStyle = TEXT_COLOR;
-    if (data?.title) {
-      context.textAlign = 'left';
-      context.textBaseline = 'top';
-      context.fillText(translate('title', { title: data.title }), 8, 8, Math.max(1, w - 16));
-    }
-    if (!axes) return;
-
-    const center = project([0, 0, 0], w, h);
-    context.textAlign = 'center';
-    context.textBaseline = 'middle';
-    context.strokeStyle = EDGE_COLOR;
-    context.lineWidth = 1;
-    // Tick label boxes of the axes drawn so far: two axes whose end ticks meet at a box corner
-    // label it once (their labels would print over each other, e.g. "6" and "6" as "66").
-    const placed = [];
+  /**
+   * Tick marks ([x0, y0, x1, y1]) and texts ({text, x, y, w}: centred on x, y, w px wide) of the
+   * axes in a w x h px view through `cam`, texts measured by `measure`, and how many axes have
+   * their title: drawLabels draws them, framedPose keeps them inside the view. A text that would
+   * touch one laid out before it is left out (the titles go first; in a small view every other
+   * tick label goes, or a title that would run into another one), and with `inside` one that is
+   * not wholly inside the view (rather than cut by its edge).
+   */
+  function labelLayout(w, h, cam, measure, { inside = false } = {}) {
+    const marks = [];
+    const texts = [];
+    const ticks = [];
+    const titles = [];
+    if (!axes) return { marks, texts, axes: 0 };
+    const center = project([0, 0, 0], w, h, cam);
     for (let axis = 0; axis < 3; axis++) {
-      const mine = [];
       const candidates = edges[axis].map(([start, end]) => {
-        const a = project(start, w, h);
-        const b = project(end, w, h);
+        const a = project(start, w, h, cam);
+        const b = project(end, w, h, cam);
         return { start, a, b, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
       }).filter(({ a, b }) => Math.abs(a.z) <= 1 && Math.abs(b.z) <= 1);
       candidates.sort(axis === 2
@@ -789,29 +947,64 @@ export async function createPlot3D({
       const info = axes[axis];
       let tickExtent = 0;
       const point = start.slice();
-      context.beginPath();
+      const mine = [];
       for (let i = 0; i < info.ticks.values.length; i++) {
         point[axis] = mapValue(info, info.ticks.values[i], extents[axis]);
-        const tick = project(point, w, h);
+        const tick = project(point, w, h, cam);
         const label = translate('tick', { value: info.tickText[i] });
-        const half = (Math.abs(nx) * context.measureText(label).width + Math.abs(ny) * 11) / 2;
+        const width = measure(label);
+        const half = (Math.abs(nx) * width + Math.abs(ny) * 11) / 2;
         tickExtent = Math.max(tickExtent, half);
-        context.moveTo(tick.x, tick.y);
-        context.lineTo(tick.x + 4 * nx, tick.y + 4 * ny);
-        const lx = tick.x + (8 + half) * nx, ly = tick.y + (8 + half) * ny;
-        const lw = context.measureText(label).width / 2;
-        const box = [lx - lw, ly - 6, lx + lw, ly + 6];
-        if (!placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) context.fillText(label, lx, ly);
-        mine.push(box);
+        marks.push([tick.x, tick.y, tick.x + 4 * nx, tick.y + 4 * ny]);
+        mine.push({ text: label, x: tick.x + (8 + half) * nx, y: tick.y + (8 + half) * ny, w: width });
       }
-      placed.push(...mine);
-      context.stroke();
+      ticks.push(...mine.splice(0, 1), ...mine.splice(-1, 1), ...mine);
       const unit = info.displayUnit;
       const title = translate(unit ? 'axisUnit' : 'axis', { label: info.label, unit });
-      const titleHalf = (Math.abs(nx) * context.measureText(title).width + Math.abs(ny) * 11) / 2;
+      const titleWidth = measure(title);
+      const titleHalf = (Math.abs(nx) * titleWidth + Math.abs(ny) * 11) / 2;
       const spacing = 14 + 2 * tickExtent + titleHalf;
-      context.fillText(title, x + spacing * nx, y + spacing * ny);
+      titles.push({ text: title, x: x + spacing * nx, y: y + spacing * ny, w: titleWidth });
     }
+    // Boxes of the texts laid out so far, LABEL_GAP px wider on each side: two axes whose end ticks
+    // meet at a box corner label it once (their labels would print over each other, e.g. "6" and
+    // "6" as "66"), and the tick labels of an axis do not run together ("-4-2024"). An axis's end
+    // ticks go first: they show its range when the others do not all fit.
+    const taken = [];
+    const place = (t) => {
+      const box = [t.x - t.w / 2 - LABEL_GAP, t.y - LABEL_TEXT / 2, t.x + t.w / 2 + LABEL_GAP, t.y + LABEL_TEXT / 2];
+      if (taken.some((q) => box[0] < q[2] && box[2] > q[0] && box[1] < q[3] && box[3] > q[1])) return false;
+      if (inside && (t.x - t.w / 2 < 0 || t.x + t.w / 2 > w || t.y - LABEL_LINE / 2 < 0 || t.y + LABEL_LINE / 2 > h)) return false;
+      taken.push(box);
+      texts.push(t);
+      return true;
+    };
+    const labeled = titles.filter(place).length;
+    ticks.forEach(place);
+    return { marks, texts, axes: labeled };
+  }
+
+  function drawLabels(context, w, h) {
+    context.font = FONT;
+    context.fillStyle = TEXT_COLOR;
+    if (data?.title) {
+      context.textAlign = 'left';
+      context.textBaseline = 'top';
+      context.fillText(translate('title', { title: data.title }), 8, 8, Math.max(1, w - 16));
+    }
+    if (!axes) return;
+    const { marks, texts } = labelLayout(w, h, camera, (text) => context.measureText(text).width, { inside: true });
+    context.strokeStyle = EDGE_COLOR;
+    context.lineWidth = 1;
+    context.beginPath();
+    for (const [x0, y0, x1, y1] of marks) {
+      context.moveTo(x0, y0);
+      context.lineTo(x1, y1);
+    }
+    context.stroke();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    for (const text of texts) context.fillText(text.text, text.x, text.y);
   }
 
   function clearHover() {
@@ -877,8 +1070,10 @@ export async function createPlot3D({
         lines.push(translate('series', { label: axis.label, value: formatSI(info[AXES[i]], axis.unit) }));
       }
     });
-    const boxWidth = Math.min(width - 2, 12 + Math.max(...lines.map((line) => visible.measureText(line).width)));
-    const boxHeight = Math.min(height - 2, lines.length * 15 + 10);
+    // In a short view its lines go side by side (readoutLayout), each line kept whole.
+    const box = readoutLayout(lines.map((line) => visible.measureText(line).width), height - 2);
+    const boxWidth = Math.min(width - 2, 12 + box.w);
+    const boxHeight = Math.min(height - 2, box.h + 10);
     if (boxWidth <= 12 || boxHeight <= 10) return;
     const left = Math.min(width - boxWidth - 1, Math.max(1, pointer.x + 12));
     const top = Math.min(height - boxHeight - 1, Math.max(1, pointer.y + 12));
@@ -890,9 +1085,12 @@ export async function createPlot3D({
     visible.fillStyle = TEXT_COLOR;
     visible.textAlign = 'left';
     visible.textBaseline = 'middle';
-    const lineHeight = (boxHeight - 10) / lines.length;
-    lines.forEach((line, i) => {
-      visible.fillText(line, left + 6, top + 5 + (i + 0.5) * lineHeight, boxWidth - 12);
+    let column = left + 6;
+    box.colWidths.forEach((colWidth, c) => {
+      lines.slice(c * box.rows, (c + 1) * box.rows).forEach((line, i) => {
+        visible.fillText(line, column, top + 5 + (i + 0.5) * 15, Math.max(1, left + boxWidth - 6 - column));
+      });
+      column += colWidth + 12;
     });
   }
 
@@ -925,6 +1123,7 @@ export async function createPlot3D({
     if (width && height) sizeCamera(width / height);
     screenValid = false;
     sceneDirty = true;
+    if (width && height) reframe();
   }
 
   function drawFrame(now) {
@@ -1094,6 +1293,15 @@ export async function createPlot3D({
     overlayDirty = true;
     scheduleFrame();
   }, listenerOptions);
+  // The wheel and a middle drag zoom toward the pointer over the plot, and about the view's middle
+  // when they come from around it (xyzpane.js passes the pane's on to the canvas): toward a point
+  // beside the plot the view would slide away.
+  const aim = (event) => {
+    const r = canvas.getBoundingClientRect();
+    controls.zoomToCursor = event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom;
+  };
+  canvas.addEventListener('wheel', aim, { ...listenerOptions, passive: true, capture: true });
+  canvas.addEventListener('pointerdown', aim, { ...listenerOptions, capture: true });
   canvas.addEventListener('pointerdown', (event) => {
     cancelTransition();
     if (event.pointerType !== 'touch') return;

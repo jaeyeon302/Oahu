@@ -7,6 +7,11 @@
 // slots descriptors are dropped on and the read-out of the point under the pointer, and builds the
 // "Pane type" section of the legend settings.
 //
+// Plot area: the pane without its legend (panes.js plotArea: a band across the pane at its top, or
+// at its bottom for a legend in a bottom corner; in a wide, low pane a column at its side), so
+// that the legend never covers the curve. The grid, the curve, the read-out's points and the axis
+// slots are in that area.
+//
 // Time window: the X trace's (its own window, else the global view). X is the master whose sample
 // instants are plotted, and its window is what the wheel and pan change in the pane; alignedSeries
 // clips it to the range both traces cover. Traces whose horizontal units differ (a time trace and
@@ -27,7 +32,7 @@ import { horizontalUnit, sameAxis } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
 import {
   PANE_KINDS, SELECTABLE_PANE_KINDS, PANE_AXES, TIME_AXIS, paneKindOf, xySlots, slotAt, nearestPoint, xyToPane, formatValue,
-  defaultXYAxes, defaultXYZAxes, createLoadGate,
+  defaultXYAxes, defaultXYZAxes, createLoadGate, plotArea,
 } from './panes.js';
 import { hexToRgba } from './plot.js';
 import { lineStyleOf, dotSize } from './line-style.js';
@@ -54,6 +59,8 @@ const MUTED = '#707070';
  * @param {() => string[]} o.names              every trace name
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(size:number) => string} o.font      overlay font of a size
+ * @param {(p:number) => ({x:number,y:number,w:number,h:number}|null)} [o.legendBox]  pane p's legend
+ *        as last drawn (CSS px, like the pane rects), null when none: the plot area keeps clear of it
  */
 export function createXYPanes(o) {
   const { ctx, state } = o;
@@ -66,6 +73,9 @@ export function createXYPanes(o) {
   const kindOf = (p) => paneKindOf(state.paneKind, p);
   const isXY = (p) => kindOf(p).kind === 'xy';
   const known = (n) => typeof n === 'string' && o.names().includes(n);
+
+  /** Plot area of XY pane p in its pane rect: without its legend (panes.js plotArea). */
+  const areaOf = (p, rect) => plotArea(rect, [o.legendBox?.(p) ?? null]);
 
   /** X and Y names of an XY pane (null when unassigned or not a trace of the notebook). */
   function axes(p) {
@@ -97,9 +107,12 @@ export function createXYPanes(o) {
     return pair;
   }
 
-  /** Draw the XY curve of pane p (the grid is drawn by the scope). */
-  function draw(p, rect) {
-    const pair = pairsOf(p);
+  /**
+   * Draw the XY curve of pane p in its plot area (the scope draws the grid there, xy.area).
+   * `pair`: this frame's pairs when the scope asked for them already (xy.pairs, before the legend
+   * that notes them).
+   */
+  function draw(p, rect, pair = pairsOf(p)) {
     const { x, y } = axes(p);
     const fx = x && state.frame[x], fy = y && state.frame[y];
     if (!pair || !fx || !fy) return;
@@ -107,7 +120,7 @@ export function createXYPanes(o) {
     // drawn as dots or the pane's "Draw dots" is on (the trace's dot size, 2 px at width 1).
     const style = lineStyleOf(state, y);
     const dots = kindOf(p).mode === 'points' || style.mode === 'dots' ? dotSize(style.width) : 0;
-    drawXY(o.renderer, rect, pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots, style });
+    drawXY(o.renderer, areaOf(p, rect), pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots, style });
   }
 
   /**
@@ -159,7 +172,7 @@ export function createXYPanes(o) {
   function drawOverlay(p, rect, v) {
     const { x, y } = axes(p);
     const names = { x, y };
-    const slots = xySlots(rect);
+    const slots = xySlots(areaOf(p, rect));
     ctx.save();
     ctx.beginPath();
     ctx.rect(rect.x, rect.y, rect.w, rect.h);
@@ -206,7 +219,7 @@ export function createXYPanes(o) {
     const fx = x && state.frame[x], fy = y && state.frame[y];
     if (!pair || !fx || !fy || !(hover.index < pair.xs.length)) return;
     const i = hover.index;
-    const { px, py } = xyToPane(rect, fx, fy, pair.xs[i], pair.ys[i]);
+    const { px, py } = xyToPane(areaOf(p, rect), fx, fy, pair.xs[i], pair.ys[i]);
     ctx.strokeStyle = '#212121';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -246,7 +259,7 @@ export function createXYPanes(o) {
       const pair = cache.get(p)?.pair;
       const { x, y } = axes(p);
       const fx = x && state.frame[x], fy = y && state.frame[y];
-      const i = pair && fx && fy ? nearestPoint(pair, rect, fx, fy, px, py) : -1;
+      const i = pair && fx && fy ? nearestPoint(pair, areaOf(p, rect), fx, fy, px, py) : -1;
       if (i >= 0) next = { pane: p, index: i };
     }
     const changed = (hover?.pane ?? -1) !== (next?.pane ?? -1) || (hover?.index ?? -1) !== (next?.index ?? -1);
@@ -258,12 +271,16 @@ export function createXYPanes(o) {
     kindOf,
     isXY,
     axes,
+    /** Pairs of XY pane p for this frame (computed, or cached), or null; see draw. */
+    pairs: (p) => pairsOf(p),
+    /** Plot area of XY pane p in its pane rect: the scope draws its grid there. */
+    area: areaOf,
     draw,
     legend,
     drawOverlay,
     hoverAt,
     /** Axis slot of XY pane p at (px, py), or null. */
-    slotAt: (p, rect, px, py) => (isXY(p) ? slotAt(rect, px, py) : null),
+    slotAt: (p, rect, px, py) => (isXY(p) ? slotAt(areaOf(p, rect), px, py) : null),
     /** Traces whose time window an XY pane shows and its wheel/pan/double-click change: [X]. */
     windowTraces: (p) => { const { x } = axes(p); return x ? [x] : []; },
     /** Forget cached pairs and load requests (traces or panes changed). */

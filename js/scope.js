@@ -37,7 +37,7 @@ import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
 } from './descriptors.js';
 import {
-  isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane,
+  isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane, legendRoom,
 } from './panes.js';
 import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
@@ -189,6 +189,7 @@ export function createScopeView(container, o) {
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
     names: () => names,
+    legendBox: (p) => legendBounds[p] ?? null, // its grid and curve keep clear of it
   });
   // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
   const xyz = createXYZPanes({
@@ -199,7 +200,7 @@ export function createScopeView(container, o) {
     progressOf: (n) => progressOf(n),
     names: () => names,
     onEdit: () => o.onTraceChange?.(null),
-    legendBox: (p) => legendBounds[p] ?? null, // the toolbar keeps clear of it
+    legendBox: (p) => legendBounds[p] ?? null, // the toolbar and the view keep clear of it
     aside: () => paneKindsAside,
   });
   let xyDrop = null;        // while a box is dragged: {pane, axis} of the XY/3D axis slot under it (pane -1: none)
@@ -904,16 +905,25 @@ export function createScopeView(container, o) {
     // zoom traces share one tile cache, so their windows must not evict each other's tiles.
     const frameTiles = new Map();
     rs.forEach((r, p) => {
-      if (!glLost) renderer.drawGrid(r, { dotOpacity: gridDots() / 100 });
       const inPane = paneTraces(p);
-      if (xy.isXY(p) && !glLost) xy.draw(p, r);     // an XY pane: Y against X instead of time traces
+      // An XY pane: Y against X instead of time traces. Its pairs first: its legend notes them.
+      const isXY = xy.isXY(p);
+      const pair = isXY ? xy.pairs(p) : null;
+      if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
+      drawLegend(r, p, inPane, dpr);
+      // (The GPU canvas is under the overlay: drawn after the legend, as its plot area needs it.)
+      // A time pane's legend is drawn over its traces; an XY pane's grid and curve keep clear of
+      // it (xypane.js plot area), in the pane's frame.
+      if (!glLost) renderer.drawGrid(isXY ? xy.area(p, r) : r, { dotOpacity: gridDots() / 100 });
+      if (isXY) {
+        if (!glLost) xy.draw(p, r, pair);
+        paneFrame(r, dpr);
+      }
       for (const n of inPane) {
         const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
         if (d && w && !glLost) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles);
       }
-      if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
-      drawLegend(r, p, inPane, dpr);
       const slots = { dragging: xyDrop !== null, hot: xyDrop?.pane === p ? xyDrop.axis : null, exporting, size: legendSize() };
       if (xy.isXY(p)) xy.drawOverlay(p, r, slots);
       else if (xyz.isXYZ(p)) xyz.drawOverlay(p, r, slots);
@@ -937,6 +947,22 @@ export function createScopeView(container, o) {
     syncLegendButtons();
     layer.render();                      // after the legends: stacked labels step around them
     checkFonts();
+  }
+
+  /**
+   * The frame of pane r on the overlay, one device pixel wide on the pixels of a grid's frame
+   * (plot.js drawGrid rounds the pane the same way): an XY pane's grid is framed lower, under its
+   * legend.
+   */
+  function paneFrame(r, dpr) {
+    const x = Math.round(r.x * dpr), y = Math.round(r.y * dpr);
+    const w = Math.round((r.x + r.w) * dpr) - x, h = Math.round((r.y + r.h) * dpr) - y;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.strokeStyle = '#666666';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+    ctx.restore();
   }
 
   // ---- pane legends -------------------------------------------------------------------------
@@ -1137,7 +1163,10 @@ export function createScopeView(container, o) {
       lines.push({ color: state.color[n], runs, tail: value ? ` ${value}` : '' });
     });
     const widths = lines.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0));
-    const box = legendLayout(r, widths, {
+    // An XY or 3D pane's plot keeps clear of its legend (panes.js plotArea), which keeps all its
+    // lines; at the top it leaves room for a 3D pane's view menu (xyzpane.js).
+    const room = special ? legendRoom(r, cornerOf(p), { reserve: xyz.isXYZ(p) ? xyz.menuRoom() : 0 }) : r;
+    const box = legendLayout(room, widths, {
       arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
       gap: size, ellipsisWidth: ctx.measureText('…').width,
     });
@@ -2017,8 +2046,10 @@ export function createScopeView(container, o) {
   let drag = null; // {kind: 'pan', id, x, w, view, own} | {kind: 'zoom', id, pane, start, area}
   let zoomShown = null; // the zoom area drawn ({pane, fx0, fx1, fy0, fy1, ...}): dragged or in its dialog
   // A middle press must not start the browser's autoscroll (Windows) or paste (Linux), on a 3D
-  // view's canvas either (its middle drag dollies the camera).
-  const stageMiddlePress = (e) => e.button === 1 && (onPanes(e) || e.target.classList?.contains('scope-3d-plot'));
+  // view's canvas either (its middle drag dollies the camera), nor around it in its pane (the host,
+  // which passes the press on to the canvas: xyzpane.js).
+  const stageMiddlePress = (e) => e.button === 1 &&
+    (onPanes(e) || ['scope-3d-plot', 'scope-3d'].some((c) => e.target.classList?.contains(c)));
   stage.addEventListener('mousedown', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
   stage.addEventListener('auxclick', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
   // (The drag's moves and release come to the overlay, which captures the pointer.)

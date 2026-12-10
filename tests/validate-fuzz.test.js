@@ -482,8 +482,11 @@ function mutated(rng, doc, max = 4) {
 // Valid documents and realistic scope states (from tests/preset.test.js and tests/annotate.test.js)
 
 const FP = 'a'.repeat(64);
+// Pane 3's camera is framed (plot3d.js getState `framed`: an untouched view, framed again for the
+// window it is opened in).
 const CAMERA = { 0: { v: 1, target: [0, 0, 0], azimuth: 0.5, polar: 1, viewHeight: 2, projection: 'perspective',
-  equalAspect: false, drawMode: 'line' } };
+  equalAspect: false, drawMode: 'line' }, 3: { v: 1, target: [0.1, 0, -0.2], azimuth: -0.785, polar: 0.955, viewHeight: 5.1,
+  projection: 'orthographic', equalAspect: false, drawMode: 'points', framed: 'iso' } };
 const paneAt = (x, y, pane = 0) => ({ space: 'pane', pane, x, y });
 const dataAt = (t, v, trace = 'C1', pane = 0) => ({ space: 'data', pane, trace, t, v });
 // Points not on a waveform in a time pane: a time and a height, in the timebase or a trace's own window.

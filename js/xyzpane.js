@@ -12,8 +12,16 @@
 //                reset (double-click), the hovered point's read-out;
 //   cap canvas   no pointer events: a copy of the overlay's pixels of this pane (its legend and
 //                the X/Y/Z drop slots, which the scope draws there like for other panes);
-//   toolbar      view buttons XY / XZ / YZ / ISO, perspective, dots, equal aspect.
+//   toolbar      view buttons XY / XZ / YZ / ISO, perspective, dots, equal aspect, whole record;
+//   view menu    the same, gathered in one menu button ("View ▾"), when the toolbar's row does
+//                not fit (toolbarPlace).
 // The host is white: the 2D grid the scope draws under it never shows.
+// Nothing covers the plot: the toolbar (or the view menu) is at the top of the pane, beside the
+// legend when the legend is at the top (the legend leaves room for the menu there: menuRoom), and
+// the plot canvas is laid out in the pane's plot area (panes.js plotArea), below them and above a
+// legend at the bottom, or beside them in a wide, low pane. Around the plot, the host passes the
+// pointer's presses, wheel turns and double-clicks on to it. The PNG has the plot at the same
+// place, without the toolbar.
 //
 // Data: the traces are aligned like XY (align.js alignedSeries): the master is the first axis with
 // a trace, its sample instants inside its time window (own window, else the global view; with the
@@ -34,7 +42,10 @@ import { createPlot3D } from './plot3d.js';
 import { formatPerDiv } from './view.js';
 import { horizontalUnit, sameAxis } from './zoom.js';
 import { firstSegmentNote, horizontalAxisName } from './xyview.js';
-import { PANE_AXES, TIME_AXIS, paneKindOf, setPaneKind, xyzPlan, xyzSlots, slotAt, camerasOf, createLoadGate } from './panes.js';
+import {
+  PANE_AXES, TIME_AXIS, paneKindOf, setPaneKind, xyzPlan, xyzSlots, slotAt, camerasOf, createLoadGate, plotArea,
+} from './panes.js';
+import { createMenus } from './menu.js';
 
 /** Most aligned points per 3D pane. */
 export const XYZ_MAX_POINTS = 1000000;
@@ -45,11 +56,15 @@ const RETRY = 500;
 /** ... and this many times per window. */
 const RETRIES = 10;
 const VIEWS = ['xy', 'xz', 'yz', 'iso'];
+const OPTIONS = ['perspective', 'points', 'equal', 'range'];
 const MUTED = '#707070';
 const TEXT = '#212121';
 const DROP = '#178BE9';
 const FRAME = '#666666';   // the pane frame, as plot.js drawGrid draws it around time panes
 const BAR_INSET = 4;       // the 3D toolbar's distance from the pane's edges (scope.css .scope-3d-bar)
+const BAR_GAP = 8;         // ... and from the legend beside it
+const MENU_GUESS = 64;     // width of the view menu button (CSS px) before one was measured
+const PLOT_ASPECT = 1.5;   // a 3D box with its labels around it is about this much wider than high
 const HEX = /^#[0-9a-f]{6}$/i;
 
 export const I18N = {
@@ -66,6 +81,7 @@ export const I18N = {
     'xyz.contextLost': 'Graphics (WebGL) lost: the 3D view comes back when the browser restores it',
     'xyz.imageLost': 'the 3D views cannot be drawn right now: the browser lost their graphics (WebGL) context. Save the image again once they are back.',
     'xyz.toolbar': '3D view',
+    'xyz.more': 'View',
     'xyz.view': 'View the {plane} plane',
     'xyz.viewIso': 'Isometric view',
     'xyz.perspective': 'Perspective',
@@ -90,6 +106,7 @@ export const I18N = {
     'xyz.contextLost': '그래픽(WebGL)을 잃음: 브라우저가 되살리면 3D 보기가 다시 나타남',
     'xyz.imageLost': '브라우저가 그래픽(WebGL) 컨텍스트를 잃어 지금은 3D 보기를 그릴 수 없습니다. 3D 보기가 다시 나타나면 이미지를 다시 저장하세요.',
     'xyz.toolbar': '3D 보기',
+    'xyz.more': '보기',
     'xyz.view': '{plane} 평면 보기',
     'xyz.viewIso': '등각 보기',
     'xyz.perspective': '원근',
@@ -149,17 +166,53 @@ export function xyzData(plan, dataOf, window, o = {}) {
 }
 
 /**
+ * Where a 3D pane's toolbar goes (pure; CSS px like the pane rect): at the top of the pane,
+ * BAR_INSET px from its edges, on the side `side`. The whole row when it fits there: beside the
+ * legend (BAR_GAP px away) when the legend is at the top, else across the pane; otherwise the
+ * view menu button (`compact`), which fits beside the legend (scope.js leaves room for it:
+ * menuRoom).
+ * @param {{x:number, y:number, w:number, h:number}} rect   the pane
+ * @param {{x:number, y:number, w:number, h:number}|null} box   its legend, null when none
+ * @param {{bar:{w:number,h:number}, more:{w:number,h:number}}} sizes   the row's and the menu
+ *        button's natural sizes
+ * @param {'tl'|'tr'} side
+ * @returns {{compact:boolean, x:number, y:number, w:number, h:number}}
+ */
+export function toolbarPlace(rect, box, sizes, side) {
+  const besideLegend = Boolean(box) && box.y + box.h / 2 < rect.y + rect.h / 2;
+  const room = besideLegend
+    ? (side === 'tr' ? rect.x + rect.w - (box.x + box.w) : box.x - rect.x) - BAR_INSET - BAR_GAP
+    : rect.w - 2 * BAR_INSET;
+  const compact = sizes.bar.w > room;
+  const { w, h } = compact ? sizes.more : sizes.bar;
+  return { compact, x: side === 'tr' ? rect.x + rect.w - BAR_INSET - w : rect.x + BAR_INSET, y: rect.y + BAR_INSET, w, h };
+}
+
+/** The fields `keys` of event `e` (those it has) for a copy that does not bubble and can be cancelled. */
+function copyInit(e, keys) {
+  const init = { bubbles: false, cancelable: true, composed: false };
+  for (const k of keys) if (e[k] !== undefined) init[k] = e[k];
+  return init;
+}
+const POSITION = ['clientX', 'clientY', 'screenX', 'screenY', 'button', 'buttons', 'ctrlKey', 'shiftKey', 'altKey', 'metaKey'];
+
+/**
  * WheelEventInit of the copy of wheel event `e` that a 3D view's canvas gets (createXYZPanes
  * wheel): the amounts, position and modifier keys of `e`; it does not bubble (the scope's stage
  * would forward it to the canvas again, without end) and can be cancelled (OrbitControls).
  */
 export function wheelInit(e) {
-  const init = { bubbles: false, cancelable: true, composed: false };
-  for (const k of ['deltaX', 'deltaY', 'deltaZ', 'deltaMode', 'clientX', 'clientY', 'screenX', 'screenY',
-    'button', 'buttons', 'ctrlKey', 'shiftKey', 'altKey', 'metaKey']) {
-    if (e[k] !== undefined) init[k] = e[k];
-  }
-  return init;
+  return copyInit(e, ['deltaX', 'deltaY', 'deltaZ', 'deltaMode', ...POSITION]);
+}
+
+/**
+ * PointerEventInit of the copy of a press `e` around a 3D view's plot (its pane's host) that the
+ * plot's canvas gets: the pointer, its buttons, position and modifier keys; it does not bubble (the
+ * press itself goes on up) and can be cancelled. OrbitControls then captures the pointer: the drag
+ * turns, pans or zooms the view as on the plot.
+ */
+export function pressInit(e) {
+  return copyInit(e, ['pointerId', 'pointerType', 'isPrimary', 'width', 'height', 'pressure', ...POSITION]);
 }
 
 // The app's one THREE.WebGLRenderer for every 3D pane (plot3d.js section 5), made on first use.
@@ -220,6 +273,13 @@ export function createXYZPanes(o) {
     }
   }
   const contextLost = () => views.size > 0 && Boolean(renderer3d?.getContext().isContextLost());
+  let menuWidth = MENU_GUESS;      // the view menu button's, once measured (menuRoom)
+  // An open view menu stays under its button: it closes when the page scrolls or the window
+  // changes size.
+  const closeMenus = () => { for (const view of views.values()) view.menu.close(); };
+  for (const type of ['scroll', 'resize']) {
+    doc.defaultView.addEventListener(type, closeMenus, { capture: true, passive: true, signal: watch.signal });
+  }
 
   const kindOf = (p) => paneKindOf(state.paneKind, p);
   const isXYZ = (p) => kindOf(p).kind === 'xyz';
@@ -252,12 +312,28 @@ export function createXYZPanes(o) {
     cap.className = 'scope-3d-cap';
     cap.setAttribute('aria-hidden', 'true');
     const view = {
-      pane: p, entry: kindOf(p), host, canvas, cap, bar: null, plot: null, error: null,
-      camera: null, shown: null, wait: null, timer: 0, retries: 0, status: null, disposed: false, barSize: null,
+      pane: p, entry: kindOf(p), host, canvas, cap, bar: null, more: null, menu: null, plot: null, error: null,
+      camera: null, shown: null, wait: null, timer: 0, retries: 0, status: null, disposed: false, sizes: null,
+      area: null,
     };
     view.camera = cameras.get(view.entry) ?? null;
-    view.bar = toolbar(view);
-    host.append(canvas, cap, view.bar);
+    toolbar(view);
+    host.append(canvas, cap, view.bar, view.more);
+    // The pane around the plot (beside its legend and toolbar) turns the view too, as the plot
+    // does: a drag (a mouse or pen; a finger there scrolls the page) turns, pans or zooms it, the
+    // wheel zooms it (about its middle: plot3d.js), a double-click resets it.
+    const live = () => canvas.style.visibility !== 'hidden';
+    host.addEventListener('pointerdown', (e) => {
+      if (e.target !== host || e.pointerType === 'touch' || !live()) return;
+      canvas.dispatchEvent(new (doc.defaultView.PointerEvent)('pointerdown', pressInit(e)));
+    });
+    host.addEventListener('contextmenu', (e) => { if (e.target === host && live()) e.preventDefault(); }); // a right drag pans
+    host.addEventListener('wheel', (e) => {
+      if (e.target !== host) return;
+      e.preventDefault();
+      canvas.dispatchEvent(new (doc.defaultView.WheelEvent)('wheel', wheelInit(e)));
+    }, { passive: false });
+    host.addEventListener('dblclick', (e) => { if (e.target === host) view.plot?.reset(); });
     o.overlay.after(host);
     views.set(p, view);
     sharedRenderer()
@@ -284,6 +360,7 @@ export function createXYZPanes(o) {
   function unmount(view) {
     view.disposed = true;
     clearTimeout(view.timer);
+    view.menu.dispose();
     const camera = view.plot ? view.plot.getState() : view.camera;
     if (camera) cameras.set(view.entry, camera);
     view.plot?.dispose();
@@ -296,53 +373,113 @@ export function createXYZPanes(o) {
     try { view.plot.setState(camera); } catch { /* not a camera state: keep the view */ }
   }
 
-  function toolbar(view) {
-    const bar = doc.createElement('div');
-    bar.className = 'scope-3d-bar';
-    bar.setAttribute('role', 'toolbar');
-    const button = (data, onClick) => {
-      const b = doc.createElement('button');
-      b.type = 'button';
-      Object.assign(b.dataset, data);
-      b.addEventListener('click', () => { if (view.plot) { onClick(); syncBar(view); } });
-      bar.append(b);
-      return b;
-    };
-    for (const name of VIEWS) {
-      const b = button({ view: name }, () => view.plot.setView(name));
-      b.textContent = name.toUpperCase();
-    }
-    const option = (key, patch) => button({ option: key }, () => {
-      view.plot.setOptions(patch(view.plot.getState()));
-      o.onEdit?.();
-    });
-    option('perspective', (s) => ({ projection: s.projection === 'perspective' ? 'orthographic' : 'perspective' }));
-    option('points', (s) => ({ drawMode: s.drawMode === 'points' ? 'line' : 'points' }));
-    option('equal', (s) => ({ equalAspect: !s.equalAspect }));
-    // Whole record or the time panes' window: a field of the pane's kind entry (kept in sessions).
-    button({ option: 'range' }, () => {
+  /** A view button or menu item of pane `view` was used: `data` is its data-view or data-option. */
+  function act(view, data) {
+    if (!view.plot) return;
+    const name = data.view, k = data.option;
+    if (name) view.plot.setView(name);
+    else if (k === 'range') {
+      // Whole record or the time panes' window: a field of the pane's kind entry (kept in sessions).
       const e = kindOf(view.pane);
       state.paneKind = setPaneKind(state.paneKind, view.pane, { ...e, range: e.range === 'all' ? 'view' : 'all' });
       o.schedule();
       o.onEdit?.();
-    });
-    return bar;
+    } else {
+      const s = view.plot.getState();
+      view.plot.setOptions(k === 'perspective' ? { projection: s.projection === 'perspective' ? 'orthographic' : 'perspective' }
+        : k === 'points' ? { drawMode: s.drawMode === 'points' ? 'line' : 'points' }
+          : { equalAspect: !s.equalAspect });
+      o.onEdit?.();
+    }
+    syncBar(view);
   }
 
-  /** Toolbar texts (language), corner, pressed and enabled states. */
+  /**
+   * The toolbar (a row of buttons) and the view menu (one button whose menu has the same actions,
+   * js/menu.js: keyboard and pointer like the File menus); one of them is shown (layout).
+   */
+  function toolbar(view) {
+    const bar = doc.createElement('div');
+    bar.className = 'scope-3d-bar';
+    bar.setAttribute('role', 'toolbar');
+    const more = doc.createElement('div');
+    more.className = 'scope-3d-more';
+    more.hidden = true;
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'scope-3d-more-button';
+    const label = doc.createElement('span');
+    const caret = doc.createElement('span');
+    caret.className = 'menu-caret';
+    caret.setAttribute('aria-hidden', 'true');
+    caret.textContent = '▾';
+    button.append(label, caret);
+    const list = doc.createElement('div');
+    list.className = 'menu-list scope-3d-menu';
+    list.setAttribute('role', 'menu');
+    more.append(button, list);
+    const add = (data, text, role) => {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      Object.assign(b.dataset, data);
+      if (text) b.textContent = text;
+      bar.append(b);
+      const item = b.cloneNode(true);
+      item.setAttribute('role', role);
+      list.append(item);
+      b.addEventListener('click', () => act(view, b.dataset));
+    };
+    for (const name of VIEWS) add({ view: name }, name.toUpperCase(), 'menuitem');
+    const separator = doc.createElement('div');
+    separator.className = 'menu-separator';
+    separator.setAttribute('role', 'separator');
+    list.append(separator);
+    for (const k of OPTIONS) add({ option: k }, '', 'menuitemcheckbox');
+    view.bar = bar;
+    view.more = more;
+    view.menu = createMenus([{ button, menu: list }], {
+      onOpen: () => placeMenu(view),
+      onSelect: (item) => act(view, item.dataset),
+    });
+  }
+
+  /** The open view menu under its button (above it when there is no room below), in the window. */
+  function placeMenu(view) {
+    const list = view.more.querySelector('[role="menu"]');
+    const win = doc.defaultView;
+    const b = view.more.firstChild.getBoundingClientRect();
+    list.hidden = false;                           // (shown right after this: its size now)
+    const w = list.offsetWidth, h = list.offsetHeight;
+    const right = view.more.dataset.corner === 'tr';
+    const left = Math.max(4, Math.min(win.innerWidth - w - 4, right ? b.right - w : b.left));
+    const below = b.bottom + 2;
+    const top = below + h <= win.innerHeight - 4 || b.top - 2 - h < 4 ? below : b.top - 2 - h;
+    list.style.left = `${left}px`;
+    list.style.top = `${top}px`;
+  }
+
+  /** Toolbar and menu texts (language), corner, pressed and enabled states. */
   function syncBar(view) {
     const set = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
-    const bar = view.bar;
+    const { bar, more } = view;
+    const button = more.firstChild, list = more.lastChild;
     set(bar, 'aria-label', o.t('xyz.toolbar'));
+    set(list, 'aria-label', o.t('xyz.toolbar'));
+    set(button, 'aria-label', o.t('xyz.toolbar'));
+    set(button, 'title', o.t('xyz.toolbar'));
+    if (button.firstChild.textContent !== o.t('xyz.more')) button.firstChild.textContent = o.t('xyz.more');
     set(view.canvas, 'aria-label', o.t('xyz.canvas'));
     // Top left, or top right when the legend is in that corner (at the bottom it would cover the
     // plot's axis titles and the X/Y/Z drop slots).
-    set(bar, 'data-corner', state.legendCorners?.[view.pane] === 'tl' ? 'tr' : 'tl');
+    const corner = state.legendCorners?.[view.pane] === 'tl' ? 'tr' : 'tl';
+    set(bar, 'data-corner', corner);
+    set(more, 'data-corner', corner);
     const s = view.plot?.getState();
     const units = view.shown?.units;
     const sameUnits = Boolean(units && units.every((u) => u === units[0]));
-    for (const b of bar.children) {
+    for (const b of [...bar.children, ...list.querySelectorAll('button')]) {
       const v = b.dataset.view, k = b.dataset.option;
+      const inMenu = b.parentNode === list;
       const title = v ? (v === 'iso' ? o.t('xyz.viewIso') : o.t('xyz.view', { plane: v.toUpperCase() })) : o.t(`xyz.${k}Title`);
       set(b, 'title', title);
       set(b, 'aria-label', title);
@@ -351,45 +488,58 @@ export function createXYZPanes(o) {
         if (b.textContent !== text) b.textContent = text;
         const on = k === 'perspective' ? s?.projection === 'perspective' : k === 'points' ? s?.drawMode === 'points'
           : k === 'range' ? kindOf(view.pane).range === 'all' : Boolean(s?.equalAspect);
-        set(b, 'aria-pressed', String(on));
+        set(b, inMenu ? 'aria-checked' : 'aria-pressed', String(on));
       }
       const disabled = !s || (k === 'equal' && !sameUnits);
-      if (b.disabled !== disabled) b.disabled = disabled;
+      // A menu item stays in the keyboard's reach (menu.js): aria-disabled.
+      if (inMenu) set(b, 'aria-disabled', String(disabled));
+      else if (b.disabled !== disabled) b.disabled = disabled;
     }
   }
 
   /**
-   * The toolbar does not cover the legend (its time/div and caption): at the top, beside the legend
-   * when that row has room for the whole toolbar, else under the legend (small panes, e.g. 4 × 4)
-   * when it fits there above the X/Y/Z drop slots.
+   * Natural sizes (CSS px) of the toolbar's row and of the view menu button, measured again when
+   * their texts or the fonts change (not kept while they have no size: the Scope tab is hidden).
    */
-  function placeBar(view, r) {
-    const box = o.legendBox?.(view.pane);
-    const size = box && barSize(view);
-    let top = BAR_INSET;
-    if (box && box.y < r.y + BAR_INSET + size.h) {
-      const room = view.bar.dataset.corner === 'tr' ? r.x + r.w - (box.x + box.w) : box.x - r.x;
-      const under = box.y + box.h - r.y + BAR_INSET;
-      const floor = xyzSlots(r).x.y - r.y; // the slots' top
-      if (room < size.w + 2 * BAR_INSET && under + size.h + BAR_INSET <= floor) top = under;
+  function measure(view) {
+    const key = `${o.t('xyz.perspective')}|${o.t('xyz.more')}|${doc.fonts?.status ?? ''}`;
+    if (view.sizes?.key === key) return view.sizes;
+    const { bar, more } = view;
+    const hidden = [bar.hidden, more.hidden];
+    bar.hidden = more.hidden = false;
+    bar.style.width = 'max-content';
+    const sizes = { key, bar: { w: bar.offsetWidth, h: bar.offsetHeight }, more: { w: more.offsetWidth, h: more.offsetHeight } };
+    bar.style.width = '';
+    [bar.hidden, more.hidden] = hidden;
+    if (sizes.bar.w && sizes.more.w) {
+      view.sizes = sizes;
+      menuWidth = sizes.more.w;
     }
-    if (view.bar.style.top !== `${top}px`) view.bar.style.top = `${top}px`;
+    return sizes;
   }
 
   /**
-   * The toolbar's size on one row (CSS px), measured again when its texts or the fonts change (not
-   * kept while it has no size: the Scope tab is hidden).
+   * Pane p's toolbar row, or its view menu when the row does not fit (toolbarPlace), and the plot
+   * canvas in the pane's plot area, clear of them and of the legend (panes.js plotArea: below
+   * them, or beside them in a wide, low pane).
    */
-  function barSize(view) {
-    const key = `${o.t('xyz.perspective')}|${doc.fonts?.status ?? ''}`;
-    if (view.barSize?.key === key) return view.barSize;
-    const st = view.bar.style;
-    st.width = 'max-content';
-    st.maxWidth = 'none';
-    const size = { key, w: view.bar.offsetWidth, h: view.bar.offsetHeight };
-    st.width = st.maxWidth = '';
-    if (size.w && size.h) view.barSize = size;
-    return size;
+  function layout(view, r) {
+    const box = o.legendBox?.(view.pane) ?? null;
+    const at = toolbarPlace(r, box, measure(view), view.bar.dataset.corner === 'tr' ? 'tr' : 'tl');
+    if (view.bar.hidden !== at.compact) view.bar.hidden = at.compact;
+    if (view.more.hidden !== !at.compact) {
+      view.more.hidden = !at.compact;
+      if (!at.compact) view.menu.close();
+    }
+    // The size of the 3D box with its labels follows the plot's height, or its width when it is
+    // less than PLOT_ASPECT times as wide.
+    const a = plotArea(r, [box, at], { measure: (q) => Math.min(q.w / PLOT_ASPECT, q.h) });
+    const area = { x: a.x - r.x, y: a.y - r.y, w: a.w, h: a.h };
+    view.area = area;
+    const st = view.canvas.style;
+    for (const [key, value] of [['left', area.x], ['top', area.y], ['width', Math.max(0, area.w)], ['height', Math.max(0, area.h)]]) {
+      if (st[key] !== `${value}px`) st[key] = `${value}px`;
+    }
   }
 
   function place(view, r) {
@@ -482,7 +632,9 @@ export function createXYZPanes(o) {
     if (result?.data) {
       try { view.plot.setData(result.data); } catch { status = null; }
     }
-    view.canvas.style.visibility = status === 'ok' || (status === 'approximate' && result?.data) ? '' : 'hidden';
+    const live = status === 'ok' || (status === 'approximate' && Boolean(result?.data));
+    view.canvas.style.visibility = live ? '' : 'hidden';
+    view.host.classList.toggle('scope-3d-live', live); // its cursor (scope.css)
     view.shown = {
       ...base, key, at: now, approximate: Boolean(result?.approximate), data: Boolean(result?.data),
       units: result?.data ? ['x', 'y', 'z'].map((a) => result.data[a].unit) : null,
@@ -513,7 +665,7 @@ export function createXYZPanes(o) {
       copyCap(view, r, dpr);
       feed(view);
       syncBar(view);
-      placeBar(view, r);
+      layout(view, r);
       if (relabel) view.plot?.render(); // its read-out texts come from t()
     });
   }
@@ -599,7 +751,10 @@ export function createXYZPanes(o) {
     return chars.length ? `${chars.join('')}…` : '';
   }
 
-  /** The 3D views at their current cameras into the PNG (`g` at `scale` px per CSS px). */
+  /**
+   * The 3D views at their current cameras into the PNG (`g` at `scale` px per CSS px), each in its
+   * pane's plot area as on screen (no toolbar).
+   */
   function drawTo(g, rects, scale) {
     rects.forEach((r, p) => {
       if (!isXYZ(p)) return;
@@ -608,8 +763,11 @@ export function createXYZPanes(o) {
       const w = Math.round(r.w * scale), h = Math.round(r.h * scale);
       g.fillStyle = '#FFFFFF';
       g.fillRect(x, y, w, h);
-      if (view?.plot && view.canvas.style.visibility !== 'hidden') {
-        try { g.drawImage(view.plot.renderToCanvas(scale), x, y); } catch { /* context lost: white */ }
+      if (view?.plot && view.area && view.canvas.style.visibility !== 'hidden') {
+        const a = view.area;
+        try {
+          g.drawImage(view.plot.renderToCanvas(scale), Math.round((r.x + a.x) * scale), Math.round((r.y + a.y) * scale));
+        } catch { /* context lost: white */ }
       }
       frame(g, x, y, w, h, scale);
     });
@@ -625,6 +783,12 @@ export function createXYZPanes(o) {
       const plan = planOf(p);
       return plan.reason ? [] : plan.traces.map((n) => [n, colorOf(plan)]);
     },
+    /**
+     * Width (CSS px) a 3D pane's legend at the top leaves free at the top of the pane on the other
+     * side (scope.js, panes.js legendRoom): the view menu goes there when the toolbar's row does
+     * not fit beside the legend.
+     */
+    menuRoom: () => menuWidth + BAR_INSET + BAR_GAP,
     /** Axis slot of 3D pane p at (px, py), or null. */
     slotAt: (p, rect, px, py) => (isXYZ(p) ? slotAt(rect, px, py, 'xyz') : null),
     /**

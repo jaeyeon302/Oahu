@@ -2,6 +2,7 @@ import { test, assert } from './harness.js';
 import {
   PANE_KINDS, SELECTABLE_PANE_KINDS, paneKindsOf, paneKindOf, isTimePane, keepPaneKinds, setPaneKind, assignAxis,
   keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate, gatherOnTimePane,
+  plotArea, legendRoom, PLOT_GAP, SIDE_GAIN,
 } from '../js/panes.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
 import { I18N as XY_I18N, horizontalAxisName } from '../js/xyview.js';
@@ -247,6 +248,74 @@ test('panes: axis slots sit inside the pane (X bottom centre, Y left middle) and
   assert.equal(slotAt(r, r.x + r.w / 2, r.y + r.h / 2), null);
   const tiny = xySlots({ x: 0, y: 0, w: 60, h: 40 });
   assert.ok(tiny.x.x + tiny.x.w <= 60 && tiny.y.y + tiny.y.h <= 40);
+});
+
+test('panes: the plot area of an XY or 3D pane leaves out the bands of what is drawn over it', () => {
+  const r = { x: 8.5, y: 20.25, w: 600, h: 300 };
+  assert.deepEqual(plotArea(r, []), r, 'nothing over it: the pane');
+  assert.deepEqual(plotArea(r, [null, { x: 0, y: 0, w: 0, h: 0 }]), r, 'no box, an empty box');
+  // A legend at the top right: the plot starts PLOT_GAP px under it, across the whole width.
+  const legend = { x: 400, y: 24, w: 204, h: 38 };
+  const top = plotArea(r, [legend]);
+  assert.deepEqual(top, { x: r.x, y: 24 + 38 + PLOT_GAP, w: r.w, h: r.y + r.h - (24 + 38 + PLOT_GAP) });
+  // With a toolbar beside it, the lower of the two ends the band.
+  assert.equal(plotArea(r, [legend, { x: 12, y: 24, w: 300, h: 50 }]).y, 24 + 50 + PLOT_GAP);
+  // A legend at the bottom: the plot ends PLOT_GAP px above it; a toolbar at the top still counts.
+  const low = { x: 400, y: 278, w: 204, h: 38 };
+  assert.deepEqual(plotArea(r, [low]), { x: r.x, y: r.y, w: r.w, h: 278 - PLOT_GAP - r.y });
+  const both = plotArea(r, [low, { x: 12, y: 24, w: 80, h: 18 }]);
+  assert.deepEqual([both.y, both.y + both.h], [24 + 18 + PLOT_GAP, 278 - PLOT_GAP]);
+  // Nothing covers the plot: no box overlaps it.
+  const apart = (a, b) => b.y + b.h <= a.y || b.y >= a.y + a.h || b.x + b.w <= a.x || b.x >= a.x + a.w;
+  for (const b of [legend, low]) {
+    const a = plotArea(r, [b]);
+    assert.ok(apart(a, b), JSON.stringify([a, b]));
+  }
+  // Never less than 1 px high, inside the pane.
+  const full = plotArea({ x: 0, y: 0, w: 100, h: 40 }, [{ x: 0, y: 0, w: 100, h: 30 }, { x: 0, y: 25, w: 100, h: 15 }]);
+  assert.ok(full.h >= 1 && full.w >= 1 && full.y >= 0 && full.y + full.h <= 40, JSON.stringify(full));
+});
+
+test('panes: in a wide, low pane the legend and the toolbar take columns at its sides instead', () => {
+  // 8 x 1: a band under a 3-line legend would leave the plot 3 px high; a column keeps it 65 px.
+  const r = { x: 0, y: 0, w: 1374, h: 65 };
+  const legend = { x: 1102, y: 4, w: 268, h: 54 };
+  const a = plotArea(r, [legend]);
+  assert.deepEqual(a, { x: 0, y: 0, w: 1102 - PLOT_GAP, h: 65 });
+  // A 3D pane (its box follows the height, or the width / 1.5): the toolbar on the left in a column too.
+  const bar = { x: 4, y: 4, w: 290, h: 20 };
+  const side = (q) => Math.min(q.w / 1.5, q.h);
+  const b = plotArea(r, [legend, bar], { measure: side });
+  assert.deepEqual(b, { x: 4 + 290 + PLOT_GAP, y: 0, w: 1102 - PLOT_GAP - (4 + 290 + PLOT_GAP), h: 65 });
+  for (const box of [legend, bar]) assert.ok(box.x + box.w <= b.x || box.x >= b.x + b.w, JSON.stringify([b, box]));
+  // 4 x 2 (683 x 137): between the toolbar's row and the legend the plot would be 141 px wide:
+  // bands across.
+  const mid = plotArea({ x: 0, y: 0, w: 683, h: 137 }, [{ x: 439, y: 4, w: 240, h: 38 }, { x: 4, y: 4, w: 286, h: 18 }], { measure: side });
+  assert.deepEqual(mid, { x: 0, y: 4 + 38 + PLOT_GAP, w: 683, h: 137 - (4 + 38 + PLOT_GAP) });
+  // A pane as the owner's (2 x 1, 870 x 340): bands across, unless a column were SIDE_GAIN times better.
+  const owner = { x: 0, y: 0, w: 870, h: 340 };
+  const across = plotArea(owner, [{ x: 516, y: 4, w: 350, h: 38 }, { x: 4, y: 4, w: 300, h: 20 }], { measure: side });
+  assert.deepEqual([across.x, across.w], [0, 870]);
+  // A column wins only by SIDE_GAIN: a square pane keeps its bands.
+  const square = plotArea({ x: 0, y: 0, w: 300, h: 300 }, [{ x: 150, y: 4, w: 146, h: 38 }]);
+  assert.equal(square.w, 300);
+  assert.ok(SIDE_GAIN > 1);
+  // A box at the left: a column at the left side.
+  const left = plotArea(r, [{ x: 4, y: 4, w: 268, h: 54 }]);
+  assert.deepEqual(left, { x: 4 + 268 + PLOT_GAP, y: 0, w: 1374 - (4 + 268 + PLOT_GAP), h: 65 });
+});
+
+test('panes: an XY or 3D legend may take the whole pane, leaving the menu room at the top', () => {
+  const r = { x: 10, y: 20, w: 600, h: 300 };
+  assert.deepEqual(legendRoom(r, 'tr'), r, 'all its lines: the plot area leaves the legend out');
+  assert.deepEqual(legendRoom(r, 'bl'), r);
+  // At the top, `reserve` px on the other side stay free (a 3D pane's view menu).
+  assert.deepEqual(legendRoom(r, 'tr', { reserve: 80 }), { x: 90, y: 20, w: 520, h: 300 });
+  assert.deepEqual(legendRoom(r, 'tl', { reserve: 80 }), { x: 10, y: 20, w: 520, h: 300 });
+  // At the bottom the menu is not beside it: the whole width.
+  assert.deepEqual(legendRoom(r, 'br', { reserve: 80 }), r);
+  // A reserve wider than the pane leaves 1 px.
+  assert.equal(legendRoom({ x: 0, y: 0, w: 50, h: 40 }, 'tr', { reserve: 80 }).w, 1);
 });
 
 test('panes: XY points map to the pane as drawXY draws them; the nearest one is found', () => {

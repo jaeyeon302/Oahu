@@ -201,21 +201,39 @@
 .trace-editor .pane-axes label { grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 6px; }
 .trace-editor .pane-axes label[hidden] { display: none; }
 
-/* 3D panes (js/xyzpane.js): a white host over the pane rect holding the plot3d.js canvas, a copy
-   of the overlay's legend (no pointer events) and the view toolbar. */
+/* 3D panes (js/xyzpane.js): a white host over the pane rect holding the plot3d.js canvas (in the
+   pane's plot area, inline left/top/width/height), a copy of the overlay's legend (no pointer
+   events) and the view toolbar, or the view menu when the toolbar's row does not fit. */
 /* No text selection: a drag over a pane whose plot is hidden (no common time range) reaches the
    host, and would select the toolbar's words. */
 .scope-3d { position: absolute; overflow: hidden; background: #fff; -webkit-user-select: none; user-select: none; }
-.scope-3d-plot { cursor: grab; }
+.scope-stage .scope-3d-plot { right: auto; bottom: auto; cursor: grab; }
 .scope-3d-plot:active { cursor: grabbing; }
+/* Around a shown plot the host passes drags on to it (xyzpane.js): the same cursor. */
+.scope-3d.scope-3d-live { cursor: grab; }
+.scope-3d.scope-3d-live:active { cursor: grabbing; }
 .scope-3d-cap { pointer-events: none; }
-.scope-3d-bar { position: absolute; left: 4px; top: 4px; display: flex; flex-wrap: wrap; gap: 2px; max-width: calc(100% - 8px); }
-.scope-3d-bar[data-corner="tr"] { left: auto; right: 4px; justify-content: flex-end; }
-.scope-3d-bar button { font: inherit; font-size: 11px; line-height: 14px; padding: 2px 6px; border: 1px solid #e6e6e6; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
-.scope-3d-bar button[data-option="perspective"], .scope-3d-bar button[data-option="range"] { margin-left: 6px; }
-.scope-3d-bar button[aria-pressed="true"] { background: #212121; border-color: #212121; color: #fff; }
+.scope-3d-bar, .scope-3d-more { position: absolute; left: 4px; top: 4px; }
+.scope-3d-bar[data-corner="tr"], .scope-3d-more[data-corner="tr"] { left: auto; right: 4px; }
+.scope-3d-bar { display: flex; gap: 2px; white-space: nowrap; }
+.scope-3d-bar[hidden], .scope-3d-more[hidden] { display: none; }
+.scope-3d-bar button, .scope-3d-more-button { font: inherit; font-size: 11px; line-height: 14px; padding: 1px 5px; border: 1px solid #e6e6e6; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
+.scope-3d-bar button[data-option="perspective"], .scope-3d-bar button[data-option="range"] { margin-left: 4px; }
+.scope-3d-bar button[aria-pressed="true"], .scope-3d-more-button[aria-expanded="true"] { background: #212121; border-color: #212121; color: #fff; }
 .scope-3d-bar button:disabled { color: #a0a0a0; cursor: default; }
-.scope-3d-bar button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+.scope-3d-bar button:focus-visible, .scope-3d-more-button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+.scope-3d-more-button { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+/* Its menu (js/menu.js) is placed in the window (position: fixed, xyzpane.js placeMenu): the pane
+   does not cut it. Ticks mark the options that are on. */
+.menu-list.scope-3d-menu { position: fixed; min-width: 0; padding: 2px 0; cursor: default; }
+.menu-list.scope-3d-menu [role="menuitem"], .menu-list.scope-3d-menu [role="menuitemcheckbox"] {
+  position: relative; display: block; width: 100%; padding: 4px 12px 4px 24px; border: 0; background: none;
+  font: inherit; font-size: 12px; color: #212121; text-align: left; white-space: nowrap; cursor: pointer;
+}
+.menu-list.scope-3d-menu [role="menuitemcheckbox"][aria-checked="true"]::before { content: "\2713"; position: absolute; left: 8px; }
+.menu-list.scope-3d-menu [aria-disabled="true"] { color: #a0a0a0; cursor: default; }
+.menu-list.scope-3d-menu button:hover:not([aria-disabled="true"]), .menu-list.scope-3d-menu button:focus { background: var(--chrome-hover); outline: none; }
+.menu-list.scope-3d-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* Windows High Contrast (forced colours) drops background colours: the legend's corner marks and
    the checked corner and arrangement are drawn in system colours instead. */
