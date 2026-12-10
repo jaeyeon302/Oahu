@@ -208,10 +208,10 @@ test('preset: presetFromState records colours, line widths, layout and language'
     name: 'Bench 3',
     language: 'ko',
     traces: {
-      C1: { color: '#00DBDB', lineWidth: 1 },
-      C2: { color: '#CCCC00', lineWidth: 2.5 },
-      F1: { color: '#FF0080', lineWidth: 1 },
-      TP01: { color: '#336699', lineWidth: 1 },
+      C1: { color: '#00DBDB', lineWidth: 1, mode: 'line' },
+      C2: { color: '#CCCC00', lineWidth: 2.5, mode: 'line' },
+      F1: { color: '#FF0080', lineWidth: 1, mode: 'line' },
+      TP01: { color: '#336699', lineWidth: 1, mode: 'line' },
     },
     defaultLayout: '2x2',
   });
@@ -351,7 +351,7 @@ test('preset: sessions save own windows, zoom traces and aliases, and validate t
   assert.deepEqual(s.aliases, { C1: 'Vin', C2: '', F1: '$\\alpha$', TP01: '' });
   assert.deepEqual(s.zooms, [
     { name: 'Zc1', source: 'C2', window: { tStart: 1e-4, tEnd: 2e-4 }, home: { tStart: 0, tEnd: 3e-4 }, visible: true,
-      frame: { center: 0.25, perDiv: 0.1 }, pane: 2, color: '#CCCC00', alias: 'Vin zoom' },
+      frame: { center: 0.25, perDiv: 0.1 }, pane: 2, color: '#CCCC00', alias: 'Vin zoom', lineWidth: 3 },
     // No home window: the window itself; no frame: none written (the source's is used).
     { name: 'Zc2', source: 'F1', window: { tStart: -2e-4, tEnd: 0 }, home: { tStart: -2e-4, tEnd: 0 }, visible: false,
       pane: -1, color: '#FF0080', alias: '' },
@@ -479,9 +479,28 @@ test('preset: with zooms, the patch keeps no entries of the current zoom traces 
     assert.equal(Object.keys(patch[key]).some((n) => n.startsWith('Zc')), false, key);
   }
   assert.deepEqual(patch.zooms.map((z) => [z.name, z.source, z.window, z.pane]), [['Zc1', 'F1', { tStart: 0.3, tEnd: 0.4 }, 0]]);
-  // The real traces keep theirs.
+  // The real traces keep theirs (line widths are the session's: none listed, so C1 is 1 px again).
   assert.equal(patch.color.C2, zoomState().color.C2);
-  assert.equal(patch.lineWidth.C1, 2);
+  assert.deepEqual(patch.lineWidth, {});
+});
+
+test('preset: zoom traces keep their line width and mode through a session; without zooms the current ones keep theirs', () => {
+  const state = { ...zoomState(), lineMode: { C2: 'dots', Zc2: 'dots' } };
+  const s = validateSession(roundTrip(sessionFromState(state))).value;
+  assert.deepEqual(s.lineModes, { C2: 'dots' });
+  assert.deepEqual(s.zooms.map((z) => [z.name, z.lineWidth, z.mode]), [['Zc1', 3, undefined], ['Zc2', undefined, 'dots']]);
+  const patch = applySession(s, zoomState());
+  assert.deepEqual(patch.zooms.map((z) => [z.name, z.lineWidth, z.mode]), [['Zc1', 3, undefined], ['Zc2', undefined, 'dots']]);
+  assert.deepEqual(patch.lineWidth, { C1: 2 }, 'zoom styles travel in their entries only');
+  // Bad zoom styles are dropped with warnings, the entry is kept.
+  const bad = validateSession({ schema: 'oahu.session/1', zooms: [
+    { name: 'Zc1', source: 'C2', window: { tStart: 0, tEnd: 1 }, lineWidth: 99, mode: 'dashed' }] });
+  assert.deepEqual(paths(bad.warnings).sort(), ['zooms.0.lineWidth', 'zooms.0.mode']);
+  assert.equal(bad.value.zooms.length, 1);
+  // A session without zooms: the current zoom traces keep their styles, the file's are the session's.
+  const noZooms = applySession(validateSession({ schema: 'oahu.session/1', lineWidths: { C2: 2 } }).value, state);
+  assert.deepEqual(noZooms.lineWidth, { Zc1: 3, C2: 2 });
+  assert.deepEqual(noZooms.lineMode, { Zc2: 'dots' });
 });
 
 

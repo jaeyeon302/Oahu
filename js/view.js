@@ -41,8 +41,10 @@ let xsScratch = new Float32Array(4096);
  * @param {{tStart:number, tEnd:number}} view
  * @param {{center:number, perDiv:number}} vertical  Pane vertical scale for this trace.
  * @param {number[]} color
+ * @param {{width:number, mode:'line'|'dots'}} [style]  line width and mode (line-style.js
+ *        lineStyleOf); omitted: the 1 px line
  */
-export function drawTrace(renderer, rect, trace, view, vertical, color) {
+export function drawTrace(renderer, rect, trace, view, vertical, color, style) {
   const span = view.tEnd - view.tStart;
   if (!(span > 0) || trace.count === 0) return;
   const scale = { gain: trace.gain, offset: trace.offset, center: vertical.center, perDiv: vertical.perDiv };
@@ -52,19 +54,19 @@ export function drawTrace(renderer, rect, trace, view, vertical, color) {
     // start, never joined to the next one.
     const { ranges, truncated } = segmentRanges(sq, trace.dt, view, MAX_SEGMENTS);
     if (truncated && trace.overlay) {
-      drawRecord(renderer, rect, view, scale, color, trace.overlay, null, sq.tMin, trace.dt, 0, trace.overlay.count);
+      drawRecord(renderer, rect, view, scale, color, style, trace.overlay, null, sq.tMin, trace.dt, 0, trace.overlay.count);
     } else {
       // Not resident: if the visible segments need more raw tiles than the cache may spend on one
       // trace, draw them from the pyramid (finest kept level) instead of refetching evicted tiles.
       const tiles = trace.rawTiles;
       const rawRange = tiles && rawTileCount(ranges, sq.P, tiles.size) > tiles.limit ? null : trace.rawRange;
       for (const { s } of ranges) {
-        drawRecord(renderer, rect, view, scale, color, trace.pyramid, rawRange, sq.starts[s], trace.dt, s * sq.P, (s + 1) * sq.P);
+        drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, rawRange, sq.starts[s], trace.dt, s * sq.P, (s + 1) * sq.P);
       }
     }
     return;
   }
-  drawRecord(renderer, rect, view, scale, color, trace.pyramid, trace.rawRange, trace.t0, trace.dt, 0, trace.count);
+  drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, trace.rawRange, trace.t0, trace.dt, 0, trace.count);
 }
 
 /**
@@ -77,7 +79,7 @@ export function drawTrace(renderer, rect, trace, view, vertical, color) {
  * one such block is left out at each segment end, and a segment holding no whole block is drawn
  * from the blocks it touches (these may include a neighbour's samples) rather than not at all.
  */
-function drawRecord(renderer, rect, view, scale, color, pyr, rawRange, t0, dt, lo, hi) {
+function drawRecord(renderer, rect, view, scale, color, style, pyr, rawRange, t0, dt, lo, hi) {
   const span = view.tEnd - view.tStart;
   // Visible sample range (fractional), clamped to the record.
   let iA = Math.max(lo, lo + (view.tStart - t0) / dt);
@@ -99,7 +101,7 @@ function drawRecord(renderer, rect, view, scale, color, pyr, rawRange, t0, dt, l
       const n = e - s;
       if (xsScratch.length < n) xsScratch = new Float32Array(n * 2);
       for (let i = 0; i < n; i++) xsScratch[i] = (tA + (s + i) * dt) / span;
-      renderer.drawRaw(rect, xsScratch, raw, n, scale, color);
+      renderer.drawRaw(rect, xsScratch, raw, n, scale, color, style);
       return;
     }
     // Raw not resident: fall back to the finest kept pyramid level (an overlay may keep level 0).
@@ -117,7 +119,7 @@ function drawRecord(renderer, rect, view, scale, color, pyr, rawRange, t0, dt, l
   }
   if (envScratch.length < 2 * cols) envScratch = new Int16Array(4 * cols);
   columnEnvelope(pyr, level, iA, iB, cols, envScratch);
-  renderer.drawEnvelope(rect, envScratch, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span);
+  renderer.drawEnvelope(rect, envScratch, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span, style);
 }
 
 /** Time window that shows the whole trace (a sequence: all segments overlaid). */

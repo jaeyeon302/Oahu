@@ -3,8 +3,8 @@
 //                         division, the value at the vertical center of the pane, the label that
 //                         follows the waveform (on/off, its box, its text; empty text shows the
 //                         channel name), for non-channel traces its own time window (Time/div,
-//                         Center time, or "Follow the timebase"), and its colour (js/color-picker.js).
-//                         Opened by clicking a trace box.
+//                         Center time, or "Follow the timebase"), its colour (js/color-picker.js) and how
+//                         it is drawn (line width, line or dots). Opened by clicking a trace box.
 //   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
 //                         the screen. Opened by clicking the Timebase box.
 //   openLegendEditor()    a pane's legend: its corner, its arrangement (one row, two rows, one
@@ -19,6 +19,10 @@ import { parseMath, inlineSvgNow } from './textbox.js';
 import {
   createColorPicker, I18N as COLOR_I18N, normalizeHex, addRecentColor, loadRecentColors, saveRecentColors,
 } from './color-picker.js';
+import {
+  LINE_MODES, EDITOR_LINE_WIDTH_RANGE, formatLineWidth, parseLineWidth, stepLineWidth,
+} from './line-style.js';
+import { withUnit } from './format.js';
 
 /** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
 const SI = { p: 1e-12, n: 1e-9, u: 1e-6, 'µ': 1e-6, m: 1e-3, k: 1e3, K: 1e3, M: 1e6, G: 1e9 };
@@ -201,11 +205,13 @@ function showError(form, input, message) {
  * @param {'en'|'ko'} [o.lang]  the picker's language (default: the page's lang attribute)
  * @param {() => void} [o.onDelete]  shows a "Delete zoom" button (zoom traces): closes the popover
  *        and calls this
+ * @param {{width:number, mode:'line'|'dots'}} [o.line]  how the trace is drawn (line-style.js);
+ *        omit to hide the line section
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(v:{alias:string, perDiv:number, center:number, frameEdited:boolean,
  *            label?:{on:boolean, text:string, box:boolean},
  *            time?:{follow:boolean, perDiv:number, center:number, edited:boolean},
- *            color?:string}) => void} o.onApply
+ *            color?:string, line?:{width:number, mode:'line'|'dots'}}) => void} o.onApply
  *        frameEdited: the scale or center field was changed; color: only when another colour was
  *        chosen (it is then also the newest recent colour); time (when o.time was given):
  *        edited = a time field was changed (perDiv/center are NaN when they do not parse and
@@ -311,6 +317,9 @@ export function openTraceEditor(o) {
     });
   }
 
+  // Line width and mode (lineSection below; o.line omitted: no section).
+  const line = o.line ? lineSection(form, o) : null;
+
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     if (picker && !picker.commit()) return; // an invalid hex code: the picker marks and focuses it
@@ -334,6 +343,8 @@ export function openTraceEditor(o) {
     const label = o.label
       ? { on: form.labelOn.checked, text: form.labelText.value.trim(), box: form.labelBox.checked }
       : undefined;
+    const lineValue = line?.value();
+    if (lineValue === null) { showError(form, form.lineWidth, o.t('trace.invalidLineWidth', line.range)); return; }
     const frameEdited = form.perDiv.value !== shown.perDiv || form.center.value !== shown.center;
     const nextColor = picker && picker.value !== color ? picker.value : null;
     handle.close();
@@ -341,6 +352,7 @@ export function openTraceEditor(o) {
     o.onApply({
       alias: form.alias.value.trim(), perDiv, center, frameEdited, ...(label ? { label } : {}), ...(time ? { time } : {}),
       ...(nextColor ? { color: nextColor } : {}),
+      ...(lineValue ? { line: lineValue } : {}),
     });
   });
 
@@ -357,6 +369,70 @@ export function openTraceEditor(o) {
     if (to && !form.contains(to) && !o.anchorElement?.contains(to)) handle.close({ restoreFocus: false });
   });
   return handle;
+}
+
+/** The "Draw as" choices (line-style.js LINE_MODES) and the keys of their texts. */
+const MODE_CHOICES = LINE_MODES.map((mode) => ({ mode, key: mode === 'dots' ? 'trace.modeDots' : 'trace.modeLine' }));
+
+/**
+ * The trace editor's "Line" section, one row: the line width in px (text field with -/+ buttons
+ * and the arrow keys, EDITOR_LINE_WIDTH_RANGE) and Line / Dots ("Draw as"). Inserted before the
+ * hint; nothing changes before Apply. value(): {width, mode} (the exact width it was opened with
+ * while its text is unchanged, so a thinner width from a file stays), or null when the width is
+ * not a number in the range.
+ */
+function lineSection(form, o) {
+  const doc = form.ownerDocument;
+  const range = EDITOR_LINE_WIDTH_RANGE;
+  const set = doc.createElement('fieldset');
+  set.className = 'trace-editor-line';
+  set.innerHTML = `
+    <legend data-k="trace.line"></legend>
+    <div class="trace-editor-line-row">
+      <div class="legend-font-row">
+        <button type="button" data-act="thinner">−</button>
+        <input name="lineWidth" type="text" inputmode="decimal" autocomplete="off" spellcheck="false">
+        <button type="button" data-act="thicker">+</button>
+        <span class="trace-editor-unit" aria-hidden="true">px</span>
+      </div>
+      <div class="legend-arrangement-row" role="radiogroup">${MODE_CHOICES.map((c) => `
+        <label class="legend-arrangement"><input type="radio" name="lineMode" value="${c.mode}"><span data-k="${c.key}"></span></label>`).join('')}
+      </div>
+    </div>`;
+  for (const node of set.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
+  const input = set.querySelector('input[name="lineWidth"]');
+  input.setAttribute('aria-label', o.t('trace.lineWidth'));
+  input.title = o.t('trace.lineWidth');
+  const group = set.querySelector('[role="radiogroup"]');
+  group.setAttribute('aria-label', o.t('trace.drawAs'));
+  group.title = o.t('trace.drawAs');
+  set.querySelector('[data-act="thinner"]').setAttribute('aria-label', o.t('trace.thinner'));
+  set.querySelector('[data-act="thicker"]').setAttribute('aria-label', o.t('trace.thicker'));
+  form.insertBefore(set, form.querySelector('.trace-editor-hint'));
+
+  input.value = formatLineWidth(o.line.width);
+  const shownWidth = input.value;
+  const mode = LINE_MODES.includes(o.line.mode) ? o.line.mode : LINE_MODES[0];
+  set.querySelector(`input[name="lineMode"][value="${mode}"]`).checked = true;
+  const step = (d) => {
+    const v = parseLineWidth(input.value);
+    input.value = formatLineWidth(stepLineWidth(Number.isNaN(v) ? o.line.width : v, d, range));
+  };
+  set.querySelector('[data-act="thinner"]').addEventListener('click', () => step(-1));
+  set.querySelector('[data-act="thicker"]').addEventListener('click', () => step(1));
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    step(e.key === 'ArrowUp' ? 1 : -1);
+  });
+  return {
+    range: { min: formatLineWidth(range.min), max: withUnit(formatLineWidth(range.max), 'px') },
+    value() {
+      const width = input.value === shownWidth ? o.line.width : parseLineWidth(input.value, range);
+      if (Number.isNaN(width)) return null;
+      return { width, mode: form.querySelector('input[name="lineMode"]:checked')?.value ?? mode };
+    },
+  };
 }
 
 /**

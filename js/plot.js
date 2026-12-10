@@ -10,6 +10,18 @@
 // Coordinates: pane rectangles are in CSS pixels relative to the canvas; x positions handed to
 // the draw calls are normalised to [0, 1] across the pane (computed in double precision on the
 // CPU, so float32 on the GPU is enough).
+//
+// Line width and dots (line-style.js): a trace drawn as a line of width <= 1 is the one-device-
+// pixel hairline (gl.LINE_STRIP, unchanged and the fastest path). WebGL2 draws no lines wider
+// than 1 px (gl.lineWidth > 1 is unsupported almost everywhere), and point sprites have a
+// device-dependent size limit, so wider lines and dots are instanced quads: one instance per
+// segment (two triangles, width x dpr device px wide, extended by half the width at both ends so
+// the segments of a polyline overlap at the joins without gaps), or per dot (a square of whole
+// device pixels, snapped to the pixel grid so dots stay crisp). The instances read the same
+// x / raw-code buffers as the hairline (attribute offsets pick a segment's two ends), so the CPU
+// work per frame is the same.
+
+import { isHairline as hairline, quadSize as quadPixels } from './line-style.js';
 
 const VS_TRACE = `#version 300 es
 in float a_x;
@@ -29,6 +41,48 @@ uniform float u_pointSize;
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
   gl_PointSize = u_pointSize;
+}`;
+
+// One quad per instance: the segment from end a to end b (a_xa/a_ra, a_xb/a_rb), a_corner says
+// which corner (x: 0 at a, 1 at b; y: -1 / +1 side). u_size: pane in device px; u_width: line
+// width (dots: dot side) in device px. Dots (u_dots): an axis-aligned box of whole pixels around
+// x = a's, from the lower to the upper end (a == b for one sample; a column's min and max when
+// zoomed out).
+const VS_QUAD = `#version 300 es
+in vec2 a_corner;
+in float a_xa;
+in float a_ra;
+in float a_xb;
+in float a_rb;
+uniform float u_gain;
+uniform float u_offset;
+uniform float u_center;
+uniform float u_halfSpan;
+uniform vec2 u_size;
+uniform float u_width;
+uniform bool u_dots;
+vec2 toPx(float x, float raw) {
+  float v = u_gain * raw - u_offset;
+  return vec2(x, (v - u_center) / u_halfSpan * 0.5 + 0.5) * u_size;
+}
+void main() {
+  vec2 a = toPx(a_xa, a_ra);
+  vec2 b = toPx(a_xb, a_rb);
+  float h = 0.5 * u_width;
+  vec2 p;
+  if (u_dots) {
+    float x0 = floor(a.x - h + 0.5);
+    float y0 = floor(min(a.y, b.y) - h + 0.5);
+    float y1 = max(y0 + u_width, floor(max(a.y, b.y) + h + 0.5));
+    p = vec2(a_corner.y < 0.0 ? x0 : x0 + u_width, a_corner.x < 0.5 ? y0 : y1);
+  } else {
+    vec2 d = b - a;
+    float len = length(d);
+    vec2 dir = len > 1e-4 ? d / len : vec2(1.0, 0.0);
+    vec2 nrm = vec2(-dir.y, dir.x);
+    p = (a_corner.x < 0.5 ? a - dir * h : b + dir * h) + nrm * (a_corner.y * h);
+  }
+  gl_Position = vec4(p / u_size * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
 const FS_COLOR = `#version 300 es
@@ -136,6 +190,8 @@ export function createPlotRenderer(canvas, opts = {}) {
 
   const traceProg = program(gl, VS_TRACE, FS_COLOR);
   const traceU = uniforms(gl, traceProg, ['u_gain', 'u_offset', 'u_center', 'u_halfSpan', 'u_color']);
+  const quadProg = program(gl, VS_QUAD, FS_COLOR);
+  const quadU = uniforms(gl, quadProg, ['u_gain', 'u_offset', 'u_center', 'u_halfSpan', 'u_color', 'u_size', 'u_width', 'u_dots']);
   const gridProg = program(gl, VS_GRID, FS_COLOR);
   const gridU = uniforms(gl, gridProg, ['u_pointSize', 'u_color']);
 
@@ -152,6 +208,23 @@ export function createPlotRenderer(canvas, opts = {}) {
   gl.bindBuffer(gl.ARRAY_BUFFER, rawBuf);
   gl.enableVertexAttribArray(aRaw);
   gl.vertexAttribPointer(aRaw, 1, gl.SHORT, false, 0, 0); // raw codes -> float, not normalised
+
+  // Wide lines and dots: the corners of one quad per vertex, the segment ends per instance (their
+  // pointers into xBuf/rawBuf are set per draw: see drawQuads).
+  const quadVao = gl.createVertexArray();
+  gl.bindVertexArray(quadVao);
+  const cornerBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]), gl.STATIC_DRAW);
+  const aCorner = gl.getAttribLocation(quadProg, 'a_corner');
+  gl.enableVertexAttribArray(aCorner);
+  gl.vertexAttribPointer(aCorner, 2, gl.FLOAT, false, 0, 0);
+  const quadA = {};
+  for (const n of ['a_xa', 'a_ra', 'a_xb', 'a_rb']) {
+    quadA[n] = gl.getAttribLocation(quadProg, n);
+    gl.enableVertexAttribArray(quadA[n]);
+    gl.vertexAttribDivisor(quadA[n], 1);
+  }
 
   // Grid geometry depends on the pane size in device pixels (pixel snapping): rebuilt on demand.
   let grid = null;
@@ -178,6 +251,7 @@ export function createPlotRenderer(canvas, opts = {}) {
 
   /** Map a CSS-pixel rect to device pixels in GL's bottom-left origin and set viewport+scissor. */
   let paneH = 1; // device-pixel height of the last pane set by usePane
+  let paneW = 1; // and its width
   function usePane(rect) {
     const x = Math.round(rect.x * dpr);
     const w = Math.round((rect.x + rect.w) * dpr) - x;
@@ -187,6 +261,7 @@ export function createPlotRenderer(canvas, opts = {}) {
     gl.viewport(x, y, w, h);
     gl.scissor(x, y, w, h);
     paneH = h;
+    paneW = w;
     return w; // device-pixel width, used to size envelopes
   }
 
@@ -197,6 +272,31 @@ export function createPlotRenderer(canvas, opts = {}) {
     gl.uniform1f(traceU.u_center, scale.center);
     gl.uniform1f(traceU.u_halfSpan, 4 * scale.perDiv); // 8 vertical divisions
     gl.uniform4fv(traceU.u_color, color);
+  }
+
+  /**
+   * Draw `instances` quads (wide segments or dots) from the uploaded points: instance i has end a
+   * at point i*stride and end b at point i*stride + offB.
+   */
+  function drawQuads(instances, stride, offB, scale, color, style) {
+    gl.useProgram(quadProg);
+    gl.uniform1f(quadU.u_gain, scale.gain);
+    gl.uniform1f(quadU.u_offset, scale.offset);
+    gl.uniform1f(quadU.u_center, scale.center);
+    gl.uniform1f(quadU.u_halfSpan, 4 * scale.perDiv);
+    gl.uniform4fv(quadU.u_color, color);
+    gl.uniform2f(quadU.u_size, paneW, paneH);
+    gl.uniform1f(quadU.u_width, quadPixels(style, dpr));
+    gl.uniform1i(quadU.u_dots, style.mode === 'dots' ? 1 : 0);
+    gl.bindVertexArray(quadVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, xBuf);
+    gl.vertexAttribPointer(quadA.a_xa, 1, gl.FLOAT, false, 4 * stride, 0);
+    gl.vertexAttribPointer(quadA.a_xb, 1, gl.FLOAT, false, 4 * stride, 4 * offB);
+    gl.bindBuffer(gl.ARRAY_BUFFER, rawBuf);
+    gl.vertexAttribPointer(quadA.a_ra, 1, gl.SHORT, false, 2 * stride, 0);
+    gl.vertexAttribPointer(quadA.a_rb, 1, gl.SHORT, false, 2 * stride, 2 * offB);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instances);
+    gl.bindVertexArray(null);
   }
 
   function upload(count) {
@@ -273,20 +373,39 @@ export function createPlotRenderer(canvas, opts = {}) {
      * @param {number[]} color  rgba 0..1
      * @param {number} [x0=0]  normalised x of the first column's left edge
      * @param {number} [x1=1]  normalised x of the last column's right edge
+     * @param {{width:number, mode:'line'|'dots'}} [style]  line-style.js lineStyleOf; omitted: the
+     *        1 px line. Dots: one dot per column, stretched from its min to its max
      */
-    drawEnvelope(rect, env, columns, scale, color, x0 = 0, x1 = 1) {
+    drawEnvelope(rect, env, columns, scale, color, x0 = 0, x1 = 1, style = null) {
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
-      setTraceUniforms(scale, color);
       ensureScratch(2 * columns);
+      const dx = (x1 - x0) / columns;
+      if (style?.mode === 'dots') {
+        let n = 0;
+        for (let c = 0; c < columns; c++) {
+          const mn = env[2 * c], mx = env[2 * c + 1];
+          if (mn > mx) continue;
+          const x = x0 + (c + 0.5) * dx;
+          xScratch[n] = x; rawScratch[n++] = mn;
+          xScratch[n] = x; rawScratch[n++] = mx;
+        }
+        if (n) { upload(n); drawQuads(n / 2, 2, 1, scale, color, style); }
+        return;
+      }
+      const thin = hairline(style);
+      if (thin) setTraceUniforms(scale, color);
       gl.bindVertexArray(traceVao);
       // Zig-zag through each run of non-empty columns: min,max | max,min | ... so consecutive
       // columns join with vertical strokes instead of diagonals.
-      const dx = (x1 - x0) / columns;
       let n = 0;
       let flip = false;
       const flush = () => {
-        if (n > 1) { upload(n); gl.drawArrays(gl.LINE_STRIP, 0, n); }
+        if (n > 1) {
+          upload(n);
+          if (thin) gl.drawArrays(gl.LINE_STRIP, 0, n);
+          else drawQuads(n - 1, 1, 1, scale, color, style);
+        }
         n = 0;
       };
       for (let c = 0; c < columns; c++) {
@@ -305,13 +424,23 @@ export function createPlotRenderer(canvas, opts = {}) {
      * Draw raw samples as a polyline.
      * @param {Float32Array|number[]} xs   normalised x per sample (0..1, may extend past the edges)
      * @param {Int8Array|Int16Array} raw   raw codes, same length as xs (or `count`)
+     * @param {{width:number, mode:'line'|'dots'}} [style]  line-style.js lineStyleOf; omitted: the
+     *        1 px line. Dots: one dot per sample
      */
-    drawRaw(rect, xs, raw, count, scale, color) {
+    drawRaw(rect, xs, raw, count, scale, color, style = null) {
+      if (!(count > 0)) return;
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
-      setTraceUniforms(scale, color);
       ensureScratch(count);
       for (let i = 0; i < count; i++) { xScratch[i] = xs[i]; rawScratch[i] = raw[i]; }
+      if (!hairline(style)) {
+        upload(count);
+        // Dots: a == b per sample. Line: segment i joins samples i and i+1 (one sample: a square).
+        if (style.mode === 'dots') drawQuads(count, 1, 0, scale, color, style);
+        else drawQuads(Math.max(1, count - 1), 1, count > 1 ? 1 : 0, scale, color, style);
+        return;
+      }
+      setTraceUniforms(scale, color);
       gl.bindVertexArray(traceVao);
       upload(count);
       gl.drawArrays(count === 1 ? gl.POINTS : gl.LINE_STRIP, 0, count);
@@ -320,9 +449,11 @@ export function createPlotRenderer(canvas, opts = {}) {
 
     /** Free GPU resources. */
     dispose() {
-      for (const b of [xBuf, rawBuf, gridBuf]) gl.deleteBuffer(b);
+      for (const b of [xBuf, rawBuf, gridBuf, cornerBuf]) gl.deleteBuffer(b);
       gl.deleteVertexArray(traceVao);
       gl.deleteVertexArray(gridVao);
+      gl.deleteVertexArray(quadVao);
+      gl.deleteProgram(quadProg);
       gl.deleteProgram(traceProg);
       gl.deleteProgram(gridProg);
     },

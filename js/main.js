@@ -680,7 +680,8 @@ function render(s, prev) {
     $('scope-root').replaceChildren(gpuMessage());
     document.querySelector('.scope-hint').hidden = true;
   }
-  if (langChanged || s.doc !== prev.doc) {
+  // Notes also change after the notebook is shown (trigger-time notes from readTraceInfos).
+  if (langChanged || s.doc !== prev.doc || s.notes !== prev.notes) {
     // The tab title stays the app's name: analytics (index.html) reports page titles, and file
     // names must not leave the browser.
     document.title = 'O‘ahu';

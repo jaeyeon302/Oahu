@@ -5,15 +5,21 @@
 // Preset  (name.preset.json, last one also in localStorage "oahu.preset"): look and feel that
 //         travels between files and computers.
 //   { schema: "oahu.preset/1", name, language: "en"|"ko"|null,
-//     traces: { C1: { color: "#RRGGBB", lineWidth } }, defaultLayout: "4x1"|null,
+//     traces: { C1: { color: "#RRGGBB", lineWidth, mode? } }, defaultLayout: "4x1"|null,
 //     legendFontSize?: 8..24 }
-//   legendFontSize: font size (px) of the pane legends; only written when set.
+//   lineWidth: CSS px (line-style.js LINE_WIDTH_RANGE); mode: "line" | "dots" (a trace without
+//   one, as in presets saved before modes existed, keeps the app's). legendFontSize: font size
+//   (px) of the pane legends; only written when set.
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
 //   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
-//     grid: {rows, cols}, paneOf, visible, colors, lineWidths, frames: {name: {center, perDiv}},
+//     grid: {rows, cols}, paneOf, visible, colors, lineWidths, lineModes?, frames: {name: {center, perDiv}},
 //     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
 //     legendArrangements: {pane index: arrangement}, legendFontSize, annotations, plot3d, windows,
 //     zooms, aliases }
+//   lineWidths, lineModes: {name: px}, {name: "line" | "dots"} of the traces that are not drawn as
+//   the default 1 px line; lineModes is only written when some trace has one. Both are
+//   authoritative for the file's traces: one not listed goes back to the default (sessions saved
+//   before modes existed were all drawn as lines).
 //   zeroLevels: the panes that show their traces' zero levels (ascending pane indices).
 //   legendCorners: where each pane's legend is: "tl" | "tr" | "bl" | "br" (a pane not listed has
 //   it top right); legendArrangements: how each pane's legend items are laid out: "1xN" one row |
@@ -23,28 +29,32 @@
 //   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
 //   not listed follows the global view ({} = all follow). aliases: {name: string}.
 //   zooms: the zoom traces made in O‘ahu (R15), [{name: "Zc1", source, window, home, visible,
-//   frame?, pane?, color?, alias?, follow?}]; they appear in no other per-trace map. follow: true
-//   for one that follows the global view (window is then the view it showed when saved). Sessions saved before
+//   frame?, pane?, color?, alias?, lineWidth?, mode?, follow?}]; they appear in no other per-trace map.
+//   follow: true for one that follows the global view (window is then the view it showed when saved). Sessions saved before
 //   R15 have none of the three (null after validation: keep what the app has).
 //
 // validatePreset/validateSession never throw on user data. They return
 //   { ok, errors, warnings, value }
 // errors are fatal (value is null): the file is not this kind of Oahu file. warnings are fields
 // that were invalid and dropped; value is still usable. In both lists an issue is
-//   { code, path, value, expected? }  (value is a short string for messages; see issueMessage).
+//   { code, path, value, expected? }  (path and value are short strings for messages: at most
+//   100 and 60 UTF-16 units; see issueMessage).
 // null in a value means "not set: keep what the app has". Unknown fields (from newer versions of
 // the same schema) are kept so that loading and saving again does not lose them.
 
 import { fromFile } from './lnb.js';
 import { parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE } from './layout.js';
 import { isZoomName, canOwnWindow, zoomNumber } from './zoom.js';
+import {
+  DEFAULT_LINE_WIDTH, DEFAULT_LINE_MODE, LINE_WIDTH_RANGE, LINE_MODES, lineWidthOf, lineModeOf,
+} from './line-style.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
 export const SESSION_SCHEMA = 'oahu.session/1';
 export const PRESET_STORAGE_KEY = 'oahu.preset';
 export const LANGUAGES = ['en', 'ko'];
-export const DEFAULT_LINE_WIDTH = 1;
-export const LINE_WIDTH_RANGE = { min: 0.25, max: 16 };
+/** Trace line widths and modes (line-style.js). */
+export { DEFAULT_LINE_WIDTH, LINE_WIDTH_RANGE, LINE_MODES };
 /** Largest rows or cols accepted in a layout. */
 export const MAX_GRID = 16;
 /** readJsonFile refuses larger files (someone may pick a 1 GB notebook by mistake). */
@@ -122,11 +132,35 @@ function brief(v) {
   } catch {
     s = Array.isArray(v) ? '[...]' : typeof v;
   }
-  return s.length > 60 ? `${s.slice(0, 57)}...` : s;
+  return shorten(s, 60);
 }
 
+/**
+ * `s` cut to at most `max` UTF-16 units, the cut ending in "..."; never half a surrogate pair
+ * (a message must not end in half an emoji).
+ */
+function shorten(s, max) {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max - 3);
+  return `${/[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut}...`;
+}
+
+/** The first `n` code points of `s` (never half a surrogate pair). */
+function firstCodePoints(s, n) {
+  if (s.length <= n) return s;
+  let out = '';
+  let count = 0;
+  for (const c of s) {
+    if (count++ === n) break;
+    out += c;
+  }
+  return out;
+}
+
+// A path names a field; a bad key can be any length (a 100 000-character key in legendCorners),
+// so it is shortened like a value, with room for the longest valid path ("traces.<64>.lineWidth").
 function issue(code, path, value, expected) {
-  const out = { code, path, value: brief(value) };
+  const out = { code, path: shorten(path, 100), value: brief(value) };
   if (expected !== undefined) out.expected = expected;
   return out;
 }
@@ -139,6 +173,11 @@ function isTraceName(name) {
 
 /** Zoom traces (R15) in a scope state: their names are the keys of state.zoom. */
 const isZoomOf = (state) => (n) => Object.hasOwn(state?.zoom ?? {}, n);
+
+/** A frame or time window with only its known fields (what the scope state keeps); null stays null. */
+const frameCopy = (f) => (f ? { center: f.center, perDiv: f.perDiv } : null);
+const windowCopy = (w) => (w ? { tStart: w.tStart, tEnd: w.tEnd } : null);
+const mapValues = (map, f) => Object.fromEntries(Object.entries(map).map(([k, v]) => [k, f(v)]));
 
 /** Own fields of `src` that the validator does not know, kept for newer versions. */
 function extras(src, known) {
@@ -156,10 +195,6 @@ export function normalizeColor(value) {
   if (!m) return null;
   const hex = m[1].length === 3 ? m[1].replace(/./g, (c) => c + c) : m[1];
   return `#${hex.toUpperCase()}`;
-}
-
-function lineWidthOf(v) {
-  return typeof v === 'number' && v >= LINE_WIDTH_RANGE.min && v <= LINE_WIDTH_RANGE.max ? v : null;
 }
 
 function gridOf(v) {
@@ -251,7 +286,7 @@ function warner() {
 // Preset
 
 const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize'];
-const PRESET_TRACE_KEYS = ['color', 'lineWidth'];
+const PRESET_TRACE_KEYS = ['color', 'lineWidth', 'mode'];
 
 /**
  * Validate and normalise a parsed preset file.
@@ -263,7 +298,9 @@ export function validatePreset(obj) {
   const { warnings, warn, optional } = warner();
 
   let name = '';
-  if (typeof obj.name === 'string') name = obj.name.trim().slice(0, 200);
+  // Trim, cut to 200 code points, trim the end again: the cut can end in a space, and a valid
+  // name must load unchanged (validating a value again gives the same value).
+  if (typeof obj.name === 'string') name = firstCodePoints(obj.name.trim(), 200).trimEnd();
   else if (obj.name !== undefined && obj.name !== null) warn('name', obj.name);
 
   const traces = traceMap(obj.traces, 'traces', warn, (entry, n) => {
@@ -271,8 +308,10 @@ export function validatePreset(obj) {
     const out = {};
     const color = optional(`traces.${n}.color`, entry.color, normalizeColor);
     const lineWidth = optional(`traces.${n}.lineWidth`, entry.lineWidth, lineWidthOf);
+    const mode = optional(`traces.${n}.mode`, entry.mode, lineModeOf);
     if (color) out.color = color;
     if (lineWidth) out.lineWidth = lineWidth;
+    if (mode) out.mode = mode;
     return { ...out, ...extras(entry, PRESET_TRACE_KEYS) };
   });
 
@@ -308,6 +347,7 @@ export function presetFromState(state, lang, o = {}) {
     traces[n] = {
       color: normalizeColor(c) ?? prev.color,
       lineWidth: lineWidthOf(state.lineWidth?.[n]) ?? prev.lineWidth ?? DEFAULT_LINE_WIDTH,
+      mode: lineModeOf(state.lineMode?.[n]) ?? prev.mode ?? DEFAULT_LINE_MODE,
       ...extras(prev, PRESET_TRACE_KEYS),
     };
   }
@@ -324,25 +364,27 @@ export function presetFromState(state, lang, o = {}) {
 }
 
 /**
- * Patch for the scope state that applies a validated preset: colours and line widths of the
- * traces in the open file (not of zoom traces made in O‘ahu, even one called like a preset entry),
- * the pane legends' font size, and (unless o.layout is false) the default
+ * Patch for the scope state that applies a validated preset: colours, line widths and line modes
+ * of the traces in the open file (not of zoom traces made in O‘ahu, even one called like a preset
+ * entry), the pane legends' font size, and (unless o.layout is false) the default
  * layout, with traces moved off panes that no longer exist. Does not modify `state`.
  * preset.language (null = keep) is for the caller to pass to setLanguage.
- * @returns {{color:Object, lineWidth:Object, legendFontSize?:number, grid?:{rows:number,cols:number},
+ * @returns {{color:Object, lineWidth:Object, lineMode:Object, legendFontSize?:number, grid?:{rows:number,cols:number},
  *            paneOf?:Object}}
  */
 export function applyPreset(preset, state, o = {}) {
   const color = { ...(state.color ?? {}) };
   const lineWidth = { ...(state.lineWidth ?? {}) };
   const isZoom = isZoomOf(state);
+  const lineMode = { ...(state.lineMode ?? {}) };
   for (const [n, entry] of Object.entries(preset.traces ?? {})) {
     if (!Object.hasOwn(color, n)) continue;   // trace not in this file
     if (isZoom(n)) continue;                   // a zoom trace made here is no trace a preset knows
     if (entry.color) color[n] = entry.color;
     if (entry.lineWidth) lineWidth[n] = entry.lineWidth;
+    if (lineModeOf(entry.mode)) lineMode[n] = entry.mode;
   }
-  const patch = { color, lineWidth };
+  const patch = { color, lineWidth, lineMode };
   if (legendFontSizeOf(preset.legendFontSize) !== null) patch.legendFontSize = preset.legendFontSize;
   if (o.layout !== false && preset.defaultLayout) {
     const grid = parsePreset(preset.defaultLayout);
@@ -399,13 +441,14 @@ export function loadLastPreset(storage) {
 // Session
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
-  'lineWidths', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
+  'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
   'annotations', 'plot3d', 'windows', 'zooms', 'aliases'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
 export const MAX_ALIAS_LENGTH = 1000;
-const ZOOM_KEYS = ['name', 'source', 'window', 'home', 'frame', 'pane', 'visible', 'color', 'alias', 'follow'];
+const ZOOM_KEYS = ['name', 'source', 'window', 'home', 'frame', 'pane', 'visible', 'color', 'alias', 'lineWidth', 'mode',
+  'follow'];
 const FILE_KEYS = ['name', 'size', 'fingerprint'];
 
 function fileOf(v, optional) {
@@ -451,7 +494,10 @@ function perPaneOf(v, field, allowed, warn) {
 }
 
 function viewOf(v) {
-  if (!isObject(v) || !Number.isFinite(v.tStart) || !Number.isFinite(v.tEnd) || !(v.tEnd > v.tStart)) return null;
+  if (!isObject(v) || !Number.isFinite(v.tStart) || !Number.isFinite(v.tEnd)) return null;
+  // A positive and finite span: [-1e308, 1e308] has finite ends but spans Infinity s, which the app
+  // cannot show (time/div "Infinity", every sample at the pane's left edge, NaN after a zoom step).
+  if (!(v.tEnd > v.tStart && Number.isFinite(v.tEnd - v.tStart))) return null;
   return { tStart: v.tStart, tEnd: v.tEnd, ...extras(v, ['tStart', 'tEnd']) };
 }
 
@@ -494,11 +540,15 @@ function zoomsOf(v, { warn, optional }) {
     const color = optional(`${path}.color`, z.color, normalizeColor);
     const alias = optional(`${path}.alias`, z.alias, aliasOf);
     const follow = optional(`${path}.follow`, z.follow, (x) => (typeof x === 'boolean' ? x : null));
+    const lineWidth = optional(`${path}.lineWidth`, z.lineWidth, lineWidthOf);
+    const mode = optional(`${path}.mode`, z.mode, lineModeOf);
     if (frame) entry.frame = frame;
     if (pane !== null) entry.pane = pane;
     if (color) entry.color = color;
     if (alias !== null) entry.alias = alias;
     if (follow) entry.follow = true;
+    if (lineWidth !== null) entry.lineWidth = lineWidth;
+    if (mode !== null) entry.mode = mode;
     out.push({ ...entry, ...extras(z, ZOOM_KEYS) });
   });
   return out;
@@ -514,6 +564,7 @@ export function validateSession(obj) {
   if (fatal) return fatal;
   const w = warner();
   const { warnings, warn, optional } = w;
+  const lineModes = optionalMap('lineModes', obj.lineModes, w, lineModeOf);
   const value = {
     schema: SESSION_SCHEMA,
     createdWith: optional('createdWith', obj.createdWith,
@@ -525,6 +576,7 @@ export function validateSession(obj) {
     visible: traceMap(obj.visible, 'visible', warn, (v) => (typeof v === 'boolean' ? v : null)),
     colors: traceMap(obj.colors, 'colors', warn, normalizeColor),
     lineWidths: traceMap(obj.lineWidths, 'lineWidths', warn, lineWidthOf),
+    ...(lineModes ? { lineModes } : {}),
     frames: traceMap(obj.frames, 'frames', warn, frameOf),
     view: optional('view', obj.view, viewOf),
     zeroLevels: optional('zeroLevels', obj.zeroLevels, panesOf),
@@ -545,7 +597,7 @@ export function validateSession(obj) {
 
 /**
  * Build a session from the scope view state (js/scope.js: grid, paneOf, visible, color,
- * optional lineWidth, frame, view, zeroLevels, legendCorners, legendArrangements, legendFontSize,
+ * optional lineWidth, lineMode, frame, view, zeroLevels, legendCorners, legendArrangements, legendFontSize,
  * alias, and from R15 window, homeWindow, zoom). Zoom traces (keys of state.zoom) are left out of
  * every per-trace map and written as full entries of `zooms` instead. windows and zooms are
  * written only by a state that has them (R15: state.window, state.zoom), so a session saved
@@ -561,8 +613,6 @@ export function validateSession(obj) {
 export function sessionFromState(state, o = {}) {
   const isZoom = isZoomOf(state);
   const real = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)));
-  const frameCopy = (f) => (f ? { center: f.center, perDiv: f.perDiv } : null);
-  const windowCopy = (w) => (w ? { tStart: w.tStart, tEnd: w.tEnd } : null);
   const frames = {};
   for (const [n, f] of Object.entries(real(state.frame))) {
     if (f) frames[n] = frameCopy(f);
@@ -571,6 +621,7 @@ export function sessionFromState(state, o = {}) {
   for (const [n, w] of Object.entries(real(state.window))) {
     if (w) windows[n] = windowCopy(w);
   }
+  const lineModes = real(state.lineMode);
   // In numeric order (Zc2 before Zc10), whatever order they were made in.
   const zoomEntries = Object.entries(state.zoom ?? {}).sort(([a], [b]) => zoomNumber(a) - zoomNumber(b));
   const zooms = zoomEntries.map(([n, z]) => {
@@ -590,6 +641,10 @@ export function sessionFromState(state, o = {}) {
     if (state.color?.[n]) entry.color = state.color[n];
     if (typeof state.alias?.[n] === 'string') entry.alias = state.alias[n];
     if (follow) entry.follow = true;
+    const lineWidth = lineWidthOf(state.lineWidth?.[n]);
+    const mode = lineModeOf(state.lineMode?.[n]);
+    if (lineWidth !== null) entry.lineWidth = lineWidth;
+    if (mode !== null) entry.mode = mode;
     return entry;
   });
   return validateSession({
@@ -602,6 +657,7 @@ export function sessionFromState(state, o = {}) {
     visible: real(state.visible),
     colors: real(state.color),
     lineWidths: real(state.lineWidth),
+    lineModes: Object.keys(lineModes).length ? lineModes : undefined,
     frames,
     view: state.view ? { tStart: state.view.tStart, tEnd: state.view.tEnd } : null,
     zeroLevels: Array.isArray(state.zeroLevels) ? [...state.zeroLevels] : null,
@@ -622,6 +678,9 @@ export function sessionFromState(state, o = {}) {
  * beyond the grid move to the last pane. Does not modify `state`. session.annotations and
  * session.plot3d are for their owners. Newly visible traces still have to be loaded by the
  * caller (scope setVisible).
+ * lineWidth and lineMode are the session's for the file's traces (a trace not listed, or a
+ * session without lineModes, gives the default 1 px line), plus the kept zoom traces' own.
+ * Zoom entries carry their own lineWidth and mode for the scope to apply.
  * A session field that is missing (null) gives no patch key, so pre-R15 sessions change nothing
  * of the following:
  *   alias   {...state.alias, ...the session's aliases of the file's traces}
@@ -632,7 +691,7 @@ export function sessionFromState(state, o = {}) {
  *           trace of the file and whose name is not (case-insensitively) one of the file's own
  *           trace names, panes moved into the grid like paneOf; one that follows the global
  *           view (follow) has window null, like a zoom trace without its own window in the scope
- * With zooms, no map of the patch (paneOf, visible, color, lineWidth, frame, alias, window) has
+ * With zooms, no map of the patch (paneOf, visible, color, lineWidth, lineMode, frame, alias, window) has
  * entries of the current zoom traces, so a restored zoom trace that reuses a name (Zc1) never
  * meets its old values. The scope applies zooms last: after the maps and window replace the
  * state's, it removes the current zoom traces and adds these (zooms is no key of the state).
@@ -649,27 +708,40 @@ export function applySession(session, state) {
   const kept = (map) => (session.zooms
     ? Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)))
     : { ...(map ?? {}) });
+  // Line widths and modes: the session's are authoritative for the file's traces (one not listed
+  // goes back to the default 1 px line); only the kept zoom traces' own are carried over.
+  const keptZooms = (map) => Object.fromEntries(Object.entries(kept(map)).filter(([n]) => isZoom(n)));
   const patch = {
     paneOf: panes({ ...kept(state.paneOf), ...inFile(session.paneOf) }),
     visible: { ...kept(state.visible), ...inFile(session.visible) },
     color: { ...kept(state.color), ...inFile(session.colors) },
-    lineWidth: { ...kept(state.lineWidth), ...inFile(session.lineWidths) },
-    frame: { ...kept(state.frame), ...inFile(session.frames) },
+    lineWidth: { ...keptZooms(state.lineWidth), ...inFile(session.lineWidths) },
+    lineMode: { ...keptZooms(state.lineMode), ...inFile(session.lineModes) },
+    // Frames as {center, perDiv}, like grid and view: their unknown fields stay in the session
+    // file (scope.js spreads a frame over the trace name of its zero-level marker).
+    frame: { ...kept(state.frame), ...mapValues(inFile(session.frames), frameCopy) },
   };
   if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };
   if (session.windows) {
     const zoomWindows = Object.entries(kept(state.window)).filter(([n]) => isZoom(n));
     const own = Object.entries(inFile(session.windows)).filter(([n]) => canOwnWindow(n)); // channels follow the global view
-    patch.window = Object.fromEntries([...zoomWindows, ...own].map(([n, w]) => [n, { tStart: w.tStart, tEnd: w.tEnd }]));
+    patch.window = Object.fromEntries([...zoomWindows, ...own].map(([n, w]) => [n, windowCopy(w)]));
   }
   if (session.zooms) {
     const lower = new Set(realNames.map((n) => n.toLowerCase()));
     const zooms = session.zooms.filter((z) => real.has(z.source) && !lower.has(z.name.toLowerCase()));
     const moved = panes(Object.fromEntries(zooms.filter((z) => Object.hasOwn(z, 'pane')).map((z) => [z.name, z.pane])));
+    // Known fields only, windows as {tStart, tEnd} and frames as {center, perDiv}, as for the
+    // maps above: unknown fields stay in the session file.
     patch.zooms = zooms.map((z) => {
-      const out = { ...z, window: z.follow ? null : { ...z.window }, home: { ...z.home } };
-      if (z.frame) out.frame = { ...z.frame };
+      const out = { name: z.name, source: z.source, window: z.follow ? null : windowCopy(z.window),
+        home: windowCopy(z.home), visible: z.visible };
+      if (z.frame) out.frame = frameCopy(z.frame);
       if (Object.hasOwn(moved, z.name)) out.pane = moved[z.name];
+      if (z.color) out.color = z.color;
+      if (Object.hasOwn(z, 'alias')) out.alias = z.alias;
+      if (z.lineWidth) out.lineWidth = z.lineWidth;
+      if (z.mode) out.mode = z.mode;
       return out;
     });
   }

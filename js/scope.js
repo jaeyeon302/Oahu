@@ -7,6 +7,7 @@
 import { createPlotRenderer, hexToRgba } from './plot.js';
 import { drawTrace, formatPerDiv, sampleIndexAt, traceExtent } from './view.js';
 import { withinOneSegment } from './segments.js';
+import { lineStyleOf } from './line-style.js';
 import { TraceStore } from './trace-store.js';
 import {
   initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, copyFrame, timebaseView,
@@ -112,6 +113,8 @@ export function createScopeView(container, o) {
     labels: iv.labels,
     color: Object.fromEntries(baseNames.map((n) => [n, o.colors?.[n] ?? defaultColor(n)])),
     frame: {},              // name -> {center, perDiv}
+    lineWidth: {},          // name -> line width in CSS px (absent: 1, line-style.js)
+    lineMode: {},           // name -> 'line' | 'dots' (absent: 'line')
     data: {},               // name -> TraceData once loaded
     progress: {},           // name -> 0..1 while loading
     view: iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : null,
@@ -275,6 +278,8 @@ export function createScopeView(container, o) {
       visible: state.visible[n] !== false,
       color: state.color[n],
       alias: state.alias[n],
+      ...(Object.hasOwn(state.lineWidth, n) ? { lineWidth: state.lineWidth[n] } : {}),
+      ...(Object.hasOwn(state.lineMode, n) ? { mode: state.lineMode[n] } : {}),
       ...(state.zoom[n].lssPending ? { lssPending: true } : {}),
     };
   }
@@ -305,6 +310,11 @@ export function createScopeView(container, o) {
     const frame = spec.frame ?? state.frame[source];
     if (frame) state.frame[n] = copyFrameOf(frame);
     else delete state.frame[n];
+    // Line width and mode: the spec's (a session's, or its source's when made here), else the default.
+    if (Number.isFinite(spec.lineWidth)) state.lineWidth[n] = spec.lineWidth;
+    else delete state.lineWidth[n];
+    if (spec.mode === 'line' || spec.mode === 'dots') state.lineMode[n] = spec.mode;
+    else delete state.lineMode[n];
     if (spec.lssPending === true) {
       if (state.data[source]) takeLssWindow(n, source);
       else state.zoom[n].lssPending = true;
@@ -327,7 +337,7 @@ export function createScopeView(container, o) {
   /** Remove a zoom trace from every map of the state (no redraw; see zoomsChanged). */
   function dropZoom(n) {
     for (const map of [state.zoom, state.paneOf, state.visible, state.color, state.alias, state.window,
-      state.homeWindow, state.frame, state.lineWidth]) {
+      state.homeWindow, state.frame, state.lineWidth, state.lineMode]) {
       if (isObject(map) && Object.hasOwn(map, n)) delete map[n];
     }
     if (state.selected === n) state.selected = null;
@@ -400,6 +410,7 @@ export function createScopeView(container, o) {
       specs.push({
         name, source: sourceOf(s), window: z.window, home: copyWindow(z.window), frame: z.frame,
         pane: dest, visible: true, color: state.color[s], alias: aliasOf(s),
+        lineWidth: state.lineWidth[s], mode: state.lineMode[s],
       });
     }
     return specs.length ? addZoomsStep(specs) : [];
@@ -433,7 +444,8 @@ export function createScopeView(container, o) {
       alias: aliasOf(n) || source,
       lssPending: pending,
     }, pane);
-    return addZoomsStep([spec])[0];
+    // The copy is drawn as n is: its line width and mode too.
+    return addZoomsStep([{ ...spec, lineWidth: state.lineWidth[n], mode: state.lineMode[n] }])[0];
   }
 
   /**
@@ -664,7 +676,7 @@ export function createScopeView(container, o) {
       for (const n of inPane) {
         const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
-        if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]));
+        if (d && w) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n));
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
@@ -1150,6 +1162,7 @@ export function createScopeView(container, o) {
     const unit = unitOf(n);
     const shownWindow = canOwnWindow(n) && (unit === undefined || isSecondsUnit(unit)) ? windowOf(n) : null;
     const shownFollow = !hasOwnWindow(n);
+    const shownLine = lineStyleOf(state, n);
     editor = openTraceEditor({
       container,
       anchor: box.getBoundingClientRect(),
@@ -1167,10 +1180,14 @@ export function createScopeView(container, o) {
       } : undefined,
       nameFallback: lssAlias(n) || n,
       color: state.color[n],
+      line: shownLine,
       onColorPreview: (hex) => previewColor(n, hex),
       t,
-      onApply: ({ alias, perDiv, center, frameEdited, label: next, time, color }) => {
+      onApply: ({ alias, perDiv, center, frameEdited, label: next, time, color, line }) => {
         state.alias[n] = alias;
+        // Line width and mode: only what was changed is stored (a session lists only those).
+        if (line && line.width !== shownLine.width) state.lineWidth[n] = line.width;
+        if (line && line.mode !== shownLine.mode) state.lineMode[n] = line.mode;
         // A trace that was never loaded has no frame yet: the placeholder 1/div around 0 is kept
         // only when typed in, so the header frame is used when the trace is turned on.
         if (known || frameEdited) state.frame[n] = { center, perDiv };

@@ -19,6 +19,7 @@ import './preset.test.js';
 import './export-dialog.test.js';
 import './descriptors.test.js';
 import './format.test.js';
+import './validate-fuzz.test.js';
 import './i18n-lint.test.js';
 import './lnb-edge.test.js';
 import './trc-edge.test.js';
@@ -29,6 +30,7 @@ import './zoom.test.js';
 import './segments.test.js';
 import './color-picker.test.js';
 import './trace-copy.test.js';
+import './line-style.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];
