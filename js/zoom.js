@@ -4,7 +4,8 @@
 // - window zoom and pan math, and which windows a wheel turn, pan or double-click acts on
 // - the zoom area dragged on a pane, and the window and vertical frame a zoom trace gets from it
 // - what dropping a trace box does, and the zoom trace that copies a trace (Alt/Option + drop)
-// - initial own windows of math/memory/zoom traces from Setup.lss (<trace>.Zoom.HorZoom/HorPos)
+// - initial own windows of math/memory/zoom traces from Setup.lss (<trace>.Zoom.HorZoom/HorPos),
+//   and which of them go once a trace's horizontal unit turns out not to be seconds
 
 import { timebaseView } from './layout.js';
 
@@ -303,21 +304,18 @@ export function boxDropAction({ box = null, pane = -1, altKey = false } = {}) {
  * samples come from `source`, the trace's notebook trace (a zoom trace's own source). A trace with
  * its own time window gives the copy that window and its home window (where a double-click takes
  * it; none: the global view's home); a trace that follows the global view gives neither, so the
- * copy follows it too. A trace that follows it only until its Setup.lss own window comes with its
- * header (lssPending: it has not loaded yet, or is such a copy itself) gives a copy marked
- * lssPending: true, which takes that window too when the source loads (scope.js).
+ * copy follows it too.
  * @param {string} name   the copy's name (nextZoomName)
  * @param {{source:string, window?:TimeWindow|null, home?:TimeWindow|null,
- *          frame?:{center:number, perDiv:number}|null, color?:string, alias?:string,
- *          lssPending?:boolean}} trace
+ *          frame?:{center:number, perDiv:number}|null, color?:string, alias?:string}} trace
  *   window: the trace's own window (null: it follows the global view)
  * @param {number} pane
  * @returns {{name:string, source:string, window:TimeWindow|null, home:TimeWindow|null,
  *            frame:{center:number, perDiv:number}|null, pane:number, visible:true, color?:string,
- *            alias?:string, lssPending?:true}}
+ *            alias?:string}}
  */
 export function traceCopySpec(name, {
-  source, window = null, home = null, frame = null, color, alias, lssPending = false,
+  source, window = null, home = null, frame = null, color, alias,
 }, pane) {
   const copy = (w) => (isWindow(w) ? { tStart: w.tStart, tEnd: w.tEnd } : null);
   const own = copy(window);
@@ -332,7 +330,6 @@ export function traceCopySpec(name, {
     visible: true,
     color,
     alias,
-    ...(lssPending === true && !own ? { lssPending: true } : {}),
   };
 }
 
@@ -369,6 +366,30 @@ export function lssTraceWindows(lss, names, base) {
     if (zoom === 1 && pos === 0) continue;
     const w = timebaseView(span / 10 / zoom, mid + pos * span);
     if (w) out[name] = w;
+  }
+  return out;
+}
+
+/**
+ * What the Setup.lss window of notebook trace `source` (lssTraceWindows) takes away once the
+ * trace's horizontal unit is known (scope.js): in seconds nothing; in another unit (e.g. an FFT's
+ * Hz) that window is no time window, so every trace still showing it loses it: `source` itself
+ * and its zoom traces (a copy made while the unit was unknown took it), each also losing a home
+ * window equal to it. A window that differs (an edit's, a zoom area's, a session's) stays.
+ * @param {string} source
+ * @param {string|undefined} unit  its horizontal unit (TRC HORUNIT); undefined: not known yet
+ * @param {TimeWindow|null|undefined} lss  its Setup.lss window (none: nothing goes)
+ * @param {{window?:Object<string, TimeWindow>, homeWindow?:Object<string, TimeWindow>,
+ *          zoom?:Object<string, {source:string}>}} state  own and home windows; zoom traces
+ * @returns {{window:string[], home:string[]}} the traces whose own window, and whose home window, go
+ */
+export function staleLssWindows(source, unit, lss, { window = {}, homeWindow = {}, zoom = {} } = {}) {
+  const out = { window: [], home: [] };
+  if (!isWindow(lss) || typeof unit !== 'string' || isSecondsUnit(unit)) return out;
+  const zooms = Object.keys(zoom).filter((z) => zoom[z]?.source === source);
+  for (const n of [source, ...zooms]) {
+    if (sameWindow(window[n] ?? null, lss)) out.window.push(n);
+    if (sameWindow(homeWindow[n] ?? null, lss)) out.home.push(n);
   }
   return out;
 }

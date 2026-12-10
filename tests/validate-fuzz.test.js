@@ -977,6 +977,8 @@ function checkR15Patch(patch, session, state, count) {
     const follows = FOLLOW && from.follow === true;
     expect(!follows || z.window === null, `${code}-zoom-follow`, () => `zoom ${z.name} window = ${brief(z.window)}`);
     for (const k of follows ? ['home'] : ['window', 'home']) {
+      // A following one whose saved home is the view it saved had no home window: home null.
+      if (k === 'home' && follows && z.home === null) continue;
       expect(sameKeys(z[k], ['tStart', 'tEnd']) && isWindow(z[k]) && finiteSpan(z[k]), `${code}-zoom-keys`,
         () => `zoom ${z.name} ${k} = ${brief(z[k])}`);
     }
@@ -1213,9 +1215,10 @@ function checkR15RoundTrip(v, patch, saved, state, next, lost) {
     const s = savedZooms[i];
     const follows = z.window === null;
     const window = follows ? { tStart: next.view.tStart, tEnd: next.view.tEnd } : z.window;
+    // A following one restored without a home (it had none) is saved with the view as its home.
     // Panes as the scope keeps them: always one of the grid's (a zoom trace on "no pane" moves to 0).
     const same = s.source === z.source && json(s.window) === json(window) && (s.follow === true) === follows &&
-      json(s.home) === json(z.home) && s.visible === z.visible && (z.frame === undefined || json(s.frame) === json(z.frame)) &&
+      json(s.home) === json(z.home ?? window) && s.visible === z.visible && (z.frame === undefined || json(s.frame) === json(z.frame)) &&
       s.pane === next.paneOf[z.name] && (z.color === undefined || s.color === z.color) &&
       (z.alias === undefined || s.alias === z.alias);
     if (!same) throw lost(`zooms.${z.name}`);

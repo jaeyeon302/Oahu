@@ -30,7 +30,8 @@
 //   not listed follows the global view ({} = all follow). aliases: {name: string}.
 //   zooms: the zoom traces made in O‘ahu (R15), [{name: "Zc1", source, window, home, visible,
 //   frame?, pane?, color?, alias?, lineWidth?, mode?, follow?}]; they appear in no other per-trace map.
-//   follow: true for one that follows the global view (window is then the view it showed when saved). Sessions saved before
+//   follow: true for one that follows the global view (window is then the view it showed when saved,
+//   and so is home when it had no home window). Sessions saved before
 //   R15 have none of the three (null after validation: keep what the app has).
 //   panes: {pane index: {kind: "xy", x, y}} the panes that are not time panes (panes.js; "xyz"
 //   with z is kept for the 3D panes); x, y, z are trace names or null. Unknown kinds are dropped
@@ -47,7 +48,7 @@
 
 import { fromFile } from './lnb.js';
 import { parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE } from './layout.js';
-import { isZoomName, canOwnWindow, zoomNumber } from './zoom.js';
+import { isZoomName, canOwnWindow, zoomNumber, sameWindow } from './zoom.js';
 import {
   DEFAULT_LINE_WIDTH, DEFAULT_LINE_MODE, LINE_WIDTH_RANGE, LINE_MODES, lineWidthOf, lineModeOf,
 } from './line-style.js';
@@ -697,7 +698,9 @@ export function sessionFromState(state, o = {}) {
  *   zooms   zoom traces that replace the current ones: the session's entries whose source is a
  *           trace of the file and whose name is not (case-insensitively) one of the file's own
  *           trace names, panes moved into the grid like paneOf; one that follows the global
- *           view (follow) has window null, like a zoom trace without its own window in the scope
+ *           view (follow) has window null, like a zoom trace without its own window in the scope,
+ *           and home null when its home is the view it saved (it had no home window: a copy of a
+ *           trace that follows; sessionFromState writes the view then)
  *   paneKind  the session's panes (kinds of panes the grid has, moved like paneOf; axes naming
  *           no trace of the file or zoom trace become null); without panes, the current kinds stay
  * With zooms, no map of the patch (paneOf, visible, color, lineWidth, lineMode, frame, alias, window) has
@@ -743,8 +746,9 @@ export function applySession(session, state) {
     // Known fields only, windows as {tStart, tEnd} and frames as {center, perDiv}, as for the
     // maps above: unknown fields stay in the session file.
     patch.zooms = zooms.map((z) => {
+      const noHome = z.follow && sameWindow(z.home, z.window);
       const out = { name: z.name, source: z.source, window: z.follow ? null : windowCopy(z.window),
-        home: windowCopy(z.home), visible: z.visible };
+        home: noHome ? null : windowCopy(z.home), visible: z.visible };
       if (z.frame) out.frame = frameCopy(z.frame);
       if (Object.hasOwn(moved, z.name)) out.pane = moved[z.name];
       if (z.color) out.color = z.color;

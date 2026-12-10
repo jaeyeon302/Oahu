@@ -25,7 +25,8 @@ import { createHistory } from './history.js';
 import {
   boxDropAction, canOwnWindow, isSecondsUnit, isZoomAreaDrag, isZoomName, lssTraceWindows, nextZoomName,
   ownWindowAfterEdit, panWindow, paneWindow, pressAction, sameWindow, scrollIntent, snapCenter, sortZoomNames,
-  traceCopySpec, wheelDelta, windowCenter, windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea, zoomWindow,
+  staleLssWindows, traceCopySpec, wheelDelta, windowCenter, windowTargets, zoomArea, zoomDialogDefaults, zoomFromArea,
+  zoomWindow,
 } from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
 import { openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openEditor } from './trace-editor.js';
@@ -130,8 +131,7 @@ export function createScopeView(container, o) {
     // Zoom traces made in O‘ahu (R15): Zc name -> {source}, the notebook trace whose samples it
     // shows (a zoom of a zoom shows its root's). A zoom trace has its own paneOf, visible, color,
     // alias, frame, window and homeWindow entries but never one in data or progress: it reuses
-    // its source's data, pyramid and tiles (sourceOf, dataOf, progressOf). lssPending: true on a
-    // copy (copyTrace) waiting for its source's Setup.lss window (load; never saved in a session).
+    // its source's data, pyramid and tiles (sourceOf, dataOf, progressOf).
     zoom: {},
     selected: null,
     // Signal names: Setup.lss Alias, else the label; the user can rename (LaTeX $...$ allowed).
@@ -168,7 +168,8 @@ export function createScopeView(container, o) {
   // <trace>.Zoom.HorZoom/HorPos) open with that window, also while they are off (their box shows
   // it), and it is their home window. It only means time when the trace's horizontal unit is
   // seconds: once its header is read (settleUnit) a trace in another unit (e.g. an FFT in Hz)
-  // loses it again. From then on the window is like any other: an edit or a session decides.
+  // loses it again, and so do copies of it made before (zoom.js staleLssWindows). From then on
+  // the window is like any other: an edit or a session decides.
   const lssWindows = lssTraceWindows(o.lss, baseNames, iv.time);
   for (const [n, w] of Object.entries(lssWindows)) {
     state.window[n] = { ...w };
@@ -311,18 +312,17 @@ export function createScopeView(container, o) {
       alias: state.alias[n],
       ...(Object.hasOwn(state.lineWidth, n) ? { lineWidth: state.lineWidth[n] } : {}),
       ...(Object.hasOwn(state.lineMode, n) ? { mode: state.lineMode[n] } : {}),
-      ...(state.zoom[n].lssPending ? { lssPending: true } : {}),
     };
   }
 
   /**
    * Add a zoom trace to the state (no redraw; see zoomsChanged). Missing fields come from the
    * source: pane, colour, alias (its signal name) and frame (filled when the source loads if it
-   * has none yet). A pane beyond the grid becomes the last pane. lssPending: a copy (copyTrace)
-   * that waits for its source's Setup.lss window (takeLssWindow); when the source has loaded
-   * meanwhile (undone before the load, redone after it), it takes that window now.
+   * has none yet). A pane beyond the grid becomes the last pane. A spec from before the source's
+   * horizontal unit was known (a copy undone then and redone now) loses the source's Setup.lss
+   * window if that unit is not seconds (dropStaleLssWindows).
    * @param {{name:string, source:string, window?:Object|null, home?:Object|null, frame?:Object|null,
-   *          pane?:number, visible?:boolean, color?:string, alias?:string, lssPending?:boolean}} spec
+   *          pane?:number, visible?:boolean, color?:string, alias?:string}} spec
    */
   function addZoom(spec) {
     const n = spec.name;
@@ -346,23 +346,7 @@ export function createScopeView(container, o) {
     else delete state.lineWidth[n];
     if (spec.mode === 'line' || spec.mode === 'dots') state.lineMode[n] = spec.mode;
     else delete state.lineMode[n];
-    if (spec.lssPending === true) {
-      if (state.data[source]) takeLssWindow(n, source);
-      else state.zoom[n].lssPending = true;
-    }
-  }
-
-  /**
-   * Copy z of notebook trace `source` (copyTrace), made while a Setup.lss own window of the source
-   * waited for its header, now that the source has loaded: it shows that window too (home: the
-   * same), as the source does, unless it got its own window meanwhile or the source's horizontal
-   * unit is no time (load).
-   */
-  function takeLssWindow(z, source) {
-    const d = state.data[source];
-    if (!d || hasOwnWindow(z) || !Object.hasOwn(lssWindows, source) || !isSecondsUnit(d.hUnit)) return;
-    state.window[z] = { ...lssWindows[source] };
-    state.homeWindow[z] ??= { ...lssWindows[source] };
+    dropStaleLssWindows(source);
   }
 
   /** Remove a zoom trace from every map of the state (no redraw; see zoomsChanged). */
@@ -407,6 +391,12 @@ export function createScopeView(container, o) {
     return list;
   }
 
+  /**
+   * Names a new zoom trace must not take: every trace's, and those annotations still point at (e.g.
+   * a zoom trace's that a session could not restore): it would inherit their labels and anchors.
+   */
+  const takenNames = () => [...names, ...annotationTraces(annotations.list())];
+
   const isFraction = (v) => Number.isFinite(v) && v >= 0 && v <= 1;
   const inGrid = (p) => Number.isInteger(p) && p >= 0 && p < state.grid.rows * state.grid.cols;
 
@@ -427,9 +417,7 @@ export function createScopeView(container, o) {
       area.fx0 <= area.fx1 && area.fy0 <= area.fy1;
     if (!ok || !Array.isArray(sources)) return [];
     const dest = inGrid(target) ? target : inGrid(pane) ? pane : 0;
-    // Names annotations still point at are taken too (e.g. those of a zoom trace a session could
-    // not restore): a new zoom trace must not inherit their labels and anchors.
-    const taken = [...names, ...annotationTraces(annotations.list())];
+    const taken = takenNames();
     const specs = [];
     for (const s of new Set(sources)) {
       if (typeof s !== 'string' || !names.includes(s)) continue;
@@ -452,7 +440,9 @@ export function createScopeView(container, o) {
    * step: a zoom trace of factor 1 (zoom.js traceCopySpec) with n's own time window and home
    * window, or none when n follows the global view (the copy follows it too), n's frame, colour
    * and signal name (none: the name of the notebook trace it shows, so its legend says what it
-   * copies); visible. n stays as it is. A copy of a zoom trace shows its source's samples.
+   * copies); visible; named like createZooms names. n stays as it is. A copy of a zoom trace shows
+   * its source's samples. A copy of a Setup.lss window shown before the unit was known loses it
+   * with n when the unit is not seconds (settleUnit).
    * Returns the copy's name, or null (n is no trace, or the pane is not in the grid).
    * @param {string} n
    * @param {number} pane
@@ -462,18 +452,13 @@ export function createScopeView(container, o) {
     if (typeof n !== 'string' || !names.includes(n) || !inGrid(pane)) return null;
     const own = hasOwnWindow(n);
     const source = sourceOf(n);
-    // Setup.lss own windows are set when the view opens (and dropped once a header shows that the
-    // unit is not seconds: settleUnit), so a trace that follows the global view really follows it
-    // and its copy follows too: no copy waits for a window any more.
-    const pending = isZoom(n) && state.zoom[n].lssPending === true;
-    const spec = traceCopySpec(nextZoomName(names), {
+    const spec = traceCopySpec(nextZoomName(takenNames()), {
       source,
       window: own ? state.window[n] : null,
       home: state.homeWindow[n] ?? null,
       frame: state.frame[n] ?? null,
       color: state.color[n],
       alias: aliasOf(n) || source,
-      lssPending: pending,
     }, pane);
     // The copy is drawn as n is: its line width and mode too.
     return addZoomsStep([{ ...spec, lineWidth: state.lineWidth[n], mode: state.lineMode[n] }])[0];
@@ -626,19 +611,27 @@ export function createScopeView(container, o) {
   }
 
   /**
-   * The horizontal unit of notebook trace `name` is known: a Setup.lss window it still has from
-   * the start is dropped (with its home window) when the unit is not seconds. A window an edit or
-   * a session gave it is not the Setup.lss one, and stays.
+   * The horizontal unit of notebook trace `name` is known: when it is not seconds, the trace and
+   * its zoom traces (copies made before) lose a window and a home window equal to its Setup.lss
+   * window (dropStaleLssWindows). A window an edit or a zoom area gave is not that one, and stays.
    */
   function settleUnit(name, unit) {
     if (typeof unit !== 'string' || Object.hasOwn(hUnit, name)) return;
     hUnit[name] = unit;
-    const w = lssWindows[name];
-    if (!w || isSecondsUnit(unit)) return;
-    let changed = false;
-    if (sameWindow(state.window[name] ?? null, w)) { delete state.window[name]; changed = true; }
-    if (sameWindow(state.homeWindow[name] ?? null, w)) delete state.homeWindow[name];
-    if (changed) { refreshStrip(); schedule(); }
+    if (dropStaleLssWindows(name)) { refreshStrip(); schedule(); }
+  }
+
+  /**
+   * Notebook trace `name`'s Setup.lss window where it no longer belongs (zoom.js staleLssWindows:
+   * its unit is known and is not seconds) goes from the trace and its zoom traces, with home
+   * windows equal to it. Nothing while the unit is unknown (settleUnit does it then). No redraw.
+   * Returns whether an own window went.
+   */
+  function dropStaleLssWindows(name) {
+    const stale = staleLssWindows(name, Object.hasOwn(hUnit, name) ? hUnit[name] : undefined, lssWindows[name], state);
+    for (const n of stale.window) delete state.window[n];
+    for (const n of stale.home) delete state.homeWindow[n];
+    return stale.window.length > 0;
   }
 
   /** Horizontal unit of trace n's samples (a zoom trace: its source's), or undefined while unknown. */
@@ -1824,12 +1817,14 @@ export function createScopeView(container, o) {
         for (const n of Object.keys(state.zoom)) dropZoom(n);
         const real = new Set(baseNames.map((n) => n.toLowerCase()));
         for (const spec of zooms) {
-          // lssPending is a mark of this view (copyTrace), never one of a session file.
           if (Object.hasOwn(entryOf, spec?.source) && isZoomName(spec.name) &&
-            !real.has(spec.name.toLowerCase()) && !isZoom(spec.name)) addZoom({ ...spec, lssPending: false });
+            !real.has(spec.name.toLowerCase()) && !isZoom(spec.name)) addZoom(spec);
         }
         syncNames();
       }
+      // A session saved while a trace's unit was unknown may hold its Setup.lss window (and its
+      // copies'): it goes again if the unit is known by now and is not seconds.
+      for (const n of baseNames) dropStaleLssWindows(n);
       if (state.selected !== null && !names.includes(state.selected)) state.selected = null;
       keepZeroLevels();
       keepLegendSettings();

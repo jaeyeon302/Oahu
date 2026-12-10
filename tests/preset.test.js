@@ -475,12 +475,17 @@ test('preset: a zoom trace that follows the global view still follows after a se
   assert.equal(Object.hasOwn(s.zooms[0], 'follow'), false);
   const v = validateSession(roundTrip(s));
   assert.deepEqual(v, { ok: true, errors: [], warnings: [], value: s });
-  // Restored: window null (no own window: it follows), home kept.
+  // Restored: window null (no own window: it follows); home null: it had none (the saved home is
+  // the view it showed), so a double-click after it gets its own window goes to homeView.
   const patch = applySession(v.value, scopeState());
   assert.deepEqual(patch.zooms.map((z) => [z.name, z.window, z.home]), [
     ['Zc1', { tStart: 1e-4, tEnd: 2e-4 }, { tStart: 0, tEnd: 3e-4 }],
-    ['Zc2', null, state.view],
+    ['Zc2', null, null],
   ]);
+  // One that follows with a home window of its own (Follow ticked after a zoom area) keeps it.
+  state.homeWindow.Zc2 = { tStart: -3e-4, tEnd: 0 };
+  const kept = applySession(validateSession(roundTrip(sessionFromState(state))).value, scopeState());
+  assert.deepEqual(kept.zooms[1].home, { tStart: -3e-4, tEnd: 0 });
   // follow: false is the default and is not written back.
   const fixed = validateSession({ schema: 'oahu.session/1', zooms: [{ name: 'Zc1', source: 'C1', window: state.view, follow: false }] });
   assert.deepEqual([fixed.warnings, Object.hasOwn(fixed.value.zooms[0], 'follow')], [[], false]);

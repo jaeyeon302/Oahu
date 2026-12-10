@@ -1,8 +1,11 @@
 // Alt/Option + drop of a descriptor box on a pane: a copy of the trace (a zoom trace of factor 1).
-// DOM-free parts: what a drop does (zoom.js boxDropAction), the copy's spec (traceCopySpec), and
-// that a copy which follows the global view still follows after a session round trip.
+// DOM-free parts: what a drop does (zoom.js boxDropAction), the copy's spec (traceCopySpec) and
+// name, that a copy of a Setup.lss window loses it with its source when the unit is not seconds
+// (staleLssWindows), and that a copy which follows the global view still follows after a session
+// round trip.
 import { test, assert } from './harness.js';
-import { boxDropAction, traceCopySpec, nextZoomName } from '../js/zoom.js';
+import { boxDropAction, traceCopySpec, nextZoomName, staleLssWindows } from '../js/zoom.js';
+import { annotationTraces } from '../js/annotate.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
 import { I18N } from '../js/descriptors.js';
 
@@ -50,17 +53,50 @@ test('copy spec: a trace with its own window gives the copy that window and its 
   assert.deepEqual([bad.window, bad.home, bad.frame], [null, null, null]);
 });
 
-test('copy spec: one waiting for a Setup.lss window of its source is marked; one with a window is not', () => {
-  // F2 has not loaded yet and gets its Setup.lss window when it does: so does the copy (scope.js load,
-  // addZoom on redo), and a copy of that copy (the caller passes the mark on).
-  const waits = traceCopySpec('Zc1', { source: 'F2', window: null, home: null, alias: 'F2', lssPending: true }, 3);
-  assert.deepEqual([waits.window, waits.home, waits.lssPending], [null, null, true]);
-  const ofCopy = traceCopySpec('Zc2', { source: 'F2', window: null, lssPending: waits.lssPending }, 0);
-  assert.equal(ofCopy.lssPending, true, 'a copy of a waiting copy waits too');
-  // A window of its own already: nothing to wait for. No mark asked: none (no key at all).
-  assert.ok(!('lssPending' in traceCopySpec('Zc3', { source: 'F2', window: W(-1, 1), lssPending: true }, 0)));
-  assert.ok(!('lssPending' in traceCopySpec('Zc3', { source: 'F2', window: null }, 0)));
-  assert.ok(!('lssPending' in traceCopySpec('Zc3', { source: 'F2', window: null, lssPending: 'yes' }, 0)));
+test('copy name: like createZooms, names annotations still point at are taken too', () => {
+  // A session dropped Zc1 (its source is not in the file) but kept an arrow on it: a new copy must
+  // not be Zc1, or it would show that arrow (scope.js takenNames).
+  const names = ['C1', 'F1'];
+  const arrow = { id: 'a', kind: 'arrow', from: { space: 'data', pane: 1, trace: 'Zc1', t: 0, v: 0 },
+    to: { space: 'pane', pane: 1, x: 0.5, y: 0.5 }, heads: 'end' };
+  assert.equal(nextZoomName(names), 'Zc1', 'without the annotations');
+  assert.equal(nextZoomName([...names, ...annotationTraces([arrow])]), 'Zc2');
+});
+
+test('copy of a Setup.lss window made before the unit is known: it goes with the source\'s if not seconds', () => {
+  // F2 and F3 open with their Setup.lss windows (lssTraceWindows: HorZoom 4, HorPos -0.1 of a
+  // 200 ms timebase). F2 is copied (Alt+drop) while its header is not read yet: the copy (and a copy
+  // of it) take that window and its home. F3's window is an edit's, its home still the Setup.lss one.
+  const w = W(-0.045, 0.005);
+  const lssWindows = { F2: w, F3: { ...w } };
+  const state = {
+    window: { F2: { ...w }, F3: W(-0.01, 0.01) },
+    homeWindow: { F2: { ...w }, F3: { ...w } },
+    zoom: {},
+  };
+  const add = (spec) => {
+    state.zoom[spec.name] = { source: spec.source };
+    if (spec.window) state.window[spec.name] = spec.window;
+    if (spec.home) state.homeWindow[spec.name] = spec.home;
+  };
+  const of = (n) => ({
+    source: state.zoom[n]?.source ?? n, window: state.window[n] ?? null, home: state.homeWindow[n] ?? null,
+  });
+  add(traceCopySpec('Zc1', of('F2'), 0));
+  add(traceCopySpec('Zc2', of('Zc1'), 1));
+  add({ name: 'Zc3', source: 'F2', window: W(-0.04, -0.03), home: W(-0.04, -0.03) }); // a zoom area on F2
+  add(traceCopySpec('Zc4', of('F3'), 2));
+  assert.deepEqual([state.window.Zc1, state.homeWindow.Zc1, state.window.Zc2], [w, w, w]);
+  // Unknown or seconds: nothing goes.
+  const none = { window: [], home: [] };
+  assert.deepEqual(staleLssWindows('F2', undefined, w, state), none);
+  assert.deepEqual(staleLssWindows('F2', 'S', w, state), none);
+  assert.deepEqual(staleLssWindows('F2', 'Hz', undefined, state), none, 'no Setup.lss window');
+  // Hz: F2 and its copies follow the timebase again; the zoom area's Zc3 and F3 (another trace) keep theirs.
+  assert.deepEqual(staleLssWindows('F2', 'Hz', w, state), { window: ['F2', 'Zc1', 'Zc2'], home: ['F2', 'Zc1', 'Zc2'] });
+  // F3 (an edit gave it its own window): only its home goes, with its copy's.
+  assert.deepEqual(staleLssWindows('F3', 'Hz', lssWindows.F3, state), { window: [], home: ['F3', 'Zc4'] });
+  assert.deepEqual(staleLssWindows('F2', 'Hz', w), none, 'no state');
 });
 
 /** A scope state with C1 (follows), F1 (own window) and copies of both added like scope.js addZoom. */
@@ -119,6 +155,7 @@ test('copy: a copy that follows still follows after a session round trip; own wi
   const patch = applySession(v.value, fresh);
   const byName = Object.fromEntries(patch.zooms.map((z) => [z.name, z]));
   assert.equal(byName.Zc1.window, null, 'no own window: it follows the global view');
+  assert.equal(byName.Zc1.home, null, 'no home window, as before (not the view it saved)');
   assert.deepEqual([byName.Zc1.frame, byName.Zc1.color, byName.Zc1.alias], [{ center: 0, perDiv: 0.5 }, '#00DBDB', 'Vin']);
   assert.deepEqual([byName.Zc2.window, byName.Zc2.home], [W(-1e-3, 1e-3), W(-2e-3, 2e-3)]);
   assert.deepEqual([byName.Zc3.window, byName.Zc3.frame], [W(-1e-3, 1e-3), { center: 1, perDiv: 2 }]);
