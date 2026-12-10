@@ -36,8 +36,8 @@ parts, missing trigger times) appear at the top of the notebook.
 ### Panes and layouts
 
 - **Layout** (Scope tab toolbar) switches between the scope's original grid (for example
-  "Original (Quattro)") and 1 × 1, 2 × 1, 3 × 1, 4 × 1, 8 × 1, 2 × 2, 2 × 3, 4 × 2 and 4 × 4
-  (rows × columns). Traces on panes that disappear gather in the last pane. A later layout that
+  "Original (Quattro)") and 1 × 1, 1 × 2, 1 × 3, 1 × 4 (side by side), 2 × 1, 3 × 1, 4 × 1, 8 × 1,
+  2 × 2, 2 × 3, 4 × 2 and 4 × 4 (rows × columns). Traces on panes that disappear gather in the last pane. A later layout that
   has their panes again, or Original, puts every trace back in its own pane: where the notebook,
   you (a drag or the editor's **Pane**), an LNB session or a zoom put it. A grid that is not
   one of these (an LNB session or display preset can bring one, for example 4 × 3) shows as one

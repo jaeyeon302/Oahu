@@ -31,6 +31,8 @@ test('layout: UseGrid values and presets', () => {
   assert.equal(gridIndex(undefined), -1);
   for (const p of LAYOUT_PRESETS) assert.ok(parsePreset(p).rows >= 1);
   assert.deepEqual(parsePreset('4x2'), { rows: 4, cols: 2 });
+  for (const p of ['1x2', '1x3', '1x4']) assert.ok(LAYOUT_PRESETS.includes(p), p); // side by side
+  assert.deepEqual(parsePreset('1x4'), { rows: 1, cols: 4 });
   assert.throws(() => parsePreset('big'), /unknown layout/);
 });
 

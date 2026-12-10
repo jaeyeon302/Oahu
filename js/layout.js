@@ -42,7 +42,7 @@ export function paneForGrid(mode, grid, index) {
 }
 
 /** Oahu layout presets offered in the UI, named rows x cols. */
-export const LAYOUT_PRESETS = ['1x1', '2x1', '3x1', '4x1', '8x1', '2x2', '2x3', '4x2', '4x4'];
+export const LAYOUT_PRESETS = ['1x1', '1x2', '1x3', '1x4', '2x1', '3x1', '4x1', '8x1', '2x2', '2x3', '4x2', '4x4'];
 
 /**
  * Value of the Layout menu for the scope's grid: `current` when it already stands for this grid
