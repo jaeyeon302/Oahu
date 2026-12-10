@@ -303,7 +303,7 @@ const ARRANGEMENTS = [['1xN', '1 × N'], ['2xN', '2 × N/2'], ['Nx1', 'N × 1']]
  * Settings of a pane's legend: its corner (2 x 2 choice), its arrangement (three segmented
  * buttons; a change is shown at once through o.onPreview and undone by Cancel), the pane's
  * zero-level markers, and the font size of every pane legend (with a note that it applies to all
- * panes).
+ * panes; shown at once in every pane through o.onFontPreview and undone by Cancel).
  * @param {Object} o
  * @param {HTMLElement} o.container
  * @param {DOMRect} o.anchor                 the legend (viewport coordinates)
@@ -312,6 +312,8 @@ const ARRANGEMENTS = [['1xN', '1 × N'], ['2xN', '2 × N/2'], ['Nx1', 'N × 1']]
  * @param {number} o.pane                    pane index (shown 1-based)
  * @param {'tl'|'tr'|'bl'|'br'} o.corner
  * @param {'1xN'|'2xN'|'Nx1'} [o.arrangement]  default 'Nx1'
+ * @param {(size:number) => void} [o.onFontPreview]  a valid font size was entered or stepped to (and,
+ *   when the popover closes without Apply, the original size again)
  * @param {(arrangement:string) => void} [o.onPreview]  an arrangement was picked (and, when the
  *        popover closes without Apply, the first one again)
  * @param {boolean} o.zeroLevels
@@ -396,9 +398,20 @@ export function openLegendEditor(o) {
   });
   form.zeroLevels.checked = Boolean(o.zeroLevels);
   form.fontSize.value = String(o.fontSize);
+  // Like the arrangement, a font size is shown at once (every pane) and undone without Apply.
+  let shownSize = o.fontSize;
+  const previewSize = () => {
+    const text = form.fontSize.value.trim();
+    const v = /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!(v >= min && v <= max) || v === shownSize) return; // keep the last valid size while typing
+    shownSize = v;
+    o.onFontPreview?.(v);
+  };
+  form.fontSize.addEventListener('input', previewSize);
   const step = (d) => {
     const v = Math.round(Number(form.fontSize.value));
     form.fontSize.value = String(Math.min(max, Math.max(min, (Number.isFinite(v) ? v : o.fontSize) + d)));
+    previewSize();
   };
   smaller.addEventListener('click', () => step(-1));
   larger.addEventListener('click', () => step(1));
@@ -423,6 +436,10 @@ export function openLegendEditor(o) {
     if (!applied && shown !== arrangement) {
       shown = arrangement;
       o.onPreview?.(arrangement);
+    }
+    if (!applied && shownSize !== o.fontSize) {
+      shownSize = o.fontSize;
+      o.onFontPreview?.(o.fontSize);
     }
     o.onClosed?.();
   };

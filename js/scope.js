@@ -382,6 +382,8 @@ export function createScopeView(container, o) {
   // An arrangement picked in the open legend popover but not applied yet: drawn on screen only,
   // never stored, so Save ▸ LNB session and Save ▸ Image keep the applied one.
   let legendPreview = null; // {pane, arrangement}
+  let fontPreview = null;   // px: a font size picked in the popover, not applied yet (all panes)
+  const legendSize = () => fontPreview ?? state.legendFontSize;
 
   /** Arrangement of a pane's legend items (the popover's preview first). */
   function arrangementOf(p) {
@@ -399,7 +401,7 @@ export function createScopeView(container, o) {
   }
 
   function drawLegend(r, p, inPane, dpr) {
-    const size = state.legendFontSize;
+    const size = legendSize();
     const lineHeight = lineHeightOf(size);
     ctx.font = legendFont(size);
     const lines = [];
@@ -507,6 +509,10 @@ export function createScopeView(container, o) {
         legendPreview = { pane: p, arrangement };
         schedule();
       },
+      onFontPreview: (size) => {
+        fontPreview = size === state.legendFontSize ? null : size;
+        schedule();
+      },
       zeroLevels: state.zeroLevels.includes(p),
       fontSize: state.legendFontSize,
       fontRange: LEGEND_FONT_RANGE,
@@ -515,6 +521,7 @@ export function createScopeView(container, o) {
         if (next === 'tr') delete state.legendCorners[p];
         else state.legendCorners[p] = next;
         legendPreview = null;
+        fontPreview = null;
         setArrangement(p, arrangement);
         setZeroLevels(p, zeroLevels);
         state.legendFontSize = fontSize;
@@ -523,7 +530,11 @@ export function createScopeView(container, o) {
       onClose: () => legendButtons[p]?.focus(),
       onClosed: () => {
         legendButtons[p]?.setAttribute('aria-expanded', 'false');
-        if (legendPreview?.pane === p) { legendPreview = null; schedule(); }
+        if (legendPreview?.pane === p || fontPreview !== null) {
+          legendPreview = null;
+          fontPreview = null;
+          schedule();
+        }
       },
     });
     button.setAttribute('aria-expanded', 'true');
@@ -549,7 +560,7 @@ export function createScopeView(container, o) {
   // arrow at the top or bottom edge.
 
   function drawZeroLevels(r, inPane, dpr) {
-    const size = state.legendFontSize;
+    const size = legendSize();
     const boxH = size + 2;
     const traces = inPane.filter((n) => state.frame[n]).map((n) => ({ name: n, ...state.frame[n] }));
     const markers = zeroLevelMarkers(r, traces, { minGap: boxH - 1 });
@@ -889,10 +900,10 @@ export function createScopeView(container, o) {
   async function exportCanvas(scale = 2) {
     await prepareLegends(scale);
     const model = stripModel();
-    const preview = legendPreview;
-    legendPreview = null;           // the image shows applied settings only
+    const preview = [legendPreview, fontPreview];
+    legendPreview = fontPreview = null; // the image shows applied settings only
     render(scale);
-    legendPreview = preview;
+    [legendPreview, fontPreview] = preview;
     const width = glCanvas.clientWidth;
     const panesHeight = glCanvas.height / scale; // CSS px of the panes, as drawn
     const stripH = layoutDescriptorStrip(model, width).height;
