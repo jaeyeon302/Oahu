@@ -1,9 +1,14 @@
 // Pane layouts and the initial view of a notebook. DOM-free.
 //
 // MAUI stores the screen split as Display.GridMode and puts each trace on a grid with
-// <trace>.UseGrid = "YT1".."YTn" (or "NotOnGrid"). Grids are numbered in reading order.
+// <trace>.UseGrid = "YT1".."YTn" (or "NotOnGrid"). Grids are numbered in reading order, except in
+// the modes listed in COLUMN_MAJOR, where MAUI numbers them column by column. Oahu's own pane
+// indices are always in reading order; initialView maps YT numbers onto them.
 
-/** MAUI grid modes as {rows, cols}. Verified on screen dumps: Quattro = 2x2, Quad = 4 stacked. */
+/**
+ * MAUI grid modes as {rows, cols}. Verified on screen dumps: Quattro = 2x2, Quad = 4 stacked,
+ * Twelve = 4 rows x 3 columns numbered column by column (YT1-YT4 fill the first column top to bottom).
+ */
 const GRID_MODES = {
   single: { rows: 1, cols: 1 },
   dual: { rows: 2, cols: 1 },
@@ -14,10 +19,27 @@ const GRID_MODES = {
   octal: { rows: 8, cols: 1 },
   tandem: { rows: 1, cols: 2 },  // assumption: 2 side by side (no sample yet)
   quattro: { rows: 2, cols: 2 },
-  twelve: { rows: 6, cols: 2 },  // assumption (no sample yet)
+  twelve: { rows: 4, cols: 3 },
   sixteen: { rows: 8, cols: 2 }, // assumption (no sample yet)
   twenty: { rows: 10, cols: 2 }, // assumption (no sample yet)
 };
+
+/** Grid modes whose YT numbers run down each column first (verified: Twelve). */
+const COLUMN_MAJOR = new Set(['twelve']);
+
+/**
+ * Oahu pane index (reading order) for a zero-based MAUI grid number in `mode`.
+ * @param {string} mode  Display.GridMode
+ * @param {{rows:number, cols:number}} grid  gridForMode(mode, ...)
+ * @param {number} index  gridIndex(useGrid)
+ */
+export function paneForGrid(mode, grid, index) {
+  const key = String(mode || '').toLowerCase().replace(/^xy/, '');
+  if (index < 0 || !COLUMN_MAJOR.has(key)) return index;
+  const col = Math.floor(index / grid.rows);
+  const row = index % grid.rows;
+  return col < grid.cols ? row * grid.cols + col : index;
+}
 
 /** Oahu layout presets offered in the UI, named rows x cols. */
 export const LAYOUT_PRESETS = ['1x1', '2x1', '3x1', '4x1', '8x1', '2x2', '2x3', '4x2', '4x4'];
@@ -261,7 +283,10 @@ export function initialView(lss, traceNames) {
   const mode = lss?.gridMode || 'Auto';
   const grid = gridForMode(mode, used.size || 1);
   const count = grid.rows * grid.cols;
-  for (const name of traceNames) if (paneOf[name] >= count) paneOf[name] = count - 1;
+  for (const name of traceNames) {
+    paneOf[name] = paneForGrid(mode, grid, paneOf[name]);
+    if (paneOf[name] >= count) paneOf[name] = count - 1;
+  }
   return {
     grid,
     gridMode: mode,

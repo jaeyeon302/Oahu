@@ -2,7 +2,7 @@ import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { parseLss, decodeText } from '../js/lnb.js';
 import {
-  gridForMode, gridIndex, paneRects, parsePreset, reassignPanes, initialView,
+  gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, initialView,
   lssTimeWindow, headerVerticalFrame, niceStep, LAYOUT_PRESETS, copyFrame, horizontalDelay, timebaseView,
   zeroLevelMarkers, legendBox, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
 } from '../js/layout.js';
@@ -63,6 +63,25 @@ test('layout: initial view from Setup.lss (grid, panes, visibility, labels, chan
   assert.close(v.time.tStart, -0.02, 1e-12);
   assert.close(v.time.tEnd, 0.08, 1e-12);
   assert.equal(v.time.perDiv, 0.01);
+});
+
+test('layout: Twelve is 4 rows x 3 columns and MAUI numbers its grids column by column', () => {
+  assert.deepEqual(gridForMode('Twelve'), { rows: 4, cols: 3 });
+  const g = { rows: 4, cols: 3 };
+  // YT1..YT12 (zero-based 0..11) -> reading-order panes.
+  assert.deepEqual([...Array(12).keys()].map((i) => paneForGrid('Twelve', g, i)), [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11]);
+  assert.equal(paneForGrid('Twelve', g, -1), -1);
+  assert.equal(paneForGrid('Quattro', { rows: 2, cols: 2 }, 1), 1); // other modes keep reading order
+  const text = decodeText(buildLss({
+    gridMode: 'Twelve',
+    traces: {
+      C1: { useGrid: 'YT1' }, C2: { useGrid: 'YT2' }, C3: { useGrid: 'YT4' },
+      C4: { useGrid: 'YT5' }, F1: { useGrid: 'YT9' }, F2: { useGrid: 'YT12' },
+    },
+  }));
+  const v = initialView(parseLss(text), ['C1', 'C2', 'C3', 'C4', 'F1', 'F2']);
+  assert.deepEqual(v.grid, { rows: 4, cols: 3 });
+  assert.deepEqual(v.paneOf, { C1: 0, C2: 3, C3: 9, C4: 1, F1: 2, F2: 11 });
 });
 
 test('layout: initial view without Setup.lss shows every trace on one pane', () => {
