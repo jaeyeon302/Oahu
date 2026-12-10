@@ -4,7 +4,8 @@ import { parseLss, decodeText } from '../js/lnb.js';
 import {
   gridForMode, gridIndex, paneForGrid, paneRects, parsePreset, reassignPanes, initialView,
   lssTimeWindow, headerVerticalFrame, niceStep, LAYOUT_PRESETS, copyFrame, horizontalDelay, timebaseView,
-  zeroLevelMarkers, legendBox, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
+  zeroLevelMarkers, legendBox, legendLayout, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
+  LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
 } from '../js/layout.js';
 
 test('layout: MAUI grid modes (Quattro is 2x2, Quad is 4 stacked)', () => {
@@ -201,6 +202,119 @@ test('layout: pane legend box in each corner, cut to the pane', () => {
   const frac = legendBox({ x: 10.4, y: 20.6, w: 400, h: 200 }, widths, { ...o, corner: 'tl' });
   assert.deepEqual([frac.x, frac.y], [14, 25]);
   assert.equal(legendBox(rect, [], o), null);
+});
+
+test('layout: legend arrangements 1 x N, 2 x N/2 and N x 1 for 1 to 9 items, row by row', () => {
+  assert.deepEqual([LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT], [['1xN', '2xN', 'Nx1'], 'Nx1']);
+  const rect = { x: 0, y: 0, w: 2000, h: 1000 };    // room for every table
+  const o = { lineHeight: 16, pad: 3, inset: 4, gap: 12, ellipsisWidth: 10 };
+  for (let n = 1; n <= 9; n++) {
+    const widths = Array.from({ length: n }, (_, i) => 40 + 7 * i); // all different
+    for (const [arrangement, rows, cols] of [['1xN', 1, n], ['2xN', Math.min(2, n), Math.ceil(n / 2)], ['Nx1', n, 1]]) {
+      const l = legendLayout(rect, widths, { ...o, arrangement });
+      const what = `${arrangement} n=${n}`;
+      assert.deepEqual([l.rows, l.cols, l.lines, l.more], [rows, cols, n, false], what);
+      // Row by row: item i in row floor(i / C), column i % C; a column as wide as its widest item.
+      const colWidths = Array.from({ length: cols }, (_, c) => Math.max(...widths.filter((_, i) => i % cols === c)));
+      assert.deepEqual(l.colWidths, colWidths, what);
+      const textWidth = colWidths.reduce((a, b) => a + b, 0) + 12 * (cols - 1);
+      assert.deepEqual([l.textWidth, l.w, l.h], [textWidth, textWidth + 6, rows * 16 + 6], what);
+      assert.deepEqual([l.x, l.y], [2000 - 4 - l.w, 4], what); // default corner: top right
+      l.cells.forEach((cell, i) => {
+        const c = i % cols;
+        const left = l.x + 3 + colWidths.slice(0, c).reduce((a, b) => a + b + 12, 0);
+        assert.deepEqual(cell, { item: i, x: left, y: 4 + 3 + Math.floor(i / cols) * 16, w: colWidths[c] }, `${what} cell ${i}`);
+      });
+    }
+  }
+  // N x 1 is the one-column box of before; an unknown arrangement is N x 1.
+  const widths = [60, 90, 75];
+  const one = legendLayout(rect, widths, { ...o, arrangement: 'Nx1' });
+  assert.deepEqual([one.x, one.y, one.w, one.h], [1900, 4, 96, 54]);
+  assert.deepEqual(legendLayout(rect, widths, { ...o, arrangement: 'diagonal' }), one);
+  assert.deepEqual(legendLayout(rect, widths, o), one);
+  assert.equal(legendLayout(rect, [], o), null);
+  // 2 x N/2 with five items: 3 + 2.
+  const five = legendLayout(rect, [50, 20, 30, 70, 10], { ...o, arrangement: '2xN' });
+  assert.deepEqual([five.rows, five.cols, five.colWidths], [2, 3, [70, 20, 30]]);
+  assert.deepEqual(five.cells.map((c) => [c.item, (c.y - 7) / 16]), [[0, 0], [1, 0], [2, 0], [3, 1], [4, 1]]);
+});
+
+test('layout: legend arrangement in each corner, inside the pane', () => {
+  const rect = { x: 10, y: 20, w: 400, h: 200 };
+  const widths = [60, 90, 75, 40];                // 1 x N: 60 + 90 + 75 + 40 + 3 gaps of 12 = 301
+  const o = { lineHeight: 16, pad: 3, inset: 4, gap: 12, arrangement: '1xN' };
+  const at = (corner) => {
+    const b = legendLayout(rect, widths, { ...o, corner });
+    return [b.x, b.y, b.w, b.h, b.cells[0].x, b.cells[0].y];
+  };
+  assert.deepEqual(at('tr'), [99, 24, 307, 22, 102, 27]);
+  assert.deepEqual(at('tl'), [14, 24, 307, 22, 17, 27]);
+  assert.deepEqual(at('bl'), [14, 194, 307, 22, 17, 197]);
+  assert.deepEqual(at('br'), [99, 194, 307, 22, 102, 197]);
+  assert.deepEqual(at('middle'), at('tr'));
+  const two = legendLayout(rect, widths, { ...o, arrangement: '2xN', corner: 'bl' });
+  assert.deepEqual([two.x, two.y, two.w, two.h, two.rows, two.cols], [14, 178, 183, 38, 2, 2]); // 75|40 + 12 + 90 + 6
+  // Whole pixels for crisp edges.
+  const frac = legendLayout({ x: 10.4, y: 20.6, w: 400, h: 200 }, widths, { ...o, corner: 'tl' });
+  assert.deepEqual([frac.x, frac.y], [14, 25]);
+});
+
+test('layout: a legend too wide for its pane wraps to more rows; one item wider is cut', () => {
+  const widths = [60, 90, 75, 40, 50];
+  const o = { lineHeight: 16, pad: 3, inset: 4, gap: 12, arrangement: '1xN' };
+  const room = (w) => ({ x: 0, y: 0, w, h: 400 });
+  // One row needs 60 + 90 + 75 + 40 + 50 + 4 x 12 = 363 px of text (+ 14 for pad and inset).
+  assert.deepEqual([legendLayout(room(377), widths, o).rows, legendLayout(room(377), widths, o).cols], [1, 5]);
+  // 2 rows (3 columns: 60|40, 90|50, 75): 60 + 90 + 75 + 24 = 249.
+  const two = legendLayout(room(376), widths, o);
+  assert.deepEqual([two.rows, two.cols, two.textWidth], [2, 3, 249]);
+  assert.ok(two.w <= 376 - 8);
+  // 3 rows (2 columns: 60|75|50, 90|40): 75 + 90 + 12 = 177; reading order is kept.
+  const three = legendLayout(room(200), widths, o);
+  assert.deepEqual([three.rows, three.cols, three.textWidth], [3, 2, 177]);
+  assert.deepEqual(three.cells.map((c) => c.item), [0, 1, 2, 3, 4]);
+  assert.deepEqual(three.cells.map((c) => (c.y - 7) / 16), [0, 0, 1, 1, 2]);
+  // 2 x N/2 wraps the same way; it never gets fewer rows than asked for.
+  assert.deepEqual([legendLayout(room(200), widths, { ...o, arrangement: '2xN' }).rows], [3]);
+  assert.deepEqual([legendLayout(room(377), widths, { ...o, arrangement: '2xN' }).rows], [2]);
+  // Down to one column, cut to the pane's width (the caller ends the lines with "…").
+  const one = legendLayout(room(100), widths, o);
+  assert.deepEqual([one.rows, one.cols, one.textWidth, one.w, one.x], [5, 1, 86, 92, 4]);
+  const narrow = legendLayout(room(60), widths, o);
+  assert.deepEqual([narrow.cols, narrow.textWidth, narrow.cells[1].w], [1, 46, 46]);
+  // Fits exactly: no wrap.
+  assert.equal(legendLayout(room(363 + 14), widths, o).cols, 5);
+});
+
+test('layout: a legend too tall for its pane ends with a "…" cell', () => {
+  const widths = [60, 90, 75, 40, 50, 30, 20];
+  const o = { lineHeight: 16, pad: 3, inset: 4, gap: 12, ellipsisWidth: 10 };
+  // Room for 2 rows (2 x 16 + 14 = 46 px).
+  const rect = { x: 0, y: 0, w: 1000, h: 46 };
+  const col = legendLayout(rect, widths, { ...o, arrangement: 'Nx1' });
+  assert.deepEqual([col.rows, col.cols, col.lines, col.more, col.h], [2, 1, 1, true, 38]);
+  assert.deepEqual(col.cells.map((c) => c.item), [0, -1]);
+  // 2 x N/2: 4 columns x 2 rows = 8 cells for 7 items: all fit.
+  const two = legendLayout(rect, widths, { ...o, arrangement: '2xN' });
+  assert.deepEqual([two.rows, two.cols, two.lines, two.more], [2, 4, 7, false]);
+  // Narrower: 2 rows of 4 do not fit the width (301 px), 3 rows of 3 do not fit the height: the
+  // last cell shown (row 2, column 3) is "…".
+  const tight = legendLayout({ ...rect, w: 270 }, widths, { ...o, arrangement: '2xN' });
+  assert.deepEqual([tight.rows, tight.cols, tight.lines, tight.more], [2, 3, 5, true]);
+  assert.deepEqual(tight.cells.map((c) => c.item), [0, 1, 2, 3, 4, -1]);
+  assert.deepEqual(tight.colWidths, [60, 90, 75]);
+  assert.ok(tight.w <= 270 - 8 && tight.h <= 46 - 8);
+  // Narrower still: 3 columns with the "…" need 249 px: 2 columns of 3 items and "…".
+  const tighter = legendLayout({ ...rect, w: 260 }, widths, { ...o, arrangement: '2xN' });
+  assert.deepEqual([tighter.rows, tighter.cols, tighter.lines, tighter.more, tighter.colWidths], [2, 2, 3, true, [75, 90]]);
+  // Only one row of room: 1 x N shows what fits in a row of 3 and ends with "…".
+  const flat = legendLayout({ x: 0, y: 0, w: 260, h: 30 }, widths, { ...o, arrangement: '1xN' });
+  assert.deepEqual([flat.rows, flat.cols, flat.lines, flat.more, flat.h], [1, 3, 2, true, 22]);
+  assert.deepEqual(flat.colWidths, [60, 90, 10]);
+  // No room at all: just the "…" cell.
+  const tiny = legendLayout({ x: 0, y: 0, w: 1000, h: 20 }, widths, { ...o, arrangement: 'Nx1' });
+  assert.deepEqual([tiny.lines, tiny.more, tiny.h, tiny.textWidth], [0, true, 22, 10]);
 });
 
 test('layout: pane rectangles without a label row give the panes the full height', () => {

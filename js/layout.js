@@ -214,33 +214,86 @@ export const LEGEND_FONT_RANGE = { min: 8, max: 24 };
 export const LEGEND_FONT_SIZE = 12;
 
 /**
- * Box of a pane legend: its lines stacked in one corner of the pane, `inset` px from the pane's
- * edges, with `pad` px around the text. The text is as wide as the widest line shown, at most the
- * pane's width allows (longer lines are cut by the caller). When the lines do not all fit the
- * pane's height, the first `lines` are shown and then a line "…" (`more`); at least that line.
- * Edges are whole CSS px. null without lines.
+ * Arrangements of a pane legend's items (the time/div first, then one per trace): "1xN" one row,
+ * "2xN" two rows (N/2 columns), "Nx1" one column (the default, one item per line).
+ */
+export const LEGEND_ARRANGEMENTS = ['1xN', '2xN', 'Nx1'];
+export const LEGEND_ARRANGEMENT = 'Nx1';
+
+/**
+ * Pane legend laid out as a small table in one corner of the pane, `inset` px from the pane's
+ * edges, with `pad` px around the text. The arrangement asks for R rows (1, 2 or N) and so
+ * C = ceil(N / R) columns; the items fill the table row by row (row 1 left to right, then row 2).
+ * Each column is as wide as its widest item, `gap` px between columns, `lineHeight` per row.
+ * Never wider than the pane: when the table does not fit, R is raised (keeping the reading order)
+ * until it does; one column is cut to the pane's width (the caller ends the cut items with "…").
+ * Never taller than the pane: when the rows do not all fit, the last cell shown is a "…" item
+ * (`more`, at least that cell). Edges are whole CSS px. null without items.
  * @param {{x:number, y:number, w:number, h:number}} rect   the pane
- * @param {number[]} widths   natural width of each line (CSS px)
- * @param {{corner?:string, lineHeight:number, pad?:number, inset?:number, ellipsisWidth?:number}} o
+ * @param {number[]} widths   natural width of each item (CSS px)
+ * @param {{arrangement?:string, corner?:string, lineHeight:number, pad?:number, inset?:number,
+ *          gap?:number, ellipsisWidth?:number}} o
+ * @returns {{x:number, y:number, w:number, h:number, rows:number, cols:number, lines:number,
+ *            more:boolean, textWidth:number, colWidths:number[],
+ *            cells:{item:number, x:number, y:number, w:number}[]}|null}
+ *   lines: items shown; cells: where each shown item's text starts (x, top of its row y) and its
+ *   column's width w; item -1 is the "…" cell.
+ */
+export function legendLayout(rect, widths, {
+  arrangement = LEGEND_ARRANGEMENT, corner = 'tr', lineHeight, pad = 3, inset = 4, gap = 0, ellipsisWidth = 0,
+}) {
+  const n = widths.length;
+  if (!n || !(lineHeight > 0)) return null;
+  const slots = Math.max(1, Math.floor((rect.h - 2 * (inset + pad)) / lineHeight));
+  const room = Math.max(0, Math.floor(rect.w - 2 * (inset + pad)));
+  const asked = arrangement === '1xN' ? 1 : arrangement === '2xN' ? 2 : n;
+  let table = null;
+  for (let rows = Math.min(asked, n); rows <= n; rows++) {
+    const cols = Math.ceil(n / rows);
+    if (table && cols === table.cols) continue; // same table as with fewer rows
+    table = legendTable(widths, cols, slots, ellipsisWidth, gap);
+    if (cols === 1 || table.textWidth <= room) break;
+  }
+  const { cols, colWidths, more, lines } = table;
+  if (cols === 1) colWidths[0] = Math.min(colWidths[0], room);
+  const textWidth = colWidths.reduce((a, b) => a + b, 0) + gap * (cols - 1);
+  const rows = Math.ceil((lines + (more ? 1 : 0)) / cols);
+  const w = textWidth + 2 * pad;
+  const h = rows * lineHeight + 2 * pad;
+  const where = LEGEND_CORNERS.includes(corner) ? corner : 'tr';
+  const x = Math.round(where[1] === 'l' ? rect.x + inset : rect.x + rect.w - inset - w);
+  const y = Math.round(where[0] === 't' ? rect.y + inset : rect.y + rect.h - inset - h);
+  const left = [];
+  colWidths.reduce((at, cw, c) => { left[c] = at; return at + cw + gap; }, x + pad);
+  const cells = [];
+  for (let i = 0; i < lines + (more ? 1 : 0); i++) {
+    const c = i % cols;
+    cells.push({ item: i < lines ? i : -1, x: left[c], y: y + pad + Math.floor(i / cols) * lineHeight, w: colWidths[c] });
+  }
+  return { x, y, w, h, rows, cols, lines, more, textWidth, colWidths, cells };
+}
+
+/** Columns of a legend table with `cols` columns and at most `slots` rows (see legendLayout). */
+function legendTable(widths, cols, slots, ellipsisWidth, gap) {
+  const more = Math.ceil(widths.length / cols) > slots;
+  const lines = more ? slots * cols - 1 : widths.length;
+  const colWidths = new Array(cols).fill(0);
+  for (let i = 0; i < lines; i++) colWidths[i % cols] = Math.max(colWidths[i % cols], widths[i]);
+  if (more) colWidths[cols - 1] = Math.max(colWidths[cols - 1], ellipsisWidth); // "…" ends the last row
+  for (let c = 0; c < cols; c++) colWidths[c] = Math.ceil(colWidths[c]);
+  const textWidth = colWidths.reduce((a, b) => a + b, 0) + gap * (cols - 1);
+  return { cols, colWidths, more, lines, textWidth };
+}
+
+/**
+ * Box of a pane legend in one column (legendLayout "Nx1"): its lines stacked in one corner of the
+ * pane, as wide as the widest line shown, at most the pane's width allows; when the lines do not
+ * all fit the pane's height, the first `lines` and then a line "…" (`more`).
  * @returns {{x:number, y:number, w:number, h:number, lines:number, more:boolean, textWidth:number}|null}
  */
-export function legendBox(rect, widths, { corner = 'tr', lineHeight, pad = 3, inset = 4, ellipsisWidth = 0 }) {
-  if (!widths.length || !(lineHeight > 0)) return null;
-  const slots = Math.max(1, Math.floor((rect.h - 2 * (inset + pad)) / lineHeight));
-  const more = widths.length > slots;
-  const lines = more ? slots - 1 : widths.length;
-  const natural = Math.max(...widths.slice(0, lines), more ? ellipsisWidth : 0);
-  const textWidth = Math.max(0, Math.min(Math.ceil(natural), Math.floor(rect.w - 2 * (inset + pad))));
-  const w = textWidth + 2 * pad;
-  const h = (lines + (more ? 1 : 0)) * lineHeight + 2 * pad;
-  const where = LEGEND_CORNERS.includes(corner) ? corner : 'tr';
-  const left = where[1] === 'l';
-  const top = where[0] === 't';
-  return {
-    x: Math.round(left ? rect.x + inset : rect.x + rect.w - inset - w),
-    y: Math.round(top ? rect.y + inset : rect.y + rect.h - inset - h),
-    w, h, lines, more, textWidth,
-  };
+export function legendBox(rect, widths, o) {
+  const l = legendLayout(rect, widths, { ...o, arrangement: 'Nx1', gap: 0 });
+  return l && { x: l.x, y: l.y, w: l.w, h: l.h, lines: l.lines, more: l.more, textWidth: l.textWidth };
 }
 
 /** Round up to 1, 2, 5 x 10^n. */

@@ -12,10 +12,12 @@
 //   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
 //     grid: {rows, cols}, paneOf, visible, colors, lineWidths, frames: {name: {center, perDiv}},
 //     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
-//     legendFontSize, annotations, plot3d }
+//     legendArrangements: {pane index: arrangement}, legendFontSize, annotations, plot3d }
 //   zeroLevels: the panes that show their traces' zero levels (ascending pane indices).
 //   legendCorners: where each pane's legend is: "tl" | "tr" | "bl" | "br" (a pane not listed has
-//   it top right); legendFontSize: as in the preset.
+//   it top right); legendArrangements: how each pane's legend items are laid out: "1xN" one row |
+//   "2xN" two rows | "Nx1" one column (a pane not listed has one column); legendFontSize: as in
+//   the preset. Corners and arrangements are not in presets.
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
 //
 // validatePreset/validateSession never throw on user data. They return
@@ -27,7 +29,7 @@
 // the same schema) are kept so that loading and saving again does not lose them.
 
 import { fromFile } from './lnb.js';
-import { parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_FONT_RANGE } from './layout.js';
+import { parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE } from './layout.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
 export const SESSION_SCHEMA = 'oahu.session/1';
@@ -164,8 +166,8 @@ function layoutOf(v) {
 
 const isSize = (v) => Number.isSafeInteger(v) && v >= 0;
 
-/** Pane legend font sizes (px) and corners (layout.js). */
-export { LEGEND_CORNERS, LEGEND_FONT_RANGE };
+/** Pane legend font sizes (px), corners and arrangements (layout.js). */
+export { LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE };
 
 function legendFontSizeOf(v) {
   return Number.isInteger(v) && v >= LEGEND_FONT_RANGE.min && v <= LEGEND_FONT_RANGE.max ? v : null;
@@ -371,7 +373,8 @@ export function loadLastPreset(storage) {
 // Session
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
-  'lineWidths', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendFontSize', 'annotations', 'plot3d'];
+  'lineWidths', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
+  'annotations', 'plot3d'];
 const FILE_KEYS = ['name', 'size', 'fingerprint'];
 
 function fileOf(v, optional) {
@@ -401,16 +404,17 @@ function panesOf(v) {
 }
 
 /**
- * {pane index: corner} of the pane legends; entries with a bad index or corner are dropped with a
- * warning. null when not an object.
+ * {pane index: value} of the pane legends (`field`: legendCorners, legendArrangements), values
+ * from `allowed`; entries with a bad index or value are dropped with a warning (that pane gets
+ * the default). null when not an object.
  */
-function cornersOf(v, warn) {
+function perPaneOf(v, field, allowed, warn) {
   if (!isObject(v)) return null;
   const out = {};
-  for (const [k, corner] of Object.entries(v)) {
+  for (const [k, value] of Object.entries(v)) {
     const p = /^\d{1,3}$/.test(k) ? Number(k) : NaN;
-    if (p < MAX_GRID * MAX_GRID && LEGEND_CORNERS.includes(corner)) out[p] = corner;
-    else warn(`legendCorners.${k}`, corner);
+    if (p < MAX_GRID * MAX_GRID && allowed.includes(value)) out[p] = value;
+    else warn(`${field}.${k}`, value);
   }
   return out;
 }
@@ -444,7 +448,10 @@ export function validateSession(obj) {
     frames: traceMap(obj.frames, 'frames', warn, frameOf),
     view: optional('view', obj.view, viewOf),
     zeroLevels: optional('zeroLevels', obj.zeroLevels, panesOf),
-    legendCorners: optional('legendCorners', obj.legendCorners, (v) => cornersOf(v, warn)),
+    legendCorners: optional('legendCorners', obj.legendCorners,
+      (v) => perPaneOf(v, 'legendCorners', LEGEND_CORNERS, warn)),
+    legendArrangements: optional('legendArrangements', obj.legendArrangements,
+      (v) => perPaneOf(v, 'legendArrangements', LEGEND_ARRANGEMENTS, warn)),
     legendFontSize: optional('legendFontSize', obj.legendFontSize, legendFontSizeOf),
     annotations: obj.annotations ?? null,
     plot3d: obj.plot3d ?? null,
@@ -455,7 +462,7 @@ export function validateSession(obj) {
 
 /**
  * Build a session from the scope view state (js/scope.js: grid, paneOf, visible, color,
- * optional lineWidth, frame, view, zeroLevels, legendCorners, legendFontSize).
+ * optional lineWidth, frame, view, zeroLevels, legendCorners, legendArrangements, legendFontSize).
  * @param {Object} state
  * @param {Object} [o]
  * @param {{name:string, size:number, fingerprint?:string|null}} [o.file]  the open notebook
@@ -483,6 +490,7 @@ export function sessionFromState(state, o = {}) {
     view: state.view ? { tStart: state.view.tStart, tEnd: state.view.tEnd } : null,
     zeroLevels: Array.isArray(state.zeroLevels) ? [...state.zeroLevels] : null,
     legendCorners: isObject(state.legendCorners) ? { ...state.legendCorners } : null,
+    legendArrangements: isObject(state.legendArrangements) ? { ...state.legendArrangements } : null,
     legendFontSize: legendFontSizeOf(state.legendFontSize),
     annotations: o.annotations ?? null,
     plot3d: o.plot3d ?? null,
@@ -512,9 +520,14 @@ export function applySession(session, state) {
   // Zero levels of panes the grid has (a session without them keeps the current ones).
   const count = grid ? grid.rows * grid.cols : Infinity;
   if (session.zeroLevels) patch.zeroLevels = session.zeroLevels.filter((p) => p < count);
-  // Legend corners of panes the grid has; the panes not listed have theirs top right.
+  // Legend corners and arrangements of panes the grid has; the panes not listed have theirs top
+  // right and in one column. A session without them keeps the current ones.
   if (session.legendCorners) {
     patch.legendCorners = Object.fromEntries(Object.entries(session.legendCorners).filter(([p]) => Number(p) < count));
+  }
+  if (session.legendArrangements) {
+    patch.legendArrangements = Object.fromEntries(
+      Object.entries(session.legendArrangements).filter(([p]) => Number(p) < count));
   }
   if (session.legendFontSize) patch.legendFontSize = session.legendFontSize;
   return patch;

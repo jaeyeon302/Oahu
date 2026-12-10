@@ -3,7 +3,7 @@ import {
   I18N, issueMessage, normalizeColor, validatePreset, presetFromState, applyPreset,
   saveLastPreset, loadLastPreset, PRESET_STORAGE_KEY, validateSession, sessionFromState,
   applySession, sessionMatchesFile, sessionMatchMessage, sha256, fileFingerprint, FINGERPRINT_EDGE, readJsonFile,
-  presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE,
+  presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE, LEGEND_ARRANGEMENTS,
 } from '../js/preset.js';
 
 const MiB = 1024 * 1024;
@@ -309,6 +309,7 @@ test('preset: sessionFromState and validateSession round-trip', () => {
     view: { tStart: -5e-3, tEnd: 5e-3 },
     zeroLevels: null,
     legendCorners: null,
+    legendArrangements: null,
     legendFontSize: null,
     annotations: NOTES,
     plot3d: CAMERA,
@@ -362,6 +363,32 @@ test('preset: pane legends: sessions keep their corners and font size, presets t
   const odd = validatePreset({ schema: 'oahu.preset/1', legendFontSize: 100 });
   assert.deepEqual([Object.hasOwn(odd.value, 'legendFontSize'), paths(odd.warnings)], [false, ['legendFontSize']]);
   assert.deepEqual(LEGEND_FONT_RANGE, { min: 8, max: 24 });
+});
+
+test('preset: pane legend arrangements: in sessions per pane, validated, not in presets', () => {
+  // Session: arrangement by pane index next to the corners (panes not listed: one column).
+  const s = sessionFromState({ ...scopeState(), legendCorners: { 1: 'bl' }, legendArrangements: { 0: '1xN', 1: '2xN', 3: 'Nx1' } });
+  assert.deepEqual([s.legendCorners, s.legendArrangements], [{ 1: 'bl' }, { 0: '1xN', 1: '2xN', 3: 'Nx1' }]);
+  const back = validateSession(roundTrip(s));
+  assert.deepEqual([back.value.legendArrangements, back.warnings], [{ 0: '1xN', 1: '2xN', 3: 'Nx1' }, []]);
+  assert.equal(sessionFromState(scopeState()).legendArrangements, null);
+  // Unknown values and bad pane indices are dropped with a warning: that pane gets the default.
+  const bad = validateSession({ schema: 'oahu.session/1', legendArrangements: { 0: '2xN', 1: '3xN', 2: 'nx1', x: '1xN', '-1': 'Nx1', 3: 2 } });
+  assert.deepEqual(bad.value.legendArrangements, { 0: '2xN' });
+  assert.deepEqual(paths(bad.warnings).sort(),
+    ['legendArrangements.-1', 'legendArrangements.1', 'legendArrangements.2', 'legendArrangements.3', 'legendArrangements.x']);
+  assert.equal(validateSession({ schema: 'oahu.session/1', legendArrangements: ['1xN'] }).value.legendArrangements, null);
+  assert.deepEqual(paths(validateSession({ schema: 'oahu.session/1', legendArrangements: 'row' }).warnings), ['legendArrangements']);
+  // Restored for the panes the grid has; a session without them keeps the current ones.
+  const v = validateSession({ schema: 'oahu.session/1', grid: { rows: 2, cols: 1 }, legendArrangements: { 0: '1xN', 1: '2xN', 3: '1xN' } }).value;
+  assert.deepEqual(applySession(v, scopeState()).legendArrangements, { 0: '1xN', 1: '2xN' });
+  const none = applySession(validateSession({ schema: 'oahu.session/1' }).value, scopeState());
+  assert.equal(Object.hasOwn(none, 'legendArrangements'), false);
+  // Not in the display preset.
+  const p = presetFromState({ ...scopeState(), legendArrangements: { 0: '1xN' } }, 'en');
+  assert.equal(Object.hasOwn(p, 'legendArrangements'), false);
+  assert.equal(Object.hasOwn(applyPreset(p, scopeState()), 'legendArrangements'), false);
+  assert.deepEqual(LEGEND_ARRANGEMENTS, ['1xN', '2xN', 'Nx1']);
 });
 
 test('preset: session unknown fields survive and the base keeps them when saving again', () => {

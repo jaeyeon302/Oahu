@@ -1,6 +1,6 @@
 // The oscilloscope view: panes laid out like the scope screen, GPU-drawn traces, a legend inside
 // each pane (time/div and the traces' signal names with $..$ math and scales; a click on it sets its
-// corner, the pane's zero-level markers and the legends' font size), and the MAUI-style descriptor
+// corner, its arrangement, the pane's zero-level markers and the legends' font size), and the MAUI-style descriptor
 // strip (descriptors.js draws it; this module wires what its boxes do).
 // Wires lnb.js/layout.js/trace-store.js/plot.js/view.js/descriptors.js.
 
@@ -9,7 +9,8 @@ import { drawTrace, formatPerDiv } from './view.js';
 import { TraceStore } from './trace-store.js';
 import {
   initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, copyFrame, timebaseView,
-  zeroLevelMarkers, legendBox, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
+  zeroLevelMarkers, legendLayout, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
+  LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
 } from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
@@ -52,6 +53,7 @@ const zeroFont = (size) => `600 ${size}px ${FONT_FAMILY}`;
 const LEGEND = { pad: 3, inset: 4, alpha: 0.85 };
 /** Line height of a legend: a formula is scaled down to fit it. */
 const lineHeightOf = (size) => Math.round((size * 4) / 3);
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /**
  * Mount a scope view for an opened notebook.
@@ -101,6 +103,7 @@ export function createScopeView(container, o) {
     dropTarget: -1,         // pane highlighted while a trace box is dragged
     zeroLevels: [],         // panes (indices, ascending) that show their traces' zero levels
     legendCorners: {},      // pane index -> 'tl' | 'tr' | 'bl' | 'br' of its legend (absent: 'tr')
+    legendArrangements: {}, // pane index -> '1xN' | '2xN' | 'Nx1' of its legend (absent: 'Nx1')
     legendFontSize: LEGEND_FONT_SIZE, // px, every pane legend and the zero-level names
   };
   /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
@@ -262,8 +265,10 @@ export function createScopeView(container, o) {
   // Inside each pane, in the corner chosen for it (default top right): the time/div, then every
   // trace of the pane as "<signal name> <scale>/div" in its colour. The signal name is the alias,
   // else the trace name, with $..$ drawn as MathJax (formula images cached by textbox.js, so a
-  // frame draws them without waiting). White at 85% behind the text, clipped to the pane; when the
-  // pane is too short, the lines that fit and then "…". One font size for all legends.
+  // frame draws them without waiting). The items are arranged per pane in one row, two rows or one
+  // column (default; layout.js legendLayout: a table too wide for the pane wraps to more rows).
+  // White at 85% behind the text, clipped to the pane; when the pane is too short, the items that
+  // fit and then "…". One font size for all legends.
 
   const exPx = new Map(); // font size -> CSS px of 1ex (MathJax sizes formulas in ex)
   function exOf(size) {
@@ -374,6 +379,20 @@ export function createScopeView(container, o) {
     return LEGEND_CORNERS.includes(corner) ? corner : 'tr';
   }
 
+  /** Arrangement of a pane's legend items. */
+  function arrangementOf(p) {
+    const a = Object.hasOwn(state.legendArrangements ?? {}, p) ? state.legendArrangements[p] : null;
+    return LEGEND_ARRANGEMENTS.includes(a) ? a : LEGEND_ARRANGEMENT;
+  }
+
+  /** Set a pane's legend arrangement (the default is not stored); a pane that is gone is skipped. */
+  function setArrangement(p, a) {
+    if (!(p < state.grid.rows * state.grid.cols)) return;
+    if (!isObject(state.legendArrangements)) state.legendArrangements = {};
+    if (a === LEGEND_ARRANGEMENT || !LEGEND_ARRANGEMENTS.includes(a)) delete state.legendArrangements[p];
+    else state.legendArrangements[p] = a;
+  }
+
   function drawLegend(r, p, inPane, dpr) {
     const size = state.legendFontSize;
     const lineHeight = lineHeightOf(size);
@@ -390,8 +409,9 @@ export function createScopeView(container, o) {
       if (value) runs.push({ type: 'text', value: ` ${value}` });
       lines.push({ color: state.color[n], runs });
     }
-    const box = legendBox(r, lines.map((line) => runsWidth(line.runs)), {
-      corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset, ellipsisWidth: ctx.measureText('…').width,
+    const box = legendLayout(r, lines.map((line) => runsWidth(line.runs)), {
+      arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
+      gap: size, ellipsisWidth: ctx.measureText('…').width,
     });
     legendBounds[p] = box && { x: box.x, y: box.y, w: box.w, h: box.h };
     if (!box) return;
@@ -406,15 +426,13 @@ export function createScopeView(container, o) {
     ctx.beginPath();
     ctx.rect(box.x, box.y, box.w, box.h);
     ctx.clip();
-    const left = box.x + LEGEND.pad;
-    const right = left + box.textWidth;
     const baseline = Math.round((lineHeight - size) / 2 + size * 0.86);
-    const shown = box.more ? [...lines.slice(0, box.lines), { color: '#212121', runs: [{ type: 'text', value: '…' }] }] : lines;
-    shown.forEach((line, i) => {
-      const top = box.y + LEGEND.pad + i * lineHeight;
+    const more = { color: '#212121', runs: [{ type: 'text', value: '…' }] };
+    for (const cell of box.cells) {
+      const line = cell.item >= 0 ? lines[cell.item] : more;
       ctx.fillStyle = line.color;
-      drawRuns(line.runs, left, top + baseline, right, top, lineHeight);
-    });
+      drawRuns(line.runs, cell.x, cell.y + baseline, cell.x + cell.w, cell.y, lineHeight);
+    }
     ctx.restore();
   }
 
@@ -443,6 +461,7 @@ export function createScopeView(container, o) {
       legendButtons.push(b);
     }
     while (legendButtons.length > legendBounds.length) legendButtons.pop().remove();
+    const moved = new Set(); // panes whose legend box changed
     legendButtons.forEach((b, p) => {
       const box = legendBounds[p];
       if (b.hidden !== !box) b.hidden = !box;
@@ -451,14 +470,21 @@ export function createScopeView(container, o) {
       setAttr(b, 'aria-label', label);
       setAttr(b, 'title', label);
       for (const [key, value] of [['left', box.x], ['top', box.y], ['width', box.w], ['height', box.h]]) {
-        if (b.style[key] !== `${value}px`) b.style[key] = `${value}px`;
+        if (b.style[key] !== `${value}px`) { b.style[key] = `${value}px`; moved.add(p); }
       }
     });
-    // Its pane is gone (layout change): its settings close.
-    if (editorOpen() && editor.kind === 'legend' && !legendBounds[editor.pane]) closeEditor();
+    if (editorOpen() && editor.kind === 'legend') {
+      // Its pane is gone (layout change): its settings close.
+      if (!legendBounds[editor.pane]) closeEditor();
+      // Its legend changed (a previewed arrangement): the settings must not cover it.
+      else if (moved.has(editor.pane)) editor.reposition(legendButtons[editor.pane].getBoundingClientRect());
+    }
   }
 
-  /** Legend settings of pane p: corner, the pane's zero levels, the legends' font size (all panes). */
+  /**
+   * Legend settings of pane p: corner, arrangement (shown at once while the settings are open),
+   * the pane's zero levels, the legends' font size (all panes). Not undoable, like the others.
+   */
   function editLegend(p) {
     const button = legendButtons[p];
     if (!button || button.hidden) return;
@@ -471,13 +497,19 @@ export function createScopeView(container, o) {
       placement: corner[0] === 't' ? 'below' : 'above',
       pane: p,
       corner,
+      arrangement: arrangementOf(p),
+      onPreview: (arrangement) => {
+        setArrangement(p, arrangement);
+        schedule();
+      },
       zeroLevels: state.zeroLevels.includes(p),
       fontSize: state.legendFontSize,
       fontRange: LEGEND_FONT_RANGE,
       t,
-      onApply: ({ corner: next, zeroLevels, fontSize }) => {
+      onApply: ({ corner: next, arrangement, zeroLevels, fontSize }) => {
         if (next === 'tr') delete state.legendCorners[p];
         else state.legendCorners[p] = next;
+        setArrangement(p, arrangement);
         setZeroLevels(p, zeroLevels);
         state.legendFontSize = fontSize;
         schedule();
@@ -488,12 +520,13 @@ export function createScopeView(container, o) {
     button.setAttribute('aria-expanded', 'true');
   }
 
-  /** Keep the legend corners of the panes that still exist (layout change, session). */
-  function keepLegendCorners() {
+  /** Keep the legend corners and arrangements of the panes that still exist (layout change, session). */
+  function keepLegendSettings() {
     const count = state.grid.rows * state.grid.cols;
-    const src = state.legendCorners && typeof state.legendCorners === 'object' ? state.legendCorners : {};
-    state.legendCorners = Object.fromEntries(Object.entries(src)
-      .filter(([p, corner]) => /^\d+$/.test(p) && Number(p) < count && LEGEND_CORNERS.includes(corner)));
+    const keep = (map, allowed) => Object.fromEntries(Object.entries(isObject(map) ? map : {})
+      .filter(([p, value]) => /^\d+$/.test(p) && Number(p) < count && allowed.includes(value)));
+    state.legendCorners = keep(state.legendCorners, LEGEND_CORNERS);
+    state.legendArrangements = keep(state.legendArrangements, LEGEND_ARRANGEMENTS);
     const size = state.legendFontSize;
     if (!(Number.isInteger(size) && size >= LEGEND_FONT_RANGE.min && size <= LEGEND_FONT_RANGE.max)) {
       state.legendFontSize = LEGEND_FONT_SIZE;
@@ -897,13 +930,13 @@ export function createScopeView(container, o) {
     exportCanvas,
     /**
      * Change the pane grid; traces on panes that disappear move to the last pane. Panes that still
-     * exist keep their zero-level setting and legend corner.
+     * exist keep their zero-level setting and legend corner and arrangement.
      */
     setGrid(grid) {
       state.grid = grid;
       state.paneOf = reassignPanes(state.paneOf, grid.rows * grid.cols);
       keepZeroLevels();
-      keepLegendCorners();
+      keepLegendSettings();
       refreshStrip();
       schedule();
     },
@@ -911,21 +944,24 @@ export function createScopeView(container, o) {
     setVisible: (name, on) => setVisible(name, on),
     /**
      * Apply a saved state patch (session/preset): grid, panes, visibility, colours, frames, view,
-     * aliases, zero levels and legend corners (kept only for panes the grid has), legend font size.
+     * aliases, zero levels and legend corners and arrangements (kept only for panes the grid has),
+     * legend font size. An open editor is closed first (its edits were of the state before).
      */
     applyState(patch) {
+      // An open popover closes first: a legend preview it undoes must not undo the new state.
+      closeEditor();
       const { alias, ...rest } = patch;
       Object.assign(state, rest);
       if (alias) Object.assign(state.alias, alias);
       keepZeroLevels();
-      keepLegendCorners();
+      keepLegendSettings();
       for (const n of names) if (state.visible[n]) load(n);
       refreshStrip();
       schedule();
     },
     /** Open the editor for a trace (name, scale, center, label). */
     editTrace: (name) => editTrace(name),
-    /** Open the settings of pane p's legend (corner, zero levels, font size). */
+    /** Open the settings of pane p's legend (corner, arrangement, zero levels, font size). */
     editLegend: (p) => editLegend(p),
     /**
      * Pane whose legend is at (x, y), CSS px in the stage (.scope-stage), or -1. A gesture on the

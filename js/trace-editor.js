@@ -5,8 +5,9 @@
 //                         channel name). Opened by clicking a trace box.
 //   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
 //                         the screen. Opened by clicking the Timebase box.
-//   openLegendEditor()    a pane's legend: its corner, the pane's zero-level markers, and the font
-//                         size of every legend. Opened by clicking the legend.
+//   openLegendEditor()    a pane's legend: its corner, its arrangement (one row, two rows, one
+//                         column), the pane's zero-level markers, and the font size of every
+//                         legend. Opened by clicking the legend.
 // Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing. Only one popover
 // is open at a time.
 
@@ -53,13 +54,41 @@ export function openEditor() {
 }
 
 /**
+ * Where a popover of size {w, h} goes next to its anchor (viewport px, {left, top, right, bottom}):
+ * above it (placement 'below': below it first), else on the other side, else beside it (right,
+ * then left) so the anchor stays in sight, else as low as the viewport allows. Kept 4 px inside
+ * the viewport {width, height}.
+ * @returns {{left:number, top:number}}
+ */
+export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, placement = 'above') {
+  const M = 4, G = 6;
+  const x = (left) => Math.max(M, Math.min(left, vw - w - M));
+  const y = (top) => Math.max(M, Math.min(top, vh - h - M));
+  const above = anchor.top - h - G;
+  const below = anchor.bottom + G;
+  const sides = [[above >= M, above], [below + h <= vh - M, below]];
+  if (placement === 'below') sides.reverse();
+  for (const [fits, top] of sides) if (fits) return { left: x(anchor.left), top };
+  if (anchor.right + G + w <= vw - M) return { left: anchor.right + G, top: y(anchor.top) };
+  if (anchor.left - G - w >= M) return { left: anchor.left - G - w, top: y(anchor.top) };
+  return { left: x(anchor.left), top: Math.max(M, vh - h - M) };
+}
+
+/** True when two rectangles {left, top, right, bottom} share some area. */
+function overlaps(a, b) {
+  return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+/**
  * Show `form` as a popover anchored to an element (a strip box, a legend), with the shared
- * behaviour: placed above the anchor in the viewport (o.placement 'below': below it first; the
- * other side, or over it, when there is no room), Escape / Cancel close it, Enter during IME
+ * behaviour: placed by popoverPlacement in the viewport, Escape / Cancel close it, Enter during IME
  * composition does not submit, Enter on a check box or radio button applies, a pointer pressed
  * outside it (and outside the anchor element, whose own clicks the host handles) closes it.
  * o.onClose runs when it closes and the focus is to go back; o.onClosed whenever it closes.
- * @returns {{close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ * reposition(anchor) places it again when the anchor changed and now lies under it (a legend that
+ * grew with a new arrangement); otherwise it stays put, so the buttons do not move under the pointer.
+ * @returns {{close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
+ *   reposition: (anchor: DOMRect) => void}}
  */
 function mountPopover(o, form, first, info) {
   open?.close({ restoreFocus: false });
@@ -68,21 +97,19 @@ function mountPopover(o, form, first, info) {
   o.container.append(form);
 
   // Viewport space first (the scope view may be shorter than the popover), then the container's.
-  const vw = doc.documentElement.clientWidth || win.innerWidth;
-  const vh = doc.documentElement.clientHeight || win.innerHeight;
-  const w = form.offsetWidth, h = form.offsetHeight;
-  const M = 4;
-  const left = Math.max(M, Math.min(o.anchor.left, vw - w - M));
-  const above = o.anchor.top - h - 6;
-  const below = o.anchor.bottom + 6;
-  const fitsAbove = above >= M;
-  const fitsBelow = below + h <= vh - M;
-  let top;
-  if (o.placement === 'below') top = fitsBelow ? below : fitsAbove ? above : Math.max(M, vh - h - M);
-  else top = fitsAbove ? above : fitsBelow ? below : Math.max(M, vh - h - M);
-  const host = o.container.getBoundingClientRect();
-  form.style.left = `${left - host.left - o.container.clientLeft}px`;
-  form.style.top = `${top - host.top - o.container.clientTop}px`;
+  const place = (anchor) => {
+    const vw = doc.documentElement.clientWidth || win.innerWidth;
+    const vh = doc.documentElement.clientHeight || win.innerHeight;
+    const { left, top } = popoverPlacement(anchor, { w: form.offsetWidth, h: form.offsetHeight },
+      { width: vw, height: vh }, o.placement);
+    const host = o.container.getBoundingClientRect();
+    form.style.left = `${left - host.left - o.container.clientLeft}px`;
+    form.style.top = `${top - host.top - o.container.clientTop}px`;
+  };
+  place(o.anchor);
+  const reposition = (anchor) => {
+    if (form.isConnected && overlaps(form.getBoundingClientRect(), anchor)) place(anchor);
+  };
 
   let composing = false;
   form.addEventListener('compositionstart', () => { composing = true; });
@@ -111,7 +138,7 @@ function mountPopover(o, form, first, info) {
     if (restoreFocus) o.onClose?.();
   }
 
-  const handle = { ...info, close, focus: () => first.focus() };
+  const handle = { ...info, close, focus: () => first.focus(), reposition };
   open = handle;
   first.focus();
   if (/^(text|search|)$/.test(first.type ?? '')) first.select();
@@ -269,10 +296,14 @@ export function openTimebaseEditor(o) {
 }
 
 const CORNERS = ['tl', 'tr', 'bl', 'br'];
+/** Legend arrangements (layout.js LEGEND_ARRANGEMENTS) and their button texts. */
+const ARRANGEMENTS = [['1xN', '1 × N'], ['2xN', '2 × N/2'], ['Nx1', 'N × 1']];
 
 /**
- * Settings of a pane's legend: its corner (2 x 2 choice), the pane's zero-level markers, and the
- * font size of every pane legend (with a note that it applies to all panes).
+ * Settings of a pane's legend: its corner (2 x 2 choice), its arrangement (three segmented
+ * buttons; a change is shown at once through o.onPreview and undone by Cancel), the pane's
+ * zero-level markers, and the font size of every pane legend (with a note that it applies to all
+ * panes).
  * @param {Object} o
  * @param {HTMLElement} o.container
  * @param {DOMRect} o.anchor                 the legend (viewport coordinates)
@@ -280,14 +311,18 @@ const CORNERS = ['tl', 'tr', 'bl', 'br'];
  * @param {'above'|'below'} [o.placement]    side of the legend to open on first
  * @param {number} o.pane                    pane index (shown 1-based)
  * @param {'tl'|'tr'|'bl'|'br'} o.corner
+ * @param {'1xN'|'2xN'|'Nx1'} [o.arrangement]  default 'Nx1'
+ * @param {(arrangement:string) => void} [o.onPreview]  an arrangement was picked (and, when the
+ *        popover closes without Apply, the first one again)
  * @param {boolean} o.zeroLevels
  * @param {number} o.fontSize                px
  * @param {{min:number, max:number}} o.fontRange
  * @param {(key:string, vars?:Object) => string} o.t
- * @param {(v:{corner:string, zeroLevels:boolean, fontSize:number}) => void} o.onApply
+ * @param {(v:{corner:string, arrangement:string, zeroLevels:boolean, fontSize:number}) => void} o.onApply
  * @param {() => void} [o.onClose]
  * @param {() => void} [o.onClosed]
- * @returns {{kind:'legend', pane:number, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ * @returns {{kind:'legend', pane:number, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
+ *   reposition: (anchor: DOMRect) => void}}  reposition: call after the legend was redrawn
  */
 export function openLegendEditor(o) {
   const doc = o.container.ownerDocument;
@@ -304,6 +339,12 @@ export function openLegendEditor(o) {
       <legend data-k="legend.position"></legend>
       <div class="legend-corner-grid">${CORNERS.map((c) => `
         <label class="legend-corner" data-corner="${c}"><input type="radio" name="corner" value="${c}"><span class="legend-corner-icon" aria-hidden="true"></span></label>`).join('')}
+      </div>
+    </fieldset>
+    <fieldset class="legend-arrangements">
+      <legend data-k="legend.arrangement"></legend>
+      <div class="legend-arrangement-row">${ARRANGEMENTS.map(([a, text]) => `
+        <label class="legend-arrangement" data-arrangement="${a}"><input type="radio" name="arrangement" value="${a}"><span>${text}</span></label>`).join('')}
       </div>
     </fieldset>
     <label class="trace-editor-check"><input name="zeroLevels" type="checkbox"><span data-k="scope.zeroLevels"></span></label>
@@ -328,6 +369,11 @@ export function openLegendEditor(o) {
     label.title = name;
     label.querySelector('input').setAttribute('aria-label', name);
   }
+  for (const label of form.querySelectorAll('.legend-arrangement')) {
+    const name = o.t(`legend.${label.dataset.arrangement}`);
+    label.title = name;
+    label.querySelector('input').setAttribute('aria-label', name);
+  }
   const smaller = form.querySelector('[data-act="smaller"]');
   const larger = form.querySelector('[data-act="larger"]');
   smaller.setAttribute('aria-label', o.t('legend.fontSmaller'));
@@ -338,6 +384,16 @@ export function openLegendEditor(o) {
   const corner = CORNERS.includes(o.corner) ? o.corner : 'tr';
   const radio = form.querySelector(`input[name="corner"][value="${corner}"]`);
   radio.checked = true;
+  const arrangements = ARRANGEMENTS.map(([a]) => a);
+  const arrangement = arrangements.includes(o.arrangement) ? o.arrangement : 'Nx1';
+  form.querySelector(`input[name="arrangement"][value="${arrangement}"]`).checked = true;
+  let shown = arrangement; // the arrangement the legend shows now (previewed)
+  let applied = false;
+  form.addEventListener('change', (e) => {
+    if (e.target.name !== 'arrangement' || e.target.value === shown) return;
+    shown = e.target.value;
+    o.onPreview?.(shown);
+  });
   form.zeroLevels.checked = Boolean(o.zeroLevels);
   form.fontSize.value = String(o.fontSize);
   const step = (d) => {
@@ -356,10 +412,20 @@ export function openLegendEditor(o) {
       return;
     }
     const next = form.querySelector('input[name="corner"]:checked')?.value ?? corner;
+    const nextArrangement = form.querySelector('input[name="arrangement"]:checked')?.value ?? arrangement;
+    applied = true;
     handle.close();
-    o.onApply({ corner: next, zeroLevels: form.zeroLevels.checked, fontSize });
+    o.onApply({ corner: next, arrangement: nextArrangement, zeroLevels: form.zeroLevels.checked, fontSize });
   });
 
-  const handle = mountPopover(o, form, radio, { kind: 'legend', pane: o.pane });
+  // Closed without Apply (Cancel, Escape, a press outside): the legend goes back to how it was.
+  const onClosed = () => {
+    if (!applied && shown !== arrangement) {
+      shown = arrangement;
+      o.onPreview?.(arrangement);
+    }
+    o.onClosed?.();
+  };
+  const handle = mountPopover({ ...o, onClosed }, form, radio, { kind: 'legend', pane: o.pane });
   return handle;
 }

@@ -1,5 +1,5 @@
 import { test, assert } from './harness.js';
-import { parseNumber, parseTime, formatNumber, formatSINumber } from '../js/trace-editor.js';
+import { parseNumber, parseTime, formatNumber, formatSINumber, popoverPlacement } from '../js/trace-editor.js';
 
 test('trace editor: numbers with SI prefixes', () => {
   assert.equal(parseNumber('0.5'), 0.5);
@@ -43,4 +43,25 @@ test('timebase editor: times with SI prefixes, with or without the unit, and bac
     [1500, '1.5k'], [0.1 + 0.2, '300m'], [2.5e-13, '0.25p'], [NaN, '']];
   for (const [v, want] of cases) assert.equal(formatSINumber(v), want, String(v));
   for (const v of [0.02, -0.03, 2e-7, 1.234567e-5, 1500, 7.5]) assert.close(parseTime(formatSINumber(v)), v, Math.abs(v) * 1e-5);
+});
+
+test('popovers: placed above or below the anchor, beside it when neither fits', () => {
+  const view = { width: 1000, height: 800 };
+  const size = { w: 220, h: 335 };
+  const rect = (left, top, w, h) => ({ left, top, right: left + w, bottom: top + h });
+  // A short legend low in the view: above it; asked for below, also above when below has no room.
+  assert.deepEqual(popoverPlacement(rect(100, 600, 130, 22), size, view), { left: 100, top: 259 });
+  assert.deepEqual(popoverPlacement(rect(100, 600, 130, 22), size, view, 'below'), { left: 100, top: 259 });
+  // A legend at the top: below it (no room above), and below a taller one after a new arrangement.
+  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 22), size, view, 'below'), { left: 37, top: 173 });
+  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 102), size, view, 'below'), { left: 37, top: 253 });
+  // Kept inside the view on the right.
+  assert.deepEqual(popoverPlacement(rect(900, 600, 90, 22), size, view), { left: 776, top: 259 });
+  // Neither above nor below fits (a tall legend): right of it, else left of it.
+  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 400), size, view, 'below'), { left: 174, top: 145 });
+  assert.deepEqual(popoverPlacement(rect(700, 145, 280, 600), size, view), { left: 474, top: 145 });
+  assert.deepEqual(popoverPlacement(rect(700, 300, 280, 300), size, view), { left: 474, top: 300 });
+  // No room anywhere: as low as the view allows, never above its top.
+  assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, view), { left: 10, top: 461 });
+  assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, { width: 1000, height: 300 }), { left: 10, top: 4 });
 });
