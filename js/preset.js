@@ -12,13 +12,19 @@
 //   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
 //     grid: {rows, cols}, paneOf, visible, colors, lineWidths, frames: {name: {center, perDiv}},
 //     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
-//     legendArrangements: {pane index: arrangement}, legendFontSize, annotations, plot3d }
+//     legendArrangements: {pane index: arrangement}, legendFontSize, annotations, plot3d, windows,
+//     zooms, aliases }
 //   zeroLevels: the panes that show their traces' zero levels (ascending pane indices).
 //   legendCorners: where each pane's legend is: "tl" | "tr" | "bl" | "br" (a pane not listed has
 //   it top right); legendArrangements: how each pane's legend items are laid out: "1xN" one row |
 //   "2xN" two rows | "Nx1" one column (a pane not listed has one column); legendFontSize: as in
 //   the preset. Corners and arrangements are not in presets.
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
+//   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
+//   not listed follows the global view ({} = all follow). aliases: {name: string}.
+//   zooms: the zoom traces made in O‘ahu (R15), [{name: "Zc1", source, window, home, visible,
+//   frame?, pane?, color?, alias?}]; they appear in no other per-trace map. Sessions saved before
+//   R15 have none of the three (null after validation: keep what the app has).
 //
 // validatePreset/validateSession never throw on user data. They return
 //   { ok, errors, warnings, value }
@@ -127,6 +133,14 @@ function issue(code, path, value, expected) {
 function isTraceName(name) {
   return typeof name === 'string' && /^[^\x00-\x1f\x7f]{1,64}$/.test(name) && name !== '__proto__';
 }
+
+// same rule as isZoomName in js/zoom.js (R15 stage 1); replace with the import when merged
+const isZoomName = (n) => typeof n === 'string' && /^Zc[1-9]\d*$/.test(n);
+// Channels C1–C16 always follow the global view (canOwnWindow in js/zoom.js, R15 stage 1).
+const isChannelName = (n) => /^C\d+$/.test(n);
+
+/** Zoom traces (R15) in a scope state: their names are the keys of state.zoom. */
+const isZoomOf = (state) => (n) => Object.hasOwn(state?.zoom ?? {}, n);
 
 /** Own fields of `src` that the validator does not know, kept for newer versions. */
 function extras(src, known) {
@@ -289,8 +303,9 @@ export function presetFromState(state, lang, o = {}) {
   const base = o.base ?? null;
   const traces = {};
   for (const [n, entry] of Object.entries(base?.traces ?? {})) traces[n] = entry;
+  const isZoom = isZoomOf(state);
   for (const [n, c] of Object.entries(state.color ?? {})) {
-    if (!isTraceName(n)) continue;
+    if (!isTraceName(n) || isZoom(n)) continue;   // zoom traces belong to one notebook
     const prev = traces[n] ?? {};
     traces[n] = {
       color: normalizeColor(c) ?? prev.color,
@@ -374,7 +389,12 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'annotations', 'plot3d'];
+  'annotations', 'plot3d', 'windows', 'zooms', 'aliases'];
+/** Most zoom traces a session may hold; later entries are dropped with a warning. */
+export const MAX_SESSION_ZOOMS = 1000;
+/** Longest alias (characters) a session may hold. */
+export const MAX_ALIAS_LENGTH = 1000;
+const ZOOM_KEYS = ['name', 'source', 'window', 'home', 'frame', 'pane', 'visible', 'color', 'alias'];
 const FILE_KEYS = ['name', 'size', 'fingerprint'];
 
 function fileOf(v, optional) {
@@ -424,6 +444,52 @@ function viewOf(v) {
   return { tStart: v.tStart, tEnd: v.tEnd, ...extras(v, ['tStart', 'tEnd']) };
 }
 
+const paneIndexOf = (v) => (Number.isInteger(v) && v >= -1 && v < MAX_GRID * MAX_GRID ? v : null);
+const aliasOf = (v) => (typeof v === 'string' && v.length <= MAX_ALIAS_LENGTH ? v : null);
+
+/** A trace map (traceMap) that may be missing: null when missing or not an object (warned). */
+const optionalMap = (path, v, { optional, warn }, of) =>
+  optional(path, v, (x) => (isObject(x) ? traceMap(x, path, warn, of) : null));
+
+/**
+ * The zooms list of a session: at most MAX_SESSION_ZOOMS entries with a unique Zc name, a source
+ * that is a trace name but not a Zc name, and a valid window. An entry missing one of those is
+ * dropped with a warning; a bad optional field is dropped alone (home falls back to window,
+ * visible to true). null when not an array.
+ */
+function zoomsOf(v, { warn, optional }) {
+  if (!Array.isArray(v)) return null;
+  if (v.length > MAX_SESSION_ZOOMS) warn('zooms', `${v.length} entries`);
+  const out = [];
+  const taken = new Set();
+  v.slice(0, MAX_SESSION_ZOOMS).forEach((z, i) => {
+    const path = `zooms.${i}`;
+    if (!isObject(z)) return warn(path, z);
+    const window = viewOf(z.window);
+    if (!isZoomName(z.name) || taken.has(z.name)) return warn(`${path}.name`, z.name);
+    if (!isTraceName(z.source) || isZoomName(z.source)) return warn(`${path}.source`, z.source);
+    if (!window) return warn(`${path}.window`, z.window);
+    taken.add(z.name);
+    const entry = {
+      name: z.name,
+      source: z.source,
+      window,
+      home: optional(`${path}.home`, z.home, viewOf) ?? window,
+      visible: optional(`${path}.visible`, z.visible, (x) => (typeof x === 'boolean' ? x : null)) ?? true,
+    };
+    const frame = optional(`${path}.frame`, z.frame, frameOf);
+    const pane = optional(`${path}.pane`, z.pane, paneIndexOf);
+    const color = optional(`${path}.color`, z.color, normalizeColor);
+    const alias = optional(`${path}.alias`, z.alias, aliasOf);
+    if (frame) entry.frame = frame;
+    if (pane !== null) entry.pane = pane;
+    if (color) entry.color = color;
+    if (alias !== null) entry.alias = alias;
+    out.push({ ...entry, ...extras(z, ZOOM_KEYS) });
+  });
+  return out;
+}
+
 /**
  * Validate and normalise a parsed session file. annotations and plot3d are passed through as-is
  * (null when missing); their owners validate them.
@@ -432,7 +498,8 @@ function viewOf(v) {
 export function validateSession(obj) {
   const fatal = checkSchema(obj, 'session');
   if (fatal) return fatal;
-  const { warnings, warn, optional } = warner();
+  const w = warner();
+  const { warnings, warn, optional } = w;
   const value = {
     schema: SESSION_SCHEMA,
     createdWith: optional('createdWith', obj.createdWith,
@@ -440,8 +507,7 @@ export function validateSession(obj) {
     file: optional('file', obj.file, (v) => fileOf(v, optional)),
     grid: optional('grid', obj.grid, sessionGridOf),
     // -1 = not on a grid (layout.js reassignPanes keeps negative panes).
-    paneOf: traceMap(obj.paneOf, 'paneOf', warn,
-      (v) => (Number.isInteger(v) && v >= -1 && v < MAX_GRID * MAX_GRID ? v : null)),
+    paneOf: traceMap(obj.paneOf, 'paneOf', warn, paneIndexOf),
     visible: traceMap(obj.visible, 'visible', warn, (v) => (typeof v === 'boolean' ? v : null)),
     colors: traceMap(obj.colors, 'colors', warn, normalizeColor),
     lineWidths: traceMap(obj.lineWidths, 'lineWidths', warn, lineWidthOf),
@@ -455,6 +521,9 @@ export function validateSession(obj) {
     legendFontSize: optional('legendFontSize', obj.legendFontSize, legendFontSizeOf),
     annotations: obj.annotations ?? null,
     plot3d: obj.plot3d ?? null,
+    windows: optionalMap('windows', obj.windows, w, viewOf),
+    zooms: optional('zooms', obj.zooms, (v) => zoomsOf(v, w)),
+    aliases: optionalMap('aliases', obj.aliases, w, aliasOf),
     ...extras(obj, SESSION_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -462,7 +531,11 @@ export function validateSession(obj) {
 
 /**
  * Build a session from the scope view state (js/scope.js: grid, paneOf, visible, color,
- * optional lineWidth, frame, view, zeroLevels, legendCorners, legendArrangements, legendFontSize).
+ * optional lineWidth, frame, view, zeroLevels, legendCorners, legendArrangements, legendFontSize,
+ * alias, and from R15 window, homeWindow, zoom). Zoom traces (keys of state.zoom) are left out of
+ * every per-trace map and written as full entries of `zooms` instead. windows and zooms are
+ * written only by a state that has them (R15: state.window, state.zoom), so a session saved
+ * before per-trace windows existed never says "every trace follows the global view".
  * @param {Object} state
  * @param {Object} [o]
  * @param {{name:string, size:number, fingerprint?:string|null}} [o.file]  the open notebook
@@ -472,20 +545,44 @@ export function validateSession(obj) {
  * @param {Object} [o.base]    a validated session loaded earlier: its unknown fields are kept
  */
 export function sessionFromState(state, o = {}) {
+  const isZoom = isZoomOf(state);
+  const real = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)));
+  const frameCopy = (f) => (f ? { center: f.center, perDiv: f.perDiv } : null);
+  const windowCopy = (w) => (w ? { tStart: w.tStart, tEnd: w.tEnd } : null);
   const frames = {};
-  for (const [n, f] of Object.entries(state.frame ?? {})) {
-    if (f) frames[n] = { center: f.center, perDiv: f.perDiv };
+  for (const [n, f] of Object.entries(real(state.frame))) {
+    if (f) frames[n] = frameCopy(f);
   }
+  const windows = {};
+  for (const [n, w] of Object.entries(real(state.window))) {
+    if (w) windows[n] = windowCopy(w);
+  }
+  const zooms = Object.entries(state.zoom ?? {}).map(([n, z]) => {
+    const window = windowCopy(state.window?.[n] ?? state.view);
+    const entry = {
+      name: n,
+      source: z?.source,
+      window,
+      home: windowCopy(state.homeWindow?.[n]) ?? window,
+      visible: state.visible?.[n] ?? true,
+    };
+    const frame = frameCopy(state.frame?.[n]);
+    if (frame) entry.frame = frame;
+    if (Number.isInteger(state.paneOf?.[n])) entry.pane = state.paneOf[n];
+    if (state.color?.[n]) entry.color = state.color[n];
+    if (typeof state.alias?.[n] === 'string') entry.alias = state.alias[n];
+    return entry;
+  });
   return validateSession({
     ...(o.base ?? {}),
     schema: SESSION_SCHEMA,
     createdWith: `oahu ${o.version || 'dev'}`,
     file: o.file ? { name: o.file.name, size: o.file.size, fingerprint: o.file.fingerprint ?? null } : null,
     grid: state.grid ?? null,
-    paneOf: state.paneOf ?? {},
-    visible: state.visible ?? {},
-    colors: state.color ?? {},
-    lineWidths: state.lineWidth ?? {},
+    paneOf: real(state.paneOf),
+    visible: real(state.visible),
+    colors: real(state.color),
+    lineWidths: real(state.lineWidth),
     frames,
     view: state.view ? { tStart: state.view.tStart, tEnd: state.view.tEnd } : null,
     zeroLevels: Array.isArray(state.zeroLevels) ? [...state.zeroLevels] : null,
@@ -494,27 +591,68 @@ export function sessionFromState(state, o = {}) {
     legendFontSize: legendFontSizeOf(state.legendFontSize),
     annotations: o.annotations ?? null,
     plot3d: o.plot3d ?? null,
+    windows: isObject(state.window) ? windows : null,
+    zooms: isObject(state.zoom) ? zooms : null,
+    aliases: real(state.alias),
   }).value;
 }
 
 /**
- * Patch for the scope state that restores a validated session onto the open file. Only traces
- * present in the file (keys of state.color) are touched; traces on panes beyond the grid move to
- * the last pane. Does not modify `state`. session.annotations and session.plot3d are for their
- * owners. Newly visible traces still have to be loaded by the caller (scope setVisible).
+ * Patch for the scope state that restores a validated session onto the open file. Only the
+ * file's own traces (keys of state.color that are not zoom traces) are touched; traces on panes
+ * beyond the grid move to the last pane. Does not modify `state`. session.annotations and
+ * session.plot3d are for their owners. Newly visible traces still have to be loaded by the
+ * caller (scope setVisible).
+ * A session field that is missing (null) gives no patch key, so pre-R15 sessions change nothing
+ * of the following:
+ *   alias   {...state.alias, ...the session's aliases of the file's traces}
+ *   window  own time windows: the session's are authoritative for the file's non-channel traces
+ *           (one not listed follows the global view; channels C1–C16 always follow); the
+ *           current zoom traces' windows are kept when the session has no zooms
+ *   zooms   zoom traces that replace the current ones: the session's entries whose source is a
+ *           trace of the file and whose name is not (case-insensitively) one of the file's own
+ *           trace names, panes moved into the grid like paneOf
+ * With zooms, no map of the patch (paneOf, visible, color, lineWidth, frame, alias, window) has
+ * entries of the current zoom traces, so a restored zoom trace that reuses a name (Zc1) never
+ * meets its old values. The scope applies zooms last: after the maps and window replace the
+ * state's, it removes the current zoom traces and adds these (zooms is no key of the state).
  */
 export function applySession(session, state) {
-  const inFile = (map) => Object.fromEntries(
-    Object.entries(map ?? {}).filter(([n]) => Object.hasOwn(state.color ?? {}, n)));
+  const isZoom = isZoomOf(state);
+  const realNames = Object.keys(state.color ?? {}).filter((n) => !isZoom(n));
+  const real = new Set(realNames);
+  const inFile = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => real.has(n)));
   const grid = session.grid ? { rows: session.grid.rows, cols: session.grid.cols } : state.grid;
+  const panes = (paneOf) => (grid ? reassignPanes(paneOf, grid.rows * grid.cols) : paneOf);
+  // With zooms the current zoom traces are replaced, so no map of the patch keeps their entries
+  // (patch.zooms alone describes the zoom traces); without zooms they are kept as they are.
+  const kept = (map) => (session.zooms
+    ? Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)))
+    : { ...(map ?? {}) });
   const patch = {
-    paneOf: { ...(state.paneOf ?? {}), ...inFile(session.paneOf) },
-    visible: { ...(state.visible ?? {}), ...inFile(session.visible) },
-    color: { ...(state.color ?? {}), ...inFile(session.colors) },
-    lineWidth: { ...(state.lineWidth ?? {}), ...inFile(session.lineWidths) },
-    frame: { ...(state.frame ?? {}), ...inFile(session.frames) },
+    paneOf: panes({ ...kept(state.paneOf), ...inFile(session.paneOf) }),
+    visible: { ...kept(state.visible), ...inFile(session.visible) },
+    color: { ...kept(state.color), ...inFile(session.colors) },
+    lineWidth: { ...kept(state.lineWidth), ...inFile(session.lineWidths) },
+    frame: { ...kept(state.frame), ...inFile(session.frames) },
   };
-  if (grid) patch.paneOf = reassignPanes(patch.paneOf, grid.rows * grid.cols);
+  if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };
+  if (session.windows) {
+    const zoomWindows = Object.entries(kept(state.window)).filter(([n]) => isZoom(n));
+    const own = Object.entries(inFile(session.windows)).filter(([n]) => !isChannelName(n));
+    patch.window = Object.fromEntries([...zoomWindows, ...own].map(([n, w]) => [n, { tStart: w.tStart, tEnd: w.tEnd }]));
+  }
+  if (session.zooms) {
+    const lower = new Set(realNames.map((n) => n.toLowerCase()));
+    const zooms = session.zooms.filter((z) => real.has(z.source) && !lower.has(z.name.toLowerCase()));
+    const moved = panes(Object.fromEntries(zooms.filter((z) => Object.hasOwn(z, 'pane')).map((z) => [z.name, z.pane])));
+    patch.zooms = zooms.map((z) => {
+      const out = { ...z, window: { ...z.window }, home: { ...z.home } };
+      if (z.frame) out.frame = { ...z.frame };
+      if (Object.hasOwn(moved, z.name)) out.pane = moved[z.name];
+      return out;
+    });
+  }
   if (session.grid) patch.grid = grid;
   if (session.view) patch.view = { tStart: session.view.tStart, tEnd: session.view.tEnd };
   // Zero levels of panes the grid has (a session without them keeps the current ones).

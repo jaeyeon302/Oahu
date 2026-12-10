@@ -402,7 +402,7 @@ async function rememberFile(s) {
 function saveSession() {
   if (!scope) return;
   const session = sessionFromState(scope.state, {
-    file: sessionFile, annotations: scope.annotations.serialize(), base: { aliases: scope.state.alias },
+    file: sessionFile, annotations: scope.annotations.serialize(),
   });
   downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
 }
@@ -446,7 +446,7 @@ async function openJson(file) {
   }
   const match = sessionMatchesFile(v.value, sessionFile);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr));
-  scope.applyState({ ...applySession(v.value, scope.state), alias: v.value.aliases ?? undefined });
+  scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
   if (v.value.annotations) scope.annotations.load(v.value.annotations);
 }
 

@@ -973,7 +973,9 @@ export function createScopeView(container, o) {
     applyState(patch) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      const { alias, ...rest } = patch;
+      // window and zooms (R15 sessions) are applied once per-trace windows and Zc traces exist
+      // in this view (R15 stages 1-2); until then they are ignored, never stored as state keys.
+      const { alias, window: _window, zooms: _zooms, ...rest } = patch;
       Object.assign(state, rest);
       if (alias) Object.assign(state.alias, alias);
       keepZeroLevels();

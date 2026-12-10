@@ -292,6 +292,37 @@ test('export-dialog: traces without samples in the range are left out', async ()
   assert.deepEqual(none.warnings, []);
 });
 
+test('export-dialog: a window per trace (R15) gives each trace its own rows; null gives the full record', async () => {
+  const { traces } = await notebook();
+  const own = { F1: { tStart: 0, tEnd: 1e-4 }, Zc1: { tStart: -1, tEnd: 1 } };
+  const view = { tStart: -2e-4, tEnd: 3e-4 };
+  const asked = [];
+  const windowOf = (name) => {
+    asked.push(name);
+    return own[name] ?? view;
+  };
+  const plan = planExport({ traces: [traces.C1, traces.F1], format: 'dat', window: windowOf });
+  const rows = (name) => plan.items.find((i) => i.name === name);
+  assert.deepEqual([rows('C1').first, rows('C1').rows], [800, 501]);
+  assert.deepEqual({ first: rows('F1').first, rows: rows('F1').rows }, rangeIndices(traces.F1.header, own.F1));
+  assert.deepEqual(rangeIndices(traces.F1.header, own.F1), { first: 225, rows: 26 });
+  // Only the listed traces are planned: a zoom trace (Zc1, no data) never reaches the export
+  // even when it has a window.
+  assert.deepEqual(asked, ['C1', 'F1']);
+  assert.deepEqual(plan.items.map((i) => i.name), ['C1', 'F1']);
+  assert.deepEqual(plan.files.map((f) => f.name.split('--')[0]), ['C1', 'F1']);
+  // A function that answers null for a trace exports its full record; so does window: null.
+  const full = planExport({ traces: [traces.C1, traces.F1], format: 'mat', window: (n) => (n === 'F1' ? own.F1 : null) });
+  assert.deepEqual(full.items.map((i) => [i.name, i.first, i.rows]), [['C1', 0, 2000], ['F1', 225, 26]]);
+  const none = planExport({ traces: [traces.C1, traces.F1], format: 'mat', window: null });
+  assert.deepEqual(none.items.map((i) => i.rows), [2000, 500]);
+  // One object still applies to every trace.
+  const one = planExport({ traces: [traces.C1, traces.F1], format: 'mat', window: view });
+  assert.deepEqual(one.items.map((i) => i.rows), [501, 126]);
+  assert.ok(/own time window/.test(I18N.en['export.range.viewEach']));
+  assert.equal(I18N.ko['export.range.viewEach'], '현재 화면 (트레이스별 시간 창)');
+});
+
 test('export-dialog: large outputs carry a warning', () => {
   const plan = planExport({ traces: [shape({ count: 2 ** 27, dt: 8e-8, t0: -0.1 })], format: 'dat' });
   assert.equal(plan.errors.length, 0);

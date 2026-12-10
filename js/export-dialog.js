@@ -51,6 +51,7 @@ export const I18N = {
     'export.segments': '{points} points in {segments} segments',
     'export.range': 'Range',
     'export.range.view': 'Current view, {start} to {end}',
+    'export.range.viewEach': "Current view (each trace's own time window)",
     'export.range.full': 'Full record',
     'export.format': 'Format',
     'export.format.mat': 'MATLAB .mat, all traces in one file',
@@ -84,6 +85,7 @@ export const I18N = {
     'export.segments': '{segments}개 구간, {points}점',
     'export.range': '범위',
     'export.range.view': '현재 화면, {start}부터 {end}까지',
+    'export.range.viewEach': '현재 화면 (트레이스별 시간 창)',
     'export.range.full': '전체 기록',
     'export.format': '형식',
     'export.format.mat': 'MATLAB .mat, 모든 트레이스를 파일 하나에',
@@ -282,7 +284,9 @@ export function formatSeconds(seconds) {
  * @param {Object} o
  * @param {{header:Object, pyramid?:Object}[]} o.traces  chosen traces (TraceData from TraceStore)
  * @param {string} o.format                              one of FORMATS
- * @param {{tStart:number, tEnd:number}|null} [o.window] null = full record
+ * @param {{tStart:number, tEnd:number}|null|((name:string) => ({tStart:number, tEnd:number}|null))} [o.window]
+ *   one window for every trace, or a function of the trace name giving each trace its own (R15
+ *   per-trace windows); null = full record
  * @param {string} [o.title]                             MAUI file title ('' = "Trace")
  * @param {number} [o.counter]                           MAUI file number, 0..99999
  * @param {number} [o.budget]                            raw-code bytes one trace range may hold
@@ -324,9 +328,10 @@ export function planExport({
 
 function planTraces(plan, traces, window, budget, fileName) {
   const taken = new Set();
+  const windowOf = typeof window === 'function' ? (name) => window(name) ?? null : () => window;
   let matBytes = MAT_HEADER_BYTES;
   for (const { header: h, pyramid } of traces) {
-    const { first, rows } = rangeIndices(h, window);
+    const { first, rows } = rangeIndices(h, windowOf(h.name));
     if (!rows) {
       plan.warnings.push({ key: 'export.warn.emptyTrace', vars: { name: h.name } });
       continue;
@@ -600,9 +605,11 @@ const BLOB_TYPE = { mat: 'application/octet-stream', dat: 'text/plain', 'dat-amp
  * @param {LnbDocument} o.doc
  * @param {Object[]} o.traces       loaded traces in list order (TraceStore.load results: TraceData
  *                                  with header and pyramid)
- * @param {{visible?:Object<string,boolean>, view?:{tStart:number,tEnd:number}|null}} [o.scopeState]
+ * @param {{visible?:Object<string,boolean>, view?:{tStart:number,tEnd:number}|null,
+ *          window?:Object<string,{tStart:number,tEnd:number}>}} [o.scopeState]
  *                                  scope state: visible traces are checked first; view is the
- *                                  "Current view" range
+ *                                  "Current view" range, window the own windows of traces that
+ *                                  have one (R15: they export their own on-screen range)
  * @param {{file?: Blob}} [o.store] TraceStore: with its file, one original file is saved as a
  *                                  Blob slice without being read
  * @param {(key:string, vars?:Object) => string} [o.t]  translation (keys of I18N)
@@ -616,6 +623,10 @@ export function openExportDialog(o) {
   const budget = o.budget ?? RAW_BUDGET;
   const visible = o.scopeState?.visible;
   const view = o.scopeState?.view ?? null;
+  const windows = o.scopeState?.window ?? {};
+  const ownWindow = (name) => (Object.hasOwn(windows, name) && windows[name]) || null;
+  const viewOf = (name) => ownWindow(name) ?? view;
+  const eachOwn = o.traces.some(({ header: h }) => ownWindow(h.name));
   const id = `oahu-export-${++dialogCount}`;
   const byName = new Map(o.traces.map((td) => [td.header.name, td]));
   injectStyle();
@@ -633,7 +644,9 @@ export function openExportDialog(o) {
   const traceSet = group(t('export.traces'), make('div', { className: 'oahu-export-list' }, ...traceBoxes));
 
   const rangeOptions = [option('radio', 'range', 'full', t('export.range.full'))];
-  if (view) {
+  if (eachOwn) {
+    rangeOptions.unshift(option('radio', 'range', 'view', t('export.range.viewEach')));
+  } else if (view) {
     rangeOptions.unshift(option('radio', 'range', 'view',
       t('export.range.view', { start: formatSeconds(view.tStart), end: formatSeconds(view.tEnd) })));
   }
@@ -696,7 +709,7 @@ export function openExportDialog(o) {
     return planExport({
       traces: chosen,
       format,
-      window: checked('range') === 'view' ? view : null,
+      window: checked('range') === 'view' ? viewOf : null,
       title: titleInput.value,
       counter: counterValue(),
       budget,

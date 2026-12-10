@@ -313,8 +313,209 @@ test('preset: sessionFromState and validateSession round-trip', () => {
     legendFontSize: null,
     annotations: NOTES,
     plot3d: CAMERA,
+    windows: null,
+    zooms: null,
+    aliases: {},
   });
   assert.deepEqual(validateSession(roundTrip(s)), { ok: true, errors: [], warnings: [], value: s });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Sessions: R15 own time windows, zoom traces (Zc) and aliases
+
+/** scopeState() with R15 fields: F1 has an own window, Zc1 and Zc2 zoom C2 and F1. */
+function zoomState() {
+  const s = scopeState();
+  const w = (tStart, tEnd) => ({ tStart, tEnd });
+  return {
+    ...s,
+    paneOf: { ...s.paneOf, Zc1: 2, Zc2: -1 },
+    visible: { ...s.visible, Zc1: true, Zc2: false },
+    color: { ...s.color, Zc1: '#CCCC00', Zc2: '#FF0080' },
+    frame: { ...s.frame, Zc1: { center: 0.25, perDiv: 0.1 } },
+    lineWidth: { C1: 2, Zc1: 3 },
+    alias: { C1: 'Vin', C2: '', F1: '$\\alpha$', TP01: '', Zc1: 'Vin zoom', Zc2: '' },
+    window: { F1: w(-1e-3, 1e-3), Zc1: w(1e-4, 2e-4), Zc2: w(-2e-4, 0) },
+    homeWindow: { F1: w(-1e-3, 1e-3), Zc1: w(0, 3e-4) },
+    zoom: { Zc1: { source: 'C2' }, Zc2: { source: 'F1' } },
+  };
+}
+
+test('preset: sessions save own windows, zoom traces and aliases, and validate them unchanged', () => {
+  const s = sessionFromState(zoomState());
+  // Zoom traces appear in no per-trace map, only in zooms.
+  for (const key of ['paneOf', 'visible', 'colors', 'lineWidths', 'frames', 'windows', 'aliases']) {
+    assert.equal(Object.keys(s[key]).some((n) => n.startsWith('Zc')), false, key);
+  }
+  assert.deepEqual(s.windows, { F1: { tStart: -1e-3, tEnd: 1e-3 } });
+  assert.deepEqual(s.aliases, { C1: 'Vin', C2: '', F1: '$\\alpha$', TP01: '' });
+  assert.deepEqual(s.zooms, [
+    { name: 'Zc1', source: 'C2', window: { tStart: 1e-4, tEnd: 2e-4 }, home: { tStart: 0, tEnd: 3e-4 }, visible: true,
+      frame: { center: 0.25, perDiv: 0.1 }, pane: 2, color: '#CCCC00', alias: 'Vin zoom' },
+    // No home window: the window itself; no frame: none written (the source's is used).
+    { name: 'Zc2', source: 'F1', window: { tStart: -2e-4, tEnd: 0 }, home: { tStart: -2e-4, tEnd: 0 }, visible: false,
+      pane: -1, color: '#FF0080', alias: '' },
+  ]);
+  assert.deepEqual(validateSession(roundTrip(s)), { ok: true, errors: [], warnings: [], value: s });
+  // Restored onto the same file (no zoom traces yet).
+  const patch = applySession(validateSession(roundTrip(s)).value, scopeState());
+  assert.deepEqual(patch.window, { F1: { tStart: -1e-3, tEnd: 1e-3 } });
+  assert.deepEqual(patch.zooms, s.zooms);
+  assert.deepEqual(patch.alias, { C1: 'Vin', C2: '', F1: '$\\alpha$', TP01: '' });
+  assert.equal(Object.keys(patch.paneOf).some((n) => n.startsWith('Zc')), false);
+  // A state from before per-trace windows (no window or zoom): no windows or zooms in the file,
+  // so loading it later keeps the Setup.lss windows instead of making every trace follow.
+  const plain = sessionFromState(scopeState());
+  assert.deepEqual([plain.windows, plain.zooms, plain.aliases], [null, null, {}]);
+  assert.equal(applySession(validateSession(roundTrip(plain)).value, scopeState()).window, undefined);
+});
+
+test('preset: a session from before R15 changes no windows, zoom traces or aliases', () => {
+  const old = validateSession({ schema: 'oahu.session/1', paneOf: { C1: 1 } });
+  assert.deepEqual(old.warnings, []);
+  assert.deepEqual([old.value.windows, old.value.zooms, old.value.aliases], [null, null, null]);
+  const patch = applySession(old.value, zoomState());
+  for (const key of ['window', 'zooms', 'alias', 'homeWindow', 'zoom']) assert.equal(Object.hasOwn(patch, key), false, key);
+  // The current zoom traces keep their entries in the maps that are patched.
+  assert.equal(patch.paneOf.Zc1, 2);
+  assert.equal(patch.paneOf.C1, 1);
+});
+
+test('preset: session windows are authoritative for the file\'s non-channel traces only', () => {
+  const v = validateSession({
+    schema: 'oahu.session/1',
+    grid: { rows: 2, cols: 1 },
+    windows: { C1: { tStart: 0, tEnd: 1 }, TP01: { tStart: 0, tEnd: 2 }, F9: { tStart: 0, tEnd: 3 }, Zc1: { tStart: 0, tEnd: 4 } },
+  }).value;
+  const patch = applySession(v, zoomState());
+  // C1: channels always follow; F9: not in the file; Zc1: zoom windows come from zooms; F1: not
+  // listed, so it follows the global view now. The current zoom traces keep theirs.
+  assert.deepEqual(patch.window, {
+    Zc1: { tStart: 1e-4, tEnd: 2e-4 }, Zc2: { tStart: -2e-4, tEnd: 0 }, TP01: { tStart: 0, tEnd: 2 },
+  });
+  assert.deepEqual(applySession(validateSession({ schema: 'oahu.session/1', windows: {} }).value, scopeState()).window, {});
+});
+
+test('preset: bad windows, zoom entries and aliases are dropped with warnings', () => {
+  const ok = { tStart: 0, tEnd: 1 };
+  const r = validateSession({
+    schema: 'oahu.session/1',
+    windows: { F1: ok, F2: { tStart: 1, tEnd: 1 }, F3: 'x' },
+    aliases: { C1: 'a', C2: 5, C3: null, C4: 'x'.repeat(1001), C5: 'x'.repeat(1000) },
+    zooms: [
+      { name: 'Zc1', source: 'C1', window: ok },
+      'Zc2',
+      { name: 'Z1', source: 'C1', window: ok },
+      { name: 'Zc0', source: 'C1', window: ok },
+      { name: 'Zc01', source: 'C1', window: ok },
+      { name: 'Zc1', source: 'C2', window: ok },
+      { name: 'Zc3', source: 'Zc1', window: ok },
+      { name: 'Zc4', source: '', window: ok },
+      { name: 'Zc5', source: 'C1', window: { tStart: 2, tEnd: 1 } },
+      { name: 'Zc6', source: 'C1', window: ok, home: 'x', visible: 'yes', pane: 256, color: 'red',
+        alias: 7, frame: { center: 0, perDiv: -1 }, future: [1] },
+    ],
+  });
+  assert.ok(r.ok);
+  assert.deepEqual(r.value.windows, { F1: ok });
+  assert.deepEqual(r.value.aliases, { C1: 'a', C5: 'x'.repeat(1000) });
+  assert.deepEqual(r.value.zooms, [
+    { name: 'Zc1', source: 'C1', window: ok, home: ok, visible: true },
+    // Bad optional fields are dropped alone; unknown fields are kept for newer versions.
+    { name: 'Zc6', source: 'C1', window: ok, home: ok, visible: true, future: [1] },
+  ]);
+  assert.deepEqual(paths(r.warnings).sort(), ['aliases.C2', 'aliases.C3', 'aliases.C4', 'windows.F2', 'windows.F3',
+    'zooms.1', 'zooms.2.name', 'zooms.3.name', 'zooms.4.name', 'zooms.5.name', 'zooms.6.source', 'zooms.7.source',
+    'zooms.8.window', 'zooms.9.alias', 'zooms.9.color', 'zooms.9.frame', 'zooms.9.home', 'zooms.9.pane',
+    'zooms.9.visible'].sort());
+  // Whole fields of the wrong type.
+  const wrong = validateSession({ schema: 'oahu.session/1', windows: [], zooms: {}, aliases: 'a' });
+  assert.deepEqual([wrong.value.windows, wrong.value.zooms, wrong.value.aliases], [null, null, null]);
+  assert.deepEqual(paths(wrong.warnings).sort(), ['aliases', 'windows', 'zooms']);
+  // At most 1000 zoom traces.
+  const many = Array.from({ length: 1001 }, (_, i) => ({ name: `Zc${i + 1}`, source: 'C1', window: ok }));
+  const capped = validateSession({ schema: 'oahu.session/1', zooms: many });
+  assert.equal(capped.value.zooms.length, 1000);
+  assert.deepEqual(paths(capped.warnings), ['zooms']);
+});
+test('preset: with zooms, the patch keeps no entries of the current zoom traces (a reused name gets only its new values)', () => {
+  const v = validateSession({
+    schema: 'oahu.session/1',
+    windows: { F1: { tStart: 0, tEnd: 0.5 } },
+    aliases: { C1: 'Vin' },
+    zooms: [{ name: 'Zc1', source: 'F1', window: { tStart: 0.3, tEnd: 0.4 }, pane: 0 }],
+  }).value;
+  const patch = applySession(v, zoomState());
+  assert.deepEqual(patch.window, { F1: { tStart: 0, tEnd: 0.5 } });
+  for (const key of ['paneOf', 'visible', 'color', 'lineWidth', 'frame', 'alias']) {
+    assert.equal(Object.keys(patch[key]).some((n) => n.startsWith('Zc')), false, key);
+  }
+  assert.deepEqual(patch.zooms.map((z) => [z.name, z.source, z.window, z.pane]), [['Zc1', 'F1', { tStart: 0.3, tEnd: 0.4 }, 0]]);
+  // The real traces keep theirs.
+  assert.equal(patch.color.C2, zoomState().color.C2);
+  assert.equal(patch.lineWidth.C1, 2);
+});
+
+
+test('preset: a non-string alias in a session is refused (it used to be applied as is)', () => {
+  const v = validateSession({ schema: 'oahu.session/1', aliases: { C1: { trim: 1 }, C2: 'Vout' } });
+  assert.deepEqual(paths(v.warnings), ['aliases.C1']);
+  const state = { ...scopeState(), alias: { C1: 'Vin', C2: '', F1: '', TP01: '' } };
+  const patch = applySession(v.value, state);
+  assert.deepEqual(patch.alias, { C1: 'Vin', C2: 'Vout', F1: '', TP01: '' });
+  assert.ok(Object.values(patch.alias).every((a) => typeof a === 'string'));
+  // Aliases of traces that are not in the file are not restored.
+  const other = applySession(validateSession({ schema: 'oahu.session/1', aliases: { C9: 'x' } }).value, state);
+  assert.equal(Object.hasOwn(other.alias, 'C9'), false);
+  // The session written from a state replaces an alias passed in through base (main.js).
+  const s = sessionFromState(state, { base: { aliases: { C1: 7 } } });
+  assert.deepEqual(s.aliases, state.alias);
+});
+
+test('preset: restored zoom traces need their source in the file and panes of the grid', () => {
+  const ok = { tStart: 0, tEnd: 1 };
+  const v = validateSession({
+    schema: 'oahu.session/1',
+    grid: { rows: 2, cols: 1 },
+    zooms: [
+      { name: 'Zc1', source: 'C2', window: ok, pane: 3 },
+      { name: 'Zc2', source: 'C9', window: ok, pane: 0 },       // source not in the file
+      { name: 'Zc3', source: 'F1', window: ok, pane: -1 },
+      { name: 'Zc4', source: 'C1', window: ok },
+      { name: 'Zc5', source: 'C1', window: ok, pane: 1 },       // a real trace of the file is named zc5
+    ],
+  }).value;
+  const state = { ...zoomState(), color: { ...zoomState().color, zc5: '#000000' } };
+  const patch = applySession(v, state);
+  assert.deepEqual(patch.zooms.map((z) => [z.name, z.pane]), [['Zc1', 1], ['Zc3', -1], ['Zc4', undefined]]);
+  assert.equal(Object.hasOwn(patch.zooms[2], 'pane'), false);
+  // A zoom trace is never the source of another one, even when the open state has it.
+  const fromZoom = validateSession({ schema: 'oahu.session/1', zooms: [{ name: 'Zc9', source: 'Zc1', window: ok }] });
+  assert.deepEqual([fromZoom.value.zooms, paths(fromZoom.warnings)], [[], ['zooms.0.source']]);
+  // The patch is a copy.
+  patch.zooms[0].window.tStart = 5;
+  assert.equal(v.zooms[0].window.tStart, 0);
+  // An empty list removes the current zoom traces.
+  assert.deepEqual(applySession(validateSession({ schema: 'oahu.session/1', zooms: [] }).value, zoomState()).zooms, []);
+});
+
+test('preset: session maps from a file never touch the open zoom traces; presets skip them', () => {
+  const v = validateSession({
+    schema: 'oahu.session/1', paneOf: { Zc1: 0 }, colors: { Zc1: '#000000' }, frames: { Zc1: { center: 9, perDiv: 9 } },
+    aliases: { Zc1: 'x' },
+  }).value;
+  const state = { ...zoomState() };
+  const patch = applySession(v, state);
+  assert.equal(patch.paneOf.Zc1, 2);
+  assert.equal(patch.color.Zc1, '#CCCC00');
+  assert.deepEqual(patch.frame.Zc1, { center: 0.25, perDiv: 0.1 });
+  assert.equal(patch.alias.Zc1, 'Vin zoom');
+  const p = presetFromState(zoomState(), 'en');
+  assert.deepEqual(Object.keys(p.traces).sort(), ['C1', 'C2', 'F1', 'TP01']);
+  // A notebook trace that only looks like a zoom name is a real trace (membership is state.zoom).
+  const real = { ...scopeState(), color: { ...scopeState().color, Zc7: '#123456' } };
+  assert.equal(presetFromState(real, 'en').traces.Zc7.color, '#123456');
+  assert.equal(sessionFromState(real).colors.Zc7, '#123456');
 });
 
 test('preset: sessions keep the panes that show zero levels', () => {
