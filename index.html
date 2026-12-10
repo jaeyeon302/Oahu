@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Oahu</title>
+  <title>O‘ahu</title>
   <link rel="icon" href="data:,">
-  <meta name="description" content="Oahu: a browser viewer for Teledyne LeCroy LabNotebook (.lnb) files. Files are read in the browser and never uploaded.">
+  <meta name="description" content="O‘ahu: a browser viewer for Teledyne LeCroy LabNotebook (.lnb) files. Files are read in the browser and never uploaded.">
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css"
         integrity="sha384-uR1wgObmx89ZQ4VVXHdzjbDJZ1PvBK01K+E3GebmaBKdZ87qRJvBWPoPbzWeEd5T" crossorigin="anonymous">
@@ -14,11 +14,37 @@
   <script type="module" src="./js/main.js"></script>
 </head>
 <body>
+  <div class="landing" id="landing" aria-hidden="true">
+    <p class="landing-title">O‘ahu</p>
+    <p class="landing-sub">LeCroy Labnote Viewer</p>
+  </div>
   <header class="topbar">
-    <span class="brand">Oahu</span>
-    <button type="button" class="button button-primary" id="open-button"
-            data-i18n="action.open" data-i18n-title="action.openTitle">Open</button>
+    <a class="brand" href="./" data-i18n-title="brand.home">O‘ahu</a>
+    <!-- File menus (js/menu.js; actions in js/main.js). Items without a notebook are aria-disabled. -->
+    <div class="file-menus">
+      <div class="menu">
+        <button type="button" class="button button-primary menu-button" id="open-button" aria-controls="open-menu"
+                data-i18n-title="menu.openTitle"><span data-i18n="menu.open">Open</span><span class="menu-caret" aria-hidden="true">▾</span></button>
+        <div class="menu-list" id="open-menu" role="menu" aria-labelledby="open-button" hidden>
+          <button type="button" role="menuitem" data-action="open-file"><span data-i18n="menu.openFile">LNB / TRC file…</span><span class="menu-key" id="open-key" aria-hidden="true">Ctrl+O</span></button>
+          <button type="button" role="menuitem" data-action="open-session" data-i18n="menu.session">LNB session…</button>
+          <button type="button" role="menuitem" data-action="open-preset" data-i18n="menu.preset">Display preset…</button>
+        </div>
+      </div>
+      <div class="menu">
+        <button type="button" class="button menu-button" id="save-button" aria-controls="save-menu"
+                data-i18n-title="menu.saveTitle"><span data-i18n="menu.save">Save</span><span class="menu-caret" aria-hidden="true">▾</span></button>
+        <div class="menu-list" id="save-menu" role="menu" aria-labelledby="save-button" hidden>
+          <button type="button" role="menuitem" data-action="save-session" data-i18n="menu.session">LNB session…</button>
+          <button type="button" role="menuitem" data-action="save-preset" data-i18n="menu.preset">Display preset…</button>
+          <div class="menu-separator" role="separator"></div>
+          <button type="button" role="menuitem" data-action="save-data" data-i18n="menu.saveData">Data (.mat, .dat, original files)…</button>
+          <button type="button" role="menuitem" data-action="save-image" data-i18n="menu.saveImage">Image (PNG, 2×)</button>
+        </div>
+      </div>
+    </div>
     <input type="file" id="file-input" accept=".lnb,.trc,.zip" multiple hidden>
+    <input type="file" id="session-input" accept=".json,application/json" hidden>
     <p class="status" id="status" role="status" aria-live="polite"></p>
     <div class="lang" role="group" aria-labelledby="lang-label">
       <span id="lang-label" class="visually-hidden" data-i18n="lang.label">Language</span>
@@ -33,15 +59,13 @@
     <!-- Shown until a file is opened. The whole window accepts drops, this is only the hint. -->
     <section class="empty" id="empty-state" aria-labelledby="empty-title">
       <h1 id="empty-title" data-i18n="empty.title">Drop a LabNotebook file here</h1>
-      <p data-i18n="empty.body">Or choose Open (Ctrl+O, or ⌘O on a Mac). Oahu opens LabNotebook notebooks (.lnb) and waveform files (.trc); several .trc files open together.</p>
+      <p data-i18n="empty.body">Or choose Open ▸ LNB / TRC file (Ctrl+O, or ⌘O on a Mac). O‘ahu opens LabNotebook notebooks (.lnb) and waveform files (.trc); several .trc files open together.</p>
       <p><button type="button" class="button" id="choose-button" data-i18n="empty.choose">Choose a file</button></p>
       <p class="muted" data-i18n="empty.privacy">Files are read in this browser and never uploaded.</p>
     </section>
 
     <section class="notebook" id="notebook" hidden>
       <header class="nb-header">
-        <h1 id="nb-title"></h1>
-        <p class="nb-description" id="nb-description"></p>
         <ul class="nb-notes" id="nb-notes"></ul>
       </header>
 
@@ -85,18 +109,35 @@
         <div class="scope-toolbar">
           <p class="muted scope-hint" data-i18n="scope.hint">Wheel: zoom time · Drag: pan · Double-click: reset</p>
           <div class="annotate-tools" role="toolbar" aria-label="Annotation tools">
-            <button type="button" class="tool" data-tool="select" aria-pressed="true" data-i18n="annotate.select">Select</button>
-            <button type="button" class="tool" data-tool="arrow" aria-pressed="false" data-i18n="annotate.arrow">Arrow</button>
-            <button type="button" class="tool" data-tool="rect" aria-pressed="false" data-i18n="annotate.rect">Rectangle</button>
-            <button type="button" class="tool" data-tool="text" aria-pressed="false" data-i18n="annotate.text">Text</button>
+            <!-- Shortcuts (js/main.js): S or Esc, A, R, C, T. -->
+            <button type="button" class="tool" data-tool="select" aria-pressed="true" aria-keyshortcuts="S Escape"
+                    title="Select (S or Esc)" aria-label="Select (S or Esc)"
+                    data-i18n="annotate.select" data-i18n-title="annotate.selectTitle" data-i18n-label="annotate.selectTitle">Select</button>
+            <button type="button" class="tool" data-tool="arrow" aria-pressed="false" aria-keyshortcuts="A"
+                    title="Arrow (A)" aria-label="Arrow (A)"
+                    data-i18n="annotate.arrow" data-i18n-title="annotate.arrowTitle" data-i18n-label="annotate.arrowTitle">Arrow</button>
+            <button type="button" class="tool" data-tool="rect" aria-pressed="false" aria-keyshortcuts="R"
+                    title="Rectangle (R)" aria-label="Rectangle (R)"
+                    data-i18n="annotate.rect" data-i18n-title="annotate.rectTitle" data-i18n-label="annotate.rectTitle">Rectangle</button>
+            <button type="button" class="tool" data-tool="ellipse" aria-pressed="false" aria-keyshortcuts="C"
+                    title="Circle (C)" aria-label="Circle (C)"
+                    data-i18n="annotate.ellipse" data-i18n-title="annotate.ellipseTitle" data-i18n-label="annotate.ellipseTitle">Circle</button>
+            <button type="button" class="tool" data-tool="text" aria-pressed="false" aria-keyshortcuts="T"
+                    title="Text (T)" aria-label="Text (T)"
+                    data-i18n="annotate.text" data-i18n-title="annotate.textTitle" data-i18n-label="annotate.textTitle">Text</button>
             <button type="button" class="tool" data-tool="divlabel" aria-pressed="false" data-i18n="annotate.divlabel">Division label</button>
-            <button type="button" class="tool" id="annotate-undo" data-i18n="annotate.undo">Undo</button>
-            <button type="button" class="tool" id="annotate-redo" data-i18n="annotate.redo">Redo</button>
+            <button type="button" class="tool tool-icon" id="annotate-undo" title="Undo" aria-label="Undo"
+                    data-i18n-title="annotate.undo" data-i18n-label="annotate.undo">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 17a8 8 0 0 0-14.6-4.5" /><path d="M4 7.5v5h5" /></svg>
+            </button>
+            <button type="button" class="tool tool-icon" id="annotate-redo" title="Redo" aria-label="Redo"
+                    data-i18n-title="annotate.redo" data-i18n-label="annotate.redo">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 17a8 8 0 0 1 14.6-4.5" /><path d="M20 7.5v5h-5" /></svg>
+            </button>
           </div>
           <div class="scope-actions">
             <label class="scope-layout"><span data-i18n="scope.layout">Layout</span>
               <select id="scope-layout"></select></label>
-            <button type="button" class="button" id="scope-export" data-i18n="scope.export">Export PNG</button>
           </div>
         </div>
         <div class="scope-root" id="scope-root"></div>

@@ -1,0 +1,599 @@
+import { test, assert } from './harness.js';
+import {
+  I18N, issueMessage, normalizeColor, validatePreset, presetFromState, applyPreset,
+  saveLastPreset, loadLastPreset, PRESET_STORAGE_KEY, validateSession, sessionFromState,
+  applySession, sessionMatchesFile, sessionMatchMessage, sha256, fileFingerprint, FINGERPRINT_EDGE, readJsonFile,
+  presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE,
+} from '../js/preset.js';
+
+const MiB = 1024 * 1024;
+const ascii = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
+const roundTrip = (v) => JSON.parse(JSON.stringify(v));
+const codes = (list) => list.map((i) => i.code);
+const paths = (list) => list.map((i) => i.path);
+
+// Scope view state as js/scope.js keeps it (colour from <input type="color"> is lower case).
+function scopeState() {
+  return {
+    grid: { rows: 4, cols: 1 },
+    paneOf: { C1: 0, C2: 1, F1: 3, TP01: 2 },
+    visible: { C1: true, C2: true, F1: false, TP01: true },
+    labels: {},
+    color: { C1: '#00dbdb', C2: '#CCCC00', F1: '#FF0080', TP01: '#336699' },
+    frame: { C1: { center: 0, perDiv: 0.5 }, C2: { center: -1.5, perDiv: 2 } },
+    data: {},
+    progress: {},
+    view: { tStart: -5e-3, tEnd: 5e-3 },
+    homeView: null,
+    selected: null,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages and colours
+
+test('preset: I18N has the same keys in English and Korean, and every issue code has a message', () => {
+  assert.deepEqual(Object.keys(I18N.ko).sort(), Object.keys(I18N.en).sort());
+  for (const k of Object.keys(I18N.en)) assert.ok(I18N.en[k] && I18N.ko[k], k);
+  for (const code of ['not-json', 'too-large', 'read-failed', 'not-object', 'no-schema', 'wrong-kind',
+    'newer-version', 'unknown-schema', 'invalid-value']) {
+    assert.ok(I18N.en[`preset.issue.${code}`], code);
+  }
+});
+
+test('preset: issueMessage fills variables and translates file kinds', () => {
+  const wrong = validatePreset({ schema: 'oahu.session/1' }).errors[0];
+  assert.equal(issueMessage(wrong), 'This is an O‘ahu LNB session file, not a display preset file.');
+  const ko = (key, vars) => I18N.ko[key].replace(/\{(\w+)\}/g, (m, k) => vars?.[k] ?? m);
+  assert.equal(issueMessage(wrong, ko), '이 파일은 O‘ahu LNB 세션 파일이며 표시 프리셋 파일이 아닙니다.');
+  const bad = validatePreset({ schema: 'oahu.preset/1', language: 'fr' }).warnings[0];
+  assert.equal(issueMessage(bad), 'Ignored an invalid value at language.');
+});
+
+test('preset: normalizeColor accepts #RGB and #RRGGBB in any case, with or without #', () => {
+  assert.equal(normalizeColor('#abc'), '#AABBCC');
+  assert.equal(normalizeColor('ff9122'), '#FF9122');
+  assert.equal(normalizeColor(' #1d966b '), '#1D966B');
+  assert.equal(normalizeColor('#5C5BFF'), '#5C5BFF');
+  for (const bad of ['red', '#12345', '#1234567', '#GGGGGG', '', 0xff0000, null, undefined, ['#FF0000']]) {
+    assert.equal(normalizeColor(bad), null, String(bad));
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Preset validation
+
+const PLAN_EXAMPLE = {
+  schema: 'oahu.preset/1',
+  name: 'My lab default',
+  language: 'en',
+  traces: { C1: { color: '#00DBDB', lineWidth: 1.25 } },
+  defaultLayout: '4x1',
+};
+
+test('preset: the plan example validates unchanged', () => {
+  const r = validatePreset(roundTrip(PLAN_EXAMPLE));
+  assert.ok(r.ok);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(r.value, PLAN_EXAMPLE);
+});
+
+test('preset: a partial file gets neutral defaults (null = keep the current setting)', () => {
+  const r = validatePreset({ schema: 'oahu.preset/1' });
+  assert.ok(r.ok);
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(r.value,
+    { schema: 'oahu.preset/1', name: '', language: null, traces: {}, defaultLayout: null });
+  const colorsOnly = validatePreset({ schema: 'oahu.preset/1', traces: { C2: { color: 'cc0' } } });
+  assert.deepEqual(colorsOnly.value.traces, { C2: { color: '#CCCC00' } });
+});
+
+test('preset: invalid fields are dropped with warnings, the rest is kept', () => {
+  const r = validatePreset({
+    schema: ' oahu.preset/1 ',
+    name: 42,
+    language: 'fr',
+    traces: {
+      C1: { color: '#zzzzzz', lineWidth: 2 },
+      C2: { color: '#00ff00', lineWidth: -1 },
+      C3: 'red',
+      F1: { lineWidth: 100 },
+    },
+    defaultLayout: '5x0',
+  });
+  assert.ok(r.ok);
+  assert.deepEqual(r.value.traces, { C1: { lineWidth: 2 }, C2: { color: '#00FF00' }, F1: {} });
+  assert.equal(r.value.name, '');
+  assert.equal(r.value.language, null);
+  assert.equal(r.value.defaultLayout, null);
+  assert.deepEqual(paths(r.warnings).sort(), ['defaultLayout', 'language', 'name', 'traces.C1.color',
+    'traces.C2.lineWidth', 'traces.C3', 'traces.F1.lineWidth'].sort());
+  assert.ok(r.warnings.every((w) => w.code === 'invalid-value'));
+});
+
+test('preset: an own "__proto__" trace name from JSON.parse is refused without touching prototypes', () => {
+  const r = validatePreset(JSON.parse('{"schema":"oahu.preset/1","traces":{"__proto__":{"color":"#000000"},"C1":{"color":"#111111"}}}'));
+  assert.ok(r.ok);
+  assert.deepEqual(Object.keys(r.value.traces), ['C1']);
+  assert.equal(Object.getPrototypeOf(r.value.traces), Object.prototype);
+  assert.deepEqual(r.warnings.map((w) => [w.path, w.value]), [['traces', '__proto__']]);
+});
+
+test('preset: layout names are normalised', () => {
+  const layout = (v) => validatePreset({ schema: 'oahu.preset/1', defaultLayout: v }).value.defaultLayout;
+  assert.equal(layout('4X1'), '4x1');
+  assert.equal(layout(' 2×2 '), '2x2');
+  assert.equal(layout('04x2'), '4x2');
+  assert.equal(layout('6x2'), '6x2');
+  for (const bad of ['0x1', '17x1', '4x', 'quad', 4, '4x1x1']) assert.equal(layout(bad), null, String(bad));
+});
+
+test('preset: fatal schema problems have clear codes and no value', () => {
+  const fatal = (obj) => {
+    const r = validatePreset(obj);
+    assert.equal(r.ok, false);
+    assert.equal(r.value, null);
+    assert.equal(r.errors.length, 1);
+    return r.errors[0];
+  };
+  assert.equal(fatal(null).code, 'not-object');
+  assert.equal(fatal([]).code, 'not-object');
+  assert.equal(fatal('oahu.preset/1').code, 'not-object');
+  assert.equal(fatal({ name: 'x' }).code, 'no-schema');
+  assert.equal(fatal({ schema: 1 }).code, 'no-schema');
+  const kind = fatal({ schema: 'oahu.session/1' });
+  assert.deepEqual([kind.code, kind.value, kind.expected], ['wrong-kind', 'session', 'preset']);
+  const newer = fatal({ schema: 'oahu.preset/2' });
+  assert.deepEqual([newer.code, newer.value], ['newer-version', 'oahu.preset/2']);
+  assert.equal(fatal({ schema: 'oahu.preset/0' }).code, 'unknown-schema');
+  assert.equal(fatal({ schema: 'oahu.constructor/1' }).code, 'unknown-schema');
+  assert.equal(fatal({ schema: 'something/1' }).code, 'unknown-schema');
+  assert.equal(validateSession({ schema: 'oahu.preset/1' }).errors[0].code, 'wrong-kind');
+});
+
+test('preset: validators never throw on odd input', () => {
+  const odd = [undefined, 0, NaN, true, Symbol.iterator, () => 1, new Uint8Array(3),
+    { schema: 'oahu.preset/1', traces: [1, 2] }, { schema: 'oahu.preset/1', traces: { C1: null } },
+    { schema: 'oahu.preset/1', name: { toString: null } }, { schema: 'oahu.session/1', file: 'x' },
+    { schema: 'oahu.session/1', grid: [], paneOf: 'x', frames: { C1: 3 }, view: [0, 1] },
+    { schema: 'oahu.session/1', colors: { C1: {} }, file: { size: -1, fingerprint: 'zz' } }];
+  for (const v of odd) {
+    validatePreset(v);
+    validateSession(v);
+  }
+  // A crafted file with an invalid value nested 100 000 deep: JSON.parse accepts it, and the
+  // warning must not overflow the stack while printing the value.
+  const deep = '['.repeat(100000) + ']'.repeat(100000);
+  const p = validatePreset(JSON.parse(`{"schema":"oahu.preset/1","name":${deep}}`));
+  assert.deepEqual([p.ok, paths(p.warnings)], [true, ['name']]);
+  const s = validateSession(JSON.parse(`{"schema":"oahu.session/1","view":${deep},"grid":${deep}}`));
+  assert.deepEqual([s.ok, paths(s.warnings)], [true, ['grid', 'view']]);
+});
+
+test('preset: unknown future fields survive a load and save round trip', () => {
+  const file = {
+    ...PLAN_EXAMPLE,
+    traces: { C1: { color: '#00DBDB', lineWidth: 1.25, dash: 'dot' }, F9: { color: '#E080A0' } },
+    markers: { size: 3 },
+  };
+  const loaded = validatePreset(roundTrip(file)).value;
+  assert.deepEqual(loaded, file);
+  assert.deepEqual(validatePreset(roundTrip(loaded)).value, loaded);
+  // Saving again from the app keeps the unknown fields and the traces not in this notebook.
+  const saved = presetFromState(scopeState(), 'ko', { base: loaded });
+  assert.deepEqual(saved.markers, { size: 3 });
+  assert.equal(saved.traces.C1.dash, 'dot');
+  assert.deepEqual(saved.traces.F9, { color: '#E080A0' });
+  assert.equal(saved.traces.C1.lineWidth, 1.25, 'base line width kept when the app has none');
+  assert.equal(saved.name, 'My lab default');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Preset from and onto the scope state
+
+test('preset: presetFromState records colours, line widths, layout and language', () => {
+  const state = { ...scopeState(), lineWidth: { C2: 2.5 }, grid: { rows: 2, cols: 2 } };
+  const p = presetFromState(state, 'ko', { name: 'Bench 3' });
+  assert.deepEqual(p, {
+    schema: 'oahu.preset/1',
+    name: 'Bench 3',
+    language: 'ko',
+    traces: {
+      C1: { color: '#00DBDB', lineWidth: 1 },
+      C2: { color: '#CCCC00', lineWidth: 2.5 },
+      F1: { color: '#FF0080', lineWidth: 1 },
+      TP01: { color: '#336699', lineWidth: 1 },
+    },
+    defaultLayout: '2x2',
+  });
+  assert.deepEqual(validatePreset(roundTrip(p)), { ok: true, errors: [], warnings: [], value: p });
+});
+
+test('preset: applyPreset colours only the traces in the file and moves traces off lost panes', () => {
+  const state = scopeState();
+  const before = JSON.stringify(state);
+  const preset = validatePreset({
+    schema: 'oahu.preset/1',
+    traces: { C1: { color: '#1D966B', lineWidth: 1.5 }, C2: { lineWidth: 3 }, C9: { color: '#008080' } },
+    defaultLayout: '2x1',
+  }).value;
+  const patch = applyPreset(preset, state);
+  assert.equal(JSON.stringify(state), before, 'state is not modified');
+  assert.deepEqual(patch.color, { C1: '#1D966B', C2: '#CCCC00', F1: '#FF0080', TP01: '#336699' });
+  assert.deepEqual(patch.lineWidth, { C1: 1.5, C2: 3 });
+  assert.deepEqual(patch.grid, { rows: 2, cols: 1 });
+  assert.deepEqual(patch.paneOf, { C1: 0, C2: 1, F1: 1, TP01: 1 });
+  assert.equal('grid' in applyPreset(preset, state, { layout: false }), false);
+  assert.equal('grid' in applyPreset({ ...preset, defaultLayout: null }, state), false);
+});
+
+test('preset: a preset saved on one computer gives the same colours and layout on another', () => {
+  const a = { ...scopeState(), grid: { rows: 3, cols: 1 }, paneOf: { C1: 0, C2: 1, F1: 2, TP01: 2 } };
+  a.color.C1 = '#5c5bff';
+  const text = JSON.stringify(presetFromState(a, 'en', { name: 'lab' }));
+  const b = scopeState();
+  const loaded = validatePreset(JSON.parse(text));
+  assert.ok(loaded.ok);
+  const next = { ...b, ...applyPreset(loaded.value, b) };
+  assert.deepEqual(next.grid, a.grid);
+  assert.deepEqual(next.color, { C1: '#5C5BFF', C2: '#CCCC00', F1: '#FF0080', TP01: '#336699' });
+});
+
+// ---------------------------------------------------------------------------------------------
+// localStorage
+
+function memoryStorage() {
+  const m = new Map();
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), map: m };
+}
+
+test('preset: last preset round-trips through storage under "oahu.preset"', () => {
+  const s = memoryStorage();
+  assert.equal(loadLastPreset(s), null);
+  const p = validatePreset(PLAN_EXAMPLE).value;
+  assert.equal(saveLastPreset(p, s), true);
+  assert.ok(s.map.has(PRESET_STORAGE_KEY));
+  assert.deepEqual(loadLastPreset(s), p);
+});
+
+test('preset: storage that is missing, blocked, full or corrupt never throws', () => {
+  const p = validatePreset(PLAN_EXAMPLE).value;
+  if (typeof localStorage === 'undefined') {   // jsc: no localStorage at all
+    assert.equal(saveLastPreset(p), false);
+    assert.equal(loadLastPreset(), null);
+  }
+  assert.equal(saveLastPreset(p, null), false);
+  assert.equal(loadLastPreset(null), null);
+  const blocked = { getItem() { throw new Error('SecurityError'); }, setItem() { throw new Error('QuotaExceededError'); } };
+  assert.equal(saveLastPreset(p, blocked), false);
+  assert.equal(loadLastPreset(blocked), null);
+  const s = memoryStorage();
+  s.setItem(PRESET_STORAGE_KEY, '{not json');
+  assert.equal(loadLastPreset(s), null);
+  s.setItem(PRESET_STORAGE_KEY, JSON.stringify({ schema: 'oahu.preset/2' }));
+  assert.equal(loadLastPreset(s), null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Sessions
+
+const FP = 'a'.repeat(64);
+const CAMERA = { 0: { v: 1, target: [0, 0, 0], azimuth: 0.5, polar: 1, viewHeight: 2,
+  projection: 'perspective', equalAspect: false, drawMode: 'line' } };
+const NOTES = [{ type: 'arrow', from: { t: 0, y: 1 }, to: { t: 1e-3, y: 0 } }, { type: 'text', value: '상 a $\\alpha$' }];
+
+test('preset: sessionFromState and validateSession round-trip', () => {
+  const state = { ...scopeState(), lineWidth: { C1: 2 } };
+  const s = sessionFromState(state, {
+    file: { name: 'run 12.lnb', size: 123456789, fingerprint: FP }, annotations: NOTES, plot3d: CAMERA, version: '0.1.0',
+  });
+  assert.deepEqual(s, {
+    schema: 'oahu.session/1',
+    createdWith: 'oahu 0.1.0',
+    file: { name: 'run 12.lnb', size: 123456789, fingerprint: FP },
+    grid: { rows: 4, cols: 1 },
+    paneOf: { C1: 0, C2: 1, F1: 3, TP01: 2 },
+    visible: { C1: true, C2: true, F1: false, TP01: true },
+    colors: { C1: '#00DBDB', C2: '#CCCC00', F1: '#FF0080', TP01: '#336699' },
+    lineWidths: { C1: 2 },
+    frames: { C1: { center: 0, perDiv: 0.5 }, C2: { center: -1.5, perDiv: 2 } },
+    view: { tStart: -5e-3, tEnd: 5e-3 },
+    zeroLevels: null,
+    legendCorners: null,
+    legendFontSize: null,
+    annotations: NOTES,
+    plot3d: CAMERA,
+  });
+  assert.deepEqual(validateSession(roundTrip(s)), { ok: true, errors: [], warnings: [], value: s });
+});
+
+test('preset: sessions keep the panes that show zero levels', () => {
+  const s = sessionFromState({ ...scopeState(), zeroLevels: [2, 0] });
+  assert.deepEqual(s.zeroLevels, [0, 2]);
+  assert.deepEqual(validateSession(roundTrip(s)).value.zeroLevels, [0, 2]);
+  // Invalid lists are dropped with a warning; duplicates are merged.
+  const bad = validateSession({ schema: 'oahu.session/1', zeroLevels: [0, -1] });
+  assert.equal(bad.value.zeroLevels, null);
+  assert.equal(bad.warnings[0].path, 'zeroLevels');
+  assert.deepEqual(validateSession({ schema: 'oahu.session/1', zeroLevels: [3, 1, 3] }).value.zeroLevels, [1, 3]);
+  // Restored for the panes the grid has; a session without the field keeps the current ones.
+  const v = validateSession({ schema: 'oahu.session/1', grid: { rows: 2, cols: 1 }, zeroLevels: [0, 1, 3] }).value;
+  assert.deepEqual(applySession(v, scopeState()).zeroLevels, [0, 1]);
+  const none = validateSession({ schema: 'oahu.session/1' }).value;
+  assert.equal(Object.hasOwn(applySession(none, scopeState()), 'zeroLevels'), false);
+});
+
+test('preset: pane legends: sessions keep their corners and font size, presets their font size', () => {
+  // Session: corners by pane index (panes not listed: top right) and the one font size.
+  const s = sessionFromState({ ...scopeState(), legendCorners: { 0: 'tl', 2: 'br' }, legendFontSize: 15 });
+  assert.deepEqual([s.legendCorners, s.legendFontSize], [{ 0: 'tl', 2: 'br' }, 15]);
+  const back = validateSession(roundTrip(s));
+  assert.deepEqual([back.value.legendCorners, back.value.legendFontSize, back.warnings], [{ 0: 'tl', 2: 'br' }, 15, []]);
+  // Bad entries are dropped with a warning, the rest is kept.
+  const bad = validateSession({ schema: 'oahu.session/1', legendCorners: { 0: 'bl', 1: 'middle', x: 'tl', '-1': 'tr' }, legendFontSize: 30 });
+  assert.deepEqual(bad.value.legendCorners, { 0: 'bl' });
+  assert.equal(bad.value.legendFontSize, null);
+  assert.deepEqual(paths(bad.warnings).sort(), ['legendCorners.-1', 'legendCorners.1', 'legendCorners.x', 'legendFontSize']);
+  assert.equal(validateSession({ schema: 'oahu.session/1', legendCorners: ['tl'] }).value.legendCorners, null);
+  for (const size of [7, 25, 12.5, '12']) {
+    assert.equal(validateSession({ schema: 'oahu.session/1', legendFontSize: size }).value.legendFontSize, null, String(size));
+  }
+  // Restored for the panes the grid has; a session without them keeps the current ones.
+  const v = validateSession({ schema: 'oahu.session/1', grid: { rows: 2, cols: 1 }, legendCorners: { 0: 'tl', 3: 'bl' }, legendFontSize: 9 }).value;
+  assert.deepEqual([applySession(v, scopeState()).legendCorners, applySession(v, scopeState()).legendFontSize], [{ 0: 'tl' }, 9]);
+  const none = applySession(validateSession({ schema: 'oahu.session/1' }).value, scopeState());
+  assert.equal(Object.hasOwn(none, 'legendCorners') || Object.hasOwn(none, 'legendFontSize'), false);
+  // Preset: the font size only (positions belong to one notebook's panes); written when set.
+  const p = presetFromState({ ...scopeState(), legendFontSize: 18 }, 'en');
+  assert.equal(p.legendFontSize, 18);
+  assert.deepEqual(validatePreset(roundTrip(p)).value, p);
+  assert.equal(Object.hasOwn(presetFromState(scopeState(), 'en'), 'legendFontSize'), false);
+  assert.equal(applyPreset(p, scopeState()).legendFontSize, 18);
+  assert.equal(Object.hasOwn(applyPreset(validatePreset({ schema: 'oahu.preset/1' }).value, scopeState()), 'legendFontSize'), false);
+  const odd = validatePreset({ schema: 'oahu.preset/1', legendFontSize: 100 });
+  assert.deepEqual([Object.hasOwn(odd.value, 'legendFontSize'), paths(odd.warnings)], [false, ['legendFontSize']]);
+  assert.deepEqual(LEGEND_FONT_RANGE, { min: 8, max: 24 });
+});
+
+test('preset: session unknown fields survive and the base keeps them when saving again', () => {
+  const file = { schema: 'oahu.session/1', grid: { rows: 2, cols: 2, kinds: ['yt', 'xyz'] }, cursors: [1, 2],
+    file: { name: 'a.lnb', size: 10, fingerprint: FP, mtime: 5 } };
+  const v = validateSession(roundTrip(file)).value;
+  assert.deepEqual(v.cursors, [1, 2]);
+  assert.deepEqual(v.grid, { rows: 2, cols: 2, kinds: ['yt', 'xyz'] });
+  assert.equal(v.file.mtime, 5);
+  assert.deepEqual(validateSession(roundTrip(v)).value, v);
+  const again = sessionFromState(scopeState(), { base: v });
+  assert.deepEqual(again.cursors, [1, 2]);
+  assert.equal(again.createdWith, 'oahu dev');
+  assert.equal(again.file, null);
+});
+
+test('preset: a partial or damaged session keeps what is usable', () => {
+  const r = validateSession({
+    schema: 'oahu.session/1',
+    file: { name: 'x.lnb', size: 1.5, fingerprint: 'ABCDEF'.padEnd(64, '0') },
+    grid: { rows: 0, cols: 1 },
+    paneOf: { C1: 2, C2: -1, C3: 'a', C4: 1.5 },
+    visible: { C1: 1, C2: false },
+    colors: { C1: '#ABC', C2: 'blue' },
+    frames: { C1: { center: 0, perDiv: 0 }, C2: { center: 1, perDiv: 0.2 } },
+    view: { tStart: 1, tEnd: 1 },
+  });
+  assert.ok(r.ok);
+  const v = r.value;
+  assert.deepEqual(v.file, { name: 'x.lnb', size: null, fingerprint: 'abcdef'.padEnd(64, '0') });
+  assert.equal(v.grid, null);
+  assert.deepEqual(v.paneOf, { C1: 2, C2: -1 });
+  assert.deepEqual(v.visible, { C2: false });
+  assert.deepEqual(v.colors, { C1: '#AABBCC' });
+  assert.deepEqual(v.frames, { C2: { center: 1, perDiv: 0.2 } });
+  assert.equal(v.view, null);
+  assert.deepEqual([v.annotations, v.plot3d, v.createdWith], [null, null, null]);
+  assert.deepEqual(paths(r.warnings).sort(), ['colors.C2', 'file.size', 'frames.C1', 'grid', 'paneOf.C3',
+    'paneOf.C4', 'view', 'visible.C1'].sort());
+  const empty = validateSession({ schema: 'oahu.session/1' });
+  assert.deepEqual(empty.warnings, []);
+  assert.deepEqual([empty.value.file, empty.value.grid, empty.value.paneOf], [null, null, {}]);
+});
+
+test('preset: applySession restores onto the open file only and respects the grid', () => {
+  const state = scopeState();
+  const before = JSON.stringify(state);
+  const session = validateSession({
+    schema: 'oahu.session/1',
+    grid: { rows: 2, cols: 1 },
+    paneOf: { C1: 1, F1: 3, Z9: 0 },
+    visible: { F1: true, Z9: true },
+    colors: { C2: '#000000', Z9: '#111111' },
+    frames: { F1: { center: 2, perDiv: 1 } },
+    view: { tStart: 0, tEnd: 1e-6 },
+  }).value;
+  const patch = applySession(session, state);
+  assert.equal(JSON.stringify(state), before, 'state is not modified');
+  assert.deepEqual(patch.grid, { rows: 2, cols: 1 });
+  assert.deepEqual(patch.paneOf, { C1: 1, C2: 1, F1: 1, TP01: 1 });
+  assert.deepEqual(patch.visible, { C1: true, C2: true, F1: true, TP01: true });
+  assert.equal(patch.color.C2, '#000000');
+  assert.equal('Z9' in patch.color || 'Z9' in patch.paneOf || 'Z9' in patch.visible, false);
+  assert.deepEqual(patch.frame.F1, { center: 2, perDiv: 1 });
+  assert.deepEqual(patch.frame.C1, { center: 0, perDiv: 0.5 });
+  assert.deepEqual(patch.view, { tStart: 0, tEnd: 1e-6 });
+  const bare = applySession(validateSession({ schema: 'oahu.session/1' }).value, state);
+  assert.equal('grid' in bare || 'view' in bare, false);
+  assert.deepEqual(bare.paneOf, state.paneOf);
+});
+
+test('preset: sessionMatchesFile decides by fingerprint, then size', () => {
+  const s = (file) => validateSession({ schema: 'oahu.session/1', file }).value;
+  const saved = s({ name: 'a.lnb', size: 100, fingerprint: FP });
+  assert.equal(sessionMatchesFile(saved, { name: 'a.lnb', size: 100, fingerprint: FP }), 'match');
+  assert.equal(sessionMatchesFile(saved, { name: 'renamed.lnb', size: 100, fingerprint: FP.toUpperCase() }), 'match');
+  assert.equal(sessionMatchesFile(saved, { name: 'a.lnb', size: 100, fingerprint: 'b'.repeat(64) }), 'different');
+  assert.equal(sessionMatchesFile(saved, { name: 'a.lnb', size: 101 }), 'different');
+  assert.equal(sessionMatchesFile(saved, { name: 'a.lnb', size: 100 }), 'unknown');
+  assert.equal(sessionMatchesFile(saved, null), 'unknown');
+  assert.equal(sessionMatchesFile(s(undefined), { name: 'a.lnb', size: 100, fingerprint: FP }), 'unknown');
+  assert.equal(sessionMatchesFile(s({ name: 'a.lnb', size: 100 }), { size: 100, fingerprint: FP }), 'unknown');
+});
+
+test('preset: sessionMatchMessage names the saved file only when the session records one', () => {
+  const s = (file) => validateSession({ schema: 'oahu.session/1', file }).value;
+  assert.equal(sessionMatchMessage('match', s({ name: 'a.lnb' })), null);
+  assert.equal(sessionMatchMessage('different', s({ name: 'run 12.lnb', size: 5 })),
+    'This LNB session was saved for a different file. Only traces with the same names are restored. It was saved for run 12.lnb.');
+  // A session of loose .trc files has no file, and a damaged one may have no valid name:
+  // no "{name}" or "null" may reach the user.
+  for (const session of [s(undefined), s({ name: 7, size: 5 })]) {
+    for (const match of ['different', 'unknown']) {
+      const text = sessionMatchMessage(match, session);
+      assert.ok(text && !/\{name\}|null|undefined/.test(text), text);
+    }
+  }
+  const ko = (key, vars) => I18N.ko[key].replace(/\{(\w+)\}/g, (m, k) => vars?.[k] ?? m);
+  assert.equal(sessionMatchMessage('unknown', s({ name: '실험 1.lnb' }), ko),
+    '이 LNB 세션이 지금 연 파일의 것인지 확인할 수 없습니다. 저장한 파일: 실험 1.lnb');
+});
+
+// ---------------------------------------------------------------------------------------------
+// SHA-256 and fingerprints
+
+test('preset: sha256 matches the FIPS 180-2 vectors and padding boundaries', () => {
+  const d = (s) => hex(sha256(typeof s === 'string' ? ascii(s) : s));
+  assert.equal(d(''), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  assert.equal(d('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  assert.equal(d('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'),
+    '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1');
+  assert.equal(d('abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu'),
+    'cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1');
+  assert.equal(d(new Uint8Array(1000000).fill(0x61)),
+    'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0');
+  // Lengths around the 56-byte padding boundary (expected values from Python hashlib).
+  const vectors = {
+    55: '9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318',
+    56: 'b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a',
+    63: '7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34',
+    64: 'ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb',
+    65: '635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0',
+    119: '31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb',
+    120: '2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c',
+  };
+  for (const [n, want] of Object.entries(vectors)) assert.equal(d(new Uint8Array(Number(n)).fill(0x61)), want, `a*${n}`);
+  // A view with an odd byteOffset into a larger buffer.
+  const big = new Uint8Array(200).fill(0x7a);
+  big.set(ascii('abc'), 77);
+  assert.equal(d(big.subarray(77, 80)), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+});
+
+// Synthetic file content, computable at any offset (also above 4 GiB) without storing the file.
+const byteAt = (off) => (off % 251 + Math.floor(off / 65536)) & 255;
+
+/** ByteSource over virtual content that logs every read. */
+function virtualSource(size) {
+  const reads = [];
+  return {
+    size,
+    reads,
+    async read(offset, length) {
+      if (offset < 0 || length < 0 || offset + length > size) throw new RangeError('out of range');
+      reads.push([offset, length]);
+      const out = new Uint8Array(length);
+      for (let i = 0; i < length; i++) out[i] = byteAt(offset + i);
+      return out;
+    },
+  };
+}
+
+// Expected digests from Python: sha256(size as <Q || head || tail), same synthetic content.
+const FINGERPRINTS = {
+  0: 'af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc',
+  10: '77d4328a3ec8f13a0f5ec1a3b3eab55c7bbd6664ae2ee597b366d287b8b8212e',
+  1048576: '02c6dfc551b39ca7123ed87b14ec15091b616490b7289939f4bd1615e6fa73c3',
+  1048577: 'b336fcb26b23867e61004aa72da2f27bcc5094278da76f92112279c99132cb52',
+  1572864: '6fa50c3f4fb527d56fc9b9839a87fc09850023b772ca64c9cf76c37505f1e19d',
+  2097152: '35e5f0f5ea0fb18bd212213b4282c9e3134a570b3342b1661e844fa946169e4a',
+  3145733: '97b47e1cd66e07811822cd2ae9eb96920413d9ac1145e588045ba77ede0b6287',
+};
+
+test('preset: fileFingerprint over a ByteSource matches independent digests at size boundaries', async () => {
+  assert.equal(FINGERPRINT_EDGE, MiB);
+  for (const [size, want] of Object.entries(FINGERPRINTS)) {
+    const src = virtualSource(Number(size));
+    assert.equal(await fileFingerprint(src), want, `size ${size}`);
+    const total = src.reads.reduce((a, [, n]) => a + n, 0);
+    assert.equal(total, Math.min(Number(size), 2 * MiB), `bytes read for size ${size}`);
+  }
+});
+
+test('preset: fileFingerprint of a 5 GiB file reads only its two 1 MiB ends', async () => {
+  const size = 5 * 1024 ** 3 + 3;
+  const src = virtualSource(size);
+  assert.equal(await fileFingerprint(src), '1f1e6e624a9771cf02a90bc82ace052503496949392b8deaa1956a1b7da8f45c');
+  assert.deepEqual(src.reads, [[0, MiB], [size - MiB, MiB]]);
+});
+
+test('preset: fileFingerprint accepts a Blob (sliced reads) and rejects short reads', async () => {
+  const size = 3 * MiB + 5;
+  const slices = [];
+  const blob = {
+    size,
+    slice(start, end) {
+      slices.push([start, end]);
+      return { async arrayBuffer() { return (await virtualSource(size).read(start, end - start)).buffer; } };
+    },
+  };
+  assert.equal(await fileFingerprint(blob), FINGERPRINTS[size]);
+  assert.deepEqual(slices, [[0, MiB], [size - MiB, size]]);
+  const short = { size: 100, async read(o, n) { return new Uint8Array(n - 1); } };
+  await assert.rejects(() => fileFingerprint(short), /short read/);
+  await assert.rejects(() => fileFingerprint({ size: -1, read: async () => new Uint8Array(0) }), /invalid size/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Files
+
+const fakeFile = (text, size = text.length) => ({ name: 'x.json', size, text: async () => text });
+
+test('preset: readJsonFile parses JSON (with a BOM) and reports too-large, read-failed, not-json', async () => {
+  const good = await readJsonFile(fakeFile('\uFEFF{"schema":"oahu.preset/1"}'));
+  assert.deepEqual(good, { ok: true, errors: [], value: { schema: 'oahu.preset/1' } });
+  let called = false;
+  const huge = { size: 1.2e9, text: async () => { called = true; return ''; } };
+  const big = await readJsonFile(huge);
+  assert.deepEqual([big.ok, codes(big.errors), big.errors[0].value, called], [false, ['too-large'], '1200000000', false]);
+  assert.deepEqual(codes((await readJsonFile(fakeFile('{}'), { maxBytes: 1 })).errors), ['too-large']);
+  const broken = { size: 10, text: async () => { throw new Error('NotReadableError'); } };
+  assert.deepEqual(codes((await readJsonFile(broken)).errors), ['read-failed']);
+  const notJson = await readJsonFile(fakeFile('{"schema": oahu}'));
+  assert.deepEqual([notJson.ok, codes(notJson.errors), notJson.value], [false, ['not-json'], null]);
+  // Not a file at all: a read failure, not "too large (undefined bytes)".
+  for (const bad of [null, undefined, {}, { size: NaN, text: async () => '{}' }]) {
+    assert.deepEqual(codes((await readJsonFile(bad)).errors), ['read-failed']);
+  }
+});
+
+test('preset: download file names follow name.preset.json and name.oahu.json', () => {
+  assert.equal(presetFileName('My lab default'), 'My lab default.preset.json');
+  assert.equal(presetFileName('a/b:c?'), 'a_b_c_.preset.json');
+  assert.equal(presetFileName(''), 'oahu.preset.json');
+  assert.equal(presetFileName('실험실 기본'), '실험실 기본.preset.json');
+  assert.equal(sessionFileName('run 12.lnb'), 'run 12.oahu.json');
+  assert.equal(sessionFileName('C1.TRC'), 'C1.oahu.json');
+  assert.equal(sessionFileName(null), 'oahu.oahu.json');
+  // Save ▸ Image: named after the notebook (or the first .trc file).
+  assert.equal(imageFileName('Run--00007.lnb'), 'Run--00007.png');
+  assert.equal(imageFileName('C1.TRC'), 'C1.png');
+  assert.equal(imageFileName('a:b.lnb'), 'a_b.png');
+  assert.equal(imageFileName(''), 'oahu.png');
+  // Long names are cut to 100 code points before trimming: no half emoji, no "..preset.json".
+  const a99 = 'a'.repeat(99);
+  assert.equal(presetFileName(`${a99}. b`), `${a99}.preset.json`);
+  assert.equal(presetFileName(`${a99}\u{1F600}x`), `${a99}\u{1F600}.preset.json`);
+});
+
+test('preset: downloadJson refuses to run without a page (jsc)', () => {
+  if (typeof document !== 'undefined') return;   // in a browser it would start a real download
+  assert.throws(() => downloadJson({}, 'x.json'), /browser page/);
+});

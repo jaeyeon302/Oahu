@@ -39,6 +39,7 @@
     <button type="button" data-tool="select" data-i18n="annotate.select">Select</button>
     <button type="button" data-tool="arrow" data-i18n="annotate.arrow">Arrow</button>
     <button type="button" data-tool="rect" data-i18n="annotate.rect">Rectangle</button>
+    <button type="button" data-tool="ellipse" data-i18n="annotate.ellipse">Circle</button>
     <button type="button" data-tool="text" data-i18n="annotate.text">Text</button>
     <button type="button" data-tool="divlabel" data-i18n="annotate.divlabel">Division label</button>
     <button type="button" id="undo" data-i18n="annotate.undo">Undo</button>
@@ -56,7 +57,7 @@
   import { createAnnotationLayer, I18N } from '../js/annotate-layer.js';
   import { paneRects } from '../js/layout.js';
   import { parseLss } from '../js/lnb.js';
-  import { I18N as TEXTBOX_I18N } from '../js/textbox.js';
+  import { I18N as TEXTBOX_I18N, makeTextBox, serialize } from '../js/textbox.js';
 
   const scope = document.querySelector('#scope');
   const background = scope.querySelector('canvas');
@@ -67,7 +68,7 @@
   const save = document.querySelector('#export');
   const channels = {
     C1: { center: 0, perDiv: 100, unit: 'V', color: '#1D966B' },
-    C2: { center: 0, perDiv: 100, unit: 'A', color: '#CD521D' },
+    C2: { center: 0, perDiv: 100, unit: 'A', color: '#A54A93' },
   };
   const syntheticSetup = parseLss([
     'Set C1 = XStreamDSO.Acquisition.C1',
@@ -86,6 +87,25 @@
     {
       kind: 'divlabel', pane: 1, axis: 'y', trace: 'C2', text: null,
       at: { space: 'pane', pane: 1, x: 0.02, y: 0.04 },
+    },
+    {
+      id: 'demo-text', kind: 'text', at: { space: 'pane', pane: 1, x: 0.25, y: 0.28 },
+      box: serialize(makeTextBox({ id: 'demo-box', x: 0, y: 0, text: 'Synthetic waveform' })),
+    },
+    {
+      id: 'demo-arrow', kind: 'arrow',
+      from: { space: 'pane', pane: 0, x: 0.41, y: 0.25 },
+      to: { space: 'pane', pane: 0, x: 0.61, y: 0.49 },
+    },
+    {
+      id: 'demo-rect', kind: 'rect',
+      from: { space: 'pane', pane: 1, x: 0.62, y: 0.17 },
+      to: { space: 'pane', pane: 1, x: 0.86, y: 0.64 },
+    },
+    {
+      id: 'demo-ellipse', kind: 'ellipse',
+      from: { space: 'pane', pane: 0, x: 0.70, y: 0.55 },
+      to: { space: 'pane', pane: 0, x: 0.92, y: 0.85 },
     },
   ]);
 

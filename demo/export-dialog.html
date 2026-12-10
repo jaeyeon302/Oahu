@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Export dialog</title>
+  <style>
+    body {
+      max-width: 52rem;
+      margin: 32px auto;
+      padding: 0 24px;
+      color: #212121;
+      background: #FFFFFF;
+      font: 13px/1.45 "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    h2 { margin: 0 0 8px; font-size: 14px; }
+    p { margin: 0 0 12px; }
+    section { margin-top: 20px; padding-top: 12px; border-top: 1px solid #E6E6E6; }
+    canvas { display: block; width: 100%; height: 220px; border: 1px solid #E6E6E6; }
+    .bar { display: flex; gap: 16px; align-items: center; margin: 12px 0; }
+    button, select { font: inherit; color: #212121; background: #FFFFFF; border: 1px solid #212121; border-radius: 0; }
+    button { padding: 7px 14px; cursor: pointer; font-weight: 700; }
+    button:hover { background: #212121; color: #FFFFFF; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    :focus-visible { outline: 2px solid #FF0000; outline-offset: 2px; }
+    ul { margin: 0; padding: 0; list-style: none; }
+    li { display: flex; gap: 16px; padding: 6px 0; border-bottom: 1px solid #E6E6E6; }
+    li span:first-child { flex: 1; overflow-wrap: anywhere; }
+    a { color: #212121; }
+    .muted { color: #666666; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 data-text="title">Export dialog</h1>
+    <p data-text="intro">A synthetic notebook is built in this page: C1 (int16), C2 (int8, its own dt and t0) and F1 (a four-segment sequence, hidden on the screen). The current view is −2 ms to 3 ms. Nothing is uploaded.</p>
+    <div class="bar">
+      <button id="open" type="button" disabled data-text="open">Export…</button>
+      <label><span data-text="language">Language</span>
+        <select id="language"><option value="en">EN</option><option value="ko" lang="ko">KO</option></select>
+      </label>
+      <span id="status" class="muted" role="status">Building the notebook…</span>
+    </div>
+    <canvas id="screen" aria-label="Synthetic scope screen"></canvas>
+    <section>
+      <h2 data-text="files">Exported files</h2>
+      <p class="muted" data-text="filesNote">Files are kept here; choose Download to save one.</p>
+      <ul id="files"></ul>
+    </section>
+  </main>
+
+  <script type="module">
+    import { buildTrc, buildLnb, buildLss, buildXPortRecord } from '../tests/fixtures.js';
+    import { openLnb, fromFile } from '../js/lnb.js';
+    import { TraceStore } from '../js/trace-store.js';
+    import { I18N, openExportDialog, formatBytes } from '../js/export-dialog.js';
+
+    const TEXT = {
+      en: {
+        title: 'Export dialog',
+        intro: 'A synthetic notebook is built in this page: C1 (int16), C2 (int8, its own dt and t0) and F1 (a four-segment sequence, hidden on the screen). The current view is −2 ms to 3 ms. Nothing is uploaded.',
+        open: 'Export…',
+        language: 'Language',
+        building: 'Building the notebook…',
+        ready: 'Ready: {count} traces loaded.',
+        files: 'Exported files',
+        filesNote: 'Files are kept here; choose Download to save one.',
+        download: 'Download',
+      },
+      ko: {
+        title: '내보내기 대화상자',
+        intro: '이 페이지에서 합성 노트북을 만듭니다. C1(int16), C2(int8, dt와 t0가 다름), F1(4개 구간 시퀀스, 화면에는 숨김)이 들어 있습니다. 현재 화면은 −2 ms부터 3 ms까지입니다. 아무것도 업로드하지 않습니다.',
+        open: '내보내기…',
+        language: '언어',
+        building: '노트북을 만드는 중…',
+        ready: '준비됨: 트레이스 {count}개를 읽었습니다.',
+        files: '내보낸 파일',
+        filesNote: '파일은 여기에 보관됩니다. 저장하려면 "다운로드"를 누르세요.',
+        download: '다운로드',
+      },
+    };
+    let lang = 'en';
+    let loaded = null;    // trace count once the notebook is ready
+    const text = (key, vars) => (TEXT[lang][key] ?? key).replace(/\{(\w+)\}/g, (m, k) => vars?.[k] ?? m);
+    const t = (key, vars) => (I18N[lang][key] ?? I18N.en[key] ?? key).replace(/\{(\w+)\}/g, (m, k) => (vars?.[k] ?? m));
+
+    function localize() {
+      document.documentElement.lang = lang;
+      document.title = text('title');
+      for (const node of document.querySelectorAll('[data-text]')) node.textContent = text(node.dataset.text);
+      document.querySelector('#status').textContent = loaded === null ? text('building') : text('ready', { count: loaded });
+    }
+
+    // ---- synthetic notebook ----
+    function wave(count, amplitude, period, noise) {
+      const raw = new Array(count);
+      let seed = 7;
+      for (let i = 0; i < count; i++) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        raw[i] = Math.round(amplitude * Math.sin((2 * Math.PI * i) / period) + (seed / 2147483648 - 0.5) * noise);
+      }
+      return raw;
+    }
+
+    async function screenDump() {
+      const canvas = Object.assign(document.createElement('canvas'), { width: 96, height: 54 });
+      const g = canvas.getContext('2d');
+      g.fillStyle = '#FFFFFF';
+      g.fillRect(0, 0, 96, 54);
+      g.fillStyle = '#212121';
+      g.fillRect(8, 26, 80, 2);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+
+    async function buildNotebook() {
+      const segments = 4;
+      const files = [
+        { name: 'C1.trc', bytes: buildTrc({ raw: wave(200_000, 24000, 25_000, 800), gain: 1e-4, dt: 8e-8, t0: -0.008 }) },
+        { name: 'C2.trc', bytes: buildTrc({ raw: wave(50_000, 90, 4_000, 6), word: false, gain: 0.02, offset: 0.4, dt: 3.2e-7, t0: -0.0075 }) },
+        {
+          name: 'F1.trc',
+          bytes: buildTrc({
+            raw: wave(segments * 2_000, 12000, 500, 400), gain: 2e-4, dt: 1e-8, t0: -1e-5, segments,
+            trigTimes: Array.from({ length: segments }, (_, s) => [s * 1e-3, -1e-5 - s * 2e-10]),
+          }),
+        },
+        { name: 'Setup.lss', bytes: buildLss({ traces: { C1: {}, C2: {}, F1: { view: false } } }) },
+        { name: 'ScreenDump.png', bytes: await screenDump() },
+        { name: 'XPortRecord.xml', bytes: buildXPortRecord({ traces: ['C1', 'C2', 'F1'] }) },
+      ];
+      return new File([buildLnb(files)], 'synthetic.lnb');
+    }
+
+    // ---- a stand-in for the scope screen (2D canvas) ----
+    const screen = document.querySelector('#screen');
+    const COLORS = { C1: '#C8A400', C2: '#E0006E', F1: '#0072B2' };
+
+    function drawScreen(canvas, scale, traces, view) {
+      const width = screen.clientWidth;
+      const height = screen.clientHeight;
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+      const g = canvas.getContext('2d');
+      g.setTransform(scale, 0, 0, scale, 0, 0);
+      g.fillStyle = '#FFFFFF';
+      g.fillRect(0, 0, width, height);
+      g.strokeStyle = '#E6E6E6';
+      g.lineWidth = 1;
+      for (let k = 1; k < 10; k++) g.strokeRect(Math.round((k * width) / 10) + 0.5, 0, 0, height);
+      for (let k = 1; k < 8; k++) g.strokeRect(0, Math.round((k * height) / 8) + 0.5, width, 0);
+      const span = view.tEnd - view.tStart;
+      for (const td of traces) {
+        if (td.header.segmentCount > 1) continue;
+        const raw = td.rawRange(0, td.count);
+        if (!raw) continue;
+        g.strokeStyle = COLORS[td.name];
+        g.beginPath();
+        for (let x = 0; x < width; x++) {
+          const a = Math.max(0, Math.floor((view.tStart + (x / width) * span - td.t0) / td.dt));
+          const b = Math.min(td.count, Math.ceil((view.tStart + ((x + 1) / width) * span - td.t0) / td.dt));
+          let min = Infinity;
+          let max = -Infinity;
+          for (let i = a; i < b; i++) {
+            const v = td.gain * raw[i] - td.offset;
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+          if (min > max) continue;
+          const y = (v) => height / 2 - (v / 3) * (height / 2);
+          g.moveTo(x + 0.5, y(max));
+          g.lineTo(x + 0.5, y(min) + 1);
+        }
+        g.stroke();
+      }
+      return canvas;
+    }
+
+    // ---- exported files ----
+    const exported = [];
+    function save(blob, name) {
+      const url = URL.createObjectURL(blob);
+      exported.push({ name, blob, url });
+      const item = document.createElement('li');
+      const label = Object.assign(document.createElement('span'), { textContent: name });
+      const size = Object.assign(document.createElement('span'), { className: 'muted', textContent: formatBytes(blob.size) });
+      const link = Object.assign(document.createElement('a'), { href: url, download: name, textContent: text('download') });
+      link.dataset.text = 'download';
+      item.append(label, size, link);
+      document.querySelector('#files').append(item);
+    }
+
+    // ---- start ----
+    const language = document.querySelector('#language');
+    language.addEventListener('change', () => {
+      lang = language.value;
+      localize();
+    });
+    localize();
+
+    const file = await buildNotebook();
+    const doc = await openLnb(fromFile(file));
+    const store = new TraceStore(file);
+    const traces = await Promise.all(doc.traces.map((entry) => {
+      const name = entry.filename.replace(/\.trc$/i, '');
+      return store.load({ offset: entry.offset, size: entry.size }, name);
+    }));
+    const scopeState = { visible: { C1: true, C2: true, F1: false }, view: { tStart: -0.002, tEnd: 0.003 } };
+    const visibleTraces = traces.filter((td) => scopeState.visible[td.name]);
+    drawScreen(screen, devicePixelRatio, visibleTraces, scopeState.view);
+
+    const open = (options = {}) => openExportDialog({ doc, traces, scopeState, store, t, save, ...options });
+    const button = document.querySelector('#open');
+    button.addEventListener('click', () => open());
+    button.disabled = false;
+    loaded = traces.length;
+    localize();
+
+    // For automated checks in a headless browser: the captured files and a way to open the dialog.
+    window.exportDemo = { doc, traces, exported, open };
+  </script>
+</body>
+</html>

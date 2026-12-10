@@ -1,0 +1,365 @@
+// Small popovers of the scope view:
+//   openTraceEditor()     one trace: its signal name (LaTeX $...$ allowed), vertical scale per
+//                         division, the value at the vertical center of the pane, and the label that
+//                         follows the waveform (on/off, its box, its text; empty text shows the
+//                         channel name). Opened by clicking a trace box.
+//   openTimebaseEditor()  the shown time window: time per division and the time at the middle of
+//                         the screen. Opened by clicking the Timebase box.
+//   openLegendEditor()    a pane's legend: its corner, the pane's zero-level markers, and the font
+//                         size of every legend. Opened by clicking the legend.
+// Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing. Only one popover
+// is open at a time.
+
+/** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
+const SI = { p: 1e-12, n: 1e-9, u: 1e-6, 'µ': 1e-6, m: 1e-3, k: 1e3, K: 1e3, M: 1e6, G: 1e9 };
+
+/** Parse "0.5", "-9.9", "500m", "2.5 k", "1e-3" -> number; NaN when not a number. */
+export function parseNumber(text) {
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([pnuµmkKMG]?)\s*$/i.exec(String(text));
+  if (!m) return NaN;
+  // "m" is milli and "M" mega: only the exponent marker is case-insensitive.
+  const prefix = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?\s*([pnuµmkKMG]?)/.exec(String(text))[1];
+  return Number(m[1]) * (prefix ? SI[prefix] : 1);
+}
+
+/** A time in seconds: parseNumber, also with the unit written out ("20ms", "500 us", "1e-3 s"). */
+export function parseTime(text) {
+  const v = parseNumber(text);
+  return Number.isNaN(v) ? parseNumber(String(text).replace(/\s*s\s*$/, '')) : v;
+}
+
+/** Short display of a number for an input field (no trailing noise like 0.30000000000000004). */
+export function formatNumber(v) {
+  if (!Number.isFinite(v)) return '';
+  return String(Number(v.toPrecision(6)));
+}
+
+const PREFIXES = ['p', 'n', 'u', 'm', '', 'k', 'M', 'G']; // 1e-12 .. 1e9, as parseNumber reads them
+
+/** A number with an SI prefix for an input field, read back by parseNumber: 0.02 -> "20m". */
+export function formatSINumber(v) {
+  if (!Number.isFinite(v)) return '';
+  if (v === 0) return '0';
+  const e = Math.min(3, Math.max(-4, Math.floor(Math.log10(Math.abs(v)) / 3)));
+  const m = Number((v / 10 ** (3 * e)).toPrecision(6));
+  return `${m}${PREFIXES[e + 4]}`;
+}
+
+let open = null; // the open popover, if any
+
+/** The open popover: {kind: 'trace'|'timebase'|'legend', name?, pane?, close, focus}; null when none is open. */
+export function openEditor() {
+  return open;
+}
+
+/**
+ * Show `form` as a popover anchored to an element (a strip box, a legend), with the shared
+ * behaviour: placed above the anchor in the viewport (o.placement 'below': below it first; the
+ * other side, or over it, when there is no room), Escape / Cancel close it, Enter during IME
+ * composition does not submit, Enter on a check box or radio button applies, a pointer pressed
+ * outside it (and outside the anchor element, whose own clicks the host handles) closes it.
+ * o.onClose runs when it closes and the focus is to go back; o.onClosed whenever it closes.
+ * @returns {{close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ */
+function mountPopover(o, form, first, info) {
+  open?.close({ restoreFocus: false });
+  const doc = o.container.ownerDocument;
+  const win = doc.defaultView;
+  o.container.append(form);
+
+  // Viewport space first (the scope view may be shorter than the popover), then the container's.
+  const vw = doc.documentElement.clientWidth || win.innerWidth;
+  const vh = doc.documentElement.clientHeight || win.innerHeight;
+  const w = form.offsetWidth, h = form.offsetHeight;
+  const M = 4;
+  const left = Math.max(M, Math.min(o.anchor.left, vw - w - M));
+  const above = o.anchor.top - h - 6;
+  const below = o.anchor.bottom + 6;
+  const fitsAbove = above >= M;
+  const fitsBelow = below + h <= vh - M;
+  let top;
+  if (o.placement === 'below') top = fitsBelow ? below : fitsAbove ? above : Math.max(M, vh - h - M);
+  else top = fitsAbove ? above : fitsBelow ? below : Math.max(M, vh - h - M);
+  const host = o.container.getBoundingClientRect();
+  form.style.left = `${left - host.left - o.container.clientLeft}px`;
+  form.style.top = `${top - host.top - o.container.clientTop}px`;
+
+  let composing = false;
+  form.addEventListener('compositionstart', () => { composing = true; });
+  form.addEventListener('compositionend', () => { composing = false; });
+  form.querySelector('[data-act="cancel"]').addEventListener('click', () => close());
+  form.addEventListener('keydown', (e) => {
+    e.stopPropagation(); // keep scope/annotation shortcuts out of the form
+    if (e.key === 'Escape' && !composing && !e.isComposing) { e.preventDefault(); close(); }
+    // Enter during Korean IME composition finishes the syllable; it must not submit.
+    if (e.key === 'Enter' && (composing || e.isComposing || e.keyCode === 229)) { e.preventDefault(); return; }
+    // Enter on a check box or radio button applies the form, like in a text field.
+    if (e.key === 'Enter' && /^(checkbox|radio)$/.test(e.target.type)) { e.preventDefault(); form.requestSubmit(); }
+  });
+  const outside = (e) => {
+    if (form.contains(e.target) || o.anchorElement?.contains(e.target)) return;
+    close();
+  };
+  setTimeout(() => { if (open === handle) doc.addEventListener('pointerdown', outside, true); }, 0);
+
+  function close({ restoreFocus = true } = {}) {
+    if (!form.isConnected && open !== handle) return;
+    doc.removeEventListener('pointerdown', outside, true);
+    form.remove();
+    if (open === handle) open = null;
+    o.onClosed?.();
+    if (restoreFocus) o.onClose?.();
+  }
+
+  const handle = { ...info, close, focus: () => first.focus() };
+  open = handle;
+  first.focus();
+  if (/^(text|search|)$/.test(first.type ?? '')) first.select();
+  return handle;
+}
+
+/** Inline error under the fields; the field with the problem gets the focus. */
+function showError(form, input, message) {
+  const error = form.querySelector('.trace-editor-error');
+  error.textContent = message;
+  error.hidden = false;
+  input.focus();
+  input.select();
+}
+
+/**
+ * @param {Object} o
+ * @param {HTMLElement} o.container       element to position the popover in (position: relative)
+ * @param {DOMRect} o.anchor              the clicked box (viewport coordinates)
+ * @param {HTMLElement} [o.anchorElement] the clicked box: pressing it does not close the popover
+ * @param {string} o.name                 trace name, e.g. "C1"
+ * @param {string} o.unit                 vertical unit, e.g. "A" ("" when unknown)
+ * @param {string} o.alias                current signal name (may contain $...$)
+ * @param {number} o.perDiv
+ * @param {number} o.center
+ * @param {{on:boolean, text:string, box?:boolean}} [o.label]  the trace's label (box: drawn with
+ *        a frame and a white background, default false); omit to hide the label section
+ * @param {string} [o.nameFallback]  channel name shown when the name field is empty (Setup.lss
+ *        alias or the trace name); the label text field shows it as its placeholder
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(v:{alias:string, perDiv:number, center:number, frameEdited:boolean,
+ *            label?:{on:boolean, text:string, box:boolean}}) => void} o.onApply
+ *        frameEdited: the scale or center field was changed
+ * @param {() => void} [o.onClose]        called when the popover closes (to return the focus)
+ * @returns {{kind:'trace', name:string, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ */
+export function openTraceEditor(o) {
+  const doc = o.container.ownerDocument;
+  const form = doc.createElement('form');
+  form.className = 'trace-editor';
+  form.setAttribute('role', 'dialog');
+  form.setAttribute('aria-label', o.t('trace.editTitle', { name: o.name }));
+  const unit = o.unit || '';
+  form.innerHTML = `
+    <p class="trace-editor-title"></p>
+    <label><span data-k="trace.name"></span><input name="alias" type="text" autocomplete="off" spellcheck="false"></label>
+    <label><span data-k="trace.scale"></span><input name="perDiv" type="text" inputmode="decimal" autocomplete="off"></label>
+    <label><span data-k="trace.center"></span><input name="center" type="text" inputmode="decimal" autocomplete="off"></label>
+    <fieldset class="trace-editor-label">
+      <legend data-k="trace.label"></legend>
+      <label class="trace-editor-check"><input name="labelOn" type="checkbox"><span data-k="trace.labelShow"></span></label>
+      <label class="trace-editor-check"><input name="labelBox" type="checkbox"><span data-k="trace.labelBox"></span></label>
+      <label><span data-k="trace.labelText"></span><input name="labelText" type="text" autocomplete="off" spellcheck="false"></label>
+    </fieldset>
+    <p class="trace-editor-hint"></p>
+    <p class="trace-editor-error" role="alert" hidden></p>
+    <div class="trace-editor-actions">
+      <button type="button" data-act="cancel"></button>
+      <button type="submit" class="primary" data-act="apply"></button>
+    </div>`;
+  form.querySelector('.trace-editor-title').textContent = o.name;
+  form.querySelector('[data-k="trace.name"]').textContent = o.t('trace.name');
+  form.querySelector('[data-k="trace.scale"]').textContent = o.t('trace.scale', { unit: unit || '1' });
+  form.querySelector('[data-k="trace.center"]').textContent = o.t('trace.center', { unit: unit || '1' });
+  form.querySelector('[data-k="trace.label"]').textContent = o.t('trace.label');
+  form.querySelector('[data-k="trace.labelShow"]').textContent = o.t('trace.labelShow');
+  form.querySelector('[data-k="trace.labelBox"]').textContent = o.t('trace.labelBox');
+  form.querySelector('[data-k="trace.labelText"]').textContent = o.t('trace.labelText');
+  form.querySelector('.trace-editor-hint').textContent = o.t(o.label ? 'trace.hintLabel' : 'trace.hint');
+  form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
+  form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
+  form.alias.value = o.alias ?? '';
+  form.perDiv.value = formatNumber(o.perDiv);
+  form.center.value = formatNumber(o.center);
+  const labelSet = form.querySelector('.trace-editor-label');
+  labelSet.hidden = !o.label;
+  form.labelOn.checked = Boolean(o.label?.on);
+  form.labelBox.checked = o.label?.box === true;
+  form.labelText.value = o.label?.text ?? '';
+  // Empty label text shows the channel name: show which one, following the name being typed.
+  const showFallback = () => { form.labelText.placeholder = form.alias.value.trim() || o.nameFallback || o.name; };
+  showFallback();
+  form.alias.addEventListener('input', showFallback);
+  const shown = { perDiv: form.perDiv.value, center: form.center.value };
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const perDiv = parseNumber(form.perDiv.value);
+    const center = parseNumber(form.center.value);
+    if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('trace.invalidScale')); return; }
+    if (!Number.isFinite(center)) { showError(form, form.center, o.t('trace.invalidNumber')); return; }
+    const label = o.label
+      ? { on: form.labelOn.checked, text: form.labelText.value.trim(), box: form.labelBox.checked }
+      : undefined;
+    const frameEdited = form.perDiv.value !== shown.perDiv || form.center.value !== shown.center;
+    handle.close();
+    o.onApply({ alias: form.alias.value.trim(), perDiv, center, frameEdited, ...(label ? { label } : {}) });
+  });
+
+  const handle = mountPopover(o, form, form.perDiv, { kind: 'trace', name: o.name });
+  return handle;
+}
+
+/**
+ * The time window editor of the Timebase box: time per division and the time at the middle of
+ * the screen (the window is 10 divisions wide).
+ * @param {Object} o
+ * @param {HTMLElement} o.container
+ * @param {DOMRect} o.anchor
+ * @param {HTMLElement} [o.anchorElement]
+ * @param {number} o.perDiv   s/div shown now
+ * @param {number} o.center   s, middle of the screen now
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(v:{perDiv:number, center:number}) => void} o.onApply
+ * @param {() => void} [o.onClose]
+ * @returns {{kind:'timebase', close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ */
+export function openTimebaseEditor(o) {
+  const doc = o.container.ownerDocument;
+  const form = doc.createElement('form');
+  form.className = 'trace-editor';
+  form.setAttribute('role', 'dialog');
+  form.setAttribute('aria-label', o.t('timebase.editTitle'));
+  form.innerHTML = `
+    <p class="trace-editor-title"></p>
+    <label><span data-k="timebase.perDiv"></span><input name="perDiv" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+    <label><span data-k="timebase.center"></span><input name="center" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+    <p class="trace-editor-hint"></p>
+    <p class="trace-editor-error" role="alert" hidden></p>
+    <div class="trace-editor-actions">
+      <button type="button" data-act="cancel"></button>
+      <button type="submit" class="primary" data-act="apply"></button>
+    </div>`;
+  form.querySelector('.trace-editor-title').textContent = o.t('timebase.title');
+  form.querySelector('[data-k="timebase.perDiv"]').textContent = o.t('timebase.perDiv');
+  form.querySelector('[data-k="timebase.center"]').textContent = o.t('timebase.center');
+  form.querySelector('.trace-editor-hint').textContent = o.t('timebase.hint');
+  form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
+  form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
+  form.perDiv.value = formatSINumber(o.perDiv);
+  form.center.value = formatSINumber(o.center);
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const perDiv = parseTime(form.perDiv.value);
+    const center = parseTime(form.center.value);
+    if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
+    if (!Number.isFinite(center)) { showError(form, form.center, o.t('timebase.invalidCenter')); return; }
+    handle.close();
+    o.onApply({ perDiv, center });
+  });
+
+  const handle = mountPopover(o, form, form.perDiv, { kind: 'timebase' });
+  return handle;
+}
+
+const CORNERS = ['tl', 'tr', 'bl', 'br'];
+
+/**
+ * Settings of a pane's legend: its corner (2 x 2 choice), the pane's zero-level markers, and the
+ * font size of every pane legend (with a note that it applies to all panes).
+ * @param {Object} o
+ * @param {HTMLElement} o.container
+ * @param {DOMRect} o.anchor                 the legend (viewport coordinates)
+ * @param {HTMLElement} [o.anchorElement]
+ * @param {'above'|'below'} [o.placement]    side of the legend to open on first
+ * @param {number} o.pane                    pane index (shown 1-based)
+ * @param {'tl'|'tr'|'bl'|'br'} o.corner
+ * @param {boolean} o.zeroLevels
+ * @param {number} o.fontSize                px
+ * @param {{min:number, max:number}} o.fontRange
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(v:{corner:string, zeroLevels:boolean, fontSize:number}) => void} o.onApply
+ * @param {() => void} [o.onClose]
+ * @param {() => void} [o.onClosed]
+ * @returns {{kind:'legend', pane:number, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ */
+export function openLegendEditor(o) {
+  const doc = o.container.ownerDocument;
+  const { min, max } = o.fontRange;
+  const form = doc.createElement('form');
+  form.className = 'trace-editor legend-editor';
+  form.noValidate = true; // the inline error says what is wrong, not the browser's bubble
+  form.setAttribute('role', 'dialog');
+  form.setAttribute('aria-label', o.t('legend.editTitle', { pane: o.pane + 1 }));
+  const id = `legend-editor-${o.pane}`;
+  form.innerHTML = `
+    <p class="trace-editor-title"></p>
+    <fieldset class="legend-corners">
+      <legend data-k="legend.position"></legend>
+      <div class="legend-corner-grid">${CORNERS.map((c) => `
+        <label class="legend-corner" data-corner="${c}"><input type="radio" name="corner" value="${c}"><span class="legend-corner-icon" aria-hidden="true"></span></label>`).join('')}
+      </div>
+    </fieldset>
+    <label class="trace-editor-check"><input name="zeroLevels" type="checkbox"><span data-k="scope.zeroLevels"></span></label>
+    <div class="legend-font">
+      <label for="${id}-size" data-k="legend.fontSize"></label>
+      <div class="legend-font-row">
+        <button type="button" data-act="smaller">−</button>
+        <input id="${id}-size" name="fontSize" type="number" min="${min}" max="${max}" step="1" inputmode="numeric" aria-describedby="${id}-note">
+        <button type="button" data-act="larger">+</button>
+      </div>
+      <p class="trace-editor-hint" id="${id}-note" data-k="legend.fontNote"></p>
+    </div>
+    <p class="trace-editor-error" role="alert" hidden></p>
+    <div class="trace-editor-actions">
+      <button type="button" data-act="cancel"></button>
+      <button type="submit" class="primary" data-act="apply"></button>
+    </div>`;
+  form.querySelector('.trace-editor-title').textContent = o.t('legend.title', { pane: o.pane + 1 });
+  for (const node of form.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
+  for (const label of form.querySelectorAll('.legend-corner')) {
+    const name = o.t(`legend.${label.dataset.corner}`);
+    label.title = name;
+    label.querySelector('input').setAttribute('aria-label', name);
+  }
+  const smaller = form.querySelector('[data-act="smaller"]');
+  const larger = form.querySelector('[data-act="larger"]');
+  smaller.setAttribute('aria-label', o.t('legend.fontSmaller'));
+  larger.setAttribute('aria-label', o.t('legend.fontLarger'));
+  form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
+  form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
+
+  const corner = CORNERS.includes(o.corner) ? o.corner : 'tr';
+  const radio = form.querySelector(`input[name="corner"][value="${corner}"]`);
+  radio.checked = true;
+  form.zeroLevels.checked = Boolean(o.zeroLevels);
+  form.fontSize.value = String(o.fontSize);
+  const step = (d) => {
+    const v = Math.round(Number(form.fontSize.value));
+    form.fontSize.value = String(Math.min(max, Math.max(min, (Number.isFinite(v) ? v : o.fontSize) + d)));
+  };
+  smaller.addEventListener('click', () => step(-1));
+  larger.addEventListener('click', () => step(1));
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = form.fontSize.value.trim();
+    const fontSize = /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!(fontSize >= min && fontSize <= max)) {
+      showError(form, form.fontSize, o.t('legend.invalidFont', { min, max }));
+      return;
+    }
+    const next = form.querySelector('input[name="corner"]:checked')?.value ?? corner;
+    handle.close();
+    o.onApply({ corner: next, zeroLevels: form.zeroLevels.checked, fontSize });
+  });
+
+  const handle = mountPopover(o, form, radio, { kind: 'legend', pane: o.pane });
+  return handle;
+}

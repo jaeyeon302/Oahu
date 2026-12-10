@@ -2,6 +2,7 @@
 // LOD pyramid, each trace with its own dt and t0) to the GPU renderer in plot.js.
 
 import { chooseLevel, columnEnvelope } from './lod.js';
+import { withUnit } from './format.js';
 
 /**
  * @typedef {Object} TraceData
@@ -67,14 +68,14 @@ export function drawTrace(renderer, rect, trace, view, vertical, color) {
   renderer.drawEnvelope(rect, envScratch, cols, scale, color, xA, xB);
 }
 
-/** Format a per-division value like MAUI: "400 ns/div", "100 V/div". */
+/** Format a per-division value like MAUI: "400 ns/div", "100 V/div" (narrow gap, format.js). */
 export function formatPerDiv(value, unit) {
   const prefixes = [[1e-15, 'f'], [1e-12, 'p'], [1e-9, 'n'], [1e-6, 'µ'], [1e-3, 'm'], [1, ''], [1e3, 'k'], [1e6, 'M'], [1e9, 'G']];
   const u = unit === 'S' ? 's' : unit;
-  if (!(value > 0)) return `0 ${u}/div`;
+  if (!(value > 0)) return withUnit('0', `${u}/div`);
   let best = prefixes[5];
   for (const p of prefixes) if (value >= p[0] * 0.9999999) best = p;
   const scaled = value / best[0];
   const text = Number(scaled.toPrecision(3)).toString();
-  return `${text} ${best[1]}${u}/div`;
+  return withUnit(text, `${best[1]}${u}/div`);
 }

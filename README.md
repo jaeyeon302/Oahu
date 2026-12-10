@@ -3,22 +3,40 @@ An independent, browser-based waveform analysis and visualization platform with 
 
 ## Usage
 
-Open the app at <https://jaeyeon302.github.io/Oahu/> (a static GitHub Pages site; nothing to install).
+Open the app at <https://www.jaeyeonpark.kr/Oahu/> (a static GitHub Pages site; nothing to install).
 
-- **Open a file**: drag a LabNotebook file (`.lnb`) anywhere onto the window, click **Open**, or press
-  `Ctrl+O` (`⌘O` on a Mac). Waveform files (`.trc`) open too, one or several at a time, as a
-  notebook of traces.
-- **Notebook view**: the header shows the notebook title, description and report time (from
-  `XPortRecord.xml`) and the instrument model, firmware and grid mode (from `Setup.lss`). The trace
-  table lists every trace with its points, sample interval, start time, unit, gain and offset, and
-  whether it was shown on the oscilloscope and on which grid. Only the first bytes of each trace are
-  read for this, so notebooks of any size open at once. Expand a row to see every WAVEDESC field.
+- **Open a file**: drag a LabNotebook file (`.lnb`) anywhere onto the window, choose
+  **Open ▸ LNB / TRC file…**, or press `Ctrl+O` (`⌘O` on a Mac). Waveform files (`.trc`) open too,
+  one or several at a time, as a notebook of traces. **Open** also reloads a saved LNB session or a
+  display preset.
+- **Save**: **LNB session** (the scales, layout, labels and annotations of this notebook),
+  **Display preset** (the look, for any notebook), **Data** (`.mat`, `.dat` or the original files)
+  and **Image** (the panes with annotations and the descriptor strip as a PNG at 2× resolution).
+- **Scope tab** (default): the waveforms drawn with the GPU in the oscilloscope's own grid layout,
+  trace labels and colors (recovered from the notebook's screen dump). Wheel zooms time, drag pans,
+  double-click resets, Shift+wheel changes the vertical scale of the selected trace (or of the pane
+  under the cursor). **Layout** switches between the scope's original grid and 1×1 … 4×4.
+  **Descriptor strip** under the panes, as on the scope: one box per trace (name, signal name with
+  LaTeX, V/div and offset or T/div) and HD, Timebase and Trigger. Click a box to edit its signal
+  name, scale, center and waveform label; its power button turns the trace on or off; drag it onto
+  a pane to move the trace there, or onto another box to copy its scale and center. Click the
+  Timebase box to set the time/div and the time at the middle of the screen. A legend inside each
+  pane shows the time/div and each trace's signal name (LaTeX included) and scale; click it to move
+  it to another corner, mark where each trace's zero level is, or change the legend font size.
+  **Annotation tools**: arrows, rectangles, circles (Shift for a round one), text with LaTeX
+  (`$...$`) and Korean input, and division labels such as "400 ns/div" that follow the zoom;
+  Undo/Redo. Keys: S or Esc Select, A Arrow, R Rectangle, C Circle, T Text. Waveform labels point
+  at their trace with a leader line that ends in a dot at both ends; a box around a label is off
+  unless turned on.
+- **Traces tab**: every trace with its points, sample interval, start time, unit, gain and offset,
+  and where it was shown on the oscilloscope. Only the first bytes of each trace are read for this,
+  so notebooks of any size open at once. Expand a row to see every WAVEDESC field.
 - **Original screen**: the oscilloscope screenshot saved with the notebook (`ScreenDump.png`).
+- **Notebook facts**: file, report time, instrument, firmware and trace count in one small line at
+  the bottom.
 - **Language**: English by default; switch to 한국어 in the top bar. The choice is remembered.
-- **Requirements**: a current desktop version of Chrome, Edge, Firefox or Safari. Waveform plots need
-  WebGL 2 (GPU acceleration), which these browsers have had since Chrome 56, Edge 79, Firefox 51 and
-  Safari 15; the app also uses recent JavaScript, so older versions do not work. When WebGL 2 is not
-  available the app says so.
+- **Requirements**: a current desktop version of Chrome or Edge (93+), Firefox (114+) or Safari
+  (16.4+). Waveform plots need WebGL 2 (GPU acceleration); when it is not available the app says so.
 - **Privacy**: files are read inside the browser and never uploaded anywhere. The page itself is plain
   static files.
 
@@ -27,19 +45,32 @@ Open the app at <https://jaeyeon302.github.io/Oahu/> (a static GitHub Pages site
 ES modules do not load from `file://`, so serve the folder:
 
 ```sh
-python3 -m http.server 8000      # then open http://localhost:8000/
+sh tools/preview.sh              # http://localhost:8000/ (this machine only)
 ```
 
 ### Tests
 
-The file parsers have no DOM dependencies and are tested without Node.js or npm:
+The file parsers have no DOM dependencies; no npm packages are needed:
 
 ```sh
-sh tests/run-jsc.sh              # macOS JavaScriptCore, prints one line per test
+node tests/all.js                # Node.js
+sh tests/run-jsc.sh              # or macOS JavaScriptCore, without Node.js
 ```
 
-or open <http://localhost:8000/tests/> in a browser while the local server runs. Test files are
+or open <http://localhost:8000/tests/> in a browser while the preview runs. Test files are
 synthetic (`tests/fixtures.js`); real measurement data is never committed to this public repository.
+
+### Before publishing
+
+Pushing `main` publishes the site. Check first:
+
+```sh
+node tools/preflight.mjs         # tests, private-data scan, exact-case paths, headless browser run
+node tools/preflight.mjs --quick # same without the browser run
+```
+
+To run the check automatically before every push, enable the hook once in your clone:
+`git config core.hooksPath tools/hooks` (skip it for one push with `git push --no-verify`).
 
 ## LNB format notes
 
@@ -88,12 +119,12 @@ The directory is plain 7-bit ASCII XML (no BOM, no UTF-16):
   The remote-control manual lists the grid modes Auto, Single, Dual, Quad, Octal, XY, XYSingle,
   XYDual, Tandem, Quattro, Twelve, Sixteen, Triple and Hex, but one vendor file stores `Triplex`.
   Quattro is 2 × 2 (YT1 top left, YT2 top right, YT3 bottom left, YT4 bottom right); Quad is four
-  grids stacked. Trace colours are not stored in `Setup.lss` or in the traces; only the screen image
+  grids stacked. Trace colors are not stored in `Setup.lss` or in the traces; only the screen image
   shows them.
 - **`XPortRecord.xml`**: notebook metadata (7-bit ASCII, CRLF): `Title`, `Description`, `ReportTime`,
   `NumSteps` and per step the screen dumps, the setup file and the list of traces.
 - **`ScreenDump.png`**: the screen as saved on the instrument: white background when the instrument
-  uses print colours (both user notebooks), black in the vendor examples.
+  uses print colors (both user notebooks), black in the vendor examples.
 - **`*.trc`**: one waveform per file, named after the trace (`C1`, `F3`, `Z2`, `C16`, but also
   analysis traces such as `TP01`, `VAin` or `DrvOutSync`). The name is the only trace identity:
   `WAVE_SOURCE` is 0 in every sample.

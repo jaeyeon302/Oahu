@@ -96,6 +96,80 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
+  color: inherit;
+  text-decoration: none;
+}
+.brand:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* File menus ("Open ▾", "Save ▾"; js/menu.js). */
+.file-menus { display: flex; align-items: center; gap: 8px; }
+.menu { position: relative; }
+.menu-button { display: inline-flex; align-items: center; gap: 6px; }
+.menu-caret { font-size: 10px; line-height: 1; }
+.menu-button[aria-expanded="true"]:not(.button-primary) { background: var(--chrome-fg); color: var(--chrome-bg); }
+.menu-list {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  display: grid;
+  min-width: 220px;
+  padding: 4px 0;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-rule);
+}
+.menu-list [role="menuitem"] {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 6px 12px;
+  border: 0;
+  background: none;
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.menu-list [role="menuitem"]:hover,
+.menu-list [role="menuitem"]:focus { background: var(--chrome-hover); outline: none; }
+.menu-list [role="menuitem"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.menu-list [role="menuitem"][aria-disabled="true"] { color: #A0A0A0; cursor: default; }
+.menu-list [role="menuitem"][aria-disabled="true"]:hover { background: none; }
+.menu-key { color: var(--chrome-muted); font-variant-numeric: tabular-nums; }
+[aria-disabled="true"] > .menu-key { color: inherit; }
+.menu-separator { height: 1px; margin: 4px 0; background: var(--chrome-line); }
+
+/* Landing: big "Oahu" with the subtitle, then a fade into the app (skipped for reduced motion). */
+.landing {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #fff;
+  color: #000;
+  transition: opacity 720ms ease, visibility 720ms;
+}
+.landing p { margin: 0; }
+.landing-title {
+  font-size: clamp(64px, 12vw, 144px);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  animation: landing-in 600ms ease both;
+}
+.landing-sub {
+  font-size: clamp(14px, 1.6vw, 20px);
+  font-weight: 400;
+  animation: landing-in 600ms 180ms ease both;
+}
+.landing.is-leaving { opacity: 0; visibility: hidden; }
+@keyframes landing-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .landing { display: none; }
 }
 
 .status {
@@ -169,15 +243,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 
 /* ----- Notebook header ---------------------------------------------------------------------- */
 
-.nb-header { padding: var(--gutter) 0 16px; }
-.nb-header h1 {
-  font-size: 28px;
-  line-height: 1.15;
-  font-weight: 700;
-  letter-spacing: -0.015em;
-  overflow-wrap: anywhere;
-}
-.nb-description { max-width: 90ch; margin-top: 6px; font-size: 15px; white-space: pre-line; }
+.nb-header { padding: 8px 0 0; } /* only notes (warnings) remain here; title and description are in the footer */
 
 .nb-notes {
   margin-top: 12px;

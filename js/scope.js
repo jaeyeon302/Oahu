@@ -1,14 +1,25 @@
-// The oscilloscope view: panes laid out like the scope screen, GPU-drawn traces, per-division
-// labels, and a MAUI-style descriptor strip. Wires lnb.js/layout.js/trace-store.js/plot.js/view.js.
+// The oscilloscope view: panes laid out like the scope screen, GPU-drawn traces, a legend inside
+// each pane (time/div and the traces' signal names with $..$ math and scales; a click on it sets its
+// corner, the pane's zero-level markers and the legends' font size), and the MAUI-style descriptor
+// strip (descriptors.js draws it; this module wires what its boxes do).
+// Wires lnb.js/layout.js/trace-store.js/plot.js/view.js/descriptors.js.
 
 import { createPlotRenderer, hexToRgba } from './plot.js';
 import { drawTrace, formatPerDiv } from './view.js';
 import { TraceStore } from './trace-store.js';
-import { initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes } from './layout.js';
+import {
+  initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, copyFrame, timebaseView,
+  zeroLevelMarkers, legendBox, LEGEND_CORNERS, LEGEND_FONT_RANGE, LEGEND_FONT_SIZE,
+} from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
-import { createAnnotations, importScopeLabels } from './annotate.js';
+import { createAnnotations, importScopeLabels, findScopeLabel, scopeLabelEdit } from './annotate.js';
 import { createAnnotationLayer } from './annotate-layer.js';
+import { openTraceEditor, openTimebaseEditor, openLegendEditor, openEditor } from './trace-editor.js';
+import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow } from './textbox.js';
+import {
+  buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
+} from './descriptors.js';
 
 /**
  * Trace colours as shown on the scope, recovered from the notebook's ScreenDump.png.
@@ -35,7 +46,12 @@ export async function screenColors(doc, lss) {
   }
 }
 
-const LABEL_FONT = '12px "Pretendard Variable", "Helvetica Neue", Arial, sans-serif';
+const FONT_FAMILY = '"Pretendard Variable", "Helvetica Neue", Arial, sans-serif';
+const legendFont = (size) => `${size}px ${FONT_FAMILY}`;
+const zeroFont = (size) => `600 ${size}px ${FONT_FAMILY}`;
+const LEGEND = { pad: 3, inset: 4, alpha: 0.85 };
+/** Line height of a legend: a formula is scaled down to fit it. */
+const lineHeightOf = (size) => Math.round((size * 4) / 3);
 
 /**
  * Mount a scope view for an opened notebook.
@@ -54,11 +70,13 @@ export function createScopeView(container, o) {
   const t = o.t ?? ((k, v) => (v ? `${k} ${JSON.stringify(v)}` : k));
   container.classList.add('scope');
   container.innerHTML = `
-    <div class="scope-stage"><canvas class="scope-gl"></canvas><canvas class="scope-overlay"></canvas></div>
-    <div class="scope-descriptors" role="list"></div>`;
+    <div class="scope-stage"><canvas class="scope-gl"></canvas><canvas class="scope-overlay"></canvas><div class="scope-legends"></div></div>
+    <div class="scope-strip"></div>`;
   const glCanvas = container.querySelector('.scope-gl');
   const overlay = container.querySelector('.scope-overlay');
-  const strip = container.querySelector('.scope-descriptors');
+  const legendHost = container.querySelector('.scope-legends');
+  const stripHost = container.querySelector('.scope-strip');
+  stripHost.style.minHeight = `${stripHeight()}px`;
   const ctx = overlay.getContext('2d');
   const renderer = createPlotRenderer(glCanvas);
   if (!renderer) throw new Error('WebGL2 unavailable');
@@ -78,9 +96,23 @@ export function createScopeView(container, o) {
     view: iv.time ? { tStart: iv.time.tStart, tEnd: iv.time.tEnd } : null,
     homeView: null,
     selected: null,
+    // Signal names: Setup.lss Alias, else the label; the user can rename (LaTeX $...$ allowed).
+    alias: Object.fromEntries(names.map((n) => [n, o.lss?.traces?.[n]?.alias || o.lss?.traces?.[n]?.label || ''])),
+    dropTarget: -1,         // pane highlighted while a trace box is dragged
+    zeroLevels: [],         // panes (indices, ascending) that show their traces' zero levels
+    legendCorners: {},      // pane index -> 'tl' | 'tr' | 'bl' | 'br' of its legend (absent: 'tr')
+    legendFontSize: LEGEND_FONT_SIZE, // px, every pane legend and the zero-level names
   };
+  /** Each pane's legend as last drawn ({x, y, w, h}, CSS px in the stage), or null: see legendAt. */
+  const legendBounds = [];
 
   const store = new TraceStore(o.file, { onUpdate: () => schedule() });
+  let disposed = false;
+
+  /** Set an attribute only when it changes (the view redraws every frame while panning). */
+  function setAttr(el, name, value) {
+    if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+  }
 
   // Annotations (arrows, text, division labels...). The scope's own trace labels
   // (Setup.lss LabelsText/LabelsPosition) arrive as editable "scopelabel" annotations.
@@ -91,18 +123,39 @@ export function createScopeView(container, o) {
     valueAt,
     t,
     onChange: () => o.onAnnotationsChange?.(),
+    isReserved: (point) => legendAt(point.x, point.y) >= 0, // a legend opens its settings instead
   });
 
-  /** Panes as the annotation layer sees them (CSS px inside the stage). */
+  /** Panes as the annotation layer sees them (CSS px inside the stage); legend: stack labels around it. */
   function paneInfos() {
     return rects().map((rect, index) => {
       const traces = {};
       for (const n of names) {
         if (!state.visible[n] || state.paneOf[n] !== index || !state.frame[n]) continue;
-        traces[n] = { ...state.frame[n], unit: state.data[n]?.vUnit || '', color: state.color[n] };
+        // alias: what a label with empty text shows (the channel name).
+        traces[n] = { ...state.frame[n], unit: state.data[n]?.vUnit || '', color: state.color[n], alias: aliasOf(n) };
       }
-      return { index, rect, view: state.view ?? { tStart: 0, tEnd: 1 }, traces };
+      return { index, rect, view: state.view ?? { tStart: 0, tEnd: 1 }, traces, legend: legendBounds[index] ?? null };
     });
+  }
+
+  /**
+   * Pane whose legend is at (x, y) (CSS px in the stage, as last drawn), or -1. Gestures on the
+   * panes (pan, a zoom-area drag, annotation tools) check this first: a legend is a control.
+   */
+  function legendAt(x, y) {
+    return legendBounds.findIndex((b) => b && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
+  }
+
+  /** Setup.lss name of a trace: its Alias, else its label text ("" when none). */
+  function lssAlias(n) {
+    const lt = o.lss?.traces && Object.hasOwn(o.lss.traces, n) ? o.lss.traces[n] : null;
+    return lt?.alias || lt?.label || '';
+  }
+
+  /** Signal name shown in the box: the user's, else (blank) the scope's, as buildDescriptorModel. */
+  function aliasOf(n) {
+    return state.alias[n]?.trim() ? state.alias[n] : lssAlias(n);
   }
 
   /** Physical value of a trace at time t (leader lines and snapping); null outside the record. */
@@ -127,7 +180,7 @@ export function createScopeView(container, o) {
   async function load(name) {
     if (state.data[name] || state.progress[name] !== undefined) return;
     state.progress[name] = 0;
-    renderStrip();
+    refreshStrip();
     try {
       const e = entryOf[name];
       const d = await store.load({ offset: e.offset, size: e.size }, name, (done, total) => {
@@ -135,7 +188,8 @@ export function createScopeView(container, o) {
         schedule();
       });
       state.data[name] = d;
-      state.frame[name] = iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
+      // Keep a frame the user already set in the trace editor.
+      state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
       if (!state.view) {
         state.view = { tStart: d.t0, tEnd: d.t0 + d.count * d.dt };
       }
@@ -144,7 +198,7 @@ export function createScopeView(container, o) {
       o.onStatus?.(t('scope.loadError', { name, message: err.message }));
     } finally {
       delete state.progress[name];
-      renderStrip();
+      refreshStrip();
       schedule();
     }
   }
@@ -163,11 +217,16 @@ export function createScopeView(container, o) {
   }
 
   function rects() {
-    return paneRects(state.grid, glCanvas.clientWidth, glCanvas.clientHeight, { gap: 8, labelHeight: 18 });
+    // The legends are inside the panes: no row under them.
+    return paneRects(state.grid, glCanvas.clientWidth, glCanvas.clientHeight, { gap: 8, labelHeight: 0 });
   }
 
   function render(pixelRatio) {
     pending = false;
+    if (disposed) return; // a frame scheduled before the view was closed
+    // The strip follows view changes (wheel, pan), loading progress and rescaling: at most once
+    // per frame, as every change schedules this render.
+    refreshStrip();
     renderer.resize(pixelRatio);
     if (overlay.width !== glCanvas.width || overlay.height !== glCanvas.height) {
       overlay.width = glCanvas.width;
@@ -178,8 +237,8 @@ export function createScopeView(container, o) {
     const dpr = renderer.dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, overlay.width, overlay.height);
-    ctx.font = LABEL_FONT;
     ctx.textBaseline = 'alphabetic';
+    legendBounds.length = rs.length;
     rs.forEach((r, p) => {
       renderer.drawGrid(r);
       const inPane = names.filter((n) => state.visible[n] && state.paneOf[n] === p);
@@ -187,59 +246,535 @@ export function createScopeView(container, o) {
         const d = state.data[n];
         if (d && state.view) drawTrace(renderer, r, d, state.view, state.frame[n], hexToRgba(state.color[n]));
       }
-      drawPaneLabels(r, inPane);
+      if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
+      drawLegend(r, p, inPane, dpr);
+      if (state.dropTarget === p) {      // drop target while a trace box is dragged
+        ctx.strokeStyle = '#178BE9';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      }
     });
-    layer.render();
+    syncLegendButtons();
+    layer.render();                      // after the legends: stacked labels step around them
   }
 
-  function drawPaneLabels(r, inPane) {
-    let x = r.x;
-    const y = r.y + r.h + 14;
+  // ---- pane legends -------------------------------------------------------------------------
+  // Inside each pane, in the corner chosen for it (default top right): the time/div, then every
+  // trace of the pane as "<signal name> <scale>/div" in its colour. The signal name is the alias,
+  // else the trace name, with $..$ drawn as MathJax (formula images cached by textbox.js, so a
+  // frame draws them without waiting). White at 85% behind the text, clipped to the pane; when the
+  // pane is too short, the lines that fit and then "…". One font size for all legends.
+
+  const exPx = new Map(); // font size -> CSS px of 1ex (MathJax sizes formulas in ex)
+  function exOf(size) {
+    if (!exPx.has(size)) {
+      const probe = document.createElement('span');
+      Object.assign(probe.style, { position: 'absolute', visibility: 'hidden', width: '1ex', font: legendFont(size) });
+      document.body.append(probe);
+      exPx.set(size, probe.getBoundingClientRect().width || size / 2);
+      probe.remove();
+    }
+    return exPx.get(size);
+  }
+  const onFonts = () => { exPx.clear(); schedule(); };
+  document.fonts?.addEventListener('loadingdone', onFonts);
+
+  /** Name shown for a trace in its pane's legend: the signal name, else the trace name. */
+  function displayName(n) {
+    const alias = aliasOf(n).replace(/[\r\n\t]+/g, ' ').trim();
+    return alias || n;
+  }
+
+  /** CSS size of a formula in a legend of `size` px (scaled down to fit a line when it is tall). */
+  function formulaSize(svg, size) {
+    const { w, h, va } = svgExSize(svg);
+    const ex = exOf(size);
+    const f = h > 0 ? Math.min(1, lineHeightOf(size) / (h * ex)) : 1;
+    return { width: w * ex * f, height: h * ex * f, depth: -va * ex * f };
+  }
+
+  const waiting = new Set(); // formulas being typeset or rasterised: one redraw each when ready
+  function redrawWhen(key, promise) {
+    if (waiting.has(key)) return;
+    waiting.add(key);
+    promise.then(() => {
+      waiting.delete(key);
+      if (!disposed) schedule();
+    });
+  }
+
+  /**
+   * Runs of a legend line: text, or a formula image at `dpr` device px per CSS px. A formula
+   * MathJax has not typeset yet is shown as its raw "$..$" (first frames only); one that is typeset
+   * but not rasterised yet keeps its place blank; a formula that cannot render stays raw text.
+   */
+  function labelRuns(text, color, dpr, size) {
+    const segments = text.includes('$') ? parseMath(text) : [{ type: 'text', value: text }];
+    return segments.map((seg) => {
+      if (seg.type === 'text') return { type: 'text', value: seg.value };
+      const raw = { type: 'text', value: seg.type === 'display' ? `$$${seg.value}$$` : `$${seg.value}$` };
+      const svg = inlineSvgNow(seg.value);
+      if (svg === undefined) redrawWhen(`svg ${seg.value}`, inlineSvg(seg.value));
+      if (!svg) return raw;
+      const fs = formulaSize(svg, size);
+      const key = [seg.value, Math.ceil(fs.width * dpr), Math.ceil(fs.height * dpr), color];
+      const image = inlineImageNow(...key);
+      if (image === undefined) redrawWhen(JSON.stringify(key), inlineImage(...key));
+      if (image === null) return raw;
+      return { type: 'math', image: image ?? null, ...fs };
+    });
+  }
+
+  /** Width of runs in the current font. */
+  function runsWidth(runs) {
+    return runs.reduce((w, run) => w + (run.type === 'math' ? run.width : ctx.measureText(run.value).width), 0);
+  }
+
+  /** Text cut to `max` px with an ellipsis (by code points); '' when not even "…" fits. */
+  function fitText(text, max) {
+    if (ctx.measureText(text).width <= max) return text;
+    const chars = Array.from(text);
+    let lo = 0;
+    let hi = chars.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(`${chars.slice(0, mid).join('')}…`).width <= max) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo || ctx.measureText('…').width <= max ? `${chars.slice(0, lo).join('')}…` : '';
+  }
+
+  /** Draw runs from x on the baseline up to `right` (cut with "…"), formulas inside their line. */
+  function drawRuns(runs, x, base, right, lineTop, lineHeight) {
+    let cx = x;
+    for (const run of runs) {
+      if (run.type === 'math') {
+        if (cx + run.width > right) {
+          ctx.fillText(fitText('…', right - cx), cx, base);
+          return;
+        }
+        const top = Math.max(lineTop, Math.min(base - (run.height - run.depth), lineTop + lineHeight - run.height));
+        if (run.image) ctx.drawImage(run.image, cx, top, run.width, run.height);
+        cx += run.width;
+      } else {
+        const width = ctx.measureText(run.value).width;
+        if (cx + width > right) {
+          ctx.fillText(fitText(run.value, right - cx), cx, base);
+          return;
+        }
+        ctx.fillText(run.value, cx, base);
+        cx += width;
+      }
+    }
+  }
+
+  /** Corner of a pane's legend. */
+  function cornerOf(p) {
+    const corner = Object.hasOwn(state.legendCorners ?? {}, p) ? state.legendCorners[p] : null;
+    return LEGEND_CORNERS.includes(corner) ? corner : 'tr';
+  }
+
+  function drawLegend(r, p, inPane, dpr) {
+    const size = state.legendFontSize;
+    const lineHeight = lineHeightOf(size);
+    ctx.font = legendFont(size);
+    const lines = [];
     if (state.view) {
-      ctx.fillStyle = '#212121';
-      const tdiv = formatPerDiv((state.view.tEnd - state.view.tStart) / 10, 'S');
-      ctx.fillText(tdiv, x, y);
-      x += ctx.measureText(tdiv).width + 16;
+      lines.push({ color: '#212121', runs: [{ type: 'text', value: formatPerDiv((state.view.tEnd - state.view.tStart) / 10, 'S') }] });
     }
     for (const n of inPane) {
-      ctx.fillStyle = state.color[n];
       const f = state.frame[n];
-      const p = state.progress[n];
-      const text = p !== undefined ? `${n} ${Math.round(p * 100)}%`
-        : f ? `${n} ${formatPerDiv(f.perDiv, state.data[n]?.vUnit || '')}` : n;
-      ctx.fillText(text, x, y);
-      x += ctx.measureText(text).width + 14;
+      const pr = state.progress[n];
+      const value = pr !== undefined ? `${Math.round(pr * 100)}%` : f ? formatPerDiv(f.perDiv, state.data[n]?.vUnit || '') : '';
+      const runs = labelRuns(displayName(n), state.color[n], dpr, size);
+      if (value) runs.push({ type: 'text', value: ` ${value}` });
+      lines.push({ color: state.color[n], runs });
+    }
+    const box = legendBox(r, lines.map((line) => runsWidth(line.runs)), {
+      corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset, ellipsisWidth: ctx.measureText('…').width,
+    });
+    legendBounds[p] = box && { x: box.x, y: box.y, w: box.w, h: box.h };
+    if (!box) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(r.x, r.y, r.w, r.h);
+    ctx.clip();
+    ctx.globalAlpha = LEGEND.alpha;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(box.x, box.y, box.w, box.h);
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.rect(box.x, box.y, box.w, box.h);
+    ctx.clip();
+    const left = box.x + LEGEND.pad;
+    const right = left + box.textWidth;
+    const baseline = Math.round((lineHeight - size) / 2 + size * 0.86);
+    const shown = box.more ? [...lines.slice(0, box.lines), { color: '#212121', runs: [{ type: 'text', value: '…' }] }] : lines;
+    shown.forEach((line, i) => {
+      const top = box.y + LEGEND.pad + i * lineHeight;
+      ctx.fillStyle = line.color;
+      drawRuns(line.runs, left, top + baseline, right, top, lineHeight);
+    });
+    ctx.restore();
+  }
+
+  /**
+   * One transparent button over each legend (DOM, not in the PNG): a click (or Enter) opens the
+   * legend's settings, the cursor is a pointer, and the press never reaches the panes (no pan, no
+   * zoom, no annotation). Above the annotation layer; the wheel still zooms through it.
+   */
+  const legendButtons = [];
+  const forwardWheel = (e) => {
+    e.preventDefault();
+    overlay.dispatchEvent(new WheelEvent('wheel', e));
+  };
+  function syncLegendButtons() {
+    while (legendButtons.length < legendBounds.length) {
+      const p = legendButtons.length;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'scope-legend-hit';
+      b.dataset.pane = String(p);
+      b.setAttribute('aria-haspopup', 'dialog');
+      b.setAttribute('aria-expanded', 'false');
+      b.addEventListener('click', () => editLegend(p));
+      b.addEventListener('wheel', forwardWheel, { passive: false });
+      legendHost.append(b);
+      legendButtons.push(b);
+    }
+    while (legendButtons.length > legendBounds.length) legendButtons.pop().remove();
+    legendButtons.forEach((b, p) => {
+      const box = legendBounds[p];
+      if (b.hidden !== !box) b.hidden = !box;
+      if (!box) return;
+      const label = t('legend.button', { pane: p + 1 });
+      setAttr(b, 'aria-label', label);
+      setAttr(b, 'title', label);
+      for (const [key, value] of [['left', box.x], ['top', box.y], ['width', box.w], ['height', box.h]]) {
+        if (b.style[key] !== `${value}px`) b.style[key] = `${value}px`;
+      }
+    });
+    // Its pane is gone (layout change): its settings close.
+    if (editorOpen() && editor.kind === 'legend' && !legendBounds[editor.pane]) closeEditor();
+  }
+
+  /** Legend settings of pane p: corner, the pane's zero levels, the legends' font size (all panes). */
+  function editLegend(p) {
+    const button = legendButtons[p];
+    if (!button || button.hidden) return;
+    if (editorOpen() && editor.kind === 'legend' && editor.pane === p) { editor.focus(); return; }
+    const corner = cornerOf(p);
+    editor = openLegendEditor({
+      container,
+      anchor: button.getBoundingClientRect(),
+      anchorElement: button,
+      placement: corner[0] === 't' ? 'below' : 'above',
+      pane: p,
+      corner,
+      zeroLevels: state.zeroLevels.includes(p),
+      fontSize: state.legendFontSize,
+      fontRange: LEGEND_FONT_RANGE,
+      t,
+      onApply: ({ corner: next, zeroLevels, fontSize }) => {
+        if (next === 'tr') delete state.legendCorners[p];
+        else state.legendCorners[p] = next;
+        setZeroLevels(p, zeroLevels);
+        state.legendFontSize = fontSize;
+        schedule();
+      },
+      onClose: () => legendButtons[p]?.focus(),
+      onClosed: () => legendButtons[p]?.setAttribute('aria-expanded', 'false'),
+    });
+    button.setAttribute('aria-expanded', 'true');
+  }
+
+  /** Keep the legend corners of the panes that still exist (layout change, session). */
+  function keepLegendCorners() {
+    const count = state.grid.rows * state.grid.cols;
+    const src = state.legendCorners && typeof state.legendCorners === 'object' ? state.legendCorners : {};
+    state.legendCorners = Object.fromEntries(Object.entries(src)
+      .filter(([p, corner]) => /^\d+$/.test(p) && Number(p) < count && LEGEND_CORNERS.includes(corner)));
+    const size = state.legendFontSize;
+    if (!(Number.isInteger(size) && size >= LEGEND_FONT_RANGE.min && size <= LEGEND_FONT_RANGE.max)) {
+      state.legendFontSize = LEGEND_FONT_SIZE;
     }
   }
 
-  // ---- descriptor strip (DOM) -------------------------------------------------------------
-  function renderStrip() {
-    strip.textContent = '';
-    for (const n of names) {
-      if (!state.visible[n]) continue;
-      const box = document.createElement('button');
-      box.type = 'button';
-      box.className = 'descriptor' + (state.selected === n ? ' is-selected' : '');
-      box.setAttribute('role', 'listitem');
-      const head = document.createElement('span');
-      head.className = 'descriptor-head';
-      head.style.background = state.color[n];
-      head.textContent = n;
-      const sub = document.createElement('span');
-      sub.className = 'descriptor-sub';
-      sub.textContent = state.labels[n] ?? '';
-      head.append(sub);
-      const body = document.createElement('span');
-      body.className = 'descriptor-body';
-      const f = state.frame[n];
-      const d = state.data[n];
-      const p = state.progress[n];
-      body.textContent = p !== undefined ? `${Math.round(p * 100)}%`
-        : f && d ? formatPerDiv(f.perDiv, d.vUnit || '') : '';
-      box.append(head, body);
-      box.addEventListener('click', () => { state.selected = state.selected === n ? null : n; renderStrip(); });
-      strip.append(box);
+  // ---- zero levels --------------------------------------------------------------------------
+  // Per pane, on request (its legend's settings): where each trace's value 0 lies, as MAUI's
+  // ground-level markers: a small triangle at the pane's left edge in the trace colour with its
+  // name (legend font size), and a thin dashed line across the pane; a level outside the pane is an
+  // arrow at the top or bottom edge.
+
+  function drawZeroLevels(r, inPane, dpr) {
+    const size = state.legendFontSize;
+    const boxH = size + 2;
+    const traces = inPane.filter((n) => state.frame[n]).map((n) => ({ name: n, ...state.frame[n] }));
+    const markers = zeroLevelMarkers(r, traces, { minGap: boxH - 1 });
+    if (!markers.length) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(r.x, r.y, r.w, r.h);
+    ctx.clip();
+    // Dashed lines first (under every marker), one device pixel row each, at reduced opacity.
+    const wd = Math.max(1, Math.round(dpr));
+    ctx.lineWidth = wd / dpr;
+    ctx.setLineDash([4, 3]);
+    ctx.globalAlpha = 0.6;
+    for (const m of markers) {
+      if (m.dir !== 'level') continue;
+      const y = (Math.floor(m.y * dpr) + (wd % 2) / 2) / dpr;
+      ctx.strokeStyle = state.color[m.name];
+      ctx.beginPath();
+      ctx.moveTo(r.x, y);
+      ctx.lineTo(r.x + r.w, y);
+      ctx.stroke();
     }
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    ctx.font = zeroFont(size);
+    ctx.textBaseline = 'alphabetic';
+    let nameX = r.x;
+    for (const m of markers) {
+      const color = state.color[m.name];
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      if (m.dir === 'up') {
+        ctx.moveTo(r.x + 5, r.y + 1);
+        ctx.lineTo(r.x + 9.5, r.y + 8);
+        ctx.lineTo(r.x + 0.5, r.y + 8);
+      } else if (m.dir === 'down') {
+        ctx.moveTo(r.x + 5, r.y + r.h - 1);
+        ctx.lineTo(r.x + 9.5, r.y + r.h - 8);
+        ctx.lineTo(r.x + 0.5, r.y + r.h - 8);
+      } else {
+        ctx.moveTo(r.x, m.y - 4.5);
+        ctx.lineTo(r.x + 7, m.y);
+        ctx.lineTo(r.x, m.y + 4.5);
+      }
+      ctx.closePath();
+      ctx.fill();
+      // Names of markers at (about) the same level follow each other on one row.
+      if (m.slot === 0) nameX = r.x + 12;
+      const width = ctx.measureText(m.name).width;
+      const want = m.dir === 'up' ? r.y + 1 : m.dir === 'down' ? r.y + r.h - boxH - 1 : m.y - boxH / 2;
+      const boxTop = Math.min(Math.max(want, r.y + 1), r.y + r.h - boxH - 1);
+      ctx.globalAlpha = LEGEND.alpha;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(nameX - 2, boxTop, width + 4, boxH);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = color;
+      ctx.fillText(m.name, nameX, boxTop + Math.round(size * 0.88));
+      nameX += width + 8;
+    }
+    ctx.restore();
+  }
+
+  function setZeroLevels(p, on) {
+    if (on === state.zeroLevels.includes(p)) return;
+    state.zeroLevels = on ? [...state.zeroLevels, p].sort((a, b) => a - b) : state.zeroLevels.filter((q) => q !== p);
+  }
+
+  /** Keep the zero-level flags of the panes that still exist (layout change, session, preset). */
+  function keepZeroLevels() {
+    const count = state.grid.rows * state.grid.cols;
+    const list = Array.isArray(state.zeroLevels) ? state.zeroLevels : [];
+    state.zeroLevels = [...new Set(list.filter((p) => Number.isInteger(p) && p >= 0 && p < count))].sort((a, b) => a - b);
+  }
+
+  // ---- descriptor strip --------------------------------------------------------------------
+  // Every trace of the notebook has a box (natural order); an off trace's box is 80% transparent.
+  // Click: select + edit name / scale / center / label. Toggle: on/off. Drag onto a pane: move
+  // the trace there; onto another box: copy its scale and center to that trace. Timebase box:
+  // edit the shown time window.
+  const strip = createDescriptorStrip(stripHost, {
+    t,
+    onSelect: (n) => selectTrace(n),
+    onToggle: (n) => setVisible(n, !state.visible[n]),
+    onPointerDown: (n, e) => startDrag(e, n),
+    onTimebase: (el) => editTimebase(el),
+  });
+  let suppressClick = false;
+  let editor = null; // the popover this view opened (trace or timebase editor)
+  const editorOpen = () => editor !== null && openEditor() === editor;
+  /** Close this view's popover without moving the focus (language change, drag, dispose). */
+  function closeEditor() {
+    if (editorOpen()) editor.close({ restoreFocus: false });
+    editor = null;
+  }
+
+  function stripModel() {
+    return buildDescriptorModel({
+      names, lss: o.lss, visible: state.visible, traces: state.data, frames: state.frame,
+      colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
+      progress: state.progress,
+    });
+  }
+
+  /** Bring the strip up to date now (it only touches what changed; formulas are cached). */
+  function refreshStrip() {
+    strip.update(stripModel());
+  }
+
+  /** Click on a box: select it (Shift+wheel scales it) and edit it; null: clear the selection. */
+  function selectTrace(n) {
+    if (suppressClick) { suppressClick = false; return; } // the click that ends a drag
+    // Its editor is open already (e.g. the second click of a double-click): keep it as it is.
+    if (n && editorOpen() && editor.kind === 'trace' && editor.name === n) { editor.focus(); return; }
+    state.selected = n;
+    refreshStrip();               // the selected box is wider: anchor the editor to its new size
+    if (n) editTrace(n);
+  }
+
+  function editTrace(n) {
+    const box = strip.itemOf(n);
+    if (!box) return;
+    const known = state.frame[n] ?? iv.channelFrame[n];
+    const frame = known ?? { center: 0, perDiv: 1 };
+    const label = findScopeLabel(annotations.list(), n);
+    editor = openTraceEditor({
+      container,
+      anchor: box.getBoundingClientRect(),
+      anchorElement: box,
+      name: n,
+      unit: state.data[n]?.vUnit || '',
+      alias: state.alias[n],
+      perDiv: frame.perDiv,
+      center: frame.center,
+      label: { on: Boolean(label && !label.hidden), text: label?.text ?? '', box: label?.boxed === true },
+      nameFallback: lssAlias(n) || n,
+      t,
+      onApply: ({ alias, perDiv, center, frameEdited, label: next }) => {
+        state.alias[n] = alias;
+        // A trace that was never loaded has no frame yet: the placeholder 1/div around 0 is kept
+        // only when typed in, so the header frame is used when the trace is turned on.
+        if (known || frameEdited) state.frame[n] = { center, perDiv };
+        if (next) applyLabel(n, next);
+        refreshStrip();
+        schedule();
+        o.onTraceChange?.(n);
+      },
+      onClose: () => strip.focus(n),
+    });
+  }
+
+  /** Timebase box: edit the shown window (time/div and the time at the middle of the screen). */
+  function editTimebase(el) {
+    if (editorOpen() && editor.kind === 'timebase') { editor.focus(); return; }
+    if (!state.view) return;
+    const { tStart, tEnd } = state.view;
+    editor = openTimebaseEditor({
+      container,
+      anchor: el.getBoundingClientRect(),
+      anchorElement: el,
+      perDiv: (tEnd - tStart) / 10,
+      center: (tStart + tEnd) / 2,
+      t,
+      onApply: ({ perDiv, center }) => {
+        const view = timebaseView(perDiv, center);
+        if (!view) return;
+        state.view = view;
+        refreshStrip();
+        schedule();
+      },
+      onClose: () => strip.focus(null),
+    });
+  }
+
+  /** The editor's label section, as one annotation change (one undo step). */
+  function applyLabel(n, { on, text, box }) {
+    const edit = scopeLabelEdit(annotations.list(), {
+      trace: n, on, text, boxed: box === true, pane: state.paneOf[n], paneOf: state.paneOf, view: state.view,
+      color: state.color[n],
+    });
+    if (edit?.add) annotations.add(edit.add);
+    else if (edit) annotations.update(edit.id, edit.patch);
+  }
+
+  /**
+   * Drag a trace box (5 px threshold; Escape cancels). Over a pane, the pane is outlined and the
+   * drop moves the trace there (and turns it on); over another box, that box is outlined and the
+   * drop copies this trace's scale and center to it.
+   */
+  function startDrag(e, n) {
+    if (e.button !== 0 || !e.isPrimary) return;
+    const x0 = e.clientX, y0 = e.clientY;
+    let ghost = null;
+    let boxTarget = null;
+    const stage = container.querySelector('.scope-stage');
+    const move = (ev) => {
+      if (!ghost) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return;
+        ghost = strip.dragImage(n);
+        if (!ghost) return;
+        document.body.append(ghost);
+        closeEditor(); // a drag is not an edit
+      }
+      ghost.style.left = `${ev.clientX + 10}px`;
+      ghost.style.top = `${ev.clientY + 10}px`;
+      const over = strip.traceAt(ev.clientX, ev.clientY);
+      const box = over && over !== n ? over : null;  // its own box: no target
+      if (box !== boxTarget) { boxTarget = box; strip.setDropTarget(box); }
+      const r = stage.getBoundingClientRect();
+      const pane = over ? -1 : paneAt(ev.clientX - r.left, ev.clientY - r.top);
+      if (pane !== state.dropTarget) { state.dropTarget = pane; schedule(); }
+    };
+    // The click that ends a drag must not open the editor (or, released over another box, clear
+    // the selection): it follows the pointerup in the same task.
+    const swallowClick = () => {
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 0);
+    };
+    const finish = (how) => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      document.removeEventListener('pointercancel', cancel);
+      document.removeEventListener('keydown', key, true);
+      const pane = state.dropTarget;
+      state.dropTarget = -1;
+      strip.setDropTarget(null);
+      if (ghost) {
+        ghost.remove();
+        if (how === 'drop') swallowClick();
+        // Cancelled with Escape while the button is still down: its click comes with the pointerup.
+        else if (how === 'escape') document.addEventListener('pointerup', swallowClick, { capture: true, once: true });
+        if (how === 'drop' && boxTarget) copyScale(n, boxTarget);
+        else if (how === 'drop' && pane >= 0) moveTrace(n, pane);
+      }
+      schedule();
+    };
+    const up = () => finish('drop');
+    const cancel = () => finish('cancel');
+    const key = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish('escape'); } };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', cancel);
+    document.addEventListener('keydown', key, true);
+  }
+
+  /** Box dropped on another box: the target trace gets the source's scale and center. */
+  function copyScale(source, target) {
+    const frame = copyFrame(state.frame, source, target, iv.channelFrame);
+    if (!frame) return;
+    state.frame[target] = frame;
+    refreshStrip();
+    schedule();
+    o.onTraceChange?.(target);
+  }
+
+  function moveTrace(n, pane) {
+    state.paneOf[n] = pane;
+    if (!state.visible[n]) setVisible(n, true);
+    else { refreshStrip(); schedule(); }
+    o.onTraceChange?.(n);
+  }
+
+  function setVisible(n, on) {
+    state.visible[n] = on;
+    if (on) load(n);
+    refreshStrip();
+    schedule();
+    o.onTraceChange?.(n);
   }
 
   // ---- interaction --------------------------------------------------------------------------
@@ -267,7 +802,6 @@ export function createScopeView(container, o) {
         const fr = state.frame[n];
         state.frame[n] = { ...fr, perDiv: fr.perDiv * Math.exp(delta * 0.002) };
       }
-      renderStrip();
     } else {
       const tc = state.view.tStart + f * span;
       const ns = Math.max(1e-12, span * Math.exp(e.deltaY * 0.002));
@@ -278,7 +812,7 @@ export function createScopeView(container, o) {
 
   let drag = null;
   overlay.addEventListener('pointerdown', (e) => {
-    if (!state.view) return;
+    if (!state.view || legendAt(e.offsetX, e.offsetY) >= 0) return; // a legend is not panned
     const r = rects()[Math.max(0, paneAt(e.offsetX, e.offsetY))];
     drag = { x: e.clientX, v: { ...state.view }, w: r.w };
     overlay.setPointerCapture(e.pointerId);
@@ -290,25 +824,36 @@ export function createScopeView(container, o) {
     schedule();
   });
   overlay.addEventListener('pointerup', () => { drag = null; });
-  overlay.addEventListener('dblclick', () => { if (state.homeView) { state.view = { ...state.homeView }; schedule(); } });
+  overlay.addEventListener('dblclick', (e) => {
+    if (legendAt(e.offsetX, e.offsetY) >= 0) return; // (the legend's button normally takes it)
+    if (state.homeView) { state.view = { ...state.homeView }; schedule(); }
+  });
 
+  // The stage, not only the view: it shrinks when the strip grows (e.g. its scroll bar appears).
   const ro = new ResizeObserver(() => schedule());
   ro.observe(container);
+  ro.observe(container.querySelector('.scope-stage'));
 
-  renderStrip();
+  refreshStrip();
   schedule();
   for (const n of names) if (state.visible[n]) load(n);
 
   /**
-   * Render the panes at `scale` device pixels per CSS pixel and return one 2D canvas holding the
-   * GPU image and the label overlay (for PNG export). The WebGL buffer is read in the same task
-   * as the draw, so preserveDrawingBuffer is not needed.
+   * The picture of the screen for the PNG export (Save ▸ Image), at `scale` device pixels per CSS
+   * pixel: the panes (GPU image; overlay with the legends and zero levels; annotations) on top, the
+   * descriptor strip below at the same width, on white. The WebGL buffer is read in the same task as the draw, so
+   * preserveDrawingBuffer is not needed.
    */
   async function exportCanvas(scale = 2) {
+    await prepareLegends(scale);
+    const model = stripModel();
     render(scale);
+    const width = glCanvas.clientWidth;
+    const panesHeight = glCanvas.height / scale; // CSS px of the panes, as drawn
+    const stripH = layoutDescriptorStrip(model, width).height;
     const out = document.createElement('canvas');
     out.width = glCanvas.width;
-    out.height = glCanvas.height;
+    out.height = glCanvas.height + Math.ceil(stripH * scale);
     const g = out.getContext('2d');
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, out.width, out.height);
@@ -316,7 +861,27 @@ export function createScopeView(container, o) {
     g.drawImage(overlay, 0, 0);
     render();                       // back to the screen resolution
     await layer.drawToCanvas(g, scale);
+    await drawDescriptorStrip(g, model, { x: 0, y: panesHeight, width, scale, t });
     return out;
+  }
+
+  /** Formula images of the legends at the export scale, so render(scale) draws them at once. */
+  async function prepareLegends(scale) {
+    const jobs = [];
+    const size = state.legendFontSize;
+    for (const n of names) {
+      if (!state.visible[n] || !(state.paneOf[n] >= 0)) continue;
+      const color = state.color[n];
+      for (const seg of parseMath(displayName(n))) {
+        if (seg.type === 'text') continue;
+        jobs.push(inlineSvg(seg.value).then((svg) => {
+          if (!svg) return null;
+          const fs = formulaSize(svg, size);
+          return inlineImage(seg.value, Math.ceil(fs.width * scale), Math.ceil(fs.height * scale), color);
+        }));
+      }
+    }
+    await Promise.all(jobs);
   }
 
   return {
@@ -325,25 +890,65 @@ export function createScopeView(container, o) {
     /** The scope's own grid from Setup.lss (GridMode), for "Original" in the layout menu. */
     initialGrid: iv.grid,
     annotations,
-    /** Annotation tool: 'select' | 'arrow' | 'rect' | 'text' | 'divlabel'. */
+    /** Annotation tool: 'select' | 'arrow' | 'rect' | 'ellipse' | 'text' | 'divlabel'. */
     setTool: (tool) => layer.setTool(tool),
     getTool: () => layer.getTool(),
     render: () => render(),
     exportCanvas,
-    /** Change the pane grid; traces on panes that disappear move to the last pane. */
+    /**
+     * Change the pane grid; traces on panes that disappear move to the last pane. Panes that still
+     * exist keep their zero-level setting and legend corner.
+     */
     setGrid(grid) {
       state.grid = grid;
       state.paneOf = reassignPanes(state.paneOf, grid.rows * grid.cols);
+      keepZeroLevels();
+      keepLegendCorners();
+      refreshStrip();
       schedule();
     },
     /** Show or hide a trace (loads it on first show). */
-    setVisible(name, on) {
-      state.visible[name] = on;
-      if (on) load(name);
-      renderStrip();
+    setVisible: (name, on) => setVisible(name, on),
+    /**
+     * Apply a saved state patch (session/preset): grid, panes, visibility, colours, frames, view,
+     * aliases, zero levels and legend corners (kept only for panes the grid has), legend font size.
+     */
+    applyState(patch) {
+      const { alias, ...rest } = patch;
+      Object.assign(state, rest);
+      if (alias) Object.assign(state.alias, alias);
+      keepZeroLevels();
+      keepLegendCorners();
+      for (const n of names) if (state.visible[n]) load(n);
+      refreshStrip();
+      schedule();
+    },
+    /** Open the editor for a trace (name, scale, center, label). */
+    editTrace: (name) => editTrace(name),
+    /** Open the settings of pane p's legend (corner, zero levels, font size). */
+    editLegend: (p) => editLegend(p),
+    /**
+     * Pane whose legend is at (x, y), CSS px in the stage (.scope-stage), or -1. A gesture on the
+     * panes (e.g. a zoom-area drag) must not start there: the legend is a control.
+     */
+    legendAt: (x, y) => legendAt(x, y),
+    /** Each pane's legend as last drawn: {x, y, w, h} in CSS px in the stage, or null. */
+    legendBounds: () => legendBounds.map((b) => b && { ...b }),
+    /**
+     * Redraw everything, e.g. after the language changed (the strip's texts are translated). An
+     * open editor is closed: it was written in the previous language.
+     */
+    refresh() {
+      closeEditor();
+      refreshStrip();
+      layer.render();
       schedule();
     },
     dispose() {
+      disposed = true;
+      document.fonts?.removeEventListener('loadingdone', onFonts);
+      closeEditor();
+      strip.dispose();
       layer.dispose();
       ro.disconnect();
       store.dispose();

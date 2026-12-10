@@ -66,29 +66,58 @@ function uniforms(gl, p, names) {
   return u;
 }
 
-/** Grid geometry in clip space for a 10 x 8 division MAUI-style grid (computed once). */
-function gridGeometry(divX, divY, sub) {
+/** Half length of the 1/5-division ticks on the centre axes, in CSS px (MAUI draws them short). */
+const TICK_HALF_CSS = 2;
+/** Fewest device px between two 1/5-division ticks; closer ticks would merge into a bar (8x1, 4x4). */
+const TICK_MIN_SPACING = 4;
+
+/**
+ * Grid geometry in clip space for a 10 x 8 division MAUI-style grid, snapped to the device pixels
+ * of a w x h viewport so every line is exactly one pixel wide (unsnapped lines straddle two pixel
+ * rows and look thick and grey). Returns three ranges: dots, frame + centre axes, ticks.
+ */
+export function gridGeometry(divX, divY, sub, w, h, dpr = 1, dotSize = 1) {
+  const col = (f) => Math.min(w - 1, Math.max(0, Math.floor(f * w)));   // pixel column at fraction f
+  const row = (f) => Math.min(h - 1, Math.max(0, Math.floor(f * h)));
+  const X = (px) => (2 * px) / w - 1;                                     // pixel edge -> clip
+  const Y = (px) => (2 * px) / h - 1;
+  const dot = (p) => p + dotSize / 2;            // centre of a dotSize-pixel point starting at p
   const dots = [];
   const lines = [];
-  const cx = (i) => -1 + (2 * i) / divX;
-  const cy = (j) => -1 + (2 * j) / divY;
+  const ticks = [];
   // Dotted division lines (except the centre axes), dots every 1/sub division.
   for (let i = 1; i < divX; i++) {
     if (i * 2 === divX) continue;
-    for (let k = 0; k <= divY * sub; k++) dots.push(cx(i), -1 + (2 * k) / (divY * sub));
+    const x = X(dot(col(i / divX)));
+    for (let k = 0; k <= divY * sub; k++) dots.push(x, Y(dot(row(k / (divY * sub)))));
   }
   for (let j = 1; j < divY; j++) {
     if (j * 2 === divY) continue;
-    for (let k = 0; k <= divX * sub; k++) dots.push(-1 + (2 * k) / (divX * sub), cy(j));
+    const y = Y(dot(row(j / divY)));
+    for (let k = 0; k <= divX * sub; k++) dots.push(X(dot(col(k / (divX * sub)))), y);
   }
-  // Frame and solid centre axes.
-  lines.push(-1, -1, 1, -1, 1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, -1);
-  lines.push(-1, 0, 1, 0, 0, -1, 0, 1);
-  // Ticks every 1/5 division on the centre axes (length 1/10 division each side).
-  const tx = 0.1 * (2 / divY), ty = 0.1 * (2 / divX);
-  for (let k = 0; k <= divX * 5; k++) { const x = -1 + (2 * k) / (divX * 5); lines.push(x, -tx, x, tx); }
-  for (let k = 0; k <= divY * 5; k++) { const y = -1 + (2 * k) / (divY * 5); lines.push(-ty, y, ty, y); }
-  return { dots: new Float32Array(dots), lines: new Float32Array(lines) };
+  // Frame and solid centre axes: one pixel column/row each, edge to edge.
+  const vline = (c) => lines.push(X(c + 0.5), -1, X(c + 0.5), 1);
+  const hline = (r) => lines.push(-1, Y(r + 0.5), 1, Y(r + 0.5));
+  vline(0); vline(w - 1); hline(0); hline(h - 1);
+  const cx = col(0.5), cy = row(0.5);
+  vline(cx); hline(cy);
+  // Short ticks every 1/5 division on the centre axes, symmetric about the axis pixel; left out
+  // on an axis where they would be too close to tell apart.
+  const half = Math.max(1, Math.round(TICK_HALF_CSS * dpr));
+  if (w / (divX * 5) >= TICK_MIN_SPACING) {
+    for (let k = 1; k < divX * 5; k++) {
+      const c = col(k / (divX * 5)) + 0.5;
+      ticks.push(X(c), Y(cy - half), X(c), Y(cy + half + 1));
+    }
+  }
+  if (h / (divY * 5) >= TICK_MIN_SPACING) {
+    for (let k = 1; k < divY * 5; k++) {
+      const r = row(k / (divY * 5)) + 0.5;
+      ticks.push(X(cx - half), Y(r), X(cx + half + 1), Y(r));
+    }
+  }
+  return { dots: new Float32Array(dots), lines: new Float32Array(lines), ticks: new Float32Array(ticks) };
 }
 
 /**
@@ -124,15 +153,13 @@ export function createPlotRenderer(canvas, opts = {}) {
   gl.enableVertexAttribArray(aRaw);
   gl.vertexAttribPointer(aRaw, 1, gl.SHORT, false, 0, 0); // raw codes -> float, not normalised
 
-  const grid = gridGeometry(10, 8, 5);
+  // Grid geometry depends on the pane size in device pixels (pixel snapping): rebuilt on demand.
+  let grid = null;
+  let gridKey = '';
   const gridVao = gl.createVertexArray();
   gl.bindVertexArray(gridVao);
   const gridBuf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
-  const gridData = new Float32Array(grid.dots.length + grid.lines.length);
-  gridData.set(grid.dots, 0);
-  gridData.set(grid.lines, grid.dots.length);
-  gl.bufferData(gl.ARRAY_BUFFER, gridData, gl.STATIC_DRAW);
   const aPos = gl.getAttribLocation(gridProg, 'a_pos');
   gl.enableVertexAttribArray(aPos);
   gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
@@ -150,6 +177,7 @@ export function createPlotRenderer(canvas, opts = {}) {
   }
 
   /** Map a CSS-pixel rect to device pixels in GL's bottom-left origin and set viewport+scissor. */
+  let paneH = 1; // device-pixel height of the last pane set by usePane
   function usePane(rect) {
     const x = Math.round(rect.x * dpr);
     const w = Math.round((rect.x + rect.w) * dpr) - x;
@@ -158,6 +186,7 @@ export function createPlotRenderer(canvas, opts = {}) {
     const y = gl.drawingBufferHeight - yTop - h;
     gl.viewport(x, y, w, h);
     gl.scissor(x, y, w, h);
+    paneH = h;
     return w; // device-pixel width, used to size envelopes
   }
 
@@ -206,15 +235,31 @@ export function createPlotRenderer(canvas, opts = {}) {
     },
 
     /** Draw the 10 x 8 division grid of one pane. */
-    drawGrid(rect, color = hexToRgba('#666666')) {
+    drawGrid(rect, color = hexToRgba('#666666'), tickColor = hexToRgba('#B0B0B0')) {
       gl.enable(gl.SCISSOR_TEST);
-      usePane(rect);
+      const w = usePane(rect);
+      const h = paneH;
+      const dotSize = Math.max(1, Math.round(dpr));
+      const key = `${w}x${h}@${dpr}`;
+      gl.bindVertexArray(gridVao);
+      if (key !== gridKey) {
+        grid = gridGeometry(10, 8, 5, w, h, dpr, dotSize);
+        gridKey = key;
+        const data = new Float32Array(grid.dots.length + grid.lines.length + grid.ticks.length);
+        data.set(grid.dots, 0);
+        data.set(grid.lines, grid.dots.length);
+        data.set(grid.ticks, grid.dots.length + grid.lines.length);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+      }
       gl.useProgram(gridProg);
       gl.uniform4fv(gridU.u_color, color);
-      gl.uniform1f(gridU.u_pointSize, Math.max(1, Math.round(dpr)));
-      gl.bindVertexArray(gridVao);
-      gl.drawArrays(gl.POINTS, 0, grid.dots.length / 2);
-      gl.drawArrays(gl.LINES, grid.dots.length / 2, grid.lines.length / 2);
+      gl.uniform1f(gridU.u_pointSize, dotSize);
+      const nDots = grid.dots.length / 2, nLines = grid.lines.length / 2;
+      gl.drawArrays(gl.POINTS, 0, nDots);
+      gl.drawArrays(gl.LINES, nDots, nLines);
+      gl.uniform4fv(gridU.u_color, tickColor);
+      gl.drawArrays(gl.LINES, nDots + nLines, grid.ticks.length / 2);
       gl.bindVertexArray(null);
     },
 

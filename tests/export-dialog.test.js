@@ -1,0 +1,319 @@
+import { test, assert } from './harness.js';
+import { buildTrc, buildLnb, buildLss } from './fixtures.js';
+import { parseTrc, parseTrcHeader, timeAt } from '../js/trc.js';
+import { openLnb, fromBytes, readEntry } from '../js/lnb.js';
+import { buildPyramid } from '../js/lod.js';
+import { datChunks, matParts } from '../js/export.js';
+import {
+  I18N, RAW_BUDGET, FORMATS, rangeIndices, startTime, estimateDatBytes, originalEntries, zipOverhead,
+  formatBytes, formatSeconds, planExport, readRows, loadExportTrace, matFileParts,
+} from '../js/export-dialog.js';
+
+// Deterministic sine with noise, as raw codes.
+function sine(count, amplitude, period) {
+  const out = [];
+  let seed = 12345;
+  for (let i = 0; i < count; i++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    out.push(Math.round(amplitude * Math.sin((2 * Math.PI * i) / period) + (seed / 2147483648 - 0.5) * amplitude * 0.05));
+  }
+  return out;
+}
+
+const SPECS = {
+  // int16 little-endian with the "#9" block header (odd data start: DataView decoding).
+  C1: { raw: sine(2000, 20000, 400), gain: 0.00125, offset: -0.5, dt: 1e-6, t0: -1e-3 },
+  // int16 big-endian, no block header.
+  C2: { raw: sine(1000, 9000, 250), littleEndian: false, blockHeader: false, gain: 0.002, dt: 2.5e-6, t0: -1.2e-3 },
+  // int8, different dt and t0.
+  F1: { raw: sine(500, 100, 50), word: false, gain: 0.04, offset: 0.25, dt: 4e-6, t0: -0.9e-3 },
+  // Sequence: 3 segments of 10 points; times come from TRIGGER_OFFSET, not t0.
+  M1: {
+    raw: sine(30, 1000, 7), dt: 1e-7, t0: 5, segments: 3,
+    trigTimes: [[0, -5e-7], [1e-3, -5.3e-7], [2e-3, -4.8e-7]],
+  },
+};
+
+/** A synthetic notebook with SPECS traces (plus Setup.lss), its headers and full traces. */
+async function notebook() {
+  const files = Object.entries(SPECS).map(([name, spec]) => ({ name: `${name}.trc`, bytes: buildTrc(spec) }));
+  files.push({ name: 'Setup.lss', bytes: buildLss({ traces: { C1: {}, C2: {}, F1: {} } }) });
+  const doc = await openLnb(fromBytes(buildLnb(files)));
+  const traces = {};
+  for (const entry of doc.traces) {
+    const name = entry.filename.replace(/\.trc$/, '');
+    const bytes = await readEntry(doc, entry);
+    const header = parseTrcHeader(bytes, entry.size, { name });
+    const full = parseTrc(bytes, { name });
+    traces[name] = { entry, header, full, pyramid: buildPyramid(full.raw) };
+  }
+  return { doc, traces };
+}
+
+const lines = (trace, options) => [...datChunks(trace, options)].join('').split('\r\n').slice(0, -1);
+
+async function bytesOf(parts) {
+  const chunks = [];
+  for await (const part of parts) chunks.push(part);
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+/** Header-only shape for planning tests that never read samples. */
+function shape(o) {
+  return {
+    header: {
+      name: 'C1', count: 100, segmentCount: 1, dt: 1e-9, t0: 0, segments: [], word: true,
+      gain: 0.001, offset: 0, hUnit: 'S', vUnit: 'V', ...o,
+    },
+  };
+}
+
+test('export-dialog: one window gives each trace its own indices (own dt and t0)', async () => {
+  const { traces } = await notebook();
+  const window = { tStart: -2e-4, tEnd: 3e-4 };
+  for (const name of ['C1', 'C2', 'F1']) {
+    const { header, full } = traces[name];
+    const { first, rows } = rangeIndices(header, window);
+    const last = first + rows - 1;
+    assert.ok(rows > 0, name);
+    assert.ok(timeAt(full, first) >= window.tStart - 1e-15 && timeAt(full, first - 1) < window.tStart, `${name} first`);
+    assert.ok(timeAt(full, last) <= window.tEnd + 1e-15 && timeAt(full, last + 1) > window.tEnd, `${name} last`);
+  }
+  assert.deepEqual(rangeIndices(traces.C1.header, window), { first: 800, rows: 501 });
+  assert.deepEqual(rangeIndices(traces.C2.header, window), { first: 400, rows: 201 });
+  assert.deepEqual(rangeIndices(traces.F1.header, window), { first: 175, rows: 126 });
+});
+
+test('export-dialog: window edges are inclusive and clamped to the record', async () => {
+  const { traces } = await notebook();
+  const h = traces.C1.header;                                     // t = -1e-3 + i * 1e-6, 2000 points
+  assert.deepEqual(rangeIndices(h, null), { first: 0, rows: 2000 });
+  assert.deepEqual(rangeIndices(h, { tStart: -1e-3 + 3e-6, tEnd: -1e-3 + 5e-6 }), { first: 3, rows: 3 });
+  assert.deepEqual(rangeIndices(h, { tStart: -1, tEnd: 1 }), { first: 0, rows: 2000 });
+  assert.deepEqual(rangeIndices(h, { tStart: 1, tEnd: 2 }), { first: 0, rows: 0 });
+  assert.deepEqual(rangeIndices(h, { tStart: 0, tEnd: -1e-4 }), { first: 0, rows: 0 });
+  assert.deepEqual(rangeIndices({ ...h, dt: 0 }, { tStart: 0, tEnd: 1e-4 }), { first: 0, rows: 2000 });
+});
+
+test('export-dialog: sequence rows use TRIGGER_OFFSET per segment and stay rectangular', async () => {
+  const { traces } = await notebook();
+  const h = traces.M1.header;
+  assert.equal(h.segmentCount, 3);
+  assert.deepEqual(rangeIndices(h, null), { first: 0, rows: 10 });
+  // Rows in [0, 2e-7]: segment 0 has 5..7, segment 1 has 6..7, segment 2 has 5..6 -> rows 5..7 of all.
+  assert.deepEqual(rangeIndices(h, { tStart: 0, tEnd: 2e-7 }), { first: 5, rows: 3 });
+  // t0 (5 s) is not part of sequence times: a window around t0 holds nothing.
+  assert.deepEqual(rangeIndices(h, { tStart: 4.9, tEnd: 5.1 }), { first: 0, rows: 0 });
+  // Without trigger times every segment starts at t0.
+  assert.deepEqual(rangeIndices({ ...h, segments: [], t0: 1e-6 }, { tStart: 1.2e-6, tEnd: 1.4e-6 }), { first: 2, rows: 3 });
+});
+
+test('export-dialog: readRows decodes int16 (both byte orders), int8 and sequence rows', async () => {
+  const { doc, traces } = await notebook();
+  for (const name of ['C1', 'C2', 'F1']) {
+    const { entry, header, full } = traces[name];
+    const raw = await readRows(doc.source, entry, header, 17, 40);
+    assert.equal(raw.constructor, full.raw.constructor, name);
+    assert.deepEqual([...raw], [...full.raw.subarray(17, 57)], name);
+  }
+  const { entry, header, full } = traces.M1;
+  const rows = await readRows(doc.source, entry, header, 5, 3);
+  assert.deepEqual([...rows], [5, 6, 7, 15, 16, 17, 25, 26, 27].map((i) => full.raw[i]));
+  assert.deepEqual([...(await readRows(doc.source, entry, header, 0, 10))], [...full.raw]);
+});
+
+/** A ByteSource that records the length of every read. */
+function counting(source) {
+  const reads = [];
+  return { reads, size: source.size, read: (offset, length) => { reads.push(length); return source.read(offset, length); } };
+}
+
+/** A notebook with one sequence trace of `segments` x `points` codes (int8, or int16 with `word`); code = index mod 251 - 125. */
+async function sequenceDoc(segments, points, word = false) {
+  const raw = word ? new Int16Array(segments * points) : new Int8Array(segments * points);
+  for (let i = 0; i < raw.length; i++) raw[i] = (i % 251) - 125;
+  const trigTimes = Array.from({ length: segments }, (_, s) => [s * 1e-3, -1e-6]);
+  const bytes = buildTrc({ raw, word, dt: 1e-8, t0: -1e-6, segments, trigTimes });
+  const doc = await openLnb(fromBytes(buildLnb([{ name: 'M1.trc', bytes }])));
+  const entry = doc.traces[0];
+  return { source: counting(doc.source), entry, header: parseTrcHeader(await readEntry(doc, entry), entry.size, { name: 'M1' }), raw };
+}
+
+test('export-dialog: readRows reads the rows of many short segments together', async () => {
+  const { source, entry, header, raw } = await sequenceDoc(3000, 40);
+  const rows = await readRows(source, entry, header, 12, 5);
+  const expected = [];
+  for (let s = 0; s < 3000; s++) for (let k = 12; k < 17; k++) expected.push(raw[s * 40 + k]);
+  assert.deepEqual([...rows], expected);
+  assert.equal(source.reads.length, 1, 'one read, not one per segment');
+  assert.equal(source.reads[0], 2999 * 40 + 5);
+});
+
+test('export-dialog: readRows keeps every read within CHUNK_SAMPLES and skips large gaps', async () => {
+  // Full record of 2000 x 2100 int8 codes: whole segments per read, at most 4 Mi samples each.
+  const full = await sequenceDoc(2000, 2100);
+  const all = await readRows(full.source, full.entry, full.header, 0, 2100);
+  assert.ok(all.every((v, i) => v === full.raw[i]), 'full record');
+  assert.deepEqual(full.source.reads, [1997 * 2100, 3 * 2100]);
+  // 3 segments of 40000 int16 codes, 5 rows each: the 80 KB gaps are skipped, one read per segment.
+  const sparse = await sequenceDoc(3, 40000, true);
+  const some = await readRows(sparse.source, sparse.entry, sparse.header, 100, 5);
+  assert.deepEqual([...some], [0, 1, 2].flatMap((s) => [...sparse.raw.subarray(s * 40000 + 100, s * 40000 + 105)]));
+  assert.deepEqual(sparse.source.reads, [10, 10, 10]);
+});
+
+test('export-dialog: startTime adds the nominal interval once per row', () => {
+  let time = -0.1;
+  for (let i = 0; i < 1000; i++) time += 8e-8;
+  assert.equal(startTime(-0.1, Math.fround(8e-8), 1000), time);
+  assert.equal(startTime(-0.1, 8e-8, 0), -0.1);
+});
+
+test('export-dialog: a range export has exactly the lines of a full export (.dat)', async () => {
+  const { doc, traces } = await notebook();
+  const window = { tStart: -2e-4, tEnd: 3e-4 };
+  for (const name of ['C1', 'C2', 'F1']) {
+    const { entry, header, full } = traces[name];
+    const plan = planExport({ traces: [{ header }], format: 'dat', window });
+    const item = plan.items[0];
+    const part = await loadExportTrace(doc.source, entry, item);
+    assert.deepEqual(lines(part), lines(full).slice(item.first, item.first + item.rows), name);
+    assert.deepEqual(lines(part, { subformat: 'amplitude' }),
+      lines(full, { subformat: 'amplitude' }).slice(item.first, item.first + item.rows), `${name} amplitude`);
+  }
+  const { entry, header, full } = traces.M1;
+  const plan = planExport({ traces: [{ header }], format: 'dat', window: { tStart: 0, tEnd: 2e-7 } });
+  const part = await loadExportTrace(doc.source, entry, plan.items[0]);
+  const all = lines(full);
+  assert.deepEqual(lines(part), [5, 6, 7, 15, 16, 17, 25, 26, 27].map((i) => all[i]));
+});
+
+test('export-dialog: matFileParts loads one trace at a time and equals one matParts call', async () => {
+  const { doc, traces } = await notebook();
+  const now = new Date(Date.UTC(2026, 0, 3, 2, 6, 15));
+  const plan = planExport({ traces: ['C1', 'F1', 'M1'].map((n) => traces[n]), format: 'mat' });
+  assert.deepEqual(plan.items.map((i) => i.variable), ['C1', 'F1', 'M1']);
+  const loaded = [];
+  const load = async (item) => {
+    loaded.push(item.name);
+    return loadExportTrace(doc.source, traces[item.name].entry, item);
+  };
+  const actual = await bytesOf(matFileParts(plan.items, load, { now }));
+  const expected = await bytesOf(matParts(['C1', 'F1', 'M1'].map((n) => ({ trace: traces[n].full })), { now }));
+  assert.deepEqual(loaded, ['C1', 'F1', 'M1']);
+  assert.equal(actual.length, expected.length);
+  assert.ok(actual.every((b, i) => b === expected[i]), 'MAT bytes differ');
+  assert.equal(plan.files[0].size, actual.length, 'MAT size estimate is exact');
+});
+
+test('export-dialog: a trace range over the budget is refused with a shorter-range message', async () => {
+  const { traces } = await notebook();
+  const { header } = traces.C1;                                   // 2000 int16 points = 4000 bytes
+  const plan = planExport({ traces: [{ header }], format: 'dat', budget: 3000 });
+  assert.equal(plan.errors.length, 1);
+  assert.deepEqual(plan.errors[0], { key: 'export.error.budget', vars: { name: 'C1', size: '3.9\u202fKiB', budget: '2.9\u202fKiB' } });
+  assert.ok(/shorter range/.test(I18N.en['export.error.budget']));
+  const zoomed = planExport({ traces: [{ header }], format: 'dat', budget: 3000, window: { tStart: -5e-4, tEnd: 0 } });
+  assert.equal(zoomed.errors.length, 0);
+  assert.equal(zoomed.items[0].rawBytes, 1002);
+  // The default budget: 256 MiB of raw codes per trace range.
+  assert.equal(RAW_BUDGET, 268435456);
+  assert.equal(planExport({ traces: [shape({ count: 2 ** 27 })], format: 'dat' }).errors.length, 0);
+  assert.equal(planExport({ traces: [shape({ count: 2 ** 27 + 1 })], format: 'dat' }).errors[0].key, 'export.error.budget');
+  assert.equal(planExport({ traces: [shape({ count: 2 ** 28, word: false })], format: 'mat' }).errors[0].key, 'export.error.matLimit');
+});
+
+test('export-dialog: size estimates against the actual export.js output', async () => {
+  const { doc, traces } = await notebook();
+  for (const format of ['dat', 'dat-amplitude']) {
+    const subformat = format === 'dat' ? 'time+amplitude' : 'amplitude';
+    const plan = planExport({ traces: ['C1', 'C2', 'F1', 'M1'].map((n) => traces[n]), format });
+    assert.equal(plan.files.length, 4);
+    assert.equal(plan.exact, false);
+    let content = 0;
+    for (const file of plan.files) {
+      const actual = [...datChunks(traces[file.item.name].full, { subformat })].join('').length;
+      content += file.size;
+      assert.ok(Math.abs(file.size - actual) <= 0.1 * actual, `${format} ${file.name}: estimate ${file.size}, actual ${actual}`);
+    }
+    assert.equal(plan.size, content + zipOverhead(plan.files.map((f) => f.name)));
+  }
+  const header = traces.C1.header;
+  assert.equal(estimateDatBytes(header, 0, 0, 'time+amplitude'), 0);
+  // Originals are copied as they are: exact sizes.
+  const originals = originalEntries(doc, ['C1', 'M1']);
+  assert.deepEqual(originals.map((e) => e.filename), ['C1.trc', 'M1.trc', 'Setup.lss']);
+  const plan = planExport({ traces: [traces.C1, traces.M1], format: 'original', originals });
+  assert.equal(plan.exact, true);
+  assert.deepEqual(plan.files.map((f) => f.size), originals.map((e) => e.size));
+  assert.equal(plan.size, originals.reduce((n, e) => n + e.size, 0) + zipOverhead(['C1.trc', 'M1.trc', 'Setup.lss']));
+  assert.equal(zipOverhead(['a.dat']), 22 + 30 + 16 + 46 + 10);
+  assert.equal(zipOverhead(['한.dat']), 22 + 30 + 16 + 46 + 14);
+});
+
+test('export-dialog: file names follow MAUI <trace>--<title>--NNNNN', async () => {
+  const { traces } = await notebook();
+  const both = [traces.C1, traces.F1];
+  const o = { title: 'Run', counter: 7 };
+  const dat = planExport({ ...o, traces: both, format: 'dat' });
+  assert.deepEqual(dat.files.map((f) => f.name), ['C1--Run--00007.dat', 'F1--Run--00007.dat']);
+  assert.equal(dat.archive, 'Run--00007.zip');
+  assert.equal(planExport({ ...o, traces: [traces.C1], format: 'dat-amplitude' }).archive, null);
+  assert.deepEqual(planExport({ ...o, traces: [traces.C1], format: 'mat' }).files.map((f) => f.name), ['C1--Run--00007.mat']);
+  const mat = planExport({ ...o, traces: both, format: 'mat' });
+  assert.deepEqual(mat.files.map((f) => f.name), ['Run--00007.mat']);
+  assert.equal(mat.archive, null);
+  // The picture of the screen is Save ▸ Image now, not a format of this dialog.
+  assert.equal(FORMATS.includes('png'), false);
+  assert.throws(() => planExport({ traces: [], format: 'png' }), /unknown format/);
+  assert.equal(planExport({ title: 'a/b: c', counter: 99999, traces: [traces.C1], format: 'dat' }).files[0].name,
+    'C1--a_b_ c--99999.dat');
+  for (const counter of [-1, 100000, 1.5, NaN]) {
+    assert.deepEqual(planExport({ traces: both, format: 'dat', counter }).errors, [{ key: 'export.error.counter', vars: undefined }]);
+  }
+  assert.equal(planExport({ traces: [], format: 'mat' }).errors[0].key, 'export.error.noTraces');
+});
+
+test('export-dialog: traces without samples in the range are left out', async () => {
+  const { traces } = await notebook();
+  // C1 ends at about +1 ms, C2 at about +1.3 ms, F1 at about +1.1 ms.
+  const plan = planExport({ traces: [traces.C1, traces.C2], format: 'mat', window: { tStart: 1.2e-3, tEnd: 1.25e-3 } });
+  assert.deepEqual(plan.items.map((i) => i.name), ['C2']);
+  assert.deepEqual(plan.warnings, [{ key: 'export.warn.emptyTrace', vars: { name: 'C1' } }]);
+  assert.deepEqual(plan.files.map((f) => f.name), ['C2--Trace--00000.mat']);
+  const none = planExport({ traces: [traces.C1, traces.F1], format: 'dat', window: { tStart: 2, tEnd: 3 } });
+  assert.deepEqual(none.errors, [{ key: 'export.error.empty', vars: undefined }]);
+  assert.deepEqual(none.warnings, []);
+});
+
+test('export-dialog: large outputs carry a warning', () => {
+  const plan = planExport({ traces: [shape({ count: 2 ** 27, dt: 8e-8, t0: -0.1 })], format: 'dat' });
+  assert.equal(plan.errors.length, 0);
+  assert.ok(plan.size > 2 ** 30);
+  assert.equal(plan.warnings[0].key, 'export.warn.large');
+  assert.equal(planExport({ traces: [shape({})], format: 'dat' }).warnings.length, 0);
+});
+
+test('export-dialog: formatBytes and formatSeconds', () => {
+  assert.equal(formatBytes(512), '512\u202fB');
+  assert.equal(formatBytes(1536), '1.5\u202fKiB');
+  assert.equal(formatBytes(RAW_BUDGET), '256\u202fMiB');
+  assert.equal(formatBytes(1.25 * 2 ** 30), '1.3\u202fGiB');
+  assert.equal(formatBytes(1023), '1023\u202fB');
+  assert.equal(formatBytes(2 ** 20 - 1), '1\u202fMiB');           // not "1024 KiB"
+  assert.equal(formatSeconds(-2.5e-6), '-2.5\u202fµs');
+  assert.equal(formatSeconds(0.1), '100\u202fms');
+  assert.equal(formatSeconds(0), '0\u202fs');
+  assert.equal(formatSeconds(1.23456e-9), '1.235\u202fns');
+});
+
+test('export-dialog: I18N has the same keys in English and Korean, and every format a label', () => {
+  assert.deepEqual(Object.keys(I18N.ko).sort(), Object.keys(I18N.en).sort());
+  for (const format of FORMATS) assert.ok(I18N.en[`export.format.${format}`], format);
+});

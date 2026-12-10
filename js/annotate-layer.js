@@ -1,7 +1,8 @@
-import { anchorToPoint, divLabelText, pointToAnchor } from './annotate.js';
+import { anchorToPoint, divLabelText, leaderLine, pointToAnchor, scopeLabelText, stackLabels } from './annotate.js';
+import { withUnit } from './format.js';
 import {
-  createTextBox, deserialize, I18N as TEXTBOX_I18N, makeTextBox, renderToCanvas, serialize,
-  shouldIgnoreGlobalKey,
+  createTextBox, deserialize, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, makeTextBox,
+  parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
 } from './textbox.js';
 
 export const I18N = {
@@ -10,8 +11,27 @@ export const I18N = {
     'annotate.select': 'Select',
     'annotate.arrow': 'Arrow',
     'annotate.rect': 'Rectangle',
+    'annotate.ellipse': 'Circle',
     'annotate.text': 'Text',
+    // Tool buttons: tooltip and accessible name with the keyboard shortcut.
+    'annotate.selectTitle': 'Select (S or Esc)',
+    'annotate.arrowTitle': 'Arrow (A)',
+    'annotate.rectTitle': 'Rectangle (R)',
+    'annotate.ellipseTitle': 'Circle (C)',
+    'annotate.textTitle': 'Text (T)',
     'annotate.divlabel': 'Division label',
+    'annotate.scopelabel': 'Trace label',
+    'annotate.properties': 'Annotation properties',
+    'annotate.fontSize': 'Font size',
+    'annotate.fontSmaller': 'Decrease font size',
+    'annotate.fontLarger': 'Increase font size',
+    'annotate.border': 'Border',
+    'annotate.color': 'Color',
+    'annotate.customColor': 'Custom color',
+    'annotate.lineWidth': 'Line width',
+    'annotate.fill': 'Fill',
+    'annotate.headsOne': 'One-sided arrow',
+    'annotate.headsBoth': 'Double-sided arrow',
     'annotate.override': 'Override division label',
     'annotate.undo': 'Undo',
     'annotate.redo': 'Redo',
@@ -27,8 +47,26 @@ export const I18N = {
     'annotate.select': '선택',
     'annotate.arrow': '화살표',
     'annotate.rect': '사각형',
+    'annotate.ellipse': '원',
     'annotate.text': '텍스트',
+    'annotate.selectTitle': '선택 (S 또는 Esc)',
+    'annotate.arrowTitle': '화살표 (A)',
+    'annotate.rectTitle': '사각형 (R)',
+    'annotate.ellipseTitle': '원 (C)',
+    'annotate.textTitle': '텍스트 (T)',
     'annotate.divlabel': '눈금당 단위 표시',
+    'annotate.scopelabel': '파형 레이블',
+    'annotate.properties': '주석 속성',
+    'annotate.fontSize': '글자 크기',
+    'annotate.fontSmaller': '글자 크기 줄이기',
+    'annotate.fontLarger': '글자 크기 키우기',
+    'annotate.border': '테두리',
+    'annotate.color': '색상',
+    'annotate.customColor': '사용자 지정 색상',
+    'annotate.lineWidth': '선 굵기',
+    'annotate.fill': '채우기',
+    'annotate.headsOne': '한쪽 화살표',
+    'annotate.headsBoth': '양쪽 화살표',
     'annotate.override': '눈금당 단위 표시 편집',
     'annotate.undo': '실행 취소',
     'annotate.redo': '다시 실행',
@@ -45,9 +83,18 @@ const SVG = 'http://www.w3.org/2000/svg';
 const COLOR = '#212121';
 const ACCENT = '#FF0000';
 const WIDTH = 1.5;
+const SWATCHES = [COLOR, ACCENT, '#0066CC', '#1D966B', '#CD521D', '#5C5BFF'];
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+const MIN_FONT_SIZE = 8;
+const MAX_FONT_SIZE = 72;
+const DEFAULT_FONT_SIZE = 14;
+const FILL_ALPHA = '1F'; // The nearest 8-bit alpha to 12%.
 const FONT_FAMILY = '"Pretendard Variable", "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
-const LABEL_FONT = `14px ${FONT_FAMILY}`;
-const TOOLS = new Set(['select', 'arrow', 'rect', 'text', 'divlabel']);
+const labelFont = size => `${size}px ${FONT_FAMILY}`;
+const LABEL_FONT = labelFont(DEFAULT_FONT_SIZE);
+const TOOLS = new Set(['select', 'arrow', 'rect', 'ellipse', 'text', 'divlabel']);
+/** Kinds drawn from two corner anchors with a line width, a colour and an optional fill. */
+const BOXED = new Set(['rect', 'ellipse']);
 const activeLayers = new WeakMap();
 let layerNumber = 0;
 
@@ -58,9 +105,54 @@ const paneUnder = (panes, point) => [...panes.values()].find(({ rect }) => conta
 const shift = (point, dx, dy) => ({ x: point.x + dx, y: point.y + dy });
 const xy = ({ x, y }) => `${x} ${y}`;
 const linePath = (from, to) => `M ${xy(from)} L ${xy(to)}`;
+const fontSizeOf = item => item.box?.fontSize ?? item.fontSize ?? DEFAULT_FONT_SIZE;
+const colorOf = item => item.box?.color ?? item.color;
+const hasBorder = box => box.border !== null && box.border !== 'none';
+
+const PROPERTIES_STYLE = `
+  .oahu-annotation-properties {
+    position: absolute; z-index: 2; box-sizing: border-box; width: max-content;
+    max-width: 100%; max-height: 100%; overflow: auto; padding: 3px; gap: 3px;
+    flex-wrap: wrap; align-items: center; background: #fff; border: 1px solid #d5d5d5;
+    border-radius: 2px; font: 12px ${FONT_FAMILY}; color: #212121;
+  }
+  .oahu-annotation-properties:not([hidden]) { display: flex; }
+  .oahu-annotation-properties > :is(button, input) {
+    box-sizing: border-box; height: 24px; min-width: 24px; margin: 0; padding: 0 4px;
+    border: 1px solid #d5d5d5; border-radius: 1px; background: #fff; color: inherit;
+    font: inherit; pointer-events: auto;
+  }
+  .oahu-annotation-properties > :is(button, input[type=color]) { cursor: pointer; }
+  .oahu-annotation-properties > button { display: grid; place-items: center; }
+  .oahu-annotation-properties > input[type=number] { width: 43px; }
+  .oahu-annotation-properties > input[type=color] { width: 28px; padding: 2px; }
+  .oahu-annotation-properties > button[aria-pressed=true] {
+    background: #000; border-color: #000; color: #fff;
+  }
+  .oahu-annotation-properties > button > span {
+    box-sizing: border-box; width: 12px; height: 12px; border: 1px solid #d5d5d5;
+  }
+  .oahu-annotation-properties > :focus-visible, .oahu-annotation-focus:focus-visible {
+    outline: 2px solid ${ACCENT}; outline-offset: -2px;
+  }
+`;
 
 function rectPath({ x, y, w, h }) {
   return `M ${x} ${y} h ${w} v ${h} h ${-w} Z`;
+}
+
+/** The ellipse inscribed in a box, as two half arcs (SVG path; Path2D draws it the same way). */
+function ellipsePath({ x, y, w, h }) {
+  const rx = w / 2;
+  const ry = h / 2;
+  const cx = x + rx;
+  const cy = y + ry;
+  return `M ${cx - rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx + rx} ${cy} A ${rx} ${ry} 0 1 0 ${cx - rx} ${cy} Z`;
+}
+
+/** A filled dot (circle path) of radius r around a point. */
+function dotPath({ x, y }, r) {
+  return ellipsePath({ x: x - r, y: y - r, w: 2 * r, h: 2 * r });
 }
 
 function headPath(from, to) {
@@ -73,11 +165,29 @@ function headPath(from, to) {
 }
 
 function labelText(item, pane) {
-  const text = item.kind === 'divlabel' ? divLabelText(item, pane) : item.text;
+  const text = item.kind === 'divlabel' ? divLabelText(item, pane)
+    : item.kind === 'scopelabel' ? scopeLabelText(item, pane) : item.text;
   return text.replace(/[\r\n\t]/g, ' ');
 }
 
-function describe(item, panes, measure, valueAt) {
+const rawMath = segment => segment.type === 'display' ? `$$${segment.value}$$` : `$${segment.value}$`;
+
+/**
+ * Runs of a one-line label: text, or formulas as MathJax SVG (scope labels only). `formula(tex)`
+ * returns the typeset SVG, or null while it is not ready or cannot render (raw "$..$" is shown).
+ */
+function labelRuns(text, math, formula, exPx) {
+  const segments = math ? parseMath(text) : [{ type: 'text', value: text }];
+  return segments.map(segment => {
+    if (segment.type === 'text') return { type: 'text', value: segment.value };
+    const svg = formula(segment.value);
+    if (!svg) return { type: 'text', value: rawMath(segment) };
+    const { w, h, va } = svgExSize(svg);
+    return { type: 'math', tex: segment.value, svg, width: w * exPx, height: h * exPx, depth: -va * exPx };
+  });
+}
+
+function describe(item, panes, measure, valueAt, typeset) {
   if (item.from) {
     const fromPane = panes.get(item.from.pane);
     const toPane = panes.get(item.to.pane);
@@ -89,11 +199,12 @@ function describe(item, panes, measure, valueAt) {
       { key: 'from', point: from, pane: fromPane },
       { key: 'to', point: to, pane: toPane },
     ];
-    if (item.kind === 'rect') {
-      const path = rectPath({
+    if (BOXED.has(item.kind)) {
+      const box = {
         x: Math.min(from.x, to.x), y: Math.min(from.y, to.y),
         w: Math.abs(from.x - to.x), h: Math.abs(from.y - to.y),
-      });
+      };
+      const path = item.kind === 'ellipse' ? ellipsePath(box) : rectPath(box);
       return { frames, handles, paths: [{ path, color: item.color, width: item.width, fill: item.fill }] };
     }
     const heads = [headPath(from, to), item.heads === 'both' ? headPath(to, from) : ''].join(' ');
@@ -113,35 +224,92 @@ function describe(item, panes, measure, valueAt) {
 
   const text = labelText(item, pane);
   if (!text) return null;
+  const fontSize = fontSizeOf(item);
+  const font = labelFont(fontSize);
+  measure.font = font;
   const scope = item.kind === 'scopelabel';
   const pad = scope ? 4 : 0;
-  const w = Math.ceil(measure.measureText(text).width) + 2 * pad;
-  const h = 22;
+  // Box and leader follow the rendered size: text widths, and the formulas' boxes.
+  const k = fontSize / DEFAULT_FONT_SIZE;
+  let width = 0;
+  let above = 0;
+  let below = 0;
+  let inkAbove = 0; // the text's own extent around the baseline (leader end of an unboxed label)
+  let inkBelow = 0;
+  const runs = typeset(text, scope, font).map(run => {
+    const placed = { ...run, x: width };
+    if (run.type === 'math') {
+      above = Math.max(above, run.height - run.depth);
+      below = Math.max(below, run.depth);
+      inkAbove = Math.max(inkAbove, run.height - run.depth);
+      inkBelow = Math.max(inkBelow, run.depth);
+    } else {
+      const metrics = measure.measureText(run.value);
+      placed.width = metrics.width;
+      if (run.value.trim()) {
+        inkAbove = Math.max(inkAbove, metrics.actualBoundingBoxAscent ?? 0.75 * fontSize);
+        inkBelow = Math.max(inkBelow, metrics.actualBoundingBoxDescent ?? 0);
+      }
+    }
+    width += placed.width;
+    return placed;
+  });
+  const base = Math.max(16 * k, above + 2 * k);
+  const w = Math.ceil(width) + 2 * pad;
+  const h = Math.ceil(Math.max(22 * k, base + below + 2 * k));
   const { rect } = pane;
   const bounds = {
     x: clamp(at.x, rect.x, Math.max(rect.x, rect.x + rect.w - w)),
     y: clamp(at.y, rect.y, Math.max(rect.y, rect.y + rect.h - h)),
     w, h,
   };
-  const label = { text, x: bounds.x + pad, y: bounds.y + 16, color: item.color, bounds };
+  const label = {
+    text, runs, x: bounds.x + pad, y: bounds.y + base,
+    color: item.color, bounds, font,
+  };
   const paths = [];
   const handles = [];
   if (scope) {
+    // boxed: a frame and a white background; otherwise the text and the leader only (the label is
+    // still picked by its bounds).
+    const boxed = item.boxed === true;
+    if (boxed) paths.push({ path: rectPath(bounds), fill: '#FFFFFF', color: item.color, width: WIDTH });
     if (item.t !== null && Object.hasOwn(pane.traces, item.trace)) {
       const v = valueAt(item.trace, item.t);
       if (Number.isFinite(v)) {
         const point = anchorToPoint({ space: 'data', pane: pane.index, trace: item.trace, t: item.t, v }, pane);
-        const edge = {
-          x: clamp(point.x, bounds.x, bounds.x + bounds.w),
-          y: clamp(point.y, bounds.y, bounds.y + bounds.h),
+        // The leader meets the box, or (no box) the text with a small gap around it.
+        const gap = 2;
+        const target = boxed ? bounds : {
+          x: label.x - gap, y: label.y - inkAbove - gap, w: width + 2 * gap, h: inkAbove + inkBelow + 2 * gap,
         };
-        paths.push({ path: linePath(edge, point), color: item.color, width: WIDTH });
+        const leader = leaderLine(point, target, WIDTH);
+        if (leader) {
+          paths.push({ path: linePath(leader.from, leader.to), color: item.color, width: WIDTH });
+          // A filled dot at both ends, in the line's colour.
+          paths.push({ path: `${dotPath(leader.from, leader.radius)} ${dotPath(leader.to, leader.radius)}`, fill: item.color });
+        }
         handles.push({ key: 'leader', point, pane });
       }
     }
-    paths.push({ path: rectPath(bounds), fill: '#FFFFFF', color: item.color, width: WIDTH });
   }
   return { frames, handles, paths, label };
+}
+
+/**
+ * Scope labels follow their trace: drawn in the pane that shows it, hidden while it is off, and
+ * not drawn at all while the label itself is turned off (hidden).
+ */
+function placeLabel(item, panes) {
+  if (item?.kind !== 'scopelabel') return item ?? null;
+  if (item.hidden) return null;
+  if (Object.hasOwn(panes.get(item.pane)?.traces ?? {}, item.trace)) return item;
+  for (const pane of panes.values()) {
+    if (Object.hasOwn(pane.traces, item.trace)) {
+      return { ...item, pane: pane.index, at: { ...item.at, pane: pane.index } };
+    }
+  }
+  return null;
 }
 
 function nearestTrace(point, pane, valueAt) {
@@ -173,6 +341,28 @@ function anchored(point, pane, valueAt) {
   return nearest?.distance <= 12 ? nearest.anchor : paneAnchor(bounded, pane);
 }
 
+/**
+ * Shift held while an ellipse is drawn or resized: the corner opposite `fixed` such that the box is
+ * a square (a circle), as large as the pointer asks and inside the pane of `fixed`. Anchored like
+ * `fixed` (to its trace, else to the pane) and not snapped, so the circle stays round. null when
+ * `fixed` is not shown.
+ */
+function squareCorner(fixed, point, panes) {
+  const pane = panes.get(fixed.pane);
+  const start = anchorToPoint(fixed, pane);
+  if (!start) return null;
+  const dx = point.x - start.x;
+  const dy = point.y - start.y;
+  const sx = dx < 0 ? -1 : 1;
+  const sy = dy < 0 ? -1 : 1;
+  const { x, y, w, h } = pane.rect;
+  const room = Math.min(sx > 0 ? x + w - start.x : start.x - x, sy > 0 ? y + h - start.y : start.y - y);
+  const side = Math.max(0, Math.min(Math.max(Math.abs(dx), Math.abs(dy)), room));
+  const corner = { x: start.x + sx * side, y: start.y + sy * side };
+  const data = fixed.space === 'data' ? pointToAnchor(corner, pane, 'data', fixed.trace) : null;
+  return data ?? paneAnchor(corner, pane);
+}
+
 function moveItem(item, dx, dy, panes) {
   const anchors = item.from ? [item.from, item.to] : [item.at];
   const points = anchors.map(anchor => anchorToPoint(anchor, panes.get(anchor.pane)));
@@ -202,16 +392,26 @@ function moveItem(item, dx, dy, panes) {
     return anchor.space === 'pane' ? paneAnchor(point, pane) : pointToAnchor(point, pane, 'data', anchor.trace);
   });
   if (item.from) return { ...item, from: moved[0], to: moved[1] };
-  if (item.kind === 'scopelabel' && item.t !== null) {
+  if (item.kind === 'scopelabel') {
+    // Dragged by hand: the label stays where it is put (no longer stacked; false is the default
+    // and is not stored, but it must be in the patch to replace the stored true).
+    const label = { ...item, at: moved[0], stacked: false };
+    if (item.t === null) return label;
     const pane = panes.get(item.pane);
     const { tStart, tEnd } = pane.view;
-    return { ...item, at: moved[0], t: item.t + dx / pane.rect.w * (tEnd - tStart) };
+    return { ...label, t: item.t + dx / pane.rect.w * (tEnd - tStart) };
   }
   return { ...item, at: moved[0] };
 }
 
+/**
+ * @param {HTMLElement} container
+ * @param {Object} o
+ * @param {(point:{x:number,y:number}) => boolean} [o.isReserved]  points (container px) that belong
+ *        to the host, e.g. the scope's pane legends: no annotation gesture starts there
+ */
 export function createAnnotationLayer(container, {
-  annotations, getPanes, valueAt = () => null, t = key => I18N.en[key] ?? key, onChange,
+  annotations, getPanes, valueAt = () => null, t = key => I18N.en[key] ?? key, onChange, isReserved,
 }) {
   const doc = container.ownerDocument;
   const view = doc.defaultView;
@@ -224,7 +424,55 @@ export function createAnnotationLayer(container, {
   root.setAttribute('role', 'group');
   const textSurface = doc.createElement('div');
   const handles = doc.createElement('div');
+  const styles = doc.createElement('style');
+  styles.textContent = PROPERTIES_STYLE;
+  const properties = doc.createElement('div');
+  properties.className = 'oahu-annotation-properties';
+  properties.setAttribute('role', 'group');
+  properties.style.pointerEvents = 'none';
+  properties.hidden = true;
+  const vectorFocus = doc.createElement('div');
+  vectorFocus.className = 'oahu-annotation-focus';
+  vectorFocus.setAttribute('role', 'img');
+  vectorFocus.style.position = 'absolute';
+  vectorFocus.hidden = true;
   const measure = doc.createElement('canvas').getContext('2d');
+
+  // Formulas in scope labels: typeset once per TeX (cache shared with the descriptor strip); a
+  // label shows the raw "$..$" until its formula is ready, then the layer draws again.
+  const exSizes = new Map(); // label font -> CSS px of 1ex (MathJax sizes formulas in ex)
+  const typesetting = new Set();
+  function exOf(font) {
+    if (!exSizes.has(font)) {
+      const probe = doc.createElement('span');
+      Object.assign(probe.style, { position: 'absolute', visibility: 'hidden', width: '1ex', font });
+      (doc.body ?? doc.documentElement).append(probe);
+      const ex = probe.getBoundingClientRect().width;
+      probe.remove();
+      exSizes.set(font, ex || parseFloat(font) / 2);
+    }
+    return exSizes.get(font);
+  }
+  function formulaNow(tex) {
+    const svg = inlineSvgNow(tex);
+    if (svg === undefined && !typesetting.has(tex)) {
+      typesetting.add(tex);
+      void inlineSvg(tex).then(() => {
+        typesetting.delete(tex);
+        if (!disposed) render();
+      });
+    }
+    return svg ?? null;
+  }
+  function typeset(text, math, font) {
+    const withMath = math && text.includes('$');
+    return labelRuns(text, withMath, formulaNow, withMath ? exOf(font) : 0);
+  }
+  function fontsLoaded() {
+    exSizes.clear();
+    render();
+  }
+
   function svgElement(name, attributes = {}) {
     const element = doc.createElementNS(SVG, name);
     for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
@@ -238,7 +486,7 @@ export function createAnnotationLayer(container, {
   textSurface.style.zIndex = '0';
   handles.style.zIndex = '1';
   svg.style.touchAction = 'none';
-  root.append(svg, textSurface, handles);
+  root.append(styles, svg, textSurface, handles, vectorFocus, properties);
   container.append(root);
 
   let tool = 'select';
@@ -248,8 +496,15 @@ export function createAnnotationLayer(container, {
   let draftNumber = 0;
   let override = null;
   let disposed = false;
+  let selection = null;
+  let propertiesDismissed = false;
+  let propertyLayout;
+  let syncProperties = [];
+  let shownItems = new Map(); // id -> item as last drawn (stacked labels at their drawn place)
   const textViews = new Map();
   const activate = () => activeLayers.set(doc, root);
+  const resize = new view.ResizeObserver(positionProperties);
+  resize.observe(root);
   if (!activeLayers.has(doc)) activate();
 
   function translate(key) {
@@ -260,6 +515,176 @@ export function createAnnotationLayer(container, {
 
   function paneMap() {
     return new Map(getPanes().map(pane => [pane.index, pane]));
+  }
+
+  function hexColor(color) {
+    if (HEX_COLOR.test(color)) return color.toUpperCase();
+    measure.fillStyle = COLOR;
+    measure.fillStyle = color;
+    return HEX_COLOR.test(measure.fillStyle) ? measure.fillStyle.toUpperCase() : COLOR;
+  }
+
+  function changeProperty(patch) {
+    const item = selectedId && annotations.get(selectedId);
+    if (tool === 'select' && item && !properties.hidden) annotations.update(item.id, patch(item));
+  }
+
+  function propertyControl(tag, key, option) {
+    const node = doc.createElement(tag);
+    syncProperties.push(() => {
+      const label = option === undefined ? translate(key) : `${translate(key)} ${option}`;
+      node.setAttribute('aria-label', label);
+      node.title = label;
+    });
+    properties.append(node);
+    return node;
+  }
+
+  function propertyButton({ key, option, content, patch, pressed }) {
+    const button = propertyControl('button', key, option);
+    button.type = 'button';
+    if (content) button.append(content);
+    else syncProperties.push(() => { button.textContent = translate(key); });
+    if (pressed) syncProperties.push(item => button.setAttribute('aria-pressed', pressed(item)));
+    button.addEventListener('click', () => changeProperty(patch));
+  }
+
+  function syncInput(input, value) {
+    const saved = String(value);
+    if (input.dataset.saved !== saved || doc.activeElement !== input) input.value = saved;
+    input.dataset.saved = saved;
+  }
+
+  function addFontControls() {
+    const limit = size => clamp(Math.round(size), MIN_FONT_SIZE, MAX_FONT_SIZE);
+    const fontPatch = (item, fontSize) => item.box ? { box: { ...item.box, fontSize } } : { fontSize };
+    propertyButton({ key: 'annotate.fontSmaller', content: '−',
+      patch: item => fontPatch(item, limit(fontSizeOf(item) - 1)) });
+    const input = propertyControl('input', 'annotate.fontSize');
+    input.type = 'number';
+    Object.assign(input, { min: String(MIN_FONT_SIZE), max: String(MAX_FONT_SIZE), step: '1' });
+    syncProperties.push(item => syncInput(input, fontSizeOf(item)));
+    input.addEventListener('change', () => changeProperty(item => {
+      const value = input.valueAsNumber;
+      const fontSize = Number.isFinite(value) ? limit(value) : fontSizeOf(item);
+      input.value = String(fontSize);
+      return fontSize === fontSizeOf(item) ? {} : fontPatch(item, fontSize);
+    }));
+    propertyButton({ key: 'annotate.fontLarger', content: '+',
+      patch: item => fontPatch(item, limit(fontSizeOf(item) + 1)) });
+  }
+
+  function addColorControls(colors) {
+    const colorPatch = (item, color) => {
+      if (item.box) return { box: { ...item.box, color } };
+      return item.fill ? { color, fill: color + FILL_ALPHA } : { color };
+    };
+    for (const color of colors) {
+      const swatch = doc.createElement('span');
+      swatch.style.background = color;
+      swatch.setAttribute('aria-hidden', 'true');
+      propertyButton({ key: 'annotate.color', option: color, content: swatch,
+        patch: item => hexColor(colorOf(item)) === color ? {} : colorPatch(item, color),
+        pressed: item => hexColor(colorOf(item)) === color });
+    }
+    const input = propertyControl('input', 'annotate.customColor');
+    input.type = 'color';
+    syncProperties.push(item => syncInput(input, hexColor(colorOf(item)).toLowerCase()));
+    input.addEventListener('change', () => changeProperty(item => {
+      const color = hexColor(input.value);
+      return color === hexColor(colorOf(item)) ? {} : colorPatch(item, color);
+    }));
+  }
+
+  function showProperties(item, frames) {
+    const colors = [...new Set([...SWATCHES,
+      ...frames.flatMap(pane => Object.values(pane.traces).map(trace => hexColor(trace.color))),
+    ])];
+    const layout = `${item.kind}:${colors.join(',')}`;
+    if (layout !== propertyLayout) {
+      propertyLayout = layout;
+      properties.replaceChildren();
+      syncProperties = [];
+      if (item.kind === 'arrow' || BOXED.has(item.kind)) {
+        if (item.kind === 'arrow') {
+          for (const [heads, key] of [['end', 'annotate.headsOne'], ['both', 'annotate.headsBoth']]) {
+            const icon = svgElement('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': 'true' });
+            icon.append(svgElement('path', {
+              d: `M2 8h12m-4-4 4 4-4 4${heads === 'both' ? 'M6 4 2 8l4 4' : ''}`,
+              fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5,
+            }));
+            propertyButton({ key, content: icon, patch: () => ({ heads }), pressed: item => item.heads === heads });
+          }
+        } else {
+          propertyButton({ key: 'annotate.fill',
+            patch: item => ({ fill: item.fill ? null : hexColor(item.color) + FILL_ALPHA }),
+            pressed: item => Boolean(item.fill) });
+        }
+        for (const width of [1, 1.5, 2, 3]) {
+          propertyButton({ key: 'annotate.lineWidth', option: withUnit(width, 'px'), content: String(width),
+            patch: () => ({ width }), pressed: item => item.width === width });
+        }
+      } else {
+        addFontControls();
+        if (item.kind === 'text') {
+          propertyButton({ key: 'annotate.border',
+            patch: ({ box }) => ({ box: { ...box, border: hasBorder(box) ? null : box.color } }),
+            pressed: ({ box }) => hasBorder(box) });
+        } else if (item.kind === 'scopelabel') {
+          // The label's box: frame and white background (boxed), or the text and leader only.
+          propertyButton({ key: 'annotate.border',
+            patch: label => ({ boxed: label.boxed !== true }),
+            pressed: label => label.boxed === true });
+        }
+      }
+      addColorControls(colors);
+    }
+    properties.setAttribute('aria-label', translate('annotate.properties'));
+    for (const sync of syncProperties) sync(item);
+  }
+
+  function positionProperties() {
+    if (!selection) return;
+    const { focus, vector, geometry } = selection;
+    let bounds;
+    if (vector) {
+      const { x, y, width, height } = vector.getBBox();
+      const pad = Math.max(2, ...geometry.paths.map(path => (path.width ?? 0) / 2));
+      bounds = { x: x - pad, y: y - pad, w: width + 2 * pad, h: height + 2 * pad };
+      Object.assign(focus.style, {
+        left: `${bounds.x}px`, top: `${bounds.y}px`, width: `${bounds.w}px`, height: `${bounds.h}px`,
+      });
+    } else {
+      const { width, height } = focus.getBoundingClientRect();
+      bounds = { ...geometry.at, w: width, h: height };
+    }
+    if (properties.hidden) return;
+    const { offsetWidth: width, offsetHeight: height } = properties;
+    const above = bounds.y - height - 4;
+    const top = above >= 0 ? above : bounds.y + bounds.h + 4;
+    const left = bounds.x + (bounds.w - width) / 2;
+    Object.assign(properties.style, {
+      left: `${clamp(left, 0, Math.max(0, root.clientWidth - width))}px`,
+      top: `${clamp(top, 0, Math.max(0, root.clientHeight - height))}px`,
+    });
+  }
+
+  function showSelection(item, geometry, vector) {
+    const focus = item && (vector ? vectorFocus : textViews.get(item.id).editor.element);
+    const previous = selection?.focus;
+    if (previous !== focus) {
+      previous?.removeAttribute('tabindex');
+      if (previous && previous !== vectorFocus) resize.unobserve(previous);
+      if (focus && focus !== vectorFocus) resize.observe(focus);
+    }
+    selection = focus ? { focus, vector, geometry } : null;
+    vectorFocus.hidden = !vector;
+    properties.hidden = !selection || propertiesDismissed;
+    if (!selection) return;
+    focus.tabIndex = 0;
+    focus.setAttribute('aria-label', item.box?.text || geometry.label?.text || translate(`annotate.${item.kind}`));
+    if (!properties.hidden) showProperties(item, geometry.frames);
+    positionProperties();
   }
 
   function showVector(item, geometry, clip, fragment, isPreview) {
@@ -280,16 +705,33 @@ export function createAnnotationLayer(container, {
       }));
     }
     if (geometry.label) {
-      const { text, x, y, color, bounds } = geometry.label;
-      if (interactive && item.kind === 'divlabel') {
+      const { runs, x, y, color, bounds, font } = geometry.label;
+      if (interactive && (item.kind === 'divlabel' || (item.kind === 'scopelabel' && item.boxed !== true))) {
         group.append(svgElement('path', { d: rectPath(bounds), fill: 'transparent', 'pointer-events': 'fill' }));
       }
-      const node = svgElement('text', { x, y, fill: color, 'pointer-events': 'none' });
-      node.style.whiteSpace = 'pre';
-      node.textContent = text;
-      group.append(node);
+      for (const run of runs) {
+        if (run.type === 'math') {
+          // The formula's own SVG, nested at its rendered size (MathJax paints with currentColor).
+          const node = run.svg.cloneNode(true);
+          for (const [key, value] of Object.entries({
+            x: x + run.x, y: y - (run.height - run.depth), width: run.width, height: run.height,
+            'aria-hidden': 'true', focusable: 'false', 'pointer-events': 'none',
+          })) node.setAttribute(key, value);
+          node.style.verticalAlign = '';
+          node.style.color = color;
+          group.append(node);
+          continue;
+        }
+        if (!run.value) continue;
+        const node = svgElement('text', { x: x + run.x, y, fill: color, 'pointer-events': 'none' });
+        node.style.font = font;
+        node.style.whiteSpace = 'pre';
+        node.textContent = run.value;
+        group.append(node);
+      }
     }
     fragment.append(group);
+    return group;
   }
 
   function showHandles(id, geometry) {
@@ -364,6 +806,7 @@ export function createAnnotationLayer(container, {
         },
       });
       editor.element.dataset.annotationId = item.id;
+      editor.element.setAttribute('role', 'group');
       editor.element.style.touchAction = 'none';
       entry = { frame, editor };
       textViews.set(item.id, entry);
@@ -401,8 +844,11 @@ export function createAnnotationLayer(container, {
   function render() {
     if (disposed) return;
     const panes = paneMap();
-    const items = annotations.list();
-    if (selectedId !== draft?.id && !items.some(item => item.id === selectedId)) selectedId = null;
+    const items = annotations.list().map(item => placeLabel(item, panes)).filter(Boolean);
+    if (selectedId !== draft?.id && !items.some(item => item.id === selectedId)) {
+      selectedId = null;
+      propertiesDismissed = false;
+    }
     if (draft) items.push(draft);
     const preview = gesture?.preview;
     if (preview) {
@@ -411,19 +857,24 @@ export function createAnnotationLayer(container, {
       else items[index] = preview;
     }
     root.setAttribute('aria-label', translate('annotate.layer'));
-    measure.font = LABEL_FONT;
+    const arranged = arrange(items, panes);
+    shownItems = new Map(arranged.filter(item => item.id).map(item => [item.id, item]));
     const defs = svgElement('defs');
     const fragment = doc.createDocumentFragment();
     const clips = new Map();
     const visibleText = new Set();
     let selectedHandles = [];
-    for (const item of items) {
-      const geometry = describe(item, panes, measure, valueAt);
-      if (!geometry) continue;
+    let selected = [];
+    arranged.forEach((item, index) => {
+      const isPreview = preview !== undefined && items[index] === preview;
+      const geometry = describe(item, panes, measure, valueAt, typeset);
+      if (!geometry) return;
+      const isSelected = tool === 'select' && item.id === selectedId;
       if (item.kind === 'text') {
         visibleText.add(item.id);
         showText(item, geometry, visibleText.size);
-        continue;
+        if (isSelected) selected = [item, geometry];
+        return;
       }
       const clipKey = geometry.frames.map(frame => frame.index).join(',');
       if (!clips.has(clipKey)) {
@@ -434,15 +885,24 @@ export function createAnnotationLayer(container, {
         defs.append(clip);
         clips.set(clipKey, id);
       }
-      showVector(item, geometry, clips.get(clipKey), fragment, item === preview);
-      if (tool === 'select' && item.id === selectedId) selectedHandles = showHandles(item.id, geometry);
-    }
+      const vector = showVector(item, geometry, clips.get(clipKey), fragment, isPreview);
+      if (isSelected) {
+        selectedHandles = showHandles(item.id, geometry);
+        selected = [item, geometry, vector];
+      }
+    });
     svg.replaceChildren(defs, fragment);
     handles.replaceChildren(...selectedHandles);
+    showSelection(...selected);
     for (const id of textViews.keys()) {
       if (!visibleText.has(id)) removeTextView(id);
     }
     positionOverride(panes);
+  }
+
+  /** Items with the stacked scope labels at their place (sizes as drawn now). */
+  function arrange(items, panes) {
+    return stackLabels(items, panes, item => describe(item, panes, measure, valueAt, typeset)?.label);
   }
 
   function finishOverride(commit) {
@@ -505,31 +965,41 @@ export function createAnnotationLayer(container, {
   }
 
   function pointerDown(event) {
-    if (event.button !== 0 || !event.isPrimary || gesture || event.target.closest('input, textarea')) return;
+    if (event.button !== 0 || !event.isPrimary || gesture || properties.contains(event.target) ||
+      event.target.closest('input, textarea')) return;
     const target = targetAt(event);
     const id = target?.dataset.annotationId;
     const handle = target?.dataset.annotationHandle;
+    const point = layerPoint(event);
+    // The host's own controls first (a pane legend opens its settings, it is not drawn on).
+    if (isReserved?.(point)) return;
     // Moving focus out of an editor can commit a change and replace the SVG nodes.
     if (root.contains(doc.activeElement)) doc.activeElement.blur();
-    const point = layerPoint(event);
     const panes = paneMap();
     if (tool === 'select') {
-      const item = id && annotations.get(id);
+      // As drawn: a stacked label is moved from where it is shown, not from its stored fallback.
+      const item = id && (shownItems.get(id) ?? placeLabel(annotations.get(id), panes));
       if (!item) return;
       gesture = { pointer: event.pointerId, start: point, item, handle };
       // Keep the clicked nodes mounted so the browser can dispatch a native double-click.
+      const geometry = describe(item, panes, measure, valueAt, typeset);
       if (selectedId !== id) {
         selectedId = id;
         for (const [textId, { editor }] of textViews) {
           editor.element.style.outline = textId === id ? `1px solid ${ACCENT}` : '';
         }
-        const geometry = describe(item, panes, measure, valueAt);
         handles.replaceChildren(...(geometry?.handles ? showHandles(id, geometry) : []));
+      }
+      propertiesDismissed = false;
+      if (geometry) {
+        const vector = [...svg.children].find(node => node.dataset.annotationId === id);
+        showSelection(item, geometry, vector);
+        selection.focus.focus({ preventScroll: true });
       }
     } else {
       const pane = paneUnder(panes, point);
       if (!pane) return;
-      const from = tool === 'arrow' || tool === 'rect' ? anchored(point, pane, valueAt) : null;
+      const from = tool === 'arrow' || BOXED.has(tool) ? anchored(point, pane, valueAt) : null;
       gesture = { pointer: event.pointerId, start: point, pane: pane.index, tool, from };
       root.setPointerCapture(event.pointerId);
     }
@@ -557,14 +1027,21 @@ export function createAnnotationLayer(container, {
       }
     } else if (handle) {
       const pane = paneUnder(panes, point) ?? panes.get(item[handle].pane);
-      if (pane) gesture.preview = { ...item, [handle]: anchored(point, pane, valueAt) };
+      // Shift keeps an ellipse round while one corner is dragged.
+      const square = item.kind === 'ellipse' && event.shiftKey &&
+        squareCorner(item[handle === 'from' ? 'to' : 'from'], point, panes);
+      if (square) gesture.preview = { ...item, [handle]: square };
+      else if (pane) gesture.preview = { ...item, [handle]: anchored(point, pane, valueAt) };
     } else if (item) {
       gesture.preview = moveItem(item, dx, dy, panes);
     } else if (from) {
       const pane = paneUnder(panes, point) ?? panes.get(gesture.pane);
-      if (pane && anchorToPoint(from, panes.get(from.pane))) gesture.preview = {
-        kind: creating, from, to: anchored(point, pane, valueAt), color: COLOR, width: WIDTH,
-      };
+      if (pane && anchorToPoint(from, panes.get(from.pane))) {
+        // Shift while drawing an ellipse: a circle.
+        const to = (creating === 'ellipse' && event.shiftKey && squareCorner(from, point, panes)) ||
+          anchored(point, pane, valueAt);
+        gesture.preview = { kind: creating, from, to, color: COLOR, width: WIDTH };
+      }
     }
   }
 
@@ -625,14 +1102,25 @@ export function createAnnotationLayer(container, {
   }
 
   function keyDown(event) {
-    if (activeLayers.get(doc) !== root || event.defaultPrevented || shouldIgnoreGlobalKey(event)) return;
+    if (activeLayers.get(doc) !== root || event.defaultPrevented) return;
     const key = event.key.toLowerCase();
+    const barEscape = key === 'escape' && properties.contains(event.target) &&
+      !event.isComposing && event.keyCode !== 229;
+    const colorPicker = event.target.type === 'color' && properties.contains(event.target);
+    const keyContext = colorPicker ? { key: event.key, keyCode: event.keyCode, isComposing: event.isComposing } : event;
+    if (!barEscape && shouldIgnoreGlobalKey(keyContext)) return;
     const undo = (event.ctrlKey || event.metaKey) && key === 'z' && !event.shiftKey;
     const redo = ((event.ctrlKey || event.metaKey) && key === 'z' && event.shiftKey) ||
       (event.ctrlKey && key === 'y');
     if (key === 'escape' && gesture) {
       cancelGesture();
       render();
+    } else if (key === 'escape' && !properties.hidden) {
+      const input = properties.querySelector('input[type=number]:focus');
+      if (input) input.value = input.dataset.saved;
+      propertiesDismissed = true;
+      properties.hidden = true;
+      selection.focus.focus({ preventScroll: true });
     } else if (undo || redo) {
       if (!(undo ? annotations.undo() : annotations.redo())) return;
     } else if ((key === 'delete' || key === 'backspace') && selectedId) {
@@ -643,16 +1131,36 @@ export function createAnnotationLayer(container, {
     event.preventDefault();
   }
 
+  function activateOnPointer(event) {
+    activate();
+    if (event.button === 0 && event.isPrimary && tool === 'select' && selectedId && !root.contains(event.target)) {
+      selectedId = null;
+      propertiesDismissed = false;
+      render();
+    }
+  }
+
+  // The scope canvas is a sibling, so a wheel event on a control cannot bubble to it.
+  function wheelOnProperties(event) {
+    const surface = doc.elementsFromPoint(event.clientX, event.clientY).find(element =>
+      element !== container && container.contains(element) && !root.contains(element));
+    const consumed = surface && !surface.dispatchEvent(new view.WheelEvent('wheel', event));
+    if (consumed || event.target.type === 'number') event.preventDefault();
+    event.stopPropagation();
+  }
+
   // Listen on the document until capture starts, so a drag can leave a thin hit shape.
-  container.addEventListener('pointerdown', activate, true);
+  container.addEventListener('pointerdown', activateOnPointer, true);
+  root.addEventListener('focusin', activate);
   root.addEventListener('pointerdown', pointerDown);
+  properties.addEventListener('wheel', wheelOnProperties, { passive: false });
   doc.addEventListener('pointermove', pointerMove, true);
   doc.addEventListener('pointerup', pointerUp, true);
   doc.addEventListener('pointercancel', pointerCancel, true);
   root.addEventListener('lostpointercapture', pointerCancel);
   root.addEventListener('dblclick', doubleClick);
   doc.addEventListener('keydown', keyDown);
-  doc.fonts?.addEventListener('loadingdone', render);
+  doc.fonts?.addEventListener('loadingdone', fontsLoaded);
   const unsubscribe = annotations.subscribe(() => {
     cancelGesture();
     render();
@@ -675,22 +1183,34 @@ export function createAnnotationLayer(container, {
     async drawToCanvas(ctx, scale = 1) {
       if (!(Number.isFinite(scale) && scale > 0)) throw new TypeError('annotate: invalid scale');
       const panes = paneMap();
-      const items = annotations.list();
-      const fonts = new Set();
+      const items = annotations.list().map(item => placeLabel(item, panes)).filter(Boolean);
+      const fonts = new Map();
       for (const item of items) {
         const pane = panes.get(item.at?.pane);
         if (pane && (item.kind === 'divlabel' || item.kind === 'scopelabel')) {
           const text = labelText(item, pane);
-          if (text) fonts.add(text);
+          const font = labelFont(fontSizeOf(item));
+          if (text) fonts.set(font, (fonts.get(font) ?? '') + text);
         }
       }
-      await Promise.all([...fonts].map(text => doc.fonts?.load(LABEL_FONT, text).catch(() => {})));
+      await Promise.all([...fonts].map(([font, text]) => doc.fonts?.load(font, text).catch(() => {})));
+      exSizes.clear(); // the fonts may have changed since the screen was drawn
+      // Typeset every formula of the scope labels first, so the picture never shows raw "$..$".
+      const formulas = items.filter(item => item.kind === 'scopelabel').flatMap(item =>
+        parseMath(labelText(item, panes.get(item.at.pane))).filter(s => s.type !== 'text').map(s => s.value));
+      await Promise.all(formulas.map(inlineSvg));
 
-      measure.font = LABEL_FONT;
       const textBoxes = [];
-      for (const item of items) {
-        const geometry = describe(item, panes, measure, valueAt);
+      for (const item of arrange(items, panes)) {
+        const geometry = describe(item, panes, measure, valueAt, typeset);
         if (!geometry) continue;
+        // Formula images at the export resolution, ready before the synchronous drawing below.
+        const images = new Map();
+        for (const run of geometry.label?.runs ?? []) {
+          if (run.type === 'math') {
+            images.set(run, await inlineImage(run.tex, run.width * scale, run.height * scale, geometry.label.color));
+          }
+        }
         const clip = new view.Path2D(geometry.frames.map(frame => rectPath(frame.rect)).join(' '));
         if (item.kind === 'text') {
           textBoxes.push({ box: { ...deserialize(item.box), ...geometry.at }, clip });
@@ -717,12 +1237,17 @@ export function createAnnotationLayer(container, {
             }
           }
           if (geometry.label) {
-            const { text, x, y, color } = geometry.label;
-            ctx.font = LABEL_FONT;
+            const { runs, x, y, color, font } = geometry.label;
+            ctx.font = font;
             ctx.textAlign = 'left';
             ctx.textBaseline = 'alphabetic';
             ctx.fillStyle = color;
-            ctx.fillText(text, x, y);
+            for (const run of runs) {
+              const image = images.get(run);
+              if (image) ctx.drawImage(image, x + run.x, y - (run.height - run.depth), run.width, run.height);
+              else if (run.type === 'math') ctx.fillText(rawMath({ type: 'inline', value: run.tex }), x + run.x, y);
+              else ctx.fillText(run.value, x + run.x, y);
+            }
           }
         } finally {
           ctx.restore();
@@ -745,12 +1270,13 @@ export function createAnnotationLayer(container, {
       unsubscribe();
       cancelGesture();
       finishOverride(false);
-      container.removeEventListener('pointerdown', activate, true);
+      resize.disconnect();
+      container.removeEventListener('pointerdown', activateOnPointer, true);
       doc.removeEventListener('pointermove', pointerMove, true);
       doc.removeEventListener('pointerup', pointerUp, true);
       doc.removeEventListener('pointercancel', pointerCancel, true);
       doc.removeEventListener('keydown', keyDown);
-      doc.fonts?.removeEventListener('loadingdone', render);
+      doc.fonts?.removeEventListener('loadingdone', fontsLoaded);
       if (activeLayers.get(doc) === root) activeLayers.delete(doc);
       for (const id of textViews.keys()) removeTextView(id);
       root.remove();

@@ -1,0 +1,720 @@
+// Presets and sessions: JSON files the user saves and loads. DOM-free except downloadJson and
+// readJsonFile, which only touch browser APIs when called (the module imports in jsc).
+//
+// The UI calls them "display preset" and "LNB session".
+// Preset  (name.preset.json, last one also in localStorage "oahu.preset"): look and feel that
+//         travels between files and computers.
+//   { schema: "oahu.preset/1", name, language: "en"|"ko"|null,
+//     traces: { C1: { color: "#RRGGBB", lineWidth } }, defaultLayout: "4x1"|null,
+//     legendFontSize?: 8..24 }
+//   legendFontSize: font size (px) of the pane legends; only written when set.
+// Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
+//   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
+//     grid: {rows, cols}, paneOf, visible, colors, lineWidths, frames: {name: {center, perDiv}},
+//     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
+//     legendFontSize, annotations, plot3d }
+//   zeroLevels: the panes that show their traces' zero levels (ascending pane indices).
+//   legendCorners: where each pane's legend is: "tl" | "tr" | "bl" | "br" (a pane not listed has
+//   it top right); legendFontSize: as in the preset.
+//   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
+//
+// validatePreset/validateSession never throw on user data. They return
+//   { ok, errors, warnings, value }
+// errors are fatal (value is null): the file is not this kind of Oahu file. warnings are fields
+// that were invalid and dropped; value is still usable. In both lists an issue is
+//   { code, path, value, expected? }  (value is a short string for messages; see issueMessage).
+// null in a value means "not set: keep what the app has". Unknown fields (from newer versions of
+// the same schema) are kept so that loading and saving again does not lose them.
+
+import { fromFile } from './lnb.js';
+import { parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_FONT_RANGE } from './layout.js';
+
+export const PRESET_SCHEMA = 'oahu.preset/1';
+export const SESSION_SCHEMA = 'oahu.session/1';
+export const PRESET_STORAGE_KEY = 'oahu.preset';
+export const LANGUAGES = ['en', 'ko'];
+export const DEFAULT_LINE_WIDTH = 1;
+export const LINE_WIDTH_RANGE = { min: 0.25, max: 16 };
+/** Largest rows or cols accepted in a layout. */
+export const MAX_GRID = 16;
+/** readJsonFile refuses larger files (someone may pick a 1 GB notebook by mistake). */
+export const MAX_JSON_BYTES = 16 * 1024 * 1024;
+/** fileFingerprint hashes this many bytes at each end of the file. */
+export const FINGERPRINT_EDGE = 1024 * 1024;
+
+const SCHEMA_VERSION = { preset: 1, session: 1 };
+
+export const I18N = {
+  en: {
+    'preset.issue.not-json': 'The file is not valid JSON.',
+    'preset.issue.too-large': 'The file is too large ({value} bytes) to be a display preset or an LNB session.',
+    'preset.issue.read-failed': 'The file could not be read.',
+    'preset.issue.not-object': 'The file does not contain an O‘ahu display preset or LNB session.',
+    'preset.issue.no-schema': 'The file has no "schema" field, so it is not an O‘ahu display preset or LNB session.',
+    'preset.issue.wrong-kind': 'This is an O‘ahu {value} file, not a {expected} file.',
+    'preset.issue.newer-version': 'This file was saved by a newer version of O‘ahu ({value}). Reload the page to get the latest version.',
+    'preset.issue.unknown-schema': 'Unknown file type ("{value}").',
+    'preset.issue.invalid-value': 'Ignored an invalid value at {path}.',
+    'preset.kind.preset': 'display preset',
+    'preset.kind.session': 'LNB session',
+    'preset.session.different': 'This LNB session was saved for a different file. Only traces with the same names are restored.',
+    'preset.session.unknown': 'Could not confirm that this LNB session belongs to the open file.',
+    'preset.session.savedFor': 'It was saved for {name}.',
+  },
+  ko: {
+    'preset.issue.not-json': '올바른 JSON 파일이 아닙니다.',
+    'preset.issue.too-large': '파일이 너무 커서({value}바이트) 표시 프리셋이나 LNB 세션 파일일 수 없습니다.',
+    'preset.issue.read-failed': '파일을 읽을 수 없습니다.',
+    'preset.issue.not-object': 'O‘ahu 표시 프리셋이나 LNB 세션이 들어 있지 않은 파일입니다.',
+    'preset.issue.no-schema': '"schema" 항목이 없어 O‘ahu 표시 프리셋이나 LNB 세션 파일이 아닙니다.',
+    'preset.issue.wrong-kind': '이 파일은 O‘ahu {value} 파일이며 {expected} 파일이 아닙니다.',
+    'preset.issue.newer-version': '더 새로운 버전의 O‘ahu에서 저장한 파일입니다({value}). 페이지를 새로 고쳐 최신 버전을 받으세요.',
+    'preset.issue.unknown-schema': '알 수 없는 파일 형식입니다("{value}").',
+    'preset.issue.invalid-value': '{path}의 잘못된 값을 무시했습니다.',
+    'preset.kind.preset': '표시 프리셋',
+    'preset.kind.session': 'LNB 세션',
+    'preset.session.different': '이 LNB 세션은 다른 파일에서 저장되었습니다. 이름이 같은 트레이스만 복원합니다.',
+    'preset.session.unknown': '이 LNB 세션이 지금 연 파일의 것인지 확인할 수 없습니다.',
+    'preset.session.savedFor': '저장한 파일: {name}',
+  },
+};
+
+const fill = (text, vars) =>
+  text.replace(/\{(\w+)\}/g, (m, k) => (vars?.[k] === undefined ? m : String(vars[k])));
+const englishT = (key, vars) => fill(I18N.en[key] ?? key, vars);
+
+/** User-facing text for an issue from validate*() or readJsonFile(). */
+export function issueMessage(issue, t = englishT) {
+  if (issue.code === 'wrong-kind') {
+    return t('preset.issue.wrong-kind', {
+      value: t(`preset.kind.${issue.value}`),
+      expected: t(`preset.kind.${issue.expected}`),
+    });
+  }
+  return t(`preset.issue.${issue.code}`, { path: issue.path, value: issue.value });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small validators
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Short printable form of an offending value, for messages. Never throws: JSON.parse accepts
+ * arrays nested 100 000 deep, which overflow the stack in JSON.stringify and String alike.
+ */
+function brief(v) {
+  let s;
+  try {
+    s = typeof v === 'string' ? v : String(JSON.stringify(v) ?? v);
+  } catch {
+    s = Array.isArray(v) ? '[...]' : typeof v;
+  }
+  return s.length > 60 ? `${s.slice(0, 57)}...` : s;
+}
+
+function issue(code, path, value, expected) {
+  const out = { code, path, value: brief(value) };
+  if (expected !== undefined) out.expected = expected;
+  return out;
+}
+
+/** Trace names come from .trc file names; refuse control characters and "__proto__". */
+function isTraceName(name) {
+  return typeof name === 'string' && /^[^\x00-\x1f\x7f]{1,64}$/.test(name) && name !== '__proto__';
+}
+
+/** Own fields of `src` that the validator does not know, kept for newer versions. */
+function extras(src, known) {
+  const out = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (!known.includes(k) && k !== '__proto__') out[k] = v;
+  }
+  return out;
+}
+
+/** "#abc", "AABBCC", " #1d966b " -> "#RRGGBB" (upper case); anything else -> null. */
+export function normalizeColor(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value.trim());
+  if (!m) return null;
+  const hex = m[1].length === 3 ? m[1].replace(/./g, (c) => c + c) : m[1];
+  return `#${hex.toUpperCase()}`;
+}
+
+function lineWidthOf(v) {
+  return typeof v === 'number' && v >= LINE_WIDTH_RANGE.min && v <= LINE_WIDTH_RANGE.max ? v : null;
+}
+
+function gridOf(v) {
+  const ok = (n) => Number.isInteger(n) && n >= 1 && n <= MAX_GRID;
+  return isObject(v) && ok(v.rows) && ok(v.cols) ? { rows: v.rows, cols: v.cols } : null;
+}
+
+/** "4x1", "4X1", "4×1", " 04x1 " -> "4x1"; null when not a grid within MAX_GRID. */
+function layoutOf(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().toLowerCase().replace('×', 'x');
+  if (!/^\d{1,2}x\d{1,2}$/.test(s)) return null;
+  const g = gridOf(parsePreset(s));
+  return g && `${g.rows}x${g.cols}`;
+}
+
+const isSize = (v) => Number.isSafeInteger(v) && v >= 0;
+
+/** Pane legend font sizes (px) and corners (layout.js). */
+export { LEGEND_CORNERS, LEGEND_FONT_RANGE };
+
+function legendFontSizeOf(v) {
+  return Number.isInteger(v) && v >= LEGEND_FONT_RANGE.min && v <= LEGEND_FONT_RANGE.max ? v : null;
+}
+
+/** 64 hex digits (SHA-256), lower case; null otherwise. */
+function fingerprintOf(v) {
+  return typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v.trim()) ? v.trim().toLowerCase() : null;
+}
+
+/**
+ * Check the schema field. Returns null when `obj` is a `kind` file of the version this code
+ * reads, otherwise the fatal result.
+ */
+function checkSchema(obj, kind) {
+  const fatal = (i) => ({ ok: false, errors: [i], warnings: [], value: null });
+  if (!isObject(obj)) return fatal(issue('not-object', '', obj));
+  if (typeof obj.schema !== 'string') return fatal(issue('no-schema', 'schema', obj.schema));
+  const m = /^oahu\.([a-z]+)\/(\d+)$/.exec(obj.schema.trim());
+  const expected = `oahu.${kind}/${SCHEMA_VERSION[kind]}`;
+  if (!m) return fatal(issue('unknown-schema', 'schema', obj.schema, expected));
+  if (m[1] !== kind) {
+    return fatal(Object.hasOwn(SCHEMA_VERSION, m[1]) ? issue('wrong-kind', 'schema', m[1], kind)
+      : issue('unknown-schema', 'schema', obj.schema, expected));
+  }
+  const version = Number(m[2]);
+  if (version > SCHEMA_VERSION[kind]) return fatal(issue('newer-version', 'schema', obj.schema, expected));
+  if (version !== SCHEMA_VERSION[kind]) return fatal(issue('unknown-schema', 'schema', obj.schema, expected));
+  return null;
+}
+
+/**
+ * Normalise a {traceName: value} map. Missing -> {}; entries for which `of(value, name)` returns
+ * null are dropped with a warning.
+ */
+function traceMap(src, path, warn, of) {
+  const out = {};
+  if (src === undefined || src === null) return out;
+  if (!isObject(src)) {
+    warn(path, src);
+    return out;
+  }
+  for (const [name, v] of Object.entries(src)) {
+    if (!isTraceName(name)) {
+      warn(path, name);
+      continue;
+    }
+    const value = of(v, name);
+    if (value === null) warn(`${path}.${name}`, v);
+    else out[name] = value;
+  }
+  return out;
+}
+
+/** Collects warnings; `optional(path, v, of)` keeps a missing field as null without a warning. */
+function warner() {
+  const warnings = [];
+  const warn = (path, v) => warnings.push(issue('invalid-value', path, v));
+  const optional = (path, v, of) => {
+    if (v === undefined || v === null) return null;
+    const out = of(v);
+    if (out === null) warn(path, v);
+    return out;
+  };
+  return { warnings, warn, optional };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preset
+
+const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize'];
+const PRESET_TRACE_KEYS = ['color', 'lineWidth'];
+
+/**
+ * Validate and normalise a parsed preset file.
+ * @returns {{ok:boolean, errors:Object[], warnings:Object[], value:Object|null}}
+ */
+export function validatePreset(obj) {
+  const fatal = checkSchema(obj, 'preset');
+  if (fatal) return fatal;
+  const { warnings, warn, optional } = warner();
+
+  let name = '';
+  if (typeof obj.name === 'string') name = obj.name.trim().slice(0, 200);
+  else if (obj.name !== undefined && obj.name !== null) warn('name', obj.name);
+
+  const traces = traceMap(obj.traces, 'traces', warn, (entry, n) => {
+    if (!isObject(entry)) return null;
+    const out = {};
+    const color = optional(`traces.${n}.color`, entry.color, normalizeColor);
+    const lineWidth = optional(`traces.${n}.lineWidth`, entry.lineWidth, lineWidthOf);
+    if (color) out.color = color;
+    if (lineWidth) out.lineWidth = lineWidth;
+    return { ...out, ...extras(entry, PRESET_TRACE_KEYS) };
+  });
+
+  const legendFontSize = optional('legendFontSize', obj.legendFontSize, legendFontSizeOf);
+  const value = {
+    schema: PRESET_SCHEMA,
+    name,
+    language: optional('language', obj.language, (v) => (LANGUAGES.includes(v) ? v : null)),
+    traces,
+    defaultLayout: optional('defaultLayout', obj.defaultLayout, layoutOf),
+    ...(legendFontSize !== null ? { legendFontSize } : {}),
+    ...extras(obj, PRESET_KEYS),
+  };
+  return { ok: true, errors: [], warnings, value };
+}
+
+/**
+ * Build a preset from the scope view state (js/scope.js: state.color, optional state.lineWidth,
+ * state.grid, state.legendFontSize). With `base` (a validated preset, e.g. the one loaded earlier), its traces that are
+ * not in this file and its unknown fields are kept, so one lab preset can grow across notebooks.
+ * @param {Object} state           scope state
+ * @param {string} lang            UI language ('en' | 'ko')
+ * @param {{name?: string, base?: Object}} [o]
+ */
+export function presetFromState(state, lang, o = {}) {
+  const base = o.base ?? null;
+  const traces = {};
+  for (const [n, entry] of Object.entries(base?.traces ?? {})) traces[n] = entry;
+  for (const [n, c] of Object.entries(state.color ?? {})) {
+    if (!isTraceName(n)) continue;
+    const prev = traces[n] ?? {};
+    traces[n] = {
+      color: normalizeColor(c) ?? prev.color,
+      lineWidth: lineWidthOf(state.lineWidth?.[n]) ?? prev.lineWidth ?? DEFAULT_LINE_WIDTH,
+      ...extras(prev, PRESET_TRACE_KEYS),
+    };
+  }
+  const grid = gridOf(state.grid);
+  return validatePreset({
+    ...(base ?? {}),
+    schema: PRESET_SCHEMA,
+    name: o.name ?? base?.name ?? '',
+    language: lang,
+    traces,
+    defaultLayout: grid ? `${grid.rows}x${grid.cols}` : null,
+    legendFontSize: legendFontSizeOf(state.legendFontSize) ?? base?.legendFontSize ?? null,
+  }).value;
+}
+
+/**
+ * Patch for the scope state that applies a validated preset: colours and line widths of the
+ * traces in the open file, the pane legends' font size, and (unless o.layout is false) the default
+ * layout, with traces moved off panes that no longer exist. Does not modify `state`.
+ * preset.language (null = keep) is for the caller to pass to setLanguage.
+ * @returns {{color:Object, lineWidth:Object, legendFontSize?:number, grid?:{rows:number,cols:number},
+ *            paneOf?:Object}}
+ */
+export function applyPreset(preset, state, o = {}) {
+  const color = { ...(state.color ?? {}) };
+  const lineWidth = { ...(state.lineWidth ?? {}) };
+  for (const [n, entry] of Object.entries(preset.traces ?? {})) {
+    if (!Object.hasOwn(color, n)) continue;   // trace not in this file
+    if (entry.color) color[n] = entry.color;
+    if (entry.lineWidth) lineWidth[n] = entry.lineWidth;
+  }
+  const patch = { color, lineWidth };
+  if (legendFontSizeOf(preset.legendFontSize) !== null) patch.legendFontSize = preset.legendFontSize;
+  if (o.layout !== false && preset.defaultLayout) {
+    const grid = parsePreset(preset.defaultLayout);
+    patch.grid = grid;
+    patch.paneOf = reassignPanes(state.paneOf ?? {}, grid.rows * grid.cols);
+  }
+  return patch;
+}
+
+/** localStorage, or null where it is missing (jsc) or blocked (privacy settings throw on access). */
+function storageOf(storage) {
+  try {
+    return storage === undefined ? globalThis.localStorage ?? null : storage;
+  } catch {
+    return null;
+  }
+}
+
+/** Remember `preset` as the last one used. Returns false when storage is unavailable or full. */
+export function saveLastPreset(preset, storage) {
+  const s = storageOf(storage);
+  if (!s) return false;
+  try {
+    s.setItem(PRESET_STORAGE_KEY, JSON.stringify(preset));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The last preset saved with saveLastPreset, validated; null when absent, unreadable or invalid. */
+export function loadLastPreset(storage) {
+  const s = storageOf(storage);
+  if (!s) return null;
+  try {
+    const text = s.getItem(PRESET_STORAGE_KEY);
+    return text ? validatePreset(JSON.parse(text)).value : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session
+
+const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
+  'lineWidths', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendFontSize', 'annotations', 'plot3d'];
+const FILE_KEYS = ['name', 'size', 'fingerprint'];
+
+function fileOf(v, optional) {
+  if (!isObject(v)) return null;
+  return {
+    name: optional('file.name', v.name, (x) => (typeof x === 'string' ? x : null)),
+    size: optional('file.size', v.size, (x) => (isSize(x) ? x : null)),
+    fingerprint: optional('file.fingerprint', v.fingerprint, fingerprintOf),
+    ...extras(v, FILE_KEYS),
+  };
+}
+
+function sessionGridOf(v) {
+  const g = gridOf(v);
+  return g && { ...g, ...extras(v, ['rows', 'cols']) };
+}
+
+function frameOf(v) {
+  if (!isObject(v) || !Number.isFinite(v.center) || !(Number.isFinite(v.perDiv) && v.perDiv > 0)) return null;
+  return { center: v.center, perDiv: v.perDiv, ...extras(v, ['center', 'perDiv']) };
+}
+
+/** Pane indices, ascending and without duplicates; null when not an array of valid indices. */
+function panesOf(v) {
+  if (!Array.isArray(v) || !v.every((p) => Number.isInteger(p) && p >= 0 && p < MAX_GRID * MAX_GRID)) return null;
+  return [...new Set(v)].sort((a, b) => a - b);
+}
+
+/**
+ * {pane index: corner} of the pane legends; entries with a bad index or corner are dropped with a
+ * warning. null when not an object.
+ */
+function cornersOf(v, warn) {
+  if (!isObject(v)) return null;
+  const out = {};
+  for (const [k, corner] of Object.entries(v)) {
+    const p = /^\d{1,3}$/.test(k) ? Number(k) : NaN;
+    if (p < MAX_GRID * MAX_GRID && LEGEND_CORNERS.includes(corner)) out[p] = corner;
+    else warn(`legendCorners.${k}`, corner);
+  }
+  return out;
+}
+
+function viewOf(v) {
+  if (!isObject(v) || !Number.isFinite(v.tStart) || !Number.isFinite(v.tEnd) || !(v.tEnd > v.tStart)) return null;
+  return { tStart: v.tStart, tEnd: v.tEnd, ...extras(v, ['tStart', 'tEnd']) };
+}
+
+/**
+ * Validate and normalise a parsed session file. annotations and plot3d are passed through as-is
+ * (null when missing); their owners validate them.
+ * @returns {{ok:boolean, errors:Object[], warnings:Object[], value:Object|null}}
+ */
+export function validateSession(obj) {
+  const fatal = checkSchema(obj, 'session');
+  if (fatal) return fatal;
+  const { warnings, warn, optional } = warner();
+  const value = {
+    schema: SESSION_SCHEMA,
+    createdWith: optional('createdWith', obj.createdWith,
+      (v) => (typeof v === 'string' && v.length <= 200 ? v : null)),
+    file: optional('file', obj.file, (v) => fileOf(v, optional)),
+    grid: optional('grid', obj.grid, sessionGridOf),
+    // -1 = not on a grid (layout.js reassignPanes keeps negative panes).
+    paneOf: traceMap(obj.paneOf, 'paneOf', warn,
+      (v) => (Number.isInteger(v) && v >= -1 && v < MAX_GRID * MAX_GRID ? v : null)),
+    visible: traceMap(obj.visible, 'visible', warn, (v) => (typeof v === 'boolean' ? v : null)),
+    colors: traceMap(obj.colors, 'colors', warn, normalizeColor),
+    lineWidths: traceMap(obj.lineWidths, 'lineWidths', warn, lineWidthOf),
+    frames: traceMap(obj.frames, 'frames', warn, frameOf),
+    view: optional('view', obj.view, viewOf),
+    zeroLevels: optional('zeroLevels', obj.zeroLevels, panesOf),
+    legendCorners: optional('legendCorners', obj.legendCorners, (v) => cornersOf(v, warn)),
+    legendFontSize: optional('legendFontSize', obj.legendFontSize, legendFontSizeOf),
+    annotations: obj.annotations ?? null,
+    plot3d: obj.plot3d ?? null,
+    ...extras(obj, SESSION_KEYS),
+  };
+  return { ok: true, errors: [], warnings, value };
+}
+
+/**
+ * Build a session from the scope view state (js/scope.js: grid, paneOf, visible, color,
+ * optional lineWidth, frame, view, zeroLevels, legendCorners, legendFontSize).
+ * @param {Object} state
+ * @param {Object} [o]
+ * @param {{name:string, size:number, fingerprint?:string|null}} [o.file]  the open notebook
+ * @param {*} [o.annotations]  JSON from the annotation layer
+ * @param {*} [o.plot3d]       JSON camera states of the 3D panes
+ * @param {string} [o.version] app version for createdWith
+ * @param {Object} [o.base]    a validated session loaded earlier: its unknown fields are kept
+ */
+export function sessionFromState(state, o = {}) {
+  const frames = {};
+  for (const [n, f] of Object.entries(state.frame ?? {})) {
+    if (f) frames[n] = { center: f.center, perDiv: f.perDiv };
+  }
+  return validateSession({
+    ...(o.base ?? {}),
+    schema: SESSION_SCHEMA,
+    createdWith: `oahu ${o.version || 'dev'}`,
+    file: o.file ? { name: o.file.name, size: o.file.size, fingerprint: o.file.fingerprint ?? null } : null,
+    grid: state.grid ?? null,
+    paneOf: state.paneOf ?? {},
+    visible: state.visible ?? {},
+    colors: state.color ?? {},
+    lineWidths: state.lineWidth ?? {},
+    frames,
+    view: state.view ? { tStart: state.view.tStart, tEnd: state.view.tEnd } : null,
+    zeroLevels: Array.isArray(state.zeroLevels) ? [...state.zeroLevels] : null,
+    legendCorners: isObject(state.legendCorners) ? { ...state.legendCorners } : null,
+    legendFontSize: legendFontSizeOf(state.legendFontSize),
+    annotations: o.annotations ?? null,
+    plot3d: o.plot3d ?? null,
+  }).value;
+}
+
+/**
+ * Patch for the scope state that restores a validated session onto the open file. Only traces
+ * present in the file (keys of state.color) are touched; traces on panes beyond the grid move to
+ * the last pane. Does not modify `state`. session.annotations and session.plot3d are for their
+ * owners. Newly visible traces still have to be loaded by the caller (scope setVisible).
+ */
+export function applySession(session, state) {
+  const inFile = (map) => Object.fromEntries(
+    Object.entries(map ?? {}).filter(([n]) => Object.hasOwn(state.color ?? {}, n)));
+  const grid = session.grid ? { rows: session.grid.rows, cols: session.grid.cols } : state.grid;
+  const patch = {
+    paneOf: { ...(state.paneOf ?? {}), ...inFile(session.paneOf) },
+    visible: { ...(state.visible ?? {}), ...inFile(session.visible) },
+    color: { ...(state.color ?? {}), ...inFile(session.colors) },
+    lineWidth: { ...(state.lineWidth ?? {}), ...inFile(session.lineWidths) },
+    frame: { ...(state.frame ?? {}), ...inFile(session.frames) },
+  };
+  if (grid) patch.paneOf = reassignPanes(patch.paneOf, grid.rows * grid.cols);
+  if (session.grid) patch.grid = grid;
+  if (session.view) patch.view = { tStart: session.view.tStart, tEnd: session.view.tEnd };
+  // Zero levels of panes the grid has (a session without them keeps the current ones).
+  const count = grid ? grid.rows * grid.cols : Infinity;
+  if (session.zeroLevels) patch.zeroLevels = session.zeroLevels.filter((p) => p < count);
+  // Legend corners of panes the grid has; the panes not listed have theirs top right.
+  if (session.legendCorners) {
+    patch.legendCorners = Object.fromEntries(Object.entries(session.legendCorners).filter(([p]) => Number(p) < count));
+  }
+  if (session.legendFontSize) patch.legendFontSize = session.legendFontSize;
+  return patch;
+}
+
+/**
+ * Does a session belong to the open file? The fingerprint decides (a renamed copy still matches);
+ * a size difference alone proves "different"; without both fingerprints the answer is "unknown".
+ * @param {Object} session         validated session
+ * @param {{name?:string, size?:number, fingerprint?:string|null}|null} fileInfo  the open file
+ * @returns {'match'|'different'|'unknown'}
+ */
+export function sessionMatchesFile(session, fileInfo) {
+  const a = session?.file;
+  const b = fileInfo;
+  if (!a || !b) return 'unknown';
+  if (isSize(a.size) && isSize(b.size) && a.size !== b.size) return 'different';
+  const fa = fingerprintOf(a.fingerprint);
+  const fb = fingerprintOf(b.fingerprint);
+  if (fa && fb) return fa === fb ? 'match' : 'different';
+  return 'unknown';
+}
+
+/**
+ * Warning for the result of sessionMatchesFile, or null for 'match'. Names the file the session
+ * was saved for when it records one (sessions of loose .trc files have none). Plain text: show
+ * it with textContent, since the name comes from the session file.
+ * @param {'match'|'different'|'unknown'} match
+ * @param {Object} session  validated session
+ * @param {(key:string, vars?:Object) => string} [t]
+ */
+export function sessionMatchMessage(match, session, t = englishT) {
+  if (match !== 'different' && match !== 'unknown') return null;
+  const text = t(`preset.session.${match}`);
+  const name = session?.file?.name;
+  return name ? `${text} ${t('preset.session.savedFor', { name })}` : text;
+}
+
+// ---------------------------------------------------------------------------------------------
+// File fingerprint (SHA-256 over the size and both ends of the file)
+
+const K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const ror = (x, n) => (x >>> n) | (x << (32 - n));
+
+/** One 64-byte block at `off` of `view` into the state H (FIPS 180-4, 6.2.2). */
+function compress(H, W, view, off) {
+  for (let i = 0; i < 16; i++) W[i] = view.getUint32(off + 4 * i);
+  for (let i = 16; i < 64; i++) {
+    const a = W[i - 15], b = W[i - 2];
+    W[i] = W[i - 16] + (ror(a, 7) ^ ror(a, 18) ^ (a >>> 3)) + W[i - 7] + (ror(b, 17) ^ ror(b, 19) ^ (b >>> 10));
+  }
+  let [a, b, c, d, e, f, g, h] = H;
+  for (let i = 0; i < 64; i++) {
+    const t1 = (h + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) | 0;
+    const t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0;
+    d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+}
+
+/**
+ * SHA-256 in plain JavaScript (used where crypto.subtle is missing: jsc, plain-http pages).
+ * @param {Uint8Array} bytes
+ * @returns {Uint8Array} 32-byte digest
+ */
+export function sha256(bytes) {
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const W = new Uint32Array(64);
+  const n = bytes.length;
+  const full = n - (n % 64);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, n);
+  for (let off = 0; off < full; off += 64) compress(H, W, view, off);
+  // Padding: 0x80, zeros, then the bit length as a big-endian u64, in one or two blocks.
+  const tail = new Uint8Array(n % 64 < 56 ? 64 : 128);
+  tail.set(bytes.subarray(full));
+  tail[n - full] = 0x80;
+  const tv = new DataView(tail.buffer);
+  tv.setUint32(tail.length - 8, Math.floor(n / 0x20000000));   // n * 8 / 2^32
+  tv.setUint32(tail.length - 4, (n * 8) >>> 0);
+  for (let off = 0; off < tail.length; off += 64) compress(H, W, tv, off);
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) ov.setUint32(4 * i, H[i]);
+  return out;
+}
+
+const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
+
+async function digest(bytes) {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    try {
+      return new Uint8Array(await subtle.digest('SHA-256', bytes));
+    } catch {
+      // Some contexts expose subtle but refuse to use it; the JS version gives the same digest.
+    }
+  }
+  return sha256(bytes);
+}
+
+/**
+ * Identify a file without reading all of it (notebooks reach 1 GB+): lower-case hex SHA-256 of
+ *   size as u64 little-endian || first min(size, 1 MiB) bytes || the remaining bytes of the last 1 MiB
+ * (head and tail never overlap, so a file up to 2 MiB is hashed whole). At most 2 MiB is read.
+ * @param {Blob|import('./types.js').ByteSource} src  a File/Blob, or a {size, read(offset, length)} source
+ * @returns {Promise<string>}
+ */
+export async function fileFingerprint(src) {
+  const source = typeof src?.read === 'function' ? src : fromFile(src);
+  const size = source.size;
+  if (!isSize(size)) throw new TypeError(`fileFingerprint: invalid size ${size}`);
+  const headLength = Math.min(size, FINGERPRINT_EDGE);
+  const tailStart = Math.max(headLength, size - FINGERPRINT_EDGE);
+  const msg = new Uint8Array(8 + size - tailStart + headLength);
+  const mv = new DataView(msg.buffer);
+  mv.setUint32(0, size % 0x100000000, true);
+  mv.setUint32(4, Math.floor(size / 0x100000000), true);
+  const put = async (offset, length, at) => {
+    if (!length) return;
+    const bytes = await source.read(offset, length);
+    if (bytes.length !== length) throw new Error(`fileFingerprint: short read at ${offset}`);
+    msg.set(bytes, at);
+  };
+  await put(0, headLength, 8);
+  await put(tailStart, size - tailStart, 8 + headLength);
+  return toHex(await digest(msg));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+
+const UNSAFE_FILE_CHARS = /[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/g;
+// Cut to 100 code points (never half a surrogate pair), then trim, so the cut cannot leave a
+// trailing dot or space.
+const cleanBase = (s) => Array.from(String(s ?? '').replace(UNSAFE_FILE_CHARS, '_')).slice(0, 100).join('')
+  .replace(/^[ .]+|[ .]+$/g, '');
+
+/** "My lab default" -> "My lab default.preset.json". */
+export function presetFileName(name) {
+  return `${cleanBase(name) || 'oahu'}.preset.json`;
+}
+
+/** "run 12.lnb" -> "run 12.oahu.json". */
+export function sessionFileName(fileName) {
+  return `${cleanBase(String(fileName ?? '').replace(/\.(lnb|trc)$/i, '')) || 'oahu'}.oahu.json`;
+}
+
+/** Save ▸ Image: "Run--00007.lnb" -> "Run--00007.png" (the notebook's, or first .trc file's, name). */
+export function imageFileName(fileName) {
+  return `${cleanBase(String(fileName ?? '').replace(/\.(lnb|trc)$/i, '')) || 'oahu'}.png`;
+}
+
+/** Save `obj` as a pretty-printed JSON download. Browser only. */
+export function downloadJson(obj, filename) {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined') {
+    throw new Error('downloadJson needs a browser page');
+  }
+  const url = URL.createObjectURL(new Blob([`${JSON.stringify(obj, null, 2)}\n`], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  // Safari may start the download after click() returns, so keep the URL alive for a while.
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+/**
+ * Read a user-chosen JSON file. Never rejects: resolves to {ok, errors, value} with error codes
+ * too-large, read-failed or not-json. A leading byte order mark (Windows Notepad) is ignored.
+ * @param {Blob} file  anything with size and text()
+ * @param {{maxBytes?: number}} [o]
+ */
+export async function readJsonFile(file, o = {}) {
+  const fail = (i) => ({ ok: false, errors: [i], value: null });
+  const maxBytes = o.maxBytes ?? MAX_JSON_BYTES;
+  if (!isSize(file?.size)) return fail(issue('read-failed', '', ''));
+  if (file.size > maxBytes) return fail(issue('too-large', '', file.size));
+  let text;
+  try {
+    text = await file.text();
+  } catch {
+    return fail(issue('read-failed', '', ''));
+  }
+  try {
+    return { ok: true, errors: [], value: JSON.parse(text.replace(/^\uFEFF/, '')) };
+  } catch {
+    return fail(issue('not-json', '', ''));
+  }
+}

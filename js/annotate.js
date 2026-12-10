@@ -57,7 +57,8 @@ function normalizeItem(item) {
   }
 
   requireValue(isString(color), 'color must be a non-empty string');
-  if (kind === 'arrow' || kind === 'rect') {
+  // An ellipse is stored like a rectangle: the corners of the box it is inscribed in.
+  if (kind === 'arrow' || kind === 'rect' || kind === 'ellipse') {
     const from = normalizeAnchor(item.from);
     const to = normalizeAnchor(item.to);
     requireValue(Number.isFinite(width) && width > 0, 'width must be positive');
@@ -67,12 +68,15 @@ function normalizeItem(item) {
       return { id, kind, from, to, color, width, heads };
     }
     const { fill = null } = item;
-    requireValue(fill === null || (typeof fill === 'string' && FILL.test(fill)), 'invalid rectangle fill');
+    requireValue(fill === null || (typeof fill === 'string' && FILL.test(fill)), `invalid ${kind === 'rect' ? 'rectangle' : 'ellipse'} fill`);
     return { id, kind, from, to, color, width, fill };
   }
 
   requireValue(kind === 'divlabel' || kind === 'scopelabel', 'unknown annotation kind');
-  const { pane, trace, text } = item;
+  const { pane, trace, text, fontSize } = item;
+  requireValue(fontSize === undefined || (Number.isInteger(fontSize) && fontSize >= 8 && fontSize <= 72),
+    'label font size must be an integer between 8 and 72');
+  const style = fontSize === undefined ? { color } : { color, fontSize };
   const at = normalizeAnchor(item.at, true);
   requireValue(pane === at.pane, 'label pane and anchor pane must match');
   if (kind === 'divlabel') {
@@ -80,12 +84,27 @@ function normalizeItem(item) {
     requireValue(axis === 'x' || axis === 'y', 'invalid division label axis');
     requireValue(trace === null || isString(trace), 'invalid division label trace');
     requireValue(text === null || typeof text === 'string', 'invalid division label text');
-    return { id, kind, pane, axis, trace, at, text, color };
+    return { id, kind, pane, axis, trace, at, text, ...style };
   }
-  const { t } = item;
-  requireValue(isString(trace) && isString(text), 'scope label needs a trace and text');
+  const { t, hidden = false, boxed = false, stacked = false } = item;
+  // Empty text shows the channel name (see scopeLabelText).
+  requireValue(isString(trace) && typeof text === 'string', 'scope label needs a trace and text');
   requireValue(t === null || Number.isFinite(t), 'invalid scope label time');
-  return { id, kind, pane, trace, t, text, at, color };
+  requireValue(typeof hidden === 'boolean', 'scope label hidden must be a boolean');
+  requireValue(typeof boxed === 'boolean', 'scope label boxed must be a boolean');
+  requireValue(typeof stacked === 'boolean', 'scope label stacked must be a boolean');
+  // Optional flags are stored only when they differ from the default, so labels saved before they
+  // existed stay identical:
+  //   hidden: true    the label is turned off (not drawn)
+  //   boxed: true     a frame and a white background around the text (default: the text and the
+  //                   leader line only)
+  //   stacked: true   placed by default at the pane's top-left: the layer stacks such labels below
+  //                   each other by their drawn height (at is only a fallback); dragging the label
+  //                   places it at `at` for good
+  return {
+    id, kind, pane, trace, t, text, at, ...style,
+    ...(hidden ? { hidden } : {}), ...(boxed ? { boxed } : {}), ...(stacked ? { stacked } : {}),
+  };
 }
 
 function copyItem(item) {
@@ -235,6 +254,172 @@ export function divLabelText(item, pane) {
   return trace ? formatPerDiv(trace.perDiv, trace.unit) : '';
 }
 
+/**
+ * Text a scope label shows: its own text, or when that is empty the channel name, i.e. the
+ * trace's signal name (alias) in the pane info, else the trace name ("C1").
+ * @param {{trace:string, text:string}} item
+ * @param {PaneInfo} [pane]  traces may carry {alias}
+ */
+export function scopeLabelText(item, pane) {
+  if (item.text.trim()) return item.text;
+  const alias = own(pane?.traces, item.trace)?.alias;
+  return typeof alias === 'string' && alias.trim() ? alias.trim() : item.trace;
+}
+
+// ---- Scope label geometry (DOM-free; the layer draws it on screen and in the PNG) -------------
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+/**
+ * Leader line of a scope label, from where it meets the label to the point on the waveform:
+ * `target` is the label's box when it is boxed, else the bounds of its text. Both ends carry a
+ * filled dot of `radius` = max(2, 1.5 x line width) px in the line's colour. null when the point
+ * lies inside the target (there is no line to draw).
+ * @param {{x:number, y:number}} point                    on the waveform
+ * @param {{x:number, y:number, w:number, h:number}} target
+ * @param {number} [width]                                line width (px)
+ * @returns {{from:{x:number,y:number}, to:{x:number,y:number}, radius:number}|null}
+ */
+export function leaderLine(point, target, width = WIDTH) {
+  const from = { x: clamp(point.x, target.x, target.x + target.w), y: clamp(point.y, target.y, target.y + target.h) };
+  if (from.x === point.x && from.y === point.y) return null;
+  return { from, to: { x: point.x, y: point.y }, radius: Math.max(2, 1.5 * width) };
+}
+
+const STACK_X = 0.02;   // stacked scope labels: left edge, as a fraction of the pane width
+const STACK_TOP = 0.04; // top of the first one, as a fraction of the pane height
+const STACK_GAP = 3;    // px between stacked labels (and between columns)
+
+/**
+ * Positions of the scope labels placed by default (stacked: true): in each pane, from the top-left
+ * corner downwards in list order, each below the previous one by its drawn height, in a further
+ * column when the pane is full, and around whatever is in the way: labels placed by hand and the
+ * pane's legend (pane.legend, wherever its corner is). Labels placed by hand keep their position.
+ * Returns the items with the stacked labels' `at` resolved (pane fractions).
+ * @param {Object[]} items  annotations as drawn (scope labels already in the pane of their trace)
+ * @param {Map<number, {rect:{x:number,y:number,w:number,h:number},
+ *          legend?:{x:number,y:number,w:number,h:number}|null}>} panes  by pane index
+ * @param {(item:Object) => {bounds:{x:number,y:number,w:number,h:number}}|null|undefined} size
+ *        the label as it would be drawn (for a stacked one only its width and height count)
+ */
+export function stackLabels(items, panes, size) {
+  const byPane = new Map();
+  const fixed = new Map();
+  for (const item of items) {
+    if (item?.kind !== 'scopelabel') continue;
+    const pane = panes.get(item.at.pane);
+    if (!pane) continue;
+    if (item.stacked) {
+      if (!byPane.has(pane)) byPane.set(pane, []);
+      byPane.get(pane).push(item);
+    } else {
+      const bounds = size(item)?.bounds;
+      if (bounds) fixed.set(pane, [...(fixed.get(pane) ?? []), bounds]);
+    }
+  }
+  const placed = new Map();
+  for (const [pane, labels] of byPane) {
+    const { rect } = pane;
+    const top = rect.y + STACK_TOP * rect.h;
+    const taken = [...(fixed.get(pane) ?? []), ...(pane.legend ? [pane.legend] : [])];
+    let x = rect.x + STACK_X * rect.w;
+    let y = top;
+    let column = 0; // width of the widest label in the current column
+    for (const item of labels) {
+      const bounds = size(item)?.bounds;
+      if (!bounds) continue;
+      const { w, h } = bounds;
+      let blocker = null;
+      for (let guard = 0; guard < 64; guard++) {
+        if (y > top && y + h > rect.y + rect.h) {
+          // No room below: a further column, right of this one's labels (or, while it has none,
+          // right of what was in the way).
+          x = column ? x + column + STACK_GAP : Math.max(x + STACK_GAP, blocker ? blocker.x + blocker.w + STACK_GAP : -Infinity);
+          y = top;
+          column = 0;
+          blocker = null;
+        }
+        const hit = taken.find(other => overlaps({ x, y, w, h }, other));
+        if (!hit) break;
+        blocker = hit;
+        y = hit.y + hit.h + STACK_GAP;
+      }
+      taken.push({ x, y, w, h });
+      column = Math.max(column, w);
+      placed.set(item, {
+        ...item,
+        at: { ...item.at, x: clamp((x - rect.x) / rect.w, 0, 1), y: clamp((y - rect.y) / rect.h, 0, 1) },
+      });
+      y += h + STACK_GAP;
+    }
+  }
+  return items.map(item => placed.get(item) ?? item);
+}
+
+/** The scope label of a trace: the one imported from Setup.lss (scope-label-<trace>) first. */
+export function findScopeLabel(items, trace) {
+  const labels = items.filter(item => item.kind === 'scopelabel' && item.trace === trace);
+  return labels.find(item => item.id === `scope-label-${trace}`) ?? labels[0] ?? null;
+}
+
+const LABEL_X = 0.02;      // scope labels stack at the pane's top-left, like importScopeLabels
+const labelY = k => Math.min(1, 0.04 + 0.06 * k);
+
+/**
+ * The change the trace editor's label section makes, as one annotation operation (one undo step):
+ *   {id, patch}  update the trace's label (on/off, box, text)
+ *   {add: item}  turning on a trace that has no label: a new one in the trace's pane, stacked
+ *                below the labels already at the pane's top-left (the layer stacks it by drawn
+ *                height), with a leader to the trace at a time inside the current view
+ *   null         nothing changes (also: turning off a trace that has no label)
+ * @param {Object[]} items                  annotations.list()
+ * @param {Object} o
+ * @param {string} o.trace
+ * @param {boolean} o.on
+ * @param {string} o.text                  "" shows the channel name
+ * @param {boolean} [o.boxed]              frame and white background (default false)
+ * @param {number} o.pane                  the trace's pane
+ * @param {Object<string,number>} [o.paneOf] panes of all traces (labels follow their trace)
+ * @param {{tStart:number,tEnd:number}|null} [o.view]
+ * @param {string} [o.color]               the trace colour
+ */
+export function scopeLabelEdit(items, {
+  trace, on, text, boxed = false, pane, paneOf = {}, view = null, color = COLOR,
+}) {
+  const value = typeof text === 'string' ? text.trim() : '';
+  const current = findScopeLabel(items, trace);
+  if (current) {
+    const patch = {};
+    if (Boolean(current.hidden) === Boolean(on)) patch.hidden = !on;
+    if (Boolean(current.boxed) !== Boolean(boxed)) patch.boxed = Boolean(boxed);
+    if (current.text !== value) patch.text = value;
+    return Object.keys(patch).length ? { id: current.id, patch } : null;
+  }
+  if (!on || !isPane(pane)) return null;
+  // Fallback position (the layer stacks the label by drawn height): the first slot that no label
+  // of this pane at the left edge holds, hidden ones included (they may be turned on later).
+  const taken = items.filter(item => item.kind === 'scopelabel' &&
+    (own(paneOf, item.trace) ?? item.pane) === pane && item.at.x < 0.2).map(item => item.at.y);
+  let k = 0;
+  while (k < 15 && taken.some(y => Math.abs(y - labelY(k)) < 0.03)) k++;
+  const ids = new Set(items.map(item => item.id));
+  let id = `scope-label-${trace}`;
+  for (let n = 2; ids.has(id); n++) id = `scope-label-${trace}-${n}`;
+  const span = view ? view.tEnd - view.tStart : NaN;
+  return {
+    add: {
+      id, kind: 'scopelabel', pane, trace,
+      t: span > 0 ? view.tStart + 0.2 * span : null,
+      text: value,
+      at: { space: 'pane', pane, x: LABEL_X, y: labelY(k) },
+      color: isString(color) ? color : COLOR,
+      ...(boxed ? { boxed: true } : {}),
+      stacked: true,
+    },
+  };
+}
+
 export function parseLabelsPosition(value) {
   if (Number.isFinite(value)) return { t: value, rest: '' };
   if (typeof value !== 'string') return null;
@@ -257,19 +442,59 @@ export function importScopeLabels(lss, paneOf, colors) {
   }
   const counts = new Map();
   const items = [];
-  for (const [trace, info] of Object.entries(lss?.traces ?? {})) {
-    const pane = own(paneOf, trace);
-    if (info.viewLabels !== true || !isString(info.label) || !isPane(pane)) continue;
-    // Prefer the path chosen by parseLss when two objects share a short trace name.
-    const value = own(values, `${info.path}.LabelsPosition`) ?? positions.get(trace.toLowerCase());
-    const k = counts.get(pane) ?? 0;
-    counts.set(pane, k + 1);
-    items.push({
-      id: `scope-label-${trace}`, kind: 'scopelabel', pane, trace,
-      t: parseLabelsPosition(value)?.t ?? null, text: info.label,
-      at: { space: 'pane', pane, x: 0.02, y: Math.min(1, 0.04 + 0.06 * k) },
-      color: own(colors, trace) ?? COLOR,
-    });
+  // Labels the scope shows (ViewLabels) first; labels it hides are imported hidden, stacked below
+  // them, so turning one on in the trace editor restores the scope's text and leader time.
+  for (const shown of [true, false]) {
+    for (const [trace, info] of Object.entries(lss?.traces ?? {})) {
+      const pane = own(paneOf, trace);
+      if ((info.viewLabels === true) !== shown || !isString(info.label) || !isPane(pane)) continue;
+      // Prefer the path chosen by parseLss when two objects share a short trace name.
+      const value = own(values, `${info.path}.LabelsPosition`) ?? positions.get(trace.toLowerCase());
+      const k = counts.get(pane) ?? 0;
+      counts.set(pane, k + 1);
+      items.push({
+        id: `scope-label-${trace}`, kind: 'scopelabel', pane, trace,
+        t: parseLabelsPosition(value)?.t ?? null, text: info.label,
+        at: { space: 'pane', pane, x: LABEL_X, y: labelY(k) },
+        color: own(colors, trace) ?? COLOR,
+        ...(shown ? {} : { hidden: true }),
+        stacked: true, // the layer stacks the labels of a pane by their drawn height
+      });
+    }
   }
   return items;
+}
+
+// ---- Tool shortcuts ------------------------------------------------------------------------
+
+/** Annotation tool of each shortcut key, by physical key (event.code), so a Korean layout works. */
+export const TOOL_KEYS = Object.freeze({ KeyS: 'select', KeyA: 'arrow', KeyR: 'rect', KeyT: 'text', KeyC: 'ellipse' });
+
+const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+
+/** Focus is in a text field, a list box or editable text: keys belong to it. */
+export function isEditableTarget(target) {
+  return Boolean(target && (target.isContentEditable || EDITABLE_TAGS.has(String(target.tagName).toUpperCase())));
+}
+
+/**
+ * The annotation tool a key press selects, or null when the key is not a tool shortcut here:
+ *   S or Escape -> 'select', A -> 'arrow', R -> 'rect', T -> 'text', C -> 'ellipse'
+ * Letters are matched on event.code (KeyS...), so they work while a Korean input source is active
+ * (event.key is then 'ㄴ', 'ㅁ', 'ㄱ', 'ㅅ', 'ㅊ'). Ignored: with Ctrl, Cmd or Alt held (Shift alone is
+ * fine), while focus is in an input, textarea, select or contenteditable, during IME composition,
+ * when `blocked` (a dialog or popover is open, or the Scope tab is not shown), and when an inner
+ * handler already used the key (defaultPrevented: Escape first cancels a drag, a text edit, the
+ * properties bar...).
+ * @param {{key:string, code:string, ctrlKey?:boolean, metaKey?:boolean, altKey?:boolean,
+ *          isComposing?:boolean, defaultPrevented?:boolean, target?:Object}} event
+ * @param {{blocked?: boolean}} [o]
+ * @returns {'select'|'arrow'|'rect'|'text'|'ellipse'|null}
+ */
+export function shortcutTool(event, { blocked = false } = {}) {
+  if (blocked || !event || event.defaultPrevented) return null;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return null;
+  if (isEditableTarget(event.target)) return null;
+  if (event.key === 'Escape') return 'select';
+  return Object.hasOwn(TOOL_KEYS, event.code) ? TOOL_KEYS[event.code] : null;
 }

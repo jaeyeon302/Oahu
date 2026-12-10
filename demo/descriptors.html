@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Descriptor strip</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css"
+        integrity="sha384-uR1wgObmx89ZQ4VVXHdzjbDJZ1PvBK01K+E3GebmaBKdZ87qRJvBWPoPbzWeEd5T" crossorigin="anonymous">
+  <style>
+    :root {
+      color: #212121;
+      background: #fff;
+      font: 14px "Pretendard Variable", "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    }
+    body { margin: 0; }
+    main { margin: 24px; }
+    h1 { font-size: 21px; margin: 0 0 8px; }
+    h2 { font-size: 15px; margin: 24px 0 8px; }
+    p { margin: 0 0 12px; max-width: 72em; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+    button, select {
+      font: inherit; color: inherit; background: #fff; border: 1px solid #9b9b9b; border-radius: 0;
+      padding: 5px 10px;
+    }
+    button { cursor: pointer; }
+    button:focus-visible, select:focus-visible { outline: 2px solid #ff0000; outline-offset: 2px; }
+    .frame { border-top: 1px solid #e6e6e6; border-bottom: 1px solid #e6e6e6; }
+    #canvas-wrap canvas { display: block; }
+    output { display: block; min-height: 1.4em; margin-top: 8px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1 data-label="demo.title"></h1>
+  <p data-label="demo.help"></p>
+  <div class="controls">
+    <label for="setup" data-label="demo.setup"></label>
+    <select id="setup">
+      <option value="quad" data-label="demo.quad"></option>
+      <option value="quattro" data-label="demo.quattro"></option>
+    </select>
+    <button type="button" id="zoom" data-label="demo.zoom"></button>
+    <button type="button" id="draw" data-label="demo.draw"></button>
+    <label for="language" data-label="demo.language"></label>
+    <select id="language">
+      <option value="en">EN</option>
+      <option value="ko">한국어</option>
+    </select>
+  </div>
+  <div class="frame" id="strip"></div>
+  <output id="log" role="status"></output>
+  <h2 data-label="demo.canvas"></h2>
+  <div class="frame" id="canvas-wrap"></div>
+</main>
+<script type="module">
+  import { buildLss } from '../tests/fixtures.js';
+  import { decodeText, parseLss } from '../js/lnb.js';
+  import {
+    I18N, buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
+  } from '../js/descriptors.js';
+
+  const DEMO = {
+    en: {
+      'demo.title': 'Descriptor strip',
+      'demo.help': 'Synthetic Setup.lss values. Click a box (or press Enter) to select it; the power button turns a trace off (its box fades to 20%). $…$ in names is typeset. In the app, clicking also opens the trace editor and boxes can be dragged. The canvas below is drawn by drawDescriptorStrip for the PNG export.',
+      'demo.setup': 'Setup',
+      'demo.quad': 'Quad, SetMaximumMemory (WR8058HD)',
+      'demo.quattro': 'Quattro, FixedSampleRate (WR8208HD)',
+      'demo.zoom': 'Zoom out time ×2',
+      'demo.draw': 'Draw to canvas',
+      'demo.language': 'Language',
+      'demo.canvas': 'Canvas (drawDescriptorStrip, 2×)',
+      'demo.selected': 'onSelect("{name}")',
+      'demo.toggled': 'onToggle("{name}")',
+      'demo.drawn': 'Drawn: {width} × {height} CSS px at 2×',
+    },
+    ko: {
+      'demo.title': '트레이스 정보 줄',
+      'demo.help': '합성 Setup.lss 값입니다. 상자를 클릭하거나 Enter를 누르면 선택합니다. 전원 버튼으로 트레이스를 끄면 상자가 20%로 흐려집니다. 이름의 $…$는 수식으로 표시됩니다. 앱에서는 클릭하면 트레이스 편집 창도 열리고 상자를 끌어다 놓을 수 있습니다. 아래 캔버스는 PNG 내보내기용 drawDescriptorStrip으로 그립니다.',
+      'demo.setup': '설정',
+      'demo.quad': 'Quad, SetMaximumMemory (WR8058HD)',
+      'demo.quattro': 'Quattro, FixedSampleRate (WR8208HD)',
+      'demo.zoom': '시간 축소 ×2',
+      'demo.draw': '캔버스에 그리기',
+      'demo.language': '언어',
+      'demo.canvas': '캔버스 (drawDescriptorStrip, 2배)',
+      'demo.selected': 'onSelect("{name}")',
+      'demo.toggled': 'onToggle("{name}")',
+      'demo.drawn': '그림: {width} × {height} CSS px, 2배',
+    },
+  };
+
+  const language = document.querySelector('#language');
+  const log = document.querySelector('#log');
+  function t(key, vars) {
+    const lang = language.value;
+    const s = DEMO[lang][key] ?? I18N[lang][key] ?? key;
+    return vars ? s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] === undefined ? m : String(vars[k]))) : s;
+  }
+
+  /** Setup.lss text from the test fixture plus Horizontal, Trigger, Alias and Unit lines. */
+  function lssText(o, extra) {
+    return decodeText(buildLss(o)) + extra.join('\r\n') + '\r\n';
+  }
+
+  // Every value below is invented for this demo (no instrument's settings).
+  const amps = (dt, span, t0) => ({ vUnit: 'A', count: span / dt, dt, t0, header: { nominalBits: 12 } });
+  const volts = (dt, span, t0) => ({ vUnit: 'V', count: span / dt, dt, t0, header: { nominalBits: 12 } });
+
+  const SETUPS = {
+    // Quad grid: one voltage channel (C3 "Vout", 5 V/div, offset -7.5 V) and math currents.
+    quad: {
+      lss: parseLss(lssText({
+        model: 'WR8058HD', gridMode: 'Quad',
+        traces: {
+          C3: { verScale: 5, verOffset: -7.4618, useGrid: 'YT1' },
+          F1: { useGrid: 'YT1' }, F2: { useGrid: 'YT1' }, F3: { useGrid: 'YT1' }, F4: { useGrid: 'YT2' },
+          F8: { useGrid: 'YT3' }, F9: { useGrid: 'YT3' }, F10: { useGrid: 'YT3' },
+          F11: { useGrid: 'YT4' }, F12: { useGrid: 'YT4' },
+        },
+      }, [
+        'Set Horizontal = Acquisition.Horizontal',
+        'Horizontal.Maximize = "SetMaximumMemory"',
+        'Horizontal.SampleRate = 100000',
+        'Horizontal.HorScale = 0.005',
+        'Horizontal.HorOffset = 0',
+        'Horizontal.HorOffsetOrigin = 5',
+        'Horizontal.MaxSamples = 1000000',
+        'Acquisition.TriggerMode = "Stopped"',
+        'Set Trigger = Acquisition.Trigger',
+        'Trigger.Type = "Edge"',
+        'Trigger.Edge.Source = "C3"',
+        'Trigger.Edge.Level = 2.5',
+        'Trigger.Edge.Slope = "Either"',
+        'Trigger.Edge.Coupling = "AC"',
+        'C3.Alias = "Vout"', 'C3.Unit = "V"',
+        'F1.Alias = "iu"', 'F2.Alias = "iv"', 'F3.Alias = "$i_{w}$"', 'F4.Alias = "Itot"',
+        'F8.Alias = "iu_f"', 'F9.Alias = "iv_f"', 'F10.Alias = "$i_{w}^{f}$"',
+        'F11.Alias = "Vp"', 'F12.Alias = "Vn"',
+      ])),
+      names: ['C3', 'F1', 'F2', 'F3', 'F4', 'F8', 'F9', 'F10', 'F11', 'F12'],
+      traces: Object.fromEntries(['C3', 'F1', 'F2', 'F3', 'F4', 'F8', 'F9', 'F10', 'F11', 'F12'].map((n) =>
+        [n, (n === 'C3' || n === 'F11' || n === 'F12' ? volts : amps)(5e-8, 0.05, -0.025)])),
+      frames: {
+        C3: { center: 7.4618, perDiv: 5 }, F1: { center: 0, perDiv: 10 }, F2: { center: 0, perDiv: 10 },
+        F3: { center: 0, perDiv: 10 }, F4: { center: 0, perDiv: 2 }, F8: { center: 0, perDiv: 2 },
+        F9: { center: 0, perDiv: 2 }, F10: { center: 0, perDiv: 2 }, F11: { center: 0, perDiv: 50 },
+        F12: { center: 0, perDiv: 50 },
+      },
+      colors: {
+        C3: '#FF0080', F1: '#1D966B', F2: '#CD521D', F3: '#5C5BFF', F4: '#1D966B',
+        F8: '#1D966B', F9: '#CD521D', F10: '#5C5BFF', F11: '#1D966B', F12: '#CD521D',
+      },
+      view: { tStart: -0.025, tEnd: 0.025 },
+      selected: 'F3',
+    },
+    // Fixed sample rate, delayed trigger, 14 traces (more than fit beside the right cluster).
+    quattro: {
+      lss: parseLss(lssText({
+        model: 'WR8208HD', gridMode: 'Quattro',
+        traces: {
+          C1: { verScale: 5 }, C2: { verScale: 5 }, C3: { verScale: 2 }, C4: { verScale: 1 },
+          C5: { verScale: 50 }, C6: { verScale: 50 }, C7: { verScale: 5, verOffset: 0.025 }, C8: { verScale: 5 },
+          F1: {}, F2: {}, F3: {}, F4: {}, F5: {}, F6: {},
+        },
+      }, [
+        'Set Horizontal = Acquisition.Horizontal',
+        'Horizontal.Maximize = "FixedSampleRate"',
+        'Horizontal.SampleRate = 10000000',
+        'Horizontal.HorScale = 0.01',
+        'Horizontal.HorOffset = -0.03',
+        'Horizontal.MaxSamples = 2000000',
+        'Acquisition.TriggerMode = "Stopped"',
+        'Acquisition.Trigger.Type = "Edge"',
+        'Acquisition.Trigger.Edge.Source = "C4"',
+        'Acquisition.Trigger.Edge.Level = 0.75',
+        'Acquisition.Trigger.Edge.Slope = "Positive"',
+        'Acquisition.Trigger.Edge.Coupling = "DC"',
+        'C1.Alias = "$I_u$"', 'C2.Alias = "$I_v$"', 'C3.Alias = "Speed"', 'C4.Alias = "Sync"',
+        'C5.Alias = "Vuv"', 'C6.Alias = "Vvw"', 'C7.Alias = "Iu"', 'C8.Alias = "Iv"',
+        'C1.Unit = "A"', 'C2.Unit = "A"', 'C7.Unit = "A"', 'C8.Unit = "A"',
+        'F1.Alias = "Iw"', 'F2.Alias = "$I_u$ filt."', 'F5.LabelsText = "Vu"',
+      ])),
+      names: ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6'],
+      traces: Object.fromEntries(['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((n) =>
+        [n, (['C1', 'C2', 'C7', 'C8', 'F1', 'F2', 'F3'].includes(n) ? amps : volts)(1e-7, 0.1, -0.02)])),
+      frames: {
+        F1: { center: 0, perDiv: 5 }, F2: { center: 0, perDiv: 5 }, F3: { center: 0, perDiv: 5 },
+        F4: { center: 0, perDiv: 50 }, F5: { center: 0, perDiv: 50 }, F6: { center: 0, perDiv: 100 },
+      },
+      colors: {},
+      view: { tStart: -0.02, tEnd: 0.08 },
+      selected: 'F6',
+    },
+  };
+
+  const setupSelect = document.querySelector('#setup');
+  let state;          // the current setup plus user names and selection
+  function reset() {
+    const s = SETUPS[setupSelect.value];
+    // One trace off, so the faded box shows; every name is in the map.
+    const visible = Object.fromEntries(s.names.map((n, i) => [n, i !== 2]));
+    state = { ...s, view: { ...s.view }, aliases: {}, visible };
+  }
+
+  const stripHost = document.querySelector('#strip');
+  stripHost.style.minHeight = `${stripHeight()}px`;
+  const strip = createDescriptorStrip(stripHost, {
+    t,
+    onSelect(name) {
+      state.selected = name;
+      log.textContent = t('demo.selected', { name });
+      refresh();
+    },
+    onToggle(name) {
+      state.visible[name] = !state.visible[name];
+      log.textContent = t('demo.toggled', { name });
+      refresh();
+    },
+  });
+
+  const model = () => buildDescriptorModel(state);
+  function refresh() {
+    strip.update(model());
+  }
+
+  async function drawCanvas() {
+    const wrap = document.querySelector('#canvas-wrap');
+    const scale = 2;
+    const width = wrap.clientWidth;
+    const height = layoutDescriptorStrip(model(), width).height; // size the canvas before drawing
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    const ctx = canvas.getContext('2d');
+    const drawn = await drawDescriptorStrip(ctx, model(), { width, scale });
+    wrap.replaceChildren(canvas);
+    log.textContent = t('demo.drawn', { width, height: drawn });
+    return { width, height: drawn };
+  }
+
+  function translate() {
+    document.documentElement.lang = language.value;
+    for (const node of document.querySelectorAll('[data-label]')) node.textContent = t(node.dataset.label);
+    document.title = t('demo.title');
+    refresh();
+  }
+
+  setupSelect.addEventListener('change', () => { reset(); refresh(); });
+  language.addEventListener('change', translate);
+  document.querySelector('#zoom').addEventListener('click', () => {
+    const { tStart, tEnd } = state.view;
+    const mid = (tStart + tEnd) / 2;
+    state.view = { tStart: mid - (tEnd - tStart), tEnd: mid + (tEnd - tStart) };
+    refresh();
+  });
+  document.querySelector('#draw').addEventListener('click', () => { void drawCanvas(); });
+
+  reset();
+  translate();
+  window.descriptorDemo = { drawCanvas, strip, model, state: () => state, refresh };
+</script>
+</body>
+</html>

@@ -1,4 +1,5 @@
-// Entry point for the whole DOM-free test suite (browser: tests/index.html, macOS: tests/run-jsc.sh).
+// Entry point for the whole DOM-free test suite: browser (tests/index.html), Node.js
+// (node tests/all.js) or macOS JavaScriptCore (sh tests/run-jsc.sh).
 import { run } from './harness.js';
 import './fixtures.test.js';
 import './trc.test.js';
@@ -12,16 +13,26 @@ import './export.test.js';
 import './plot3d.test.js';
 import './textbox.test.js';
 import './annotate.test.js';
+import './trace-editor.test.js';
+import './align.test.js';
+import './preset.test.js';
+import './export-dialog.test.js';
+import './descriptors.test.js';
+import './format.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];
-const out = inBrowser ? (s) => lines.push(s) : (s) => print(s); // print = jsc shell output
+const inNode = typeof process !== 'undefined' && !!process.versions?.node;
+// jsc has print(); in browsers print() opens the print dialog, so collect lines there instead.
+const out = inBrowser ? (s) => lines.push(s) : inNode ? (s) => console.log(s) : (s) => print(s);
 const result = await run(out);
 
 if (inBrowser) {
   const pre = document.getElementById('out');
   if (pre) pre.textContent = lines.join('\n');
   document.title = result.fail ? `FAIL (${result.fail})` : `ok (${result.pass})`;
+} else if (inNode) {
+  process.exitCode = result.fail ? 1 : 0;
 } else if (result.fail) {
   throw new Error(`${result.fail} test(s) failed`);
 }

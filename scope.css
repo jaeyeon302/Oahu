@@ -7,6 +7,8 @@
 .annotate-tools .tool { font: inherit; font-size: 12px; padding: 4px 8px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; color: #212121; cursor: pointer; }
 .annotate-tools .tool[aria-pressed="true"] { background: #212121; color: #fff; border-color: #212121; }
 .annotate-tools .tool:disabled { color: #a0a0a0; cursor: default; }
+.annotate-tools .tool-icon { display: inline-flex; align-items: center; justify-content: center; width: 30px; padding: 4px; }
+.annotate-tools .tool-icon svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .annotate-tools .tool:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 .scope-layout { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .scope-layout select { font: inherit; padding: 4px 6px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; }
@@ -20,22 +22,64 @@
 .scope-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .scope-overlay { touch-action: none; cursor: crosshair; }
 
-.scope-descriptors {
-  display: flex; gap: 3px; padding: 6px 8px; overflow-x: auto; flex: 0 0 auto;
-  border-top: 1px solid #e6e6e6; background: #fff;
+.scope { position: relative; } /* the trace editor popover is positioned inside the view */
+/* Descriptor strip (js/descriptors.js styles the boxes); it scrolls sideways when they overflow. */
+.scope-strip { flex: 0 0 auto; min-width: 0; border-top: 1px solid #e6e6e6; background: #fff; }
+
+/* Trace editor popover (js/trace-editor.js). */
+.trace-editor {
+  position: absolute; z-index: 20; width: 240px; padding: 10px 12px; display: grid; gap: 8px;
+  background: #fff; border: 1px solid #212121; border-radius: 0; font-size: 12px; color: #212121;
 }
-.descriptor {
-  display: flex; flex-direction: column; min-width: 88px; padding: 0; border: 0; border-radius: 0;
-  background: #444444; color: #fff; text-align: left; cursor: pointer; font: inherit;
+.trace-editor-title { margin: 0; font-weight: 700; }
+.trace-editor label { display: grid; gap: 3px; }
+.trace-editor input { font: inherit; font-variant-numeric: tabular-nums; padding: 4px 6px; border: 1px solid #d5d5d5; border-radius: 0; }
+.trace-editor input:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
+.trace-editor fieldset { margin: 0; padding: 4px 8px 8px; display: grid; gap: 6px; border: 1px solid #d5d5d5; border-radius: 0; }
+.trace-editor fieldset[hidden] { display: none; }
+.trace-editor legend { padding: 0 4px; font-weight: 700; }
+.trace-editor .trace-editor-check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.trace-editor input[type="checkbox"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: #212121; }
+.trace-editor-hint { margin: 0; color: #707070; font-size: 11px; }
+.trace-editor-error { margin: 0; color: #ff0000; font-size: 11px; }
+.trace-editor-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.trace-editor-actions button { font: inherit; padding: 4px 10px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; cursor: pointer; }
+.trace-editor-actions .primary { background: #212121; border-color: #212121; color: #fff; }
+.trace-editor-actions button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+
+/* Pane legends (js/scope.js draws them on the overlay canvas): one transparent button over each,
+   above the annotation layer (z-index 1), so a click opens its settings and never pans or draws. */
+.scope-legends { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+.scope-legend-hit {
+  position: absolute; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent;
+  cursor: pointer; pointer-events: auto;
 }
-.descriptor:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
-.descriptor-head {
-  display: flex; flex-direction: column; padding: 3px 6px; color: #000;
-  font-weight: 700; font-size: 12px; line-height: 1.25;
+.scope-legend-hit:hover { outline: 1px solid #b0b0b0; outline-offset: 0; }
+.scope-legend-hit[aria-expanded="true"] { outline: 1px solid #212121; outline-offset: 0; }
+.scope-legend-hit:focus-visible { outline: 2px solid #ff0000; outline-offset: 0; }
+
+/* Legend settings (js/trace-editor.js openLegendEditor): 2 x 2 corner choice, zero levels, font size. */
+.legend-editor { width: 220px; }
+.legend-editor .legend-corners { padding: 4px 8px 8px; }
+.legend-corner-grid { display: grid; grid-template-columns: repeat(2, 36px); gap: 4px; }
+.trace-editor .legend-corner { position: relative; display: block; width: 36px; height: 26px; cursor: pointer; }
+.legend-corner input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.legend-corner-icon {
+  position: absolute; inset: 0; border: 1px solid #d5d5d5; background: #fff; pointer-events: none;
 }
-.descriptor-sub { font-weight: 400; font-size: 11px; min-height: 1.25em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
-.descriptor-body {
-  padding: 3px 6px; font-size: 12px; text-align: right;
-  font-family: ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums;
+.legend-corner-icon::after { content: ""; position: absolute; width: 12px; height: 7px; background: #a0a0a0; }
+.legend-corner[data-corner="tl"] .legend-corner-icon::after { left: 3px; top: 3px; }
+.legend-corner[data-corner="tr"] .legend-corner-icon::after { right: 3px; top: 3px; }
+.legend-corner[data-corner="bl"] .legend-corner-icon::after { left: 3px; bottom: 3px; }
+.legend-corner[data-corner="br"] .legend-corner-icon::after { right: 3px; bottom: 3px; }
+.legend-corner input:checked + .legend-corner-icon { border-color: #212121; }
+.legend-corner input:checked + .legend-corner-icon::after { background: #212121; }
+.legend-corner input:focus-visible + .legend-corner-icon { outline: 2px solid #ff0000; outline-offset: 1px; }
+.legend-font { display: grid; gap: 3px; }
+.trace-editor .legend-font > label { display: block; }
+.legend-font-row { display: flex; gap: 4px; }
+.legend-font-row button {
+  width: 26px; padding: 0; font: inherit; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; cursor: pointer;
 }
-.descriptor.is-selected { background: #2b4e6a; outline: 2px solid #178be9; outline-offset: -2px; }
+.legend-font-row button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+.legend-font-row input { width: 56px; text-align: right; }

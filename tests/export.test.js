@@ -149,7 +149,7 @@ test('export: exportFileName produces MAUI names and cleans the filename parts',
 test('export: matVariableName sanitizes identifiers and resolves collisions', () => {
   const long = 'a'.repeat(63);
   const names = [
-    ['C1', 'C1'], ['F11', 'F11'], ['ACInSync', 'ACInSync'], ['I_alpha(p)', 'I_alpha_p_'],
+    ['C1', 'C1'], ['F11', 'F11'], ['ACInSync', 'ACInSync'], ['I_u(p)', 'I_u_p_'],
     ['TP 01', 'TP_01'], ['1st', 'x1st'], ['_hidden', 'x_hidden'], ['전류', 'x__'],
     ['end', 'end_'], ['', 'x'], ['a'.repeat(70), long], ['a🙂', 'a_'],
   ];

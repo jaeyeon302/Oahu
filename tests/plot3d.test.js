@@ -116,11 +116,11 @@ test('plot3d: selects International System of Units prefixes', () => {
 });
 
 test('plot3d: formats values to significant digits with optional units', () => {
-  assert.equal(formatSI(0.00125, 'A'), '1.25 mA');
-  assert.equal(formatSI(-2.5e-8, 's'), '-25 ns');
-  assert.equal(formatSI(12, 'V'), '12 V');
+  assert.equal(formatSI(0.00125, 'A'), '1.25\u202fmA');
+  assert.equal(formatSI(-2.5e-8, 's'), '-25\u202fns');
+  assert.equal(formatSI(12, 'V'), '12\u202fV');
   assert.equal(formatSI(3, ''), '3');
-  assert.equal(formatSI(1.23e18, 'A'), '1.23e+9 GA');
+  assert.equal(formatSI(1.23e18, 'A'), '1.23e+9\u202fGA');
 });
 
 test('plot3d: picks the nearest visible point and breaks a distance tie by depth', () => {

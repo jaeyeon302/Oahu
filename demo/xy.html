@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Oahu — XY plot demo</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #fff; color: #212121; font: 13px/1.4 "Helvetica Neue", Arial, sans-serif; }
+    header { height: 36px; display: flex; align-items: center; gap: 16px; padding: 0 12px; border-bottom: 1px solid #e6e6e6; }
+    header b { font-weight: 700; }
+    #stats { font: 12px ui-monospace, Menlo, monospace; color: #666; }
+    .controls { height: 40px; display: flex; align-items: center; gap: 24px; padding: 0 12px; border-bottom: 1px solid #e6e6e6; }
+    .controls label { display: flex; align-items: center; gap: 8px; }
+    .controls input[type="range"] { width: 220px; accent-color: #212121; }
+    .controls input[type="checkbox"] { accent-color: #212121; margin: 0; }
+    .controls input:focus-visible { outline: 1px solid #FF0000; outline-offset: 2px; border-radius: 2px; }
+    #window { font: 12px ui-monospace, Menlo, monospace; }
+    #stage { position: absolute; inset: 78px 0 0 0; }
+    #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  </style>
+</head>
+<body>
+  <header><b>Oahu</b><span>XY plot demo — two 10 M-point traces with different dt and t0</span><span id="stats"></span></header>
+  <div class="controls">
+    <label>Window start <input id="start" type="range" min="0" max="1000" value="0"></label>
+    <label>Window width <input id="width" type="range" min="0" max="1000" value="1000"></label>
+    <label><input id="lod" type="checkbox"> Pyramid only (raw samples not resident)</label>
+    <span id="window"></span>
+  </div>
+  <div id="stage"><canvas id="gl"></canvas><canvas id="overlay"></canvas></div>
+  <script type="module">
+    // URL options (for automated checks): ?bench=N times N frames and puts the median in the
+    // title; ?lod=1 starts in pyramid-only mode; ?start=0..1000 and ?width=0..1000 set the sliders;
+    // ?xdiv= and ?ydiv= set the units per division (small values push the curve far off the pane).
+    import { createPlotRenderer, hexToRgba } from '../js/plot.js';
+    import { buildPyramid } from '../js/lod.js';
+    import { parseTrc } from '../js/trc.js';
+    import { overlapWindow, xyPairs } from '../js/align.js';
+    import { drawXY, xyCaption, I18N } from '../js/xyview.js';
+    import { buildTrc } from '../tests/fixtures.js';
+
+    const glCanvas = document.getElementById('gl');
+    const overlay = document.getElementById('overlay');
+    const ctx = overlay.getContext('2d');
+    const stats = document.getElementById('stats');
+    const windowText = document.getElementById('window');
+    const startInput = document.getElementById('start');
+    const widthInput = document.getElementById('width');
+    const lodInput = document.getElementById('lod');
+    const renderer = createPlotRenderer(glCanvas);
+    if (!renderer) { stats.textContent = 'WebGL 2 is not available'; throw new Error('no webgl2'); }
+    const t = (key, vars = {}) => (I18N.en[key] ?? key).replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
+
+    // A synthetic .trc (tests/fixtures.js) parsed like a real one, so dt goes through the float32
+    // HORIZ_INTERVAL and its nominal decimal, then wrapped as the TraceData the scope view uses.
+    function makeTrace(name, n, dt, t0, signal, gain, unit) {
+      const raw = new Int16Array(n);
+      let s = 12345;
+      for (let i = 0; i < n; i++) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        const v = signal(t0 + i * dt) + 0.02 * ((s >>> 16) / 65536 - 0.5);
+        raw[i] = Math.max(-32768, Math.min(32767, Math.round(v / gain)));
+      }
+      const tr = parseTrc(buildTrc({ raw, dt, t0, gain, vUnit: unit }), { name });
+      const pyramid = buildPyramid(tr.raw);
+      return {
+        name, count: tr.count, dt: tr.dt, t0: tr.t0, gain: tr.gain, offset: tr.offset, vUnit: tr.vUnit, pyramid,
+        rawRange: (a, b) => (lodInput.checked ? null : tr.raw.subarray(a, b)),
+      };
+    }
+    const tb = performance.now();
+    const N = 10_000_000;
+    const x = makeTrace('C1', N, 2e-8, -0.1, (tt) => 2 * Math.sin(2 * Math.PI * 50 * tt), 1e-4, 'V');
+    const y = makeTrace('C2', N, 1.736e-8, -0.05, (tt) => 1.5 * Math.sin(2 * Math.PI * 100 * tt + Math.PI / 4), 1e-4, 'A');
+    const buildMs = performance.now() - tb;
+    const q = new URLSearchParams(location.search);
+    const frameX = { center: 0, perDiv: Number(q.get('xdiv')) || 0.5 };
+    const frameY = { center: 0, perDiv: Number(q.get('ydiv')) || 0.5 };
+    const color = '#5C5BFF';
+    const MAX_POINTS = 16384;
+    const full = overlapWindow([x, y]);
+
+    /** Time window from the sliders: width is logarithmic from 1e-4 of the overlap to all of it. */
+    function currentWindow() {
+      const span = full.tEnd - full.tStart;
+      const width = span * 10 ** (-4 * (1 - widthInput.value / 1000));
+      const tStart = full.tStart + (startInput.value / 1000) * (span - width);
+      return { tStart, tEnd: tStart + width };
+    }
+
+    function paneRect() {
+      const w = glCanvas.clientWidth, h = glCanvas.clientHeight, m = 16, label = 22;
+      const pw = Math.min(w - 2 * m, ((h - 2 * m - label) * 10) / 8);   // square divisions
+      const ph = (pw * 8) / 10;
+      return { x: Math.round((w - pw) / 2), y: m, w: Math.round(pw), h: Math.round(ph) };
+    }
+
+    const ms = (v) => `${(v * 1e3).toFixed(4)} ms`;
+    let last = null;
+    function frame() {
+      const t1 = performance.now();
+      const view = currentWindow();
+      const pair = xyPairs(x, y, view, MAX_POINTS);
+      const t2 = performance.now();
+      renderer.resize();
+      renderer.clear();
+      const r = paneRect();
+      renderer.drawGrid(r);
+      drawXY(renderer, r, pair, frameX, frameY, hexToRgba(color));
+      renderer.gl.finish();
+      const t3 = performance.now();
+      last = { total: t3 - t1, align: t2 - t1, draw: t3 - t2, points: pair.xs.length, approximate: pair.approximate };
+
+      if (overlay.width !== glCanvas.width || overlay.height !== glCanvas.height) {
+        overlay.width = glCanvas.width;
+        overlay.height = glCanvas.height;
+      }
+      const dpr = renderer.dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+      ctx.font = '12px "Helvetica Neue", Arial, sans-serif';
+      ctx.fillStyle = color;
+      const caption = xyCaption(t, { name: x.name, perDiv: frameX.perDiv, unit: x.vUnit }, { name: y.name, perDiv: frameY.perDiv, unit: y.vUnit });
+      ctx.fillText(caption, r.x, r.y + r.h + 16);
+      if (pair.xs.length === 0 || pair.approximate) {
+        ctx.fillStyle = '#666666';
+        ctx.fillText(t(pair.xs.length ? 'xy.approximate' : 'xy.noOverlap'), r.x + ctx.measureText(caption).width + 24, r.y + r.h + 16);
+      }
+      windowText.textContent = `t ${ms(view.tStart)} … ${ms(view.tEnd)}`;
+      stats.textContent = `build ${buildMs.toFixed(0)} ms (2 × ${N.toLocaleString('en')} pts) · frame ${last.total.toFixed(2)} ms ` +
+        `(align ${last.align.toFixed(2)}, draw ${last.draw.toFixed(2)}) · ${last.points.toLocaleString('en')} pairs`;
+    }
+
+    let pending = false;
+    function schedule() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; frame(); }); } }
+    for (const el of [startInput, widthInput, lodInput]) el.addEventListener('input', schedule);
+    addEventListener('resize', schedule);
+
+    if (q.get('lod') === '1') lodInput.checked = true;
+    if (q.has('start')) startInput.value = q.get('start');
+    if (q.has('width')) widthInput.value = q.get('width');
+    frame();
+    const bench = Number(q.get('bench'));
+    if (bench > 0) {
+      const times = [];
+      for (let k = 0; k < bench; k++) { frame(); times.push(last.total); }
+      times.sort((a, b) => a - b);
+      document.title = `frame median ${times[times.length >> 1].toFixed(2)} ms, max ${times[times.length - 1].toFixed(2)} ms, ` +
+        `${last.points} pairs${last.approximate ? ' (approximate)' : ''}, build ${buildMs.toFixed(0)} ms`;
+    }
+  </script>
+</body>
+</html>

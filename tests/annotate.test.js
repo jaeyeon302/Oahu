@@ -1,8 +1,10 @@
 import {
-  anchorToPoint, createAnnotations, divLabelText, importScopeLabels, parseLabelsPosition, pointToAnchor,
+  anchorToPoint, createAnnotations, divLabelText, findScopeLabel, importScopeLabels, parseLabelsPosition,
+  pointToAnchor, scopeLabelEdit, scopeLabelText, shortcutTool, isEditableTarget, TOOL_KEYS, leaderLine, stackLabels,
 } from '../js/annotate.js';
+import { I18N } from '../js/annotate-layer.js';
 import { decodeText, parseLss } from '../js/lnb.js';
-import { makeTextBox, serialize } from '../js/textbox.js';
+import { deserialize, makeTextBox, serialize } from '../js/textbox.js';
 import { buildLss } from './fixtures.js';
 import { test, assert } from './harness.js';
 
@@ -29,6 +31,15 @@ function assertTypeError(fn) {
     }
   }, /^annotate:/);
 }
+
+test('annotation property controls have English and Korean labels', () => {
+  assert.deepEqual(Object.keys(I18N.en), Object.keys(I18N.ko));
+  for (const control of ['properties', 'fontSize', 'fontSmaller', 'fontLarger', 'border',
+    'color', 'customColor', 'lineWidth', 'fill', 'headsOne', 'headsBoth']) {
+    assert.ok(I18N.en[`annotate.${control}`]);
+    assert.ok(I18N.ko[`annotate.${control}`]);
+  }
+});
 
 test('annotations insert, update, remove and clear in insertion order', () => {
   const model = createAnnotations();
@@ -118,6 +129,100 @@ test('annotations discard redo history only after a new change', () => {
   model.update(id, { width: 5 });
   assert.equal(model.canRedo(), false);
   assert.equal(model.get(id).width, 5);
+});
+
+test('arrowheads toggle in one undo step and round-trip through session JSON', () => {
+  const model = createAnnotations([arrow()]);
+  const [item] = model.list();
+  assert.equal(item.heads, 'end');
+  model.update(item.id, { heads: 'both' });
+  model.update(item.id, { heads: 'both' });
+  const json = JSON.parse(JSON.stringify(model.serialize()));
+  assert.equal(json.items[0].heads, 'both');
+  assert.equal(model.undo(), true);
+  assert.equal(model.get(item.id).heads, 'end');
+  assert.equal(model.canUndo(), false);
+  assert.equal(model.redo(), true);
+  assert.deepEqual(model.serialize(), json);
+  const restored = createAnnotations();
+  restored.load(json);
+  assert.deepEqual(restored.serialize(), json);
+});
+
+test('text box font size, border and colour round-trip and undo individually', () => {
+  const at = dataAt(0.01, 2);
+  const box = serialize(makeTextBox({ id: 'styled-box', text: 'Synthetic', x: 0, y: 0 }));
+  const model = createAnnotations([{ kind: 'text', box, at }]);
+  const [{ id }] = model.list();
+  const snapshots = [model.serialize()];
+  let expectedBox = box;
+  for (const patch of [{ fontSize: 28 }, { border: null }, { color: '#0066CC' }, { border: '#0066CC' }]) {
+    expectedBox = { ...expectedBox, ...patch };
+    model.update(id, { box: { ...model.get(id).box, ...patch } });
+    const snapshot = model.serialize();
+    snapshots.push(snapshot);
+    const restored = createAnnotations();
+    restored.load(JSON.parse(JSON.stringify(snapshot)));
+    const { box: restoredBox, at: restoredAnchor } = restored.get(id);
+    assert.deepEqual(restoredAnchor, at);
+    assert.deepEqual(restoredBox, expectedBox);
+    assert.deepEqual(serialize(deserialize(restoredBox)), restoredBox);
+  }
+  const legacy = { ...box, border: 'none' };
+  assert.deepEqual(serialize(deserialize(legacy)), legacy);
+  for (const snapshot of snapshots.slice(0, -1).reverse()) {
+    assert.equal(model.undo(), true);
+    assert.deepEqual(model.serialize(), snapshot);
+  }
+  assert.equal(model.canUndo(), false);
+  for (const snapshot of snapshots.slice(1)) {
+    assert.equal(model.redo(), true);
+    assert.deepEqual(model.serialize(), snapshot);
+  }
+});
+
+test('arrow and rectangle styling retains data anchors through history and load', () => {
+  const from = dataAt(-0.02, 8);
+  const to = dataAt(0.017, -4);
+  const model = createAnnotations([
+    { ...arrow(), from, to }, { ...rectangle(), from, to },
+  ]);
+  const [line, rect] = model.list();
+  model.update(line.id, { heads: 'both', color: '#CD521D', width: 3 });
+  model.update(rect.id, { color: '#1D966B', width: 2, fill: '#1D966B1F' });
+  const styled = model.serialize();
+  const restored = createAnnotations();
+  restored.load(JSON.parse(JSON.stringify(styled)));
+  assert.deepEqual(restored.serialize(), styled);
+  assert.equal(model.undo(), true);
+  assert.equal(model.undo(), true);
+  assert.deepEqual(model.list(), [line, rect]);
+  assert.equal(model.redo(), true);
+  assert.equal(model.redo(), true);
+  for (const item of model.list()) {
+    assert.deepEqual(item.from, from);
+    assert.deepEqual(item.to, to);
+  }
+  assert.deepEqual(model.serialize(), styled);
+});
+
+test('division and scope label styles persist alongside older labels without a font size', () => {
+  const at = paneAt(0.02, 0.04);
+  const model = createAnnotations([
+    { kind: 'divlabel', pane: 0, axis: 'x', trace: null, text: null, at },
+    { kind: 'scopelabel', pane: 0, trace: 'C1', t: 0.01, text: 'Synthetic', at },
+  ]);
+  const old = model.serialize();
+  const [division, scope] = model.list();
+  model.update(division.id, { fontSize: 8, color: '#FF0000' });
+  model.update(scope.id, { fontSize: 72, color: '#5C5BFF' });
+  assertTypeError(() => model.update(scope.id, { fontSize: 72.5 }));
+  const restored = createAnnotations();
+  restored.load(JSON.parse(JSON.stringify(model.serialize())));
+  assert.deepEqual(restored.get(division.id), { ...division, color: '#FF0000', fontSize: 8 });
+  assert.deepEqual(restored.get(scope.id), { ...scope, color: '#5C5BFF', fontSize: 72 });
+  restored.load(old);
+  assert.deepEqual(restored.serialize(), old);
 });
 
 test('annotations retain at most 200 undo steps', () => {
@@ -220,11 +325,11 @@ test('division labels use the current time and trace scales or preserve override
   };
   const x = { axis: 'x', trace: null, text: null };
   const y = { ...x, axis: 'y' };
-  assert.equal(divLabelText(x, scales), '400 ns/div');
-  assert.equal(divLabelText(x, { ...scales, view: { tStart: 0, tEnd: 2e-6 } }), '200 ns/div');
-  assert.equal(divLabelText({ ...y, trace: 'C1' }, scales), '100 V/div');
-  assert.equal(divLabelText({ ...y, trace: 'C2' }, scales), '100 rpm/div');
-  assert.equal(divLabelText({ ...y, trace: 'C3' }, scales), '100 A/div');
+  assert.equal(divLabelText(x, scales), '400\u202fns/div');
+  assert.equal(divLabelText(x, { ...scales, view: { tStart: 0, tEnd: 2e-6 } }), '200\u202fns/div');
+  assert.equal(divLabelText({ ...y, trace: 'C1' }, scales), '100\u202fV/div');
+  assert.equal(divLabelText({ ...y, trace: 'C2' }, scales), '100\u202frpm/div');
+  assert.equal(divLabelText({ ...y, trace: 'C3' }, scales), '100\u202fA/div');
   assert.equal(divLabelText({ ...y, trace: 'C4' }, scales), '');
   assert.equal(divLabelText({ ...x, text: ' 0.5 pu/div ' }, scales), ' 0.5 pu/div ');
 });
@@ -239,14 +344,14 @@ test('label position parsing handles signed exponents, opaque suffixes and inval
 });
 
 test('scope labels import time, color, text, pane and anchor from parsed synthetic setup', () => {
-  const label = 'I_alpha(p) [0.5pu/div]';
+  const label = 'I_u(p) [0.5pu/div]';
   const setup = buildLss({ traces: { C1: { label, useGrid: 'YT1' }, C2: {} } });
   const lss = parseLss(decodeText(setup) + 'C1.LabelsPosition = "3.74310720759193E-02|(0)"\r\n');
   const items = importScopeLabels(lss, { C1: 0, C2: 0 }, { C1: '#1D966B', C2: '#CD521D' });
   assert.equal(items.length, 1);
   assert.deepEqual(items[0], {
     id: 'scope-label-C1', kind: 'scopelabel', pane: 0, trace: 'C1', t: 0.0374310720759193,
-    text: label, at: paneAt(0.02, 0.04), color: '#1D966B',
+    text: label, at: paneAt(0.02, 0.04), color: '#1D966B', stacked: true,
   });
 });
 
@@ -257,8 +362,233 @@ test('scope labels stack by pane and keep text without a leader position', () =>
   } })) + 'C5.ViewLabels = False\r\n');
   const colors = { C1: '#1D966B', C2: '#CD521D', C3: '#00DBDB' };
   const items = importScopeLabels(lss, { C1: 0, C2: 0, C3: 1, C5: 1 }, colors);
-  assert.deepEqual(items.map(item => item.trace), ['C1', 'C2', 'C3']);
-  assert.deepEqual(items.map(item => item.at), [paneAt(0.02, 0.04), paneAt(0.02, 0.1), paneAt(0.02, 0.04, 1)]);
-  assert.deepEqual(items.map(item => item.t), [null, null, null]);
+  // A label the scope hides (ViewLabels = False) comes in hidden, after the shown ones of its pane.
+  assert.deepEqual(items.map(item => item.trace), ['C1', 'C2', 'C3', 'C5']);
+  assert.deepEqual(items.map(item => item.hidden), [undefined, undefined, undefined, true]);
+  assert.deepEqual(items.map(item => item.at),
+    [paneAt(0.02, 0.04), paneAt(0.02, 0.1), paneAt(0.02, 0.04, 1), paneAt(0.02, 0.1, 1)]);
+  assert.deepEqual(items.map(item => item.t), [null, null, null, null]);
+  assert.equal(items[3].text, 'Hidden label');
+  // Placed by default: the layer stacks them by drawn height (at is the fallback).
+  assert.deepEqual(items.map(item => item.stacked), [true, true, true, true]);
   assert.deepEqual(createAnnotations(items).list(), items);
+});
+
+test('scope labels: boxed and stacked are optional booleans, stored only when not the default', () => {
+  const label = { kind: 'scopelabel', pane: 0, trace: 'C1', t: 0.01, text: 'Ia', at: paneAt(0.02, 0.04) };
+  const model = createAnnotations([label, { ...label, trace: 'C2', boxed: false, stacked: false }]);
+  const [item, other] = model.list();
+  for (const key of ['boxed', 'stacked']) {
+    assert.equal(Object.hasOwn(item, key), false, key);             // older sessions stay identical
+    assert.equal(Object.hasOwn(other, key), false, key);            // defaults are not stored
+    assertTypeError(() => model.update(item.id, { [key]: 'no' }));
+    assertTypeError(() => createAnnotations([{ ...label, [key]: 0 }]));
+  }
+  // No box by default; the box on (Border toggle, or the trace editor): one undo step, saved, restored.
+  model.update(item.id, { boxed: true });
+  assert.deepEqual(model.get(item.id), { ...item, boxed: true });
+  const json = JSON.parse(JSON.stringify(model.serialize()));
+  assert.equal(json.items[0].boxed, true);
+  const restored = createAnnotations();
+  restored.load(json);
+  assert.deepEqual(restored.serialize(), json);
+  model.update(item.id, { boxed: false });                          // back to the default: not stored
+  assert.equal(Object.hasOwn(model.get(item.id), 'boxed'), false);
+  assert.equal(model.undo(), true);
+  assert.equal(model.get(item.id).boxed, true);
+  assert.equal(model.undo(), true);
+  assert.deepEqual(model.get(item.id), item);
+  // A stacked label dragged by hand is no longer stacked: the patch carries stacked: false.
+  const stacked = createAnnotations([{ ...label, stacked: true }]);
+  const id = stacked.list()[0].id;
+  assert.equal(stacked.get(id).stacked, true);
+  stacked.update(id, { at: paneAt(0.3, 0.5), stacked: false });
+  assert.deepEqual([stacked.get(id).at, Object.hasOwn(stacked.get(id), 'stacked')], [paneAt(0.3, 0.5), false]);
+  // Other kinds do not take the flags.
+  const divlabel = { kind: 'divlabel', pane: 0, axis: 'x', trace: null, at: paneAt(0.5, 0.9), text: null, boxed: true };
+  assert.equal(Object.hasOwn(createAnnotations([divlabel]).list()[0], 'boxed'), false);
+});
+
+test('scope labels: hidden is an optional boolean, serialized only when true, undone in one step', () => {
+  const label = { kind: 'scopelabel', pane: 0, trace: 'C1', t: 0.01, text: 'Ia', at: paneAt(0.02, 0.04) };
+  const model = createAnnotations([label]);
+  const [item] = model.list();
+  assert.equal(Object.hasOwn(item, 'hidden'), false);              // older sessions stay identical
+  assertTypeError(() => model.update(item.id, { hidden: 'yes' }));
+  assertTypeError(() => createAnnotations([{ ...label, hidden: 1 }]));
+  model.update(item.id, { hidden: true, text: '' });               // the editor's change: one step
+  assert.deepEqual(model.get(item.id), { ...item, text: '', hidden: true });
+  const json = JSON.parse(JSON.stringify(model.serialize()));
+  assert.equal(json.items[0].hidden, true);
+  assert.equal(json.items[0].text, '');                             // empty text is allowed
+  const restored = createAnnotations();
+  restored.load(json);
+  assert.deepEqual(restored.serialize(), json);
+  assert.equal(model.undo(), true);
+  assert.deepEqual(model.get(item.id), item);
+  model.update(item.id, { hidden: false });                         // false is the default: no change
+  assert.equal(model.canRedo(), true);
+  assert.equal(Object.hasOwn(createAnnotations([{ ...label, hidden: false }]).list()[0], 'hidden'), false);
+  // Division labels keep their own rules; empty text still needs a trace.
+  assertTypeError(() => createAnnotations([{ ...label, trace: '' }]));
+});
+
+test('scope labels: empty text shows the channel name (alias, else the trace name)', () => {
+  const label = { kind: 'scopelabel', trace: 'C1', text: '' };
+  const withAlias = { traces: { C1: { ...pane.traces.C1, alias: '$i_{a}$' } } };
+  assert.equal(scopeLabelText({ ...label, text: 'Phase A' }, withAlias), 'Phase A');
+  assert.equal(scopeLabelText(label, withAlias), '$i_{a}$');
+  assert.equal(scopeLabelText({ ...label, text: '   ' }, withAlias), '$i_{a}$');
+  assert.equal(scopeLabelText(label, { traces: { C1: { ...pane.traces.C1, alias: ' ' } } }), 'C1');
+  assert.equal(scopeLabelText(label, pane), 'C1');
+  assert.equal(scopeLabelText(label, undefined), 'C1');
+  assert.equal(scopeLabelText({ ...label, trace: 'toString' }, { traces: {} }), 'toString');
+});
+
+test('scope labels: the trace editor edits, toggles or creates a label in one operation', () => {
+  const items = createAnnotations([
+    { id: 'scope-label-C1', kind: 'scopelabel', pane: 0, trace: 'C1', t: 0.01, text: 'Ia', at: paneAt(0.02, 0.04) },
+    { id: 'scope-label-C2', kind: 'scopelabel', pane: 1, trace: 'C2', t: null, text: 'Ib', at: paneAt(0.02, 0.04, 1), hidden: true },
+  ]).list();
+  const base = { pane: 0, paneOf: { C1: 0, C2: 1, C3: 0 }, view: { tStart: -0.1, tEnd: 0.1 }, color: '#5C5BFF' };
+  assert.equal(findScopeLabel(items, 'C1').id, 'scope-label-C1');
+  assert.equal(findScopeLabel(items, 'C3'), null);
+  // Existing label: only what changed.
+  assert.equal(scopeLabelEdit(items, { ...base, trace: 'C1', on: true, text: 'Ia ' }), null);
+  assert.deepEqual(scopeLabelEdit(items, { ...base, trace: 'C1', on: false, text: 'Ia' }),
+    { id: 'scope-label-C1', patch: { hidden: true } });
+  assert.deepEqual(scopeLabelEdit(items, { ...base, trace: 'C1', on: true, text: '' }),
+    { id: 'scope-label-C1', patch: { text: '' } });
+  assert.deepEqual(scopeLabelEdit(items, { ...base, pane: 1, trace: 'C2', on: true, text: '$i_b$' }),
+    { id: 'scope-label-C2', patch: { hidden: false, text: '$i_b$' } });
+  // The label's box (default off).
+  assert.equal(scopeLabelEdit(items, { ...base, trace: 'C1', on: true, text: 'Ia', boxed: false }), null);
+  assert.equal(scopeLabelEdit(items, { ...base, trace: 'C1', on: true, text: 'Ia' }), null);
+  assert.deepEqual(scopeLabelEdit(items, { ...base, trace: 'C1', on: true, text: 'Ia', boxed: true }),
+    { id: 'scope-label-C1', patch: { boxed: true } });
+  const boxedItems = items.map(item => (item.trace === 'C1' ? { ...item, boxed: true } : item));
+  assert.deepEqual(scopeLabelEdit(boxedItems, { ...base, trace: 'C1', on: true, text: 'Ia', boxed: false }),
+    { id: 'scope-label-C1', patch: { boxed: false } });
+  assert.equal(scopeLabelEdit(boxedItems, { ...base, trace: 'C1', on: true, text: 'Ia', boxed: true }), null);
+  // No label yet: off does nothing; on creates one below C1's at the pane's top-left.
+  assert.equal(scopeLabelEdit(items, { ...base, trace: 'C3', on: false, text: 'x' }), null);
+  const { add } = scopeLabelEdit(items, { ...base, trace: 'C3', on: true, text: '' });
+  assert.deepEqual(add, {
+    id: 'scope-label-C3', kind: 'scopelabel', pane: 0, trace: 'C3', t: -0.06, text: '',
+    at: paneAt(0.02, 0.1), color: '#5C5BFF', stacked: true,
+  });
+  assert.equal(scopeLabelEdit(items, { ...base, trace: 'C3', on: true, text: '', boxed: true }).add.boxed, true);
+  assert.close(add.t, -0.06, 1e-12);                                // inside the view
+  const model = createAnnotations(items);
+  model.add(add);                                                   // valid, one undo step
+  assert.equal(model.undo(), true);
+  assert.equal(model.get('scope-label-C3'), undefined);
+  // A hidden label keeps its slot (it may be turned on again); without a view there is no leader.
+  const next = scopeLabelEdit(items, { ...base, pane: 1, trace: 'C3', on: true, text: 'c', view: null }).add;
+  assert.deepEqual([next.at, next.t], [paneAt(0.02, 0.1, 1), null]);
+  // Not on a pane (e.g. XY only): nothing to create.
+  assert.equal(scopeLabelEdit(items, { ...base, pane: -1, trace: 'C3', on: true, text: 'c' }), null);
+});
+
+test('scope labels: imported labels have no box; the leader ends in a dot at both ends', () => {
+  const lss = parseLss(decodeText(buildLss({ traces: { C1: { label: 'Ia' } } })));
+  const [item] = importScopeLabels(lss, { C1: 0 }, {});
+  assert.equal(Object.hasOwn(item, 'boxed'), false);               // no box unless boxed: true
+  // From the nearest point of the label (box, or text bounds) to the waveform point.
+  const target = { x: 10, y: 20, w: 40, h: 22 };
+  assert.deepEqual(leaderLine({ x: 100, y: 80 }, target, 1.5),
+    { from: { x: 50, y: 42 }, to: { x: 100, y: 80 }, radius: 2.25 });
+  assert.deepEqual(leaderLine({ x: 30, y: 5 }, target).from, { x: 30, y: 20 });
+  assert.deepEqual(leaderLine({ x: 0, y: 30 }, target).from, { x: 10, y: 30 });
+  // Dot radius: max(2, 1.5 x line width).
+  assert.equal(leaderLine({ x: 100, y: 80 }, target, 1).radius, 2);
+  assert.equal(leaderLine({ x: 100, y: 80 }, target, 3).radius, 4.5);
+  // The waveform point inside the label: nothing to draw.
+  assert.equal(leaderLine({ x: 20, y: 30 }, target), null);
+});
+
+test('scope labels: default-placed labels stack by height around hand-placed labels and the legend', () => {
+  const rect = { x: 0, y: 0, w: 400, h: 200 };
+  const label = (trace, extra = {}) => ({
+    id: `scope-label-${trace}`, kind: 'scopelabel', pane: 0, trace, t: null, text: trace,
+    at: paneAt(0.02, 0.04), stacked: true, ...extra,
+  });
+  const size = item => ({ bounds: { x: rect.x + item.at.x * rect.w, y: rect.y + item.at.y * rect.h, w: 40, h: 22 } });
+  const px = item => [Math.round(item.at.x * rect.w * 100) / 100, Math.round(item.at.y * rect.h * 100) / 100];
+  const items = [label('C1'), label('C2'), label('C3')];
+  // No legend in the way (top-right): one column from the top-left, 3 px apart.
+  let panes = new Map([[0, { rect, legend: { x: 300, y: 4, w: 96, h: 54 } }]]);
+  assert.deepEqual(stackLabels(items, panes, size).map(px), [[8, 8], [8, 33], [8, 58]]);
+  // Legend at the top-left: the labels start below it.
+  panes = new Map([[0, { rect, legend: { x: 4, y: 4, w: 96, h: 54 } }]]);
+  assert.deepEqual(stackLabels(items, panes, size).map(px), [[8, 61], [8, 86], [8, 111]]);
+  // Legend at the bottom-left: the column stops above it and goes on in the next column.
+  panes = new Map([[0, { rect, legend: { x: 4, y: 100, w: 96, h: 96 } }]]);
+  assert.deepEqual(stackLabels([...items, label('C4')], panes, size).map(px), [[8, 8], [8, 33], [8, 58], [51, 8]]);
+  // A legend as tall as the pane: the labels go right of it.
+  panes = new Map([[0, { rect: { ...rect, h: 60 }, legend: { x: 4, y: 4, w: 96, h: 52 } }]]);
+  const short = stackLabels([label('C1')], panes, item => ({ bounds: { w: 40, h: 22 } }));
+  assert.deepEqual([Math.round(short[0].at.x * 400), Math.round(short[0].at.y * 60 * 100) / 100], [103, 2.4]);
+  // A label placed by hand keeps its place; the stacked ones step around it.
+  const hand = label('C9', { stacked: undefined, at: paneAt(0.02, 0.12) });
+  panes = new Map([[0, { rect, legend: null }]]);
+  const out = stackLabels([hand, label('C1'), label('C2')], panes, size);
+  assert.deepEqual(out[0], hand);
+  assert.deepEqual(out.slice(1).map(px), [[8, 49], [8, 74]]);
+  // Other kinds and labels of panes that are not shown are left as they are.
+  const arrow = { kind: 'arrow', from: paneAt(0, 0), to: paneAt(1, 1) };
+  const elsewhere = label('C5', { at: paneAt(0.02, 0.04, 3) });
+  assert.deepEqual(stackLabels([arrow, elsewhere], panes, size), [arrow, elsewhere]);
+});
+
+test('ellipses validate, serialize and undo like rectangles', () => {
+  const ellipse = { kind: 'ellipse', from: paneAt(0.1, 0.2), to: dataAt(0.01, 2) };
+  const model = createAnnotations();
+  const id = model.add(ellipse);
+  const item = model.get(id);
+  assert.deepEqual(item, { id, kind: 'ellipse', from: paneAt(0.1, 0.2), to: dataAt(0.01, 2), color: '#212121', width: 1.5, fill: null });
+  model.update(id, { fill: '#FF00001F', width: 3 });
+  const json = JSON.parse(JSON.stringify(model.serialize()));
+  assert.deepEqual(json.items[0], { ...item, width: 3, fill: '#FF00001F' });
+  const restored = createAnnotations();
+  restored.load(json);
+  assert.deepEqual(restored.serialize(), json);
+  assert.equal(model.undo(), true);
+  assert.deepEqual(model.get(id), item);
+  assert.throws(() => model.add({ ...ellipse, fill: 'red' }), /invalid ellipse fill/);
+  assert.throws(() => model.add({ ...ellipse, width: 0 }), /width must be positive/);
+  assert.throws(() => model.add({ kind: 'ellipse', from: paneAt(0.1, 0.2) }), /anchor/);
+});
+
+test('tool shortcuts: S/Esc, A, R, T, C by physical key, also with a Korean input source', () => {
+  const key = (code, k, extra = {}) => ({ code, key: k, target: { tagName: 'BUTTON' }, ...extra });
+  assert.deepEqual(TOOL_KEYS, { KeyS: 'select', KeyA: 'arrow', KeyR: 'rect', KeyT: 'text', KeyC: 'ellipse' });
+  const latin = { KeyS: 's', KeyA: 'a', KeyR: 'r', KeyT: 't', KeyC: 'c' };
+  const korean = { KeyS: 'ㄴ', KeyA: 'ㅁ', KeyR: 'ㄱ', KeyT: 'ㅅ', KeyC: 'ㅊ' };
+  for (const [code, tool] of Object.entries(TOOL_KEYS)) {
+    assert.equal(shortcutTool(key(code, latin[code])), tool, code);
+    assert.equal(shortcutTool(key(code, korean[code])), tool, `${code} (Korean)`);
+    assert.equal(shortcutTool(key(code, latin[code].toUpperCase(), { shiftKey: true })), tool, `Shift+${code}`);
+  }
+  assert.equal(shortcutTool(key('Escape', 'Escape')), 'select');
+  assert.equal(shortcutTool(key('KeyX', 'x')), null);
+  assert.equal(shortcutTool(key('KeyD', 'd')), null);
+  // Ctrl, Cmd or Alt: the browser's or the app's own shortcut (Cmd+C, Cmd+A, Ctrl+R...).
+  for (const mod of ['ctrlKey', 'metaKey', 'altKey']) {
+    assert.equal(shortcutTool(key('KeyC', 'c', { [mod]: true })), null, mod);
+    assert.equal(shortcutTool(key('Escape', 'Escape', { [mod]: true })), null, `${mod}+Escape`);
+  }
+  // Text fields, list boxes, editable text, IME composition, dialogs and used keys.
+  for (const target of [{ tagName: 'INPUT' }, { tagName: 'TEXTAREA' }, { tagName: 'SELECT' }, { tagName: 'DIV', isContentEditable: true }]) {
+    assert.equal(isEditableTarget(target), true);
+    assert.equal(shortcutTool(key('KeyA', 'a', { target })), null, target.tagName);
+    assert.equal(shortcutTool(key('Escape', 'Escape', { target })), null, `${target.tagName} Escape`);
+  }
+  assert.equal(isEditableTarget({ tagName: 'BUTTON' }), false);
+  assert.equal(isEditableTarget(null), false);
+  assert.equal(shortcutTool(key('KeyA', 'ㅁ', { isComposing: true })), null);
+  assert.equal(shortcutTool(key('KeyA', 'a'), { blocked: true }), null);
+  assert.equal(shortcutTool(key('Escape', 'Escape'), { blocked: true }), null);
+  // An inner handler used the Escape (drag cancelled, properties bar closed...): not Select.
+  assert.equal(shortcutTool(key('Escape', 'Escape', { defaultPrevented: true })), null);
 });

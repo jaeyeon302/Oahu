@@ -93,6 +93,31 @@ export function lssTimeWindow(values) {
 }
 
 /**
+ * Delay MAUI's Timebase box shows for a shown time window, the inverse of lssTimeWindow:
+ * HorOffset = (5 - HorOffsetOrigin) * T/div - (time at the middle of the screen), T/div = span / 10.
+ * So the window a notebook opens with gives back its Setup.lss HorOffset. A delay below 1e-9 of a
+ * division is 0 (rounding of the window ends). NaN without a valid window.
+ * @param {{tStart:number, tEnd:number}|null} view
+ * @param {number} [origin]  Setup.lss HorOffsetOrigin (divisions from the left edge to the trigger)
+ */
+export function horizontalDelay(view, origin = 5) {
+  const span = view ? view.tEnd - view.tStart : NaN;
+  if (!(span > 0 && Number.isFinite(span)) || !Number.isFinite(origin)) return NaN;
+  const perDiv = span / 10;
+  const delay = (5 - origin) * perDiv - (view.tStart + view.tEnd) / 2;
+  return Math.abs(delay) < perDiv * 1e-9 ? 0 : delay;
+}
+
+/**
+ * Time window of 10 divisions of `perDiv` seconds centred on `center` (the Timebase editor).
+ * null when perDiv is not a positive finite number or center is not finite.
+ */
+export function timebaseView(perDiv, center) {
+  if (!(perDiv > 0 && Number.isFinite(perDiv)) || !Number.isFinite(center)) return null;
+  return { tStart: center - 5 * perDiv, tEnd: center + 5 * perDiv };
+}
+
+/**
  * Vertical frame of a trace from its WAVEDESC: MAX_VALUE/MIN_VALUE are the raw codes at the top
  * and bottom grid edges, so the frame is exactly what the scope showed at acquisition time.
  */
@@ -110,6 +135,90 @@ export function autoVerticalFrame(gain, offset, rawMin, rawMax) {
   const lo = Math.min(a, b), hi = Math.max(a, b);
   const span = hi - lo || Math.abs(hi) || 1;
   return { center: (hi + lo) / 2, perDiv: niceStep((span * 1.1) / 8) };
+}
+
+/**
+ * Scale and center to copy when one trace box is dropped on another: the source's frame (its
+ * current one, else the one Setup.lss gives a channel), as a new object for the target. Units may
+ * differ; the numbers are copied anyway. null when there is nothing to copy (same trace, no frame).
+ * @param {Object<string,{center:number, perDiv:number}>} frames     current frames by trace
+ * @param {string} source
+ * @param {string} target
+ * @param {Object<string,{center:number, perDiv:number}>} [fallback]  e.g. initialView().channelFrame
+ * @returns {{center:number, perDiv:number}|null}
+ */
+export function copyFrame(frames, source, target, fallback = {}) {
+  if (source === target) return null;
+  const own = (map, key) => (map && Object.hasOwn(map, key) ? map[key] : undefined);
+  const f = own(frames, source) ?? own(fallback, source);
+  if (!f || !Number.isFinite(f.center) || !(Number.isFinite(f.perDiv) && f.perDiv > 0)) return null;
+  return { center: f.center, perDiv: f.perDiv };
+}
+
+/**
+ * Zero-level markers of one pane (like MAUI's ground-level markers): where the value 0 of each
+ * trace shown in the pane lies, with the trace's own vertical mapping (8 divisions):
+ *   y = middle of the pane - (0 - center) / perDiv * (h / 8)
+ * A level outside the pane is clamped to its top or bottom edge and marked as an arrow pointing
+ * that way ('up' / 'down'); inside it is 'level'. Markers closer than `minGap` px to the previous
+ * one (in y order) share a row of names: `slot` 0, 1, 2... says which name of the row it is, so
+ * the names can be written one after another instead of on top of each other.
+ * @param {{x:number, y:number, w:number, h:number}} rect
+ * @param {{name:string, center:number, perDiv:number}[]} traces  in drawing order
+ * @param {{minGap?: number}} [o]
+ * @returns {{name:string, y:number, dir:'level'|'up'|'down', slot:number}[]}  sorted by y
+ */
+export function zeroLevelMarkers(rect, traces, { minGap = 12 } = {}) {
+  const markers = [];
+  for (const { name, center, perDiv } of traces) {
+    if (!(Number.isFinite(center) && perDiv > 0 && Number.isFinite(perDiv))) continue;
+    const y = rect.y + rect.h / 2 + (center / perDiv) * (rect.h / 8);
+    if (!Number.isFinite(y)) continue;
+    const dir = y < rect.y ? 'up' : y > rect.y + rect.h ? 'down' : 'level';
+    markers.push({ name, y: dir === 'up' ? rect.y : dir === 'down' ? rect.y + rect.h : y, dir, slot: 0 });
+  }
+  markers.sort((a, b) => a.y - b.y); // stable: same level keeps the drawing order
+  for (let i = 1; i < markers.length; i++) {
+    const prev = markers[i - 1];
+    if (markers[i].y - prev.y < minGap) markers[i].slot = prev.slot + 1;
+  }
+  return markers;
+}
+
+/** Corners a pane legend can sit in: top left, top right (the default), bottom left, bottom right. */
+export const LEGEND_CORNERS = ['tl', 'tr', 'bl', 'br'];
+/** Font size (px) of the pane legends: one setting for all panes. */
+export const LEGEND_FONT_RANGE = { min: 8, max: 24 };
+export const LEGEND_FONT_SIZE = 12;
+
+/**
+ * Box of a pane legend: its lines stacked in one corner of the pane, `inset` px from the pane's
+ * edges, with `pad` px around the text. The text is as wide as the widest line shown, at most the
+ * pane's width allows (longer lines are cut by the caller). When the lines do not all fit the
+ * pane's height, the first `lines` are shown and then a line "…" (`more`); at least that line.
+ * Edges are whole CSS px. null without lines.
+ * @param {{x:number, y:number, w:number, h:number}} rect   the pane
+ * @param {number[]} widths   natural width of each line (CSS px)
+ * @param {{corner?:string, lineHeight:number, pad?:number, inset?:number, ellipsisWidth?:number}} o
+ * @returns {{x:number, y:number, w:number, h:number, lines:number, more:boolean, textWidth:number}|null}
+ */
+export function legendBox(rect, widths, { corner = 'tr', lineHeight, pad = 3, inset = 4, ellipsisWidth = 0 }) {
+  if (!widths.length || !(lineHeight > 0)) return null;
+  const slots = Math.max(1, Math.floor((rect.h - 2 * (inset + pad)) / lineHeight));
+  const more = widths.length > slots;
+  const lines = more ? slots - 1 : widths.length;
+  const natural = Math.max(...widths.slice(0, lines), more ? ellipsisWidth : 0);
+  const textWidth = Math.max(0, Math.min(Math.ceil(natural), Math.floor(rect.w - 2 * (inset + pad))));
+  const w = textWidth + 2 * pad;
+  const h = (lines + (more ? 1 : 0)) * lineHeight + 2 * pad;
+  const where = LEGEND_CORNERS.includes(corner) ? corner : 'tr';
+  const left = where[1] === 'l';
+  const top = where[0] === 't';
+  return {
+    x: Math.round(left ? rect.x + inset : rect.x + rect.w - inset - w),
+    y: Math.round(top ? rect.y + inset : rect.y + rect.h - inset - h),
+    w, h, lines, more, textWidth,
+  };
 }
 
 /** Round up to 1, 2, 5 x 10^n. */

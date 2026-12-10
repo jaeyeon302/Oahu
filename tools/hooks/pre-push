@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs the pre-publish check before every push (pushing main publishes the site).
+# Enable once per clone (your choice):  git config core.hooksPath tools/hooks
+# Skip once in an emergency:             git push --no-verify
+cd "$(git rev-parse --show-toplevel)" || exit 1
+if ! command -v node >/dev/null 2>&1; then
+  echo "pre-push: Node.js not found; running tests with JavaScriptCore only" >&2
+  exec sh tests/run-jsc.sh
+fi
+exec node tools/preflight.mjs

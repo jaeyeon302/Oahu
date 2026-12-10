@@ -7,8 +7,19 @@ import { parseTrcHeader } from './trc.js';
 import { createStore } from './state.js';
 import { t, getLanguage, setLanguage, applyI18n, dictionaries } from './i18n.js';
 import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
+import { I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob } from './export-dialog.js';
+import { I18N as XY_I18N } from './xyview.js';
+import { I18N as DESCRIPTORS_I18N } from './descriptors.js';
+import {
+  I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset,
+  sessionFromState, applySession, validateSession, sessionMatchesFile, sessionMatchMessage,
+  fileFingerprint, presetFileName, sessionFileName, imageFileName, downloadJson, readJsonFile, issueMessage,
+} from './preset.js';
 import { createScopeView, screenColors } from './scope.js';
+import { shortcutTool } from './annotate.js';
+import { createMenus, isMenuOpen } from './menu.js';
 import { LAYOUT_PRESETS, parsePreset } from './layout.js';
+import { withUnit } from './format.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,8 +34,11 @@ const $ = (id) => document.getElementById(id);
 
 const GPU = hasWebGL2();
 
-// The annotation layer ships its own strings (annotate.*); serve them through the app's t().
-for (const lang of Object.keys(ANNOTATE_I18N)) Object.assign(dictionaries[lang] ??= {}, ANNOTATE_I18N[lang]);
+// Feature modules ship their own strings (annotate.*, export.*, descriptors.*, trace.on/off...);
+// serve them through the app's t().
+for (const table of [ANNOTATE_I18N, EXPORT_I18N, XY_I18N, PRESET_I18N, DESCRIPTORS_I18N]) {
+  for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
+}
 
 const store = createStore({
   lang: getLanguage(),
@@ -296,6 +310,7 @@ function disposeScope() {
   scope?.dispose();
   scope = null;
   scopeDoc = null;
+  syncFileMenus();
 }
 
 async function syncScope(s) {
@@ -312,6 +327,8 @@ async function syncScope(s) {
     });
     scope.annotations.subscribe(renderAnnotateTools);
     renderAnnotateTools();
+    syncFileMenus();
+    rememberFile(s);
   } catch (e) {
     showError('scope.error', { detail: messageOf(e) });
   }
@@ -346,16 +363,81 @@ function renderAnnotateTools() {
   $('annotate-redo').disabled = !scope?.annotations.canRedo();
 }
 
-async function exportScopePng() {
+/** Save ▸ Data: the export dialog (.mat, .dat, original files) for the loaded traces. */
+function openExport() {
   if (!scope) return;
   const s = store.get();
-  const base = (s.record?.title || s.file?.names?.[0] || 'oahu').replace(/\.(lnb|trc)$/i, '');
-  (await scope.exportCanvas(2)).toBlob((png) => {
-    if (!png) return;
-    const a = el('a', { href: URL.createObjectURL(png), download: `${base}.png` });
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  }, 'image/png');
+  const traces = Object.values(scope.state.data);
+  openExportDialog({ doc: s.doc, traces, scopeState: scope.state, store: { file: s.blob }, t });
+}
+
+/**
+ * Save ▸ Image: what the Scope tab shows (panes with annotations, legends and zero levels, and
+ * the descriptor strip) as a PNG at twice the CSS resolution, at once, named after the notebook
+ * (or the first .trc file).
+ */
+async function saveImage() {
+  const view = scope;
+  if (!view) return;
+  const name = imageFileName(store.get().file?.names[0]);
+  try {
+    const blob = await canvasBlob(await view.exportCanvas(2));
+    if (view === scope) downloadBlob(blob, name);
+  } catch (e) {
+    showError('error.image', { detail: messageOf(e) });
+  }
+}
+
+// ---- sessions and presets -------------------------------------------------------------------
+let sessionFile = null;  // {name, size, fingerprint} of the open notebook
+let pendingJson = null;  // 'session' | 'preset' while the file picker is open
+
+async function rememberFile(s) {
+  sessionFile = null;
+  if (s.kind === 'lnb' && s.blob) {
+    sessionFile = { name: s.file.names[0], size: s.blob.size, fingerprint: await fileFingerprint(s.blob) };
+  }
+}
+
+function saveSession() {
+  if (!scope) return;
+  const session = sessionFromState(scope.state, {
+    file: sessionFile, annotations: scope.annotations.serialize(), base: { aliases: scope.state.alias },
+  });
+  downloadJson(session, sessionFileName(sessionFile?.name || 'oahu'));
+}
+
+function savePreset() {
+  if (!scope) return;
+  const preset = presetFromState(scope.state, getLanguage());
+  saveLastPreset(preset);
+  downloadJson(preset, presetFileName(store.get().record?.title || 'oahu'));
+}
+
+function pickJson(kind) {
+  pendingJson = kind;
+  $('session-input').value = '';
+  $('session-input').click();
+}
+
+async function openJson(file) {
+  const kind = pendingJson;
+  pendingJson = null;
+  if (!file || !scope) return;
+  const r = await readJsonFile(file);
+  if (!r.ok) { showError('scope.error', { detail: issueMessage(r.errors?.[0] ?? r, t) }); return; }
+  const v = kind === 'preset' ? validatePreset(r.value) : validateSession(r.value);
+  if (!v.ok) { showError('scope.error', { detail: issueMessage(v.errors[0], t) }); return; }
+  if (kind === 'preset') {
+    scope.applyState(applyPreset(v.value, scope.state));
+    if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
+    saveLastPreset(v.value);
+    return;
+  }
+  const msg = sessionMatchMessage(sessionMatchesFile(v.value, sessionFile), v.value, t);
+  if (msg) showError('scope.error', { detail: msg });
+  scope.applyState({ ...applySession(v.value, scope.state), alias: v.value.aliases ?? undefined });
+  if (v.value.annotations) scope.annotations.load(v.value.annotations);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -394,14 +476,14 @@ const SUPPORTED_BROWSERS = [['Chrome', 93], ['Edge', 93], ['Firefox', 114], ['Sa
 const SI_PREFIX = { '-15': 'f', '-12': 'p', '-9': 'n', '-6': 'µ', '-3': 'm', 0: '', 3: 'k', 6: 'M', 9: 'G', 12: 'T' };
 const DASH = '—';
 
-/** Engineering notation with an SI prefix, e.g. 2e-8 -> "20 ns", -0.05 -> "-50 ms". */
+/** Engineering notation with an SI prefix, e.g. 2e-8 -> "20 ns", -0.05 -> "-50 ms" (narrow gap). */
 function formatSi(value, unit, digits = 6) {
   if (!Number.isFinite(value)) return DASH;
-  if (value === 0) return `0 ${unit}`;
+  if (value === 0) return withUnit('0', unit);
   const mantissa = (e) => Number((value / 10 ** e).toPrecision(digits));
   let exp = Math.min(12, Math.max(-15, Math.floor(Math.log10(Math.abs(value)) / 3) * 3));
   if (Math.abs(mantissa(exp)) >= 1000 && exp < 12) exp += 3; // 999.9999 rounded up to 1000
-  return `${mantissa(exp)} ${SI_PREFIX[exp]}${unit}`;
+  return withUnit(mantissa(exp), `${SI_PREFIX[exp]}${unit}`);
 }
 
 /** Five significant digits, exponent form outside [1e-3, 1e6), e.g. 1.2207e-5, -180. */
@@ -415,7 +497,7 @@ function formatNumber(x) {
 const formatInt = (n) => (Number.isFinite(n) ? n.toLocaleString('en-US') : DASH);
 
 function formatBytes(n) {
-  if (n < 1000) return `${n} B`;
+  if (n < 1000) return withUnit(n, 'B');
   const units = ['kB', 'MB', 'GB', 'TB'];
   let v = n / 1000;
   let u = 0;
@@ -423,7 +505,7 @@ function formatBytes(n) {
     v /= 1000;
     u++;
   }
-  return `${v.toFixed(1)} ${units[u]}`;
+  return withUnit(v.toFixed(1), units[u]);
 }
 
 /** WAVEDESC writes seconds as "S". */
@@ -473,12 +555,12 @@ function render(s, prev) {
 
   if (s.doc !== prev.doc) buildTraceRows(s.doc);
   if (langChanged || s.doc !== prev.doc) {
-    document.title = `${filesLabel(s.file.names)} - Oahu`;
+    document.title = `${filesLabel(s.file.names)} - O‘ahu`;
     renderNotebookHeader(s);
   }
   renderTabs(s);
-  $('scope-export').disabled = !s.gpu;
   syncScope(s);
+  if (langChanged) scope?.refresh(); // the scope stays; its strip and labels are translated in place
   if (langChanged || s.traces !== prev.traces) renderTraceRows(s, langChanged);
   if (langChanged || s.screen !== prev.screen || s.doc !== prev.doc) renderScreen(s);
 }
@@ -521,14 +603,14 @@ function renderBanners(s) {
 function renderNotebookHeader(s) {
   const { file, setup, record, doc } = s;
   const label = filesLabel(file.names);
-  $('nb-title').textContent = record?.title || label;
   const description = record?.description || (s.kind === 'trc' && file.names.length === 1 ? t('nb.singleTrace') : '');
-  $('nb-description').textContent = description;
-  $('nb-description').hidden = !description;
+  const title = record?.title && record.title !== label ? record.title : '';
 
-  // Notebook facts in one small line at the very bottom: file / report time / instrument /
-  // firmware / traces. The grid mode is not listed: it is the Layout control of the Scope tab.
+  // Notebook facts in one small line at the very bottom (the plots get the screen): title and
+  // description, file, report time, instrument, firmware, traces. The grid mode is not listed:
+  // it is the Layout control of the Scope tab.
   const footer = [
+    [title, description].filter(Boolean).join(' — '),
     `${label} (${formatBytes(file.size)})`,
     record?.reportTime,
     setup?.model,
@@ -629,7 +711,7 @@ function gridText(useGrid) {
 /** Expanded row: where the trace sits in the file, its Setup.lss display values and every WAVEDESC field. */
 function traceDetail(entry, kind, lss, tr) {
   const pairs = [
-    [t('detail.size'), `${formatBytes(entry.size)} (${formatInt(entry.size)} B)`],
+    [t('detail.size'), `${formatBytes(entry.size)} (${withUnit(formatInt(entry.size), 'B')})`],
     // Loose .trc files are joined only in memory, so a position means something in an .lnb only.
     [t('detail.position'), kind === 'lnb' ? formatInt(entry.offset) : ''],
     [t('detail.fileTime'), formatFiletime(entry.lastWriteTime)],
@@ -690,10 +772,46 @@ function renderScreenCaption() {
 // ---------------------------------------------------------------------------------------------
 // Event wiring
 
+// ---- File menus ("Open ▾", "Save ▾") ------------------------------------------------------------
+
+const IS_MAC = /mac|iphone|ipad/i.test(globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.platform ?? '');
+let menus = null;
+
+/** Menu items that need an open notebook (its scope view): LNB session, display preset, data, image. */
+function syncFileMenus() {
+  for (const item of document.querySelectorAll('.menu-list [data-action]')) {
+    const needsScope = item.dataset.action !== 'open-file';
+    item.setAttribute('aria-disabled', String(needsScope && !scope));
+  }
+}
+
+function bindMenus(pick) {
+  // The shortcut of "LNB / TRC file…" as this computer writes it.
+  $('open-key').textContent = IS_MAC ? '⌘O' : 'Ctrl+O';
+  document.querySelector('[data-action="open-file"]').setAttribute('aria-keyshortcuts', IS_MAC ? 'Meta+O' : 'Control+O');
+  const actions = {
+    'open-file': pick,
+    'open-session': () => pickJson('session'),
+    'open-preset': () => pickJson('preset'),
+    'save-session': saveSession,
+    'save-preset': savePreset,
+    'save-data': openExport,
+    'save-image': saveImage,
+  };
+  menus = createMenus([
+    { button: $('open-button'), menu: $('open-menu') },
+    { button: $('save-button'), menu: $('save-menu') },
+  ], {
+    onOpen: syncFileMenus,
+    onSelect: (item) => actions[item.dataset.action]?.(),
+  });
+  syncFileMenus();
+}
+
 function bindEvents() {
   const input = $('file-input');
-  const pick = () => input.click();
-  $('open-button').addEventListener('click', pick);
+  const pick = () => { menus?.close(); input.click(); };
+  bindMenus(pick);
   $('choose-button').addEventListener('click', pick);
   input.addEventListener('change', () => {
     openFiles(input.files);
@@ -764,15 +882,58 @@ function bindEvents() {
   });
 
   $('screen-image').addEventListener('load', renderScreenCaption);
-  $('scope-export').addEventListener('click', exportScopePng);
+  $('session-input').addEventListener('change', (e) => openJson(e.target.files[0]));
   $('scope-layout').addEventListener('change', (e) => changeLayout(e.target.value));
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
     b.addEventListener('click', () => { scope?.setTool(b.dataset.tool); renderAnnotateTools(); });
   }
   $('annotate-undo').addEventListener('click', () => scope?.annotations.undo());
   $('annotate-redo').addEventListener('click', () => scope?.annotations.redo());
+  window.addEventListener('keydown', toolShortcut);
 }
 
+/**
+ * Annotation tool shortcuts on the Scope tab: S or Esc -> Select, A -> Arrow, R -> Rectangle,
+ * T -> Text, C -> Circle (annotate.js shortcutTool: physical keys, so a Korean input source works;
+ * not in text fields, not with Ctrl/Cmd/Alt). This listener runs last (window, bubbling): Escape
+ * keeps its inner meanings first. Whatever uses an Escape (a trace box or annotation drag, a text
+ * box edit, the properties bar, the trace/Timebase/legend editor, the export dialog, an open file
+ * menu) calls preventDefault() or stops it, and only an unused Escape selects the Select tool; a
+ * new Escape consumer (e.g. a zoom-area drag) only has to do the same. No shortcut while a file
+ * menu is open (menu.js isMenuOpen; its own keys never get here).
+ */
+function toolShortcut(e) {
+  if (!scope || store.get().tab !== 'scope' || $('notebook').hidden || isMenuOpen()) return;
+  // A dialog (export) or a popover (trace, Timebase or legend editor) is open: keys belong to it.
+  const blocked = Boolean(document.querySelector('dialog[open], .trace-editor'));
+  const tool = shortcutTool(e, { blocked });
+  if (!tool) return;
+  e.preventDefault();
+  if (scope.getTool() !== tool) {
+    scope.setTool(tool);
+    renderAnnotateTools();
+  }
+}
+
+/** Landing: "O‘ahu / LeCroy Labnote Viewer" for about 1.3 s, then fade into the app. */
+function dismissLanding() {
+  const landing = $('landing');
+  if (!landing) return;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const remove = () => landing.remove();
+  const leave = () => {
+    if (reduce) { remove(); return; }
+    landing.classList.add('is-leaving');
+    landing.addEventListener('transitionend', remove, { once: true });
+    setTimeout(remove, 960); // in case transitionend never fires
+  };
+  const timer = setTimeout(leave, reduce ? 0 : 1320); // 120% of the first version (1.1 s)
+  const skip = () => { clearTimeout(timer); leave(); };
+  landing.addEventListener('pointerdown', skip, { once: true });
+  addEventListener('keydown', skip, { once: true });
+}
+
+dismissLanding();
 bindEvents();
 store.subscribe(render);
 render(store.get(), {});

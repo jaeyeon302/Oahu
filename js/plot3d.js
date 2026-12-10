@@ -1,3 +1,5 @@
+import { withUnit } from './format.js';
+
 const AXES = ['x', 'y', 'z'];
 const BOX_EXTENTS = [1.25, 1, 1];
 const GRID_COLOR = '#DADDE1';
@@ -172,7 +174,7 @@ export function formatSI(value, unit, digits = 4) {
   const trimmed = significand.includes('.') ? significand.replace(/0+$/, '').replace(/\.$/, '') : significand;
   const number = exponent === undefined ? trimmed : `${trimmed}e${exponent}`;
   const suffix = prefix + unit;
-  return suffix ? `${number} ${suffix}` : number;
+  return withUnit(number, suffix); // narrow gap between number and unit (format.js)
 }
 
 export function nearestPoint(screen, count, px, py, maxDist) {

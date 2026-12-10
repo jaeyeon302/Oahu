@@ -111,7 +111,7 @@ export function makeTextBox(fields) {
   if (background !== 'transparent' && (typeof background !== 'string' || !HEX_COLOR.test(background))) {
     throw new TypeError('Invalid background color');
   }
-  if (border !== 'none' && (typeof border !== 'string' || !HEX_COLOR.test(border))) {
+  if (border !== null && border !== 'none' && (typeof border !== 'string' || !HEX_COLOR.test(border))) {
     throw new TypeError('Invalid border color');
   }
   validateNumber('x', x);
@@ -346,6 +346,99 @@ export function loadMathEngine() {
   return mathEngine;
 }
 
+// ---- Inline formulas in one-line names (descriptor strip, scope labels) ----------------------
+// Typeset once per TeX string, whoever asks first; later views read the settled result
+// synchronously (inlineSvgNow), so redrawing an unchanged name never re-typesets or flickers.
+
+const inlineSvgs = new Map();   // TeX -> {promise, svg: SVGSVGElement|null|undefined}
+const inlineImages = new Map(); // [TeX, width, height, color] -> {promise, image: HTMLImageElement|null|undefined}
+
+function bounded(cache, limit) {
+  if (cache.size >= limit) cache.delete(cache.keys().next().value);
+}
+
+/**
+ * Self-contained SVG of an inline formula; resolves null when MathJax cannot render it or it is
+ * not one line sized in ex (the caller then shows the raw "$..$" text).
+ */
+export function inlineSvg(tex) {
+  let entry = inlineSvgs.get(tex);
+  if (!entry) {
+    bounded(inlineSvgs, 256);
+    entry = { svg: undefined, promise: null };
+    entry.promise = (async () => {
+      await loadMathEngine();
+      const node = await window.MathJax.tex2svgPromise(tex, { display: false });
+      const all = node.querySelectorAll('svg');
+      const svg = all.length === 1 ? all[0] : null;
+      // One line in ex units only: a line break (\\) gives width="100%", which no line can hold.
+      const ex = (name) => /^\d*\.?\d+(?:e[+-]?\d+)?ex$/i.test(svg.getAttribute(name) ?? '');
+      return svg && ex('width') && ex('height') && !svg.querySelector('[data-mjx-error], foreignObject, image') ? svg : null;
+    })().catch(() => null).then((svg) => {
+      entry.svg = svg;
+      return svg;
+    });
+    inlineSvgs.set(tex, entry);
+  }
+  return entry.promise;
+}
+
+/** The settled inlineSvg(tex): the SVG, null when it failed, undefined while pending or never asked. */
+export function inlineSvgNow(tex) {
+  return inlineSvgs.get(tex)?.svg;
+}
+
+/** MathJax size of an inline SVG in ex: width, height and vertical-align (negative depth). */
+export function svgExSize(svg) {
+  return {
+    w: parseFloat(svg.getAttribute('width')) || 0,
+    h: parseFloat(svg.getAttribute('height')) || 0,
+    va: parseFloat(svg.style.verticalAlign) || 0,
+  };
+}
+
+/**
+ * The formula as an image for canvas drawing (PNG export, pane label rows), rasterised at
+ * width x height device pixels and painted in `color` (MathJax paints with currentColor). Null
+ * when it cannot render.
+ */
+export function inlineImage(tex, width, height, color) {
+  const key = JSON.stringify([tex, width, height, color]);
+  let entry = inlineImages.get(key);
+  if (!entry) {
+    bounded(inlineImages, 256);
+    entry = { image: undefined, promise: null };
+    entry.promise = (async () => {
+      const svg = await inlineSvg(tex);
+      if (!svg) return null;
+      const copy = svg.cloneNode(true);
+      copy.setAttribute('width', `${width}px`);
+      copy.setAttribute('height', `${height}px`);
+      copy.style.verticalAlign = '';
+      copy.style.color = color;
+      copy.removeAttribute('xmlns');
+      copy.setAttributeNS(XMLNS_NS, 'xmlns', SVG_NS);
+      const image = new Image();
+      image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(copy))}`;
+      await image.decode();
+      return image;
+    })().catch(() => null).then((image) => {
+      entry.image = image;
+      return image;
+    });
+    inlineImages.set(key, entry);
+  }
+  return entry.promise;
+}
+
+/**
+ * The settled inlineImage(...) for drawing in a frame: the image, null when it failed, undefined
+ * while pending or never asked (canvas views draw raw text for one frame and redraw when it is ready).
+ */
+export function inlineImageNow(tex, width, height, color) {
+  return inlineImages.get(JSON.stringify([tex, width, height, color]))?.image;
+}
+
 function font(box, scale = 1) {
   return `${box.fontSize * scale}px ${box.fontFamily}`;
 }
@@ -421,7 +514,7 @@ function formulaKey(type, value) {
 }
 
 function borderWidth(box) {
-  return box.border === 'none' ? 0 : 1;
+  return box.border === null || box.border === 'none' ? 0 : 1;
 }
 
 function measureBox(ctx, box, segments, math) {
@@ -633,7 +726,7 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
     Object.assign(editor.style, {
       boxSizing: 'border-box', display: 'block', width: `${width}px`, font: font(current),
       lineHeight: String(LINE_HEIGHT), padding: `${current.padding}px`, margin: '0', borderRadius: '0',
-      border: current.border === 'none' ? 'none' : `1px solid ${current.border}`,
+      border: borderWidth(current) ? `1px solid ${current.border}` : 'none',
       color: current.color, background: current.background,
       resize: 'none', overflowY: 'hidden', wordBreak: 'keep-all', overflowWrap: 'anywhere',
       whiteSpace: current.width ? 'pre-wrap' : 'pre',
@@ -696,7 +789,8 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
     textarea.addEventListener('keydown', event => {
       event.stopPropagation();
       if (editor !== textarea || composing || event.isComposing || event.keyCode === 229) return;
-      if (event.key === 'Escape' || (event.key === 'Enter' && (event.ctrlKey || event.metaKey))) {
+      // Shift, Ctrl or Command + Enter finish editing like a click outside; plain Enter is a new line.
+      if (event.key === 'Escape' || (event.key === 'Enter' && (event.shiftKey || event.ctrlKey || event.metaKey))) {
         event.preventDefault();
         finishEditing(event.key === 'Enter');
       }
