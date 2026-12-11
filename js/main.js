@@ -36,6 +36,12 @@ import { I18N as PARSER_I18N, parserMessage, issueVars, undrawableWarning } from
 import { I18N as MEASURE_I18N } from './measure-table.js';
 import { I18N as MEASURE_EDITOR_I18N } from './measure-editor.js';
 import { I18N as MEASURE_CORE_I18N } from './measure.js';
+import { I18N as PAIRS_I18N } from './measure-pairs.js';
+import { I18N as HISTOGRAM_I18N } from './histogram-params.js';
+import { I18N as MEASURE_PARAMS_I18N } from './measure-params.js';
+import { I18N as MEASURE_SETTINGS_I18N } from './measure-settings.js';
+import { I18N as FC_EVENTS_I18N } from './fc-events.js';
+import { I18N as FC_MODEL_I18N } from './fc-model.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -55,7 +61,8 @@ const GPU = hasWebGL2();
 // serve them through the app's t().
 for (const table of [
   ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
-  MEASURE_I18N, MEASURE_EDITOR_I18N, MEASURE_CORE_I18N,
+  MEASURE_I18N, MEASURE_EDITOR_I18N, MEASURE_CORE_I18N, PAIRS_I18N, HISTOGRAM_I18N,
+  MEASURE_PARAMS_I18N, MEASURE_SETTINGS_I18N, FC_EVENTS_I18N, FC_MODEL_I18N,
 ]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }

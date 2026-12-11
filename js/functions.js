@@ -319,7 +319,7 @@ export function extremaSweep(samples, { sweeps = 1 } = {}, state = null) {
 }
 
 /** Accumulate event counts in [min,max], with the right endpoint included in the last bin. */
-export function histogramChunk(samples, { min, max, bins, maxEvents = Infinity }, state = null) {
+export function histogramChunk(samples, { min, max, bins, maxEvents = Infinity }, state = null, { reuse = false } = {}) {
   const span = max - min;
   if (!(span > 0) || !Number.isFinite(span) || !unsignedInteger(bins) || !bins ||
       !(maxEvents === Infinity || (unsignedInteger(maxEvents) && maxEvents > 0))) {
@@ -328,7 +328,7 @@ export function histogramChunk(samples, { min, max, bins, maxEvents = Infinity }
   const dt = span / bins;
   checkStep(dt);
   if (state && state.values.length !== bins) throw new RangeError('histogram bin count differs');
-  const values = state ? state.values.slice() : new Float64Array(bins);
+  const values = state ? (reuse ? state.values : state.values.slice()) : new Float64Array(bins);
   let { events = 0, under = 0, over = 0 } = state ?? {};
   for (let i = 0; i < samples.length && events < maxEvents; i++) {
     const value = samples[i];
@@ -339,59 +339,6 @@ export function histogramChunk(samples, { min, max, bins, maxEvents = Infinity }
     else values[Math.min(bins - 1, Math.floor((value - min) / dt))]++;
   }
   return { values, events, under, over, dt, t0: min + dt / 2 };
-}
-
-/** Streaming sample statistics. Rescale the sum of squares to avoid gratuitous overflow. */
-export function measureChunk(samples, state = null) {
-  let { min = Infinity, max = -Infinity, count = 0, mean = 0, scale = 0, squares = 0 } = state ?? {};
-  for (const x of samples) {
-    if (!Number.isFinite(x)) continue;
-    min = Math.min(min, x);
-    max = Math.max(max, x);
-    count++;
-    mean = mean * ((count - 1) / count) + x / count;
-    const magnitude = Math.abs(x);
-    if (magnitude > scale) {
-      squares = 1 + squares * (scale / magnitude) ** 2;
-      scale = magnitude;
-    } else if (scale) {
-      squares += (magnitude / scale) ** 2;
-    }
-  }
-  const values = count
-    ? { min, max, mean, rms: scale * Math.sqrt(squares / count) }
-    : { min: NaN, max: NaN, mean: NaN, rms: NaN };
-  return { values, state: { min, max, count, mean, scale, squares } };
-}
-
-export function trendChunk(measurements, first = 0) {
-  if (!unsignedInteger(first) || !unsignedInteger(first + measurements.length + 1)) {
-    throw new RangeError('invalid first measurement index');
-  }
-  return { t0: first + 1, dt: 1, hUnit: 'measurement', values: Float64Array.from(measurements, finiteOrGap) };
-}
-
-/** Interpolate measurements at explicit increasing event times onto a chosen seconds grid. */
-export function trackChunk(events, { t0, dt, count }) {
-  checkStep(dt);
-  if (!Number.isFinite(t0) || !unsignedInteger(count)) throw new RangeError('invalid track grid');
-  for (let i = 0; i < events.length; i++) {
-    if (!Number.isFinite(events[i].time) || (i > 0 && events[i - 1].time >= events[i].time)) {
-      throw new RangeError('event times must be finite and strictly increasing');
-    }
-  }
-  const values = new Float64Array(count);
-  let j = 0;
-  for (let i = 0; i < count; i++) {
-    const t = t0 + i * dt;
-    while (j + 1 < events.length && events[j + 1].time <= t) j++;
-    const a = events[j];
-    const b = events[j + 1];
-    if (a?.time === t) values[i] = finiteOrGap(a.value);
-    else if (a && b && a.time < t) values[i] = linear(a.value, b.value, (t - a.time) / (b.time - a.time));
-    else values[i] = NaN;
-  }
-  return { t0, dt, hUnit: 's', values };
 }
 
 export function deskew(trace, seconds) {

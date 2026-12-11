@@ -120,7 +120,7 @@ test('measure validation drops bad slots and warns for invalid settings', () => 
       segment: -1, gate: [1], engine: ' ' },
     { slot: 'P2', param: 'thd', thd: { frequency: 0 }, segment: 1.5 },
     { slot: 'P3', param: 'thd', thd: { frequency: 60, window: 'other' } },
-    { slot: 'P1', param: 'mean' }, { slot: 'P4', param: 'skew' }, null, ...bad,
+    { slot: 'P1', param: 'mean' }, { slot: 'P4', param: 'missing' }, null, ...bad,
   ]));
   assert.deepEqual(value.slots, [{ slot: 'P1', param: 'mean' }, { slot: 'P2', param: 'thd' },
     { slot: 'P3', param: 'thd', thd: { frequency: 60, window: 'hann' } }]);
@@ -136,7 +136,7 @@ test('measure validation drops bad slots and warns for invalid settings', () => 
 
 test('measure validation bounds the slot list and keeps only valid imported source names', () => {
   const slots = Array.from({ length: 300 }, () => null);
-  slots[255] = { slot: 'P1', param: null, engine: 'Skew', sources: ['bad', ...Array.from({ length: 10 }, (_, i) => `C${i + 1}`)] };
+  slots[255] = { slot: 'P1', param: null, engine: 'FutureEngine', sources: ['bad', ...Array.from({ length: 10 }, (_, i) => `C${i + 1}`)] };
   slots[256] = { slot: 'P2', empty: true };
   const { value, warnings } = checked(session(slots));
   assert.deepEqual(value.slots.map((s) => s.slot), ['P1']);
@@ -144,7 +144,7 @@ test('measure validation bounds the slot list and keeps only valid imported sour
   assert.equal(warnings.length, 257);
   assert.equal(warnings.filter((w) => w === 'measure.slots').length, 1);
   assert.ok(warnings.includes('measure.slots.255.sources.0'));
-  const crowded = checked(session([{ slot: 'P1', param: null, engine: 'Skew', sources: [...Array(256).fill(null), 'C1'] }]));
+  const crowded = checked(session([{ slot: 'P1', param: null, engine: 'FutureEngine', sources: [...Array(256).fill(null), 'C1'] }]));
   assert.equal(crowded.warnings.length, 9);
   assert.deepEqual(crowded.value.slots[0].sources, ['C1']);
   assert.deepEqual(measureTableOf({ show: 'yes', stats: false, slots: [] }), { stats: false });
@@ -174,4 +174,22 @@ test('B2 session edge engines upgrade to editable parameters and preserve select
     ['edge', 'period', 1, 'record', 'P1:per(C1)']);
   assert.equal(headText(cycles), 'P2:cycl(C1)');
   assert.equal(cycles.guess, true);
+});
+
+test('B8 and B9 settings round-trip, validate and include Source 2 in trace deletion', () => {
+  const levels = [{ value: 70, unit: 'percent', slope: 'falling', hysteresis: 2 },
+    { value: -1.5, unit: 'absolute', slope: 'rising', hysteresis: 0 }];
+  const patch = { param: 'skew', source: 'C1', source2: 'Zc1', levels, skewAtLevel: true, pairing: 'byIndex' };
+  const slots = editSlot(editSlot([], 'P1', patch), 'P2', { param: 'xapk', source: 'C2', args: { rank: 2 } });
+  const saved = serializeMeasure({ show: true, stats: true, slots });
+  assert.deepEqual(checked(saved), { value: saved, warnings: [] });
+  assert.equal(editSlot(slots, 'P1', patch), slots);
+  assert.deepEqual(slotsUsing(slots, ['Zc1'], (s) => s), ['P1']);
+  assert.deepEqual(writtenSources(clearSources(slots, ['P1'])[0]), []);
+  const invalid = checked(session([
+    { slot: 'P1', param: 'skew', source2: 'bad', pairing: 'guess', skewAtLevel: 'yes', levels: [{}, {}] },
+    { slot: 'P2', param: 'pctl', args: { percent: 101 } }, { slot: 'P3', param: 'xapk', args: { rank: 1.5 } },
+  ]));
+  assert.deepEqual(invalid.value.slots, [{ slot: 'P1', param: 'skew' }, { slot: 'P2', param: 'pctl' }, { slot: 'P3', param: 'xapk' }]);
+  assert.equal(invalid.warnings.length, 6);
 });

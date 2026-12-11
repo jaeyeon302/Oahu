@@ -1,16 +1,21 @@
 // DOM-free compute jobs. The caller supplies source access and owns completed results.
-import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks } from './range-decode.js';
+import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks, windowSampleBounds } from './range-decode.js';
 import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
   sequenceEdgeStatistics } from './measure-edges.js';
 import { HISTICON_BYTES, createHisticon } from './histicon.js';
 import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from './fc-model.js';
+import { createEventSink } from './fc-events.js';
+import { EVENT_PARAMS, atLevelOf } from './measure-params.js';
+import { MAX_HISTOGRAM_BINS, isHistogramSource } from './histogram-params.js';
 import * as fn from './functions.js';
 import { spectrum } from './fft.js';
 import { createEresStream } from './eres.js';
 
 const MiB = 2 ** 20;
 const DEFAULT_BUDGET = 512 * MiB;
+export const EDGE_CAP_KEY = 'compute.edge-cap';
+export const BIN_CAP_KEY = 'compute.too-many-bins';
 export const BUDGET_KEY = 'compute.memory-budget';
 export const keysFor = (format) => format === 'complex' ? ['real', 'imaginary']
   : format === 'envelope' ? ['low', 'high'] : ['values'];
@@ -97,8 +102,9 @@ function sourceView(raw, range = {}) {
     total += count;
     return { t0, count, first, triggerTime };
   });
+  const otherAxis = input.domain === 'other' || isHistogramSource({ header: input });
   return { input, parts, dt, hUnit, vUnit, format,
-    meta: { count: total, dt, hUnit, vUnit, format, segments } };
+    meta: { count: total, dt, hUnit, vUnit, format, segments, ...(otherAxis && { domain: 'other' }) } };
 }
 
 export async function pull(view, part, first, count, context) {
@@ -188,12 +194,12 @@ export async function prepare(job, context, readSource) {
   return { views, definition, operator, settings, format, meta: resultMeta(recipe, { traces }) };
 }
 
-function eventReservation(pool, reserve, limit = Infinity) {
+function eventReservation(pool, reserve, limit = Infinity, crossingJob = false) {
   let used = 0;
   let reserved = 0;
   return (bytes) => {
     used += bytes;
-    if (used > limit) throw budgetError(used, limit);
+    if (used > limit) throw crossingJob ? fail(EDGE_CAP_KEY) : budgetError(used, limit);
     if (used <= reserved) return;
     const available = pool.available;
     const minimum = used - reserved;
@@ -235,10 +241,12 @@ async function* measure(spec, view, block, context, account) {
     const stats = createMeasurementAccumulator({ step: axis.dt, origin: axis.t0,
       thd: spec.thd ? { ...spec.thd, sampleCount: part.count } : null });
     const levels = useEdges ? createLevelAccumulator(spec.levels) : null;
+    const bins = spec.histogram ? new Float64Array(part.count) : null;
     for (let first = 0; first < part.count; first += block) {
       const count = Math.min(block, part.count - first);
       const data = await pull(view, part, first, count, context);
       const { values, codes, clipped } = data;
+      bins?.set(values, first);
       pushScalar(stats, data, spec.levels?.clipRange);
       levels?.push(values, { codes, clipped });
       done += count;
@@ -286,7 +294,7 @@ async function* measure(spec, view, block, context, account) {
       }
     }
     results.push({ segment: part.index, first: part.first, measurements, levels: levelResult, edges,
-      ...(cycleLimit && { cyclic }) });
+      ...(cycleLimit && { cyclic }), ...(bins && { histogram: { counts: bins, x0: part.t0, width: view.dt } }) });
   }
   return { segments: results, ...(useEdges && results.length > 1 && { parameters: sequenceEdgeStatistics(results) }),
     ...(histicons && { histicons: Object.fromEntries([...histicons].map(([name, h]) => [name, h.result()])) }) };
@@ -446,36 +454,46 @@ async function* emitTiles(data, block) {
   }
 }
 
-async function* reducers({ definition: { op }, views: [view], settings: p }, block, context) {
-  const histogram = op === 'histogram';
-  const stats = !histogram || p.mode === 'measurement';
+function eventGate(part, dt, settings) {
+  if (settings.tStart === null) return part;
+  const [lo, hi] = windowSampleBounds(part.t0, dt, settings);
+  const first = Math.max(0, Math.min(part.count, lo));
+  return trim(part, dt, first, Math.max(0, Math.min(part.count, hi) - first));
+}
+
+async function* sampleHistogram({ views: [view], settings: p }, block, context) {
   const settings = { ...p, maxEvents: p.maxEvents ?? Infinity };
-  let bins = histogram ? fn.histogramChunk([], settings) : null;
-  const events = op === 'track' ? [] : null;
-  let trend = [];
-  for (const [i, part] of view.parts.entries()) {
-    let measured;
-    for (let first = 0; first < part.count; first += block) {
+  let bins = fn.histogramChunk([], settings);
+  for (const sourcePart of view.parts) {
+    const part = eventGate(sourcePart, view.dt, p);
+    for (let first = 0; first < part.count && bins.events < settings.maxEvents; first += block) {
       const { values } = await pull(view, part, first, Math.min(block, part.count - first), context);
-      if (stats) measured = fn.measureChunk(values, measured?.state);
-      else bins = fn.histogramChunk(values, settings, bins);
+      bins = fn.histogramChunk(values, settings, bins, { reuse: true });
       yield;
     }
-    if (!stats) continue;
-    const value = measured?.values[p.measurement] ?? NaN;
-    if (histogram) bins = fn.histogramChunk([value], settings, bins);
-    else if (events) events.push({ time: p.eventTimes[i], value });
-    else {
-      trend.push(value);
-      if (trend.length === block || i === view.parts.length - 1) {
-        yield { data: { values: fn.trendChunk(trend).values } };
-        trend = [];
-      }
-    }
-    yield;
   }
-  if (histogram) yield* emitTiles({ values: bins.values }, block);
-  if (events) yield* emitTiles({ values: fn.trackChunk(events, p).values }, block);
+  yield* emitTiles({ values: bins.values }, block);
+}
+
+async function* eventReducer({ definition: { op }, views: [view], settings: p, meta }, block, context) {
+  const { kind } = EVENT_PARAMS[p.param], sink = createEventSink(op, p, meta);
+  const edges = kind !== 'scalar' && { profile: p.profile, aggregation: 'mean', atLevel: atLevelOf(p.param, p),
+    retainEvents: false, retainCrossings: false,
+    onEvent: kind === 'event' ? (name, value, start) => { if (name === p.param) sink.event(value, start); } : null };
+  let outputPart = 0;
+  for (const part of view.parts) {
+    if (!part.count) continue;
+    sink.segment(outputPart++);
+    const gated = eventGate(part, view.dt, p);
+    if (!gated.count) continue;
+    const { segments: [seg] } = yield* measure({ edges }, { ...view, parts: [gated], meta: { count: gated.count } },
+      block, context, () => {});
+    if (kind === 'scalar') sink.event(seg.measurements.values[p.param], gated.t0);
+    else if (kind === 'gate') sink.event(seg.edges.parameters[p.param].value, gated.t0);
+  }
+  const { values, info } = sink.result();
+  yield { info };
+  yield* emitTiles({ values }, block);
 }
 
 const fftParts = (op, view, p) => op === 'fft' ? [view.parts[p.segment]]
@@ -531,7 +549,8 @@ export function runFc(prepared, block, context) {
   if (op === 'fft' || op === 'fftAverage') return fftFc(prepared, block, context);
   if (op === 'correlate') return correlate(prepared, block, context);
   if (['floor', 'roof', 'envelope', 'average'].includes(op)) return sweepFc(prepared, block, context);
-  if (['histogram', 'track', 'trend'].includes(op)) return reducers(prepared, block, context);
+  if (op === 'histogram' && prepared.settings.mode === 'samples') return sampleHistogram(prepared, block, context);
+  if (['histogram', 'track', 'trend'].includes(op)) return eventReducer(prepared, block, context);
   return segmentFc(prepared, block, context);
 }
 
@@ -540,6 +559,8 @@ export function reservation(job, prepared, block, stream) {
   // Byte read, raw codes, physical values and clipping flags, plus kernel state and results.
   const maxCount = Math.min(block, view.meta.count);
   if (job.kind === 'measure') {
+    const bins = job.spec.histogram ? view.meta.count : 0;
+    if (bins > MAX_HISTOGRAM_BINS) throw fail(BIN_CAP_KEY);
     const resultBytes = job.spec.edges === false ? 1024 : 8192;
     const levelBytes = job.spec.edges === false ? 0 : LEVEL_ACCUMULATOR_BYTES;
     const thd = job.spec.thd;
@@ -547,7 +568,7 @@ export function reservation(job, prepared, block, stream) {
       Math.max(max, thdBytes(count, thd.frequency, view.dt)), 0) : 0;
     const cycleBytes = job.spec.cyclic ? 1024 * view.parts.length : 0;
     const histiconBytes = job.spec.histicons ? HISTICON_BYTES * HISTICON_NAMES : 0;
-    return 12 * maxCount + 65536 + resultBytes * view.parts.length + levelBytes + fitBytes + cycleBytes + histiconBytes;
+    return 12 * maxCount + 65536 + resultBytes * view.parts.length + levelBytes + fitBytes + cycleBytes + histiconBytes + 8 * bins;
   }
 
   const { definition: { op }, meta, format } = prepared;
@@ -565,9 +586,12 @@ export function reservation(job, prepared, block, stream) {
     bytes += 16 * max;
   }
   if (op === 'histogram') bytes += 16 * p.bins;
-  // Track has one retained scalar event per supplied time.
-  if (op === 'track') bytes += 8 * p.count + 96 * p.eventTimes.length;
-  if (op === 'trend') bytes += 16 * Math.min(block, view.parts.length);
+  if (op === 'histogram' && p.mode === 'measurement') bytes += 4096 * 8;
+  if (op === 'track') bytes += 8 * meta.count;
+  if (op === 'trend') bytes += 16 * p.values;
+  if (op === 'trend' || op === 'track' || (op === 'histogram' && p.mode === 'measurement')) {
+    bytes += LEVEL_ACCUMULATOR_BYTES + 12 * maxCount + 65536 + 8192;
+  }
   if (op === 'fir' || op === 'iir') {
     for (const section of p.sections?.length ? p.sections : [p]) {
       bytes += 32 * Math.max(section.b.length, section.a?.length ?? 0);
@@ -583,11 +607,12 @@ async function* fcJob(prepared, block, context) {
   let segment = 0;
   let first = 0;
   let position = 0;
-  let output;
+  let output, info;
   let done = 0;
   let blockIndex = 0;
   for await (const update of runFc(prepared, block, context)) {
     if (!update?.data) {
+      if (update?.info) info = update.info;
       yield update;
       continue;
     }
@@ -619,7 +644,7 @@ async function* fcJob(prepared, block, context) {
     if (!published) yield;
   }
   if (done !== meta.count) throw fail('compute.output-grid', { name: definition.name });
-  return { ...meta, format, name: definition.name };
+  return { ...meta, format, name: definition.name, ...(info && { info }) };
 }
 
 /** Expose a retained Fc result as an indexed source for readSource. */
@@ -681,7 +706,7 @@ export function createBudget(limit = DEFAULT_BUDGET) {
  * objects with values, optional codes/clipped, or the two channels of a complex/envelope source.
  *
  * Measure spec: {source, range?, thd?, levels?, edges?: options | false, edgeBytes?}.
- * Set edges.retainEvents for consumers of event lists, including two-source measurements.
+ * Set edges.retainCrossings for two-source measurements and retainEvents for metric event lists.
  * An explicit edgeBytes also requests event retention and limits its memory.
  * Fc spec: {definition, definitions?, ranges?}. definitions lists known dependency recipes.
  * A cache miss can submit a dependency during readSource, before its consumer reserves memory.
@@ -795,7 +820,7 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
       };
       reserve(bytes);
       state.iterator = job.kind === 'fc' ? fcJob(prepared, block, context)
-        : measure(job.spec, prepared.views[0], block, context, eventReservation(pool, reserve, job.spec.edgeBytes));
+        : measure(job.spec, prepared.views[0], block, context, eventReservation(pool, reserve, job.spec.edgeBytes, job.spec.edges?.retainCrossings));
       ready.push(state);
       schedule();
     } catch (error) {

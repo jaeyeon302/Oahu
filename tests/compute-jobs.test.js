@@ -2,7 +2,7 @@ import { assert, test } from './harness.js';
 import { buildTrc } from './fixtures.js';
 import { fromBytes } from '../js/lnb.js';
 import { parseTrcHeader } from '../js/trc.js';
-import { BUDGET_KEY, createBudget, createRunner, reservation, sourceFromResult } from '../js/compute-jobs.js';
+import { BIN_CAP_KEY, BUDGET_KEY, EDGE_CAP_KEY, createBudget, createRunner, reservation, sourceFromResult } from '../js/compute-jobs.js';
 import { HISTICON_BYTES } from '../js/histicon.js';
 import { createMeasurementAccumulator, thdBytes } from '../js/measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, measureEdgePair } from '../js/measure-edges.js';
@@ -177,11 +177,8 @@ test('FFT, correlation and sequence reducers agree with prototype results', asyn
     const hist = { min: -1, max: 4, bins: 5 };
     exact(flatten(await runner.submit(fcJob(definition('histogram', ['C1'], hist)))),
       fn.histogramChunk(values, hist).values);
-    const trend = await runner.submit(fcJob(definition('trend', ['C1'], { measurement: 'max' })));
+    const trend = await runner.submit(fcJob(definition('trend', ['C1'], { param: 'max', values: 2 })));
     exact(flatten(trend), [1, 4]);
-    const track = await runner.submit(fcJob(definition('track', ['C1'],
-      { eventTimes: [0, 2], count: 3, measurement: 'max' })));
-    exact(flatten(track), [1, 2.5, 4]);
     const corr = await runner.submit(fcJob(definition('correlate', ['C1', 'C1'], { length: 2 })));
     exact(flatten(corr), [1, 0, -1, 20, 10, 4]);
   }
@@ -657,4 +654,55 @@ test('cancelling the cycle pass releases the reservation and skips the remaining
   assert.equal(reads, 2 * Math.ceil(trace.count / block) + 2);
   assert.equal(replay, 1);
   assert.equal(budget.available, 1024 ** 2);
+});
+
+test('period events drive Trend, Track and Pn-Histogram on any block size', async () => {
+  const samples = range(40, (i) => i >= 3 && i < 23 && (i - 3) % 6 < 2 ? 1 : -1);
+  for (const block of [7, 64]) {
+    const runner = createRunner({ block, readSource: () => source(samples) });
+    const submit = (op, params) => runner.submit(fcJob(definition(op, ['C1'], params)));
+    const trend = await submit('trend', { values: 3 });
+    exact(flatten(trend), [6, 6, 6]);
+    assert.deepEqual(trend.info, { kind: 'exact', total: 3, shown: 3 });
+    exact(flatten(await submit('histogram', { mode: 'measurement', min: 5, max: 7, bins: 2 })), [0, 3]);
+    exact(flatten(await submit('track', {})), range(40, (i) => i >= 3 && i <= 14 ? 6 : NaN));
+    exact(flatten(await submit('trend', { values: 2, tStart: 8, tEnd: 40 })), [6, 6]);
+  }
+});
+
+test('Track maps nonempty output parts to their source segments and gates stay separate', async () => {
+  const wave = range(16, (i) => i >= 2 && (i - 2) % 4 < 2 ? 1 : -1);
+  const trace = source([...wave, ...wave], { segments: [
+    { first: 0, count: 16, t0: -30 }, { first: 16, count: 0, t0: 0 }, { first: 16, count: 16, t0: 0 },
+  ] });
+  const runner = createRunner({ block: 4, readSource: () => trace });
+  const result = await runner.submit(fcJob(definition('track', ['C1'], { tStart: 0, tEnd: 15 })));
+  assert.equal(result.count, 32);
+  assert.ok(flatten(result).slice(0, 16).every(Number.isNaN));
+  assert.equal(flatten(result)[18], 4);
+  assert.equal(result.segments[1].first, 16);
+});
+
+test('Saved histogram bins are decoded by segment and budgeted before the first read', async () => {
+  const trace = source([1, 2, 4, 8], { segments: [{ count: 2, t0: 1 }, { count: 2, t0: -2 }] });
+  const runner = createRunner({ readSource: () => trace, block: 1 });
+  const spec = { histogram: true, edges: false };
+  const result = await runner.submit(measureJob('bins', 'F1', spec));
+  assert.deepEqual(result.segments.map(({ histogram: h }) => [[...h.counts], h.x0, h.width]),
+    [[[1, 2], 1, 1], [[4, 8], -2, 1]]);
+  const prepared = { views: [{ ...trace, meta: { count: 4 }, parts: trace.segments }] };
+  assert.equal(reservation(measureJob('bins', 'F1', spec), prepared, 1) -
+    reservation(measureJob('bins', 'F1', { edges: false }), prepared, 1), 32);
+  let reads = 0;
+  const huge = createRunner({ readSource: () => ({ count: 2 ** 22 + 1, dt: 1, t0: 0, read() { reads++; } }) });
+  await failure(huge.submit(measureJob('huge', 'F1', spec)), 'key', BIN_CAP_KEY);
+  assert.equal(reads, 0);
+});
+
+test('crossing retention cap differs from an exhausted memory pool', async () => {
+  const wave = source(range(32, (i) => i % 4 < 2 ? -1 : 1));
+  const runner = createRunner({ readSource: () => wave });
+  await failure(runner.submit(measureJob('pair', 'C1', {
+    edges: { retainEvents: false, retainCrossings: true }, edgeBytes: 88,
+  })), 'key', EDGE_CAP_KEY);
 });

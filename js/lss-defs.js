@@ -110,6 +110,27 @@ export const MEASURE_ENGINES = Object.freeze({
   setup: manual('setup'), 'data edge to clock edge': manual('setup'), // 7-63
   holdlev: manual('hold'), holdtime: manual('hold'), 'time clock edge to data edge @ level': manual('hold'), // 7-62
 
+  // Histogram mnemonics and captions (MAUI pp. 7-60 and 7-62–7-63).
+  avg: manual('hmean'), hmean: manual('hmean'), 'histogram mean': manual('hmean'),
+  hmedi: manual('hmedian'), 'histogram median': manual('hmedian'),
+  hrms: manual('hrms'), 'histogram rms': manual('hrms'),
+  sigma: manual('sigma'), 'histogram standard deviation': manual('sigma'),
+  high: manual('high'), 'histogram right bin': manual('high'), 'histogram maximum': manual('high'),
+  low: manual('low'), 'histogram left bin': manual('low'), 'histogram minimum': manual('low'),
+  range: manual('range'), 'histogram range': manual('range'),
+  totp: manual('totp'), 'histogram total population': manual('totp'),
+  maxp: manual('maxp'), 'histogram maximum population': manual('maxp'),
+  mode: manual('mode'), 'histogram mode': manual('mode'),
+  popatx: manual('popatx'),
+  pctl: manual('pctl'), 'histogram percentile': manual('pctl'),
+  pks: manual('pks'), 'number of peaks': manual('pks'),
+  xapk: manual('xapk'), 'histogram nth highest peak': manual('xapk'),
+  fwhm: manual('fwhm'), 'histogram fwhm': manual('fwhm'),
+  fwxx: manual('fwxx'),
+  hbase: manual('hbase'), 'histogram base level': manual('hbase'),
+  htop: manual('htop'), 'histogram top level': manual('htop'),
+  hampl: manual('hampl'), 'histogram amplitude': manual('hampl'),
+
   // Documented level, edge and two-source engines without a kernel in measure-edges.js.
   dplev: manual(null), 'delta period @ level': manual(null), // 7-61
   'dperiod@level': manual(null), 'dper@lv': manual(null), // -; 51

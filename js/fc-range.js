@@ -43,6 +43,7 @@ function sourceTrace(source, codeScale) {
   })) : [];
   return {
     count, dt, t0, hUnit, vUnit, format, segments,
+    ...(trace.domain === 'other' && { domain: 'other' }), header: trace.header,
     async read(first, length, { signal, hold }) {
       checkAborted(signal);
       const end = first + length;
@@ -296,7 +297,7 @@ export async function prepareFcRange(definition, sources, {
           const data = stored(update.data);
           yield { first, data };
           first += data[fields[0]].length;
-        }
+        } else if (update?.info) range.info = update.info;
       }
       return;
     }
@@ -355,8 +356,9 @@ export async function prepareFcRange(definition, sources, {
     return format === 'real' ? output.values : output;
   }
 
-  return { meta, format, fields, ArrayType, gain, offset, tileSize, residentOnly, firstPass, computeTile,
+  const range = { meta, format, fields, ArrayType, gain, offset, tileSize, residentOnly, firstPass, computeTile,
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
     workBytes: reservation(job, prepared, block, true) + heldBytes,
   };
+  return range;
 }

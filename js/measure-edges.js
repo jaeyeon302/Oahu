@@ -148,6 +148,28 @@ function findModes(counts, centers, finite) {
   return null;
 }
 
+/** Two-state levels of bins with counts at centres x0 + i * width. */
+export function modesOfHistogram(counts, x0, width) {
+  let first = -1, last = -1, maximum = 0;
+  for (let i = 0; i < counts.length; i++) {
+    if (!(counts[i] > 0)) continue;
+    if (first < 0) first = i;
+    last = i;
+    maximum = Math.max(maximum, counts[i]);
+  }
+  if (first < 0 || first === last) return null;
+  const rebinned = new Float64Array(BIN_COUNT), centroids = new Float64Array(BIN_COUNT);
+  let total = 0;
+  for (let i = first; i <= last; i++) {
+    if (!(counts[i] > 0)) continue;
+    const weight = counts[i] / maximum;
+    const bin = Math.floor(BIN_COUNT * ((i - first + 0.5) / (last - first + 1)));
+    addToBin(rebinned, centroids, bin, weight, x0 + i * width);
+    total += weight;
+  }
+  return findModes(rebinned, centroids, total);
+}
+
 /**
  * Fine bins use a dyadic grid independent of the sample order. Rebin over the
  * observed range at result time before smoothing and locating the two modes.
@@ -398,7 +420,7 @@ class EventMetric {
       this.overflow = true;
       return;
     }
-    this.observe?.(value);
+    this.observe?.(value, start, end);
     if (this.events) {
       this.account(EVENT_BYTES);
       this.events.push({ value, start, end });
@@ -435,12 +457,10 @@ class EventMetric {
   }
 }
 
-function metric(events, aggregation, status, warning) {
-  const accumulator = new EventMetric(false);
-  for (const { value } of events) accumulator.add(value);
-  const result = accumulator.result(aggregation, status, warning);
-  result.events = accumulator.overflow ? events.filter(({ value }) => Number.isFinite(value)) : events;
-  return result;
+export function mergeEdgeMetrics(metrics) {
+  const metric = new EventMetric(false);
+  for (const entry of metrics) if (entry) metric.merge(entry);
+  return metric.result('last', 'no-data');
 }
 
 function transitionTracker(lower, upper, rise, fall) {
@@ -514,7 +534,8 @@ function overshoot(upper, lower, base, top) {
  *
  * Every parameter reports its value, statistics, status and optional events.
  * Set retainEvents to false for a table that only needs statistics.
- * observe(name, value) receives each event of the 14 event parameters.
+ * retainCrossings keeps the crossing lists, coverage and phase reference periods.
+ * observe(name, value) and onEvent(name, value, start, end) receive finite cycle events.
  * cycleLimit > 0 reports cycleSpan, the first run of up to that many whole 50% cycles.
  * Only complete events are returned. Count and level measurements have one gate-wide
  * event per acquisition. thresholds reports the calibrated crossing levels, and
@@ -522,7 +543,8 @@ function overshoot(upper, lower, base, top) {
  */
 export function createEdgeAccumulator(levels, {
   t0 = 0, dt = 1, profile = 'hdo', aggregation = 'last', dutySide = 'high',
-  hysteresis, atLevel = {}, retainEvents = true, account = () => {}, cycleLimit = 0, observe = null,
+  hysteresis, atLevel = {}, retainEvents = true, retainCrossings = retainEvents, account = () => {},
+  cycleLimit = 0, observe = null, onEvent = null,
 } = {}) {
   validateOptions(profile, aggregation, atLevel.slope);
   if (!Number.isSafeInteger(cycleLimit) || cycleLimit < 0) throw new RangeError('cycleLimit must be a whole number');
@@ -554,11 +576,15 @@ export function createEdgeAccumulator(levels, {
   const low20 = detector(percent(20));
   const high80 = detector(percent(80));
   const high90 = detector(percent(90));
-  const makeMetric = (name = null) => new EventMetric(retainEvents, account, name && observe && ((value) => observe(name, value)));
+  const makeMetric = (name, retain = retainEvents) => new EventMetric(retain, account,
+    (observe || onEvent) && ((value, start, end) => {
+      observe?.(name, value);
+      onEvent?.(name, value, start, end);
+    }));
   const duration = (metric) => (a, b, value = (b.index - a.index) * dt) => {
     metric.add(value, time(a.index), time(b.index));
   };
-  const periods = makeMetric('period');
+  const periods = makeMetric('period', retainEvents || retainCrossings);
   const frequencies = makeMetric('frequency');
   const duties = makeMetric('duty');
   const widths = makeMetric('width');
@@ -572,7 +598,7 @@ export function createEdgeAccumulator(levels, {
   const falls = makeMetric('fall');
   const rises20To80 = makeMetric('rise20To80');
   const falls80To20 = makeMetric('fall80To20');
-  const reference = makeMetric();
+  const reference = new EventMetric(retainEvents || retainCrossings, account);
   const outer = transitionTracker(low10, high90, duration(rises), duration(falls));
   const inner = transitionTracker(low20, high80, duration(rises20To80), duration(falls80To20));
 
@@ -607,7 +633,7 @@ export function createEdgeAccumulator(levels, {
       addPeriod(a, b, value);
       addFrequency(a, b, 1 / value);
       trackCycle(a, b);
-    } else if (retainEvents && a.slope === 'rising') addReference(a, b);
+    } else if (retainCrossings && a.slope === 'rising') addReference(a, b);
   });
 
   const addWidth = duration(widths);
@@ -641,7 +667,7 @@ export function createEdgeAccumulator(levels, {
 
   function crossings(detector) {
     const events = [];
-    if (retainEvents) {
+    if (retainCrossings) {
       detector.listeners.push((edge) => {
         if (!edge.valid) return;
         account(CROSSING_BYTES);
@@ -651,7 +677,7 @@ export function createEdgeAccumulator(levels, {
     return events;
   }
   const standardCrossings = crossings(standard);
-  const customCrossings = crossings(custom);
+  const customCrossings = custom === standard ? standardCrossings : crossings(custom);
   const coverage = [];
   let points = 0;
   let finite = 0;
@@ -670,7 +696,7 @@ export function createEdgeAccumulator(levels, {
         if (flagged) clipped++;
         if (!Number.isFinite(sample)) {
           if (runStart !== null) {
-            if (retainEvents && index - runStart >= 2) {
+            if (retainCrossings && index - runStart >= 2) {
               account(RANGE_BYTES);
               coverage.push({ start: time(runStart), end: time(index - 1) });
             }
@@ -717,7 +743,7 @@ export function createEdgeAccumulator(levels, {
       const widthStatus = (detector) => detector.status('no-pulses');
       const { min, max, base, top } = levels;
       const ranges = coverage.slice();
-      if (retainEvents && runStart !== null && points - runStart >= 2) {
+      if (retainCrossings && runStart !== null && points - runStart >= 2) {
         ranges.push({ start: time(runStart), end: gateEnd });
       }
       const period = result(periods, cycleStatus(standard));
@@ -729,7 +755,8 @@ export function createEdgeAccumulator(levels, {
           p80: high80.level, p90: high90.level, atLevel: custom.level,
         },
         crossings: { standard: standardCrossings.slice(), atLevel: customCrossings.slice() },
-        referencePeriods: opening(standard) === 'rising' ? period.events : reference.events?.slice() ?? [],
+        referencePeriods: retainCrossings
+          ? (opening(standard) === 'rising' ? period.events : reference.events?.slice() ?? []) : [],
         parameters: {
           base: gate(base, 'numeric-overflow'),
           top: gate(top, 'numeric-overflow'),
@@ -738,7 +765,7 @@ export function createEdgeAccumulator(levels, {
           fall: result(falls, 'incomplete-transition'),
           rise20To80: result(rises20To80, 'incomplete-transition'),
           fall80To20: result(falls80To20, 'incomplete-transition'),
-          period,
+          period: retainEvents ? period : { ...period, events: [] },
           frequency: result(frequencies, cycleStatus(standard)),
           halfPeriod: result(halfPeriods, widthStatus(custom)),
           width: result(widths, widthStatus(pulse)),
@@ -772,8 +799,7 @@ export function sequenceEdgeStatistics(segments) {
   }));
 }
 
-function commonCoverage(first, second) {
-  const ranges = [];
+function* commonCoverage(first, second) {
   let i = 0;
   let j = 0;
   while (i < first.length && j < second.length) {
@@ -781,72 +807,69 @@ function commonCoverage(first, second) {
     const b = second[j];
     const start = Math.max(a.start, b.start);
     const end = Math.min(a.end, b.end);
-    if (start <= end) ranges.push({ start, end });
+    if (start <= end) yield { start, end };
     if (a.end <= b.end) i++;
     if (b.end <= a.end) j++;
   }
-  return ranges;
 }
 
-function pairEvents(anchors, candidates, coverage, rule, valueFor) {
-  const events = [];
-  let anchorIndex = 0;
-  let first = 0;
+function* slopeEdges(crossings, slope) {
+  for (const edge of crossings) if (edge.slope === slope) yield edge;
+}
+
+function pairEvents(anchors, candidates, coverage, rule, valueFor, metric) {
+  let anchor = anchors.next().value, candidate = candidates.next().value;
   for (const { start, end } of coverage) {
-    while (first < candidates.length && candidates[first].time < start) first++;
-    let cursor = first;
-    while (anchorIndex < anchors.length && anchors[anchorIndex].time < start) anchorIndex++;
-    while (anchorIndex < anchors.length && anchors[anchorIndex].time <= end) {
-      const { time } = anchors[anchorIndex++];
-      while (cursor < candidates.length && (candidates[cursor].time < time
-        || (rule === 'next' && candidates[cursor].time === time))) cursor++;
-      const previous = cursor > first ? candidates[cursor - 1] : null;
-      const next = candidates[cursor]?.time <= end ? candidates[cursor] : null;
-      let partner = previous;
-      if (rule === 'next' || (rule === 'nearest' && next
-        && (!previous || next.time - time < time - previous.time))) partner = next;
-      if (partner) {
-        events.push({
-          value: valueFor(time, partner),
-          start: Math.min(time, partner.time),
-          end: Math.max(time, partner.time),
-        });
+    while (candidate && candidate.time < start) candidate = candidates.next().value;
+    while (anchor && anchor.time < start) anchor = anchors.next().value;
+    let previous = null;
+    while (anchor && anchor.time <= end) {
+      const { time } = anchor;
+      anchor = anchors.next().value;
+      while (candidate && (candidate.time < time ||
+        ((rule === 'next' || rule === 'atOrBefore') && candidate.time === time))) {
+        previous = candidate;
+        candidate = candidates.next().value;
       }
+      const next = candidate?.time <= end ? candidate : null;
+      let partner = previous;
+      if (rule === 'next' || (rule === 'nearest' && next &&
+          (!previous || next.time - time < time - previous.time))) partner = next;
+      if (partner) metric.add(valueFor(time, partner), Math.min(time, partner.time), Math.max(time, partner.time));
     }
-    // Anchors stop at end, so cursor cannot have advanced past the next range.
-    first = cursor;
   }
-  return events;
 }
 
-function phaseReferences(periods, coverage) {
-  const references = [];
+function* phaseReferences(periods, coverage) {
   let i = 0;
   for (const { start, end } of coverage) {
+    let closing = null;
     while (i < periods.length && periods[i].start < start) i++;
     while (i < periods.length && periods[i].end <= end) {
       const period = periods[i++];
-      const opening = { time: period.start, period: period.value };
-      const closing = { time: period.end, period: period.value };
-      if (references.at(-1)?.time === opening.time) references[references.length - 1] = opening;
-      else references.push(opening);
-      references.push(closing);
+      if (closing && closing.time !== period.start) yield closing;
+      yield { time: period.start, period: period.value };
+      closing = { time: period.end, period: period.value };
     }
+    if (closing) yield closing;
   }
-  return references;
 }
 
 function phaseDifference(time, reference) {
-  const degrees = (360 * ((reference.time - time) / reference.period)) % 360;
+  const { period } = reference, delta = reference.time - time;
+  const cycles = Number.isFinite(delta) ? (delta % period) / period
+    : (reference.time % period) / period - (time % period) / period;
+  const degrees = (cycles % 1) * 360;
   if (degrees >= 180) return degrees - 360;
   if (degrees < -180) return degrees + 360;
-  return degrees || 0;
+  return degrees === 0 ? 0 : degrees;
 }
 
 /**
  * Compare results on a common trigger-relative time axis. Sample intervals may differ.
  * Pair within the intersection of contiguous valid coverage, in anchor order. Matches may
- * reuse a candidate. Nearest ties go to the earlier edge. Previous/next are strict.
+ * reuse a candidate. Nearest ties go to the earlier edge.
+ * Setup and hold are strict. WaveSurfer skew's previous edge includes an equal time.
  *
  * Phase (HDO p. 52, WaveSurfer p. 65): each Source1 50% rise to nearest Source2 50% rise
  * with a complete local Source2 reference cycle. Use the following cycle if available,
@@ -859,44 +882,40 @@ function phaseDifference(time, reference) {
  * Dtime/Setup/Hold use each source's level, hysteresis and slope, defaulting to rising.
  */
 export function measureEdgePair(first, second, {
-  profile = first.profile, aggregation = first.aggregation, skewAtLevel = false,
+  profile = first.profile, aggregation = first.aggregation, skewAtLevel = false, retainEvents = true, param = null,
 } = {}) {
   validateOptions(profile, aggregation);
-  const coverage = commonCoverage(first.coverage, second.coverage);
-  const rising = (source) => source.crossings.standard.filter((edge) => edge.slope === 'rising');
-  const selected = (source) => source.crossings.atLevel.filter((edge) =>
-    edge.slope === (source.atLevelSlope ?? 'rising'));
-  const rises1 = rising(first);
-  const rises2 = rising(second);
-  const custom1 = selected(first);
-  const custom2 = selected(second);
-  const skew1 = skewAtLevel ? custom1 : rises1;
-  const skew2 = skewAtLevel ? custom2 : rises2;
-  const references = phaseReferences(second.referencePeriods, coverage);
+  const coverage = () => commonCoverage(first.coverage, second.coverage);
+  const hasOverlap = !coverage().next().done;
+  const rising = (source) => () => slopeEdges(source.crossings.standard, 'rising');
+  const selected = (source) => () => slopeEdges(source.crossings.atLevel, source.atLevelSlope ?? 'rising');
+  const rises1 = rising(first), rises2 = rising(second);
+  const custom1 = selected(first), custom2 = selected(second);
+  const skew1 = skewAtLevel ? custom1 : rises1, skew2 = skewAtLevel ? custom2 : rises2;
+  const references = () => phaseReferences(second.referencePeriods, coverage());
   const noData = !first.levels.finite || !second.levels.finite;
   const flat = first.levels.method === 'flat' || second.levels.method === 'flat';
   const flags = [...first.levels.flags, ...second.levels.flags];
   const warning = noData ? 'no-data' : flags.includes('clipped') ? 'clipped'
     : flags.includes('partial-data') ? 'partial-data' : undefined;
-  const result = (events, a, b, absent = 'no-pairs') => {
-    let status = absent;
-    if (flat) status = 'flat';
-    else if (!coverage.length) status = 'no-overlap';
-    else if (!a.length || !b.length) status = 'no-edges';
-    return metric(events, aggregation, status, warning);
+  const hasEdge = (edges) => !edges().next().done;
+  const pairs = (a, b, rule, valueFor, phase = false) => {
+    const metric = new EventMetric(retainEvents, () => {});
+    pairEvents(a(), phase ? references() : b(), coverage(), rule, valueFor, metric);
+    const status = metric.count ? 'ok' : flat ? 'flat' : !hasOverlap ? 'no-overlap'
+      : !hasEdge(a) || !hasEdge(b) ? 'no-edges' : phase && !hasEdge(references) ? 'too-few-cycles' : 'no-pairs';
+    return metric.result(aggregation, status, warning);
   };
-  const pairs = (a, b, rule, valueFor) => pairEvents(a, b, coverage, rule, valueFor);
   const afterAnchor = (anchor, partner) => partner.time - anchor;
   const beforeAnchor = (anchor, partner) => anchor - partner.time;
-  const skew = profile === 'hdo'
-    ? pairs(skew1, skew2, 'nearest', beforeAnchor)
-    : pairs(skew2, skew1, 'previous', beforeAnchor);
-  return {
-    phase: result(pairs(rises1, references, 'nearest', phaseDifference), rises1, rises2,
-      references.length ? 'no-pairs' : 'too-few-cycles'),
-    skew: result(skew, skew1, skew2),
-    dtimeAtLevel: result(pairs(custom1, custom2, 'nearest', afterAnchor), custom1, custom2),
-    setup: result(pairs(custom1, custom2, 'previous', beforeAnchor), custom1, custom2),
-    hold: result(pairs(custom1, custom2, 'next', afterAnchor), custom1, custom2),
+  const ops = {
+    phase: () => pairs(rises1, rises2, 'nearest', phaseDifference, true),
+    skew: () => profile === 'hdo' ? pairs(skew1, skew2, 'nearest', beforeAnchor)
+      : pairs(skew2, skew1, 'atOrBefore', beforeAnchor),
+    dtimeAtLevel: () => pairs(custom1, custom2, 'nearest', afterAnchor),
+    setup: () => pairs(custom1, custom2, 'previous', beforeAnchor),
+    hold: () => pairs(custom1, custom2, 'next', afterAnchor),
   };
+  return param === null ? Object.fromEntries(Object.entries(ops).map(([key, run]) => [key, run()]))
+    : { [param]: ops[param]() };
 }
