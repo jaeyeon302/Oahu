@@ -15,6 +15,8 @@ import { I18N as XY_I18N } from './xyview.js';
 import { I18N as XYZ_I18N } from './xyzpane.js';
 import { I18N as PLOT3D_I18N } from './plot3d.js';
 import { I18N as DESCRIPTORS_I18N } from './descriptors.js';
+import { I18N as FC_I18N } from './fc-model.js';
+import { I18N as FC_EDITOR_I18N } from './fc-editor.js';
 import { I18N as TEXTBOX_I18N } from './textbox.js';
 import {
   I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset, loadLastPreset, presetApplies,
@@ -51,7 +53,7 @@ const GPU = hasWebGL2();
 // Feature modules ship their own strings (annotate.*, export.*, descriptors.*, trace.on/off...);
 // serve them through the app's t().
 for (const table of [
-  ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
+  ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N, FC_I18N, FC_EDITOR_I18N,
 ]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }

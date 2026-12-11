@@ -183,6 +183,14 @@ export function assignAxis(map, p, axis, name) {
   return { ...map, [p]: { ...e, [axis]: name } };
 }
 
+/** Put deleted traces back on axes that still exist and remain empty. */
+export function restorePaneAxes(map, saved) {
+  for (const [pane, axis, name] of saved) {
+    if (paneKindOf(map, pane)[axis] === null) map = assignAxis(map, pane, axis, name);
+  }
+  return map;
+}
+
 /**
  * The map with every axis naming a trace that `has(name)` refuses set to null (a session restored
  * on a notebook without that trace, a zoom trace that was deleted). TIME_AXIS stays.

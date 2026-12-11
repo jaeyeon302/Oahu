@@ -1,0 +1,453 @@
+// Arithmetic function editor. Field parsing and validation hints are independent of the DOM.
+import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary } from './fc-model.js';
+import { FC_EDITOR_OPS, fcStatusText } from './fc-scope.js';
+import { resultUnit, sameUnits } from './functions.js';
+import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
+import { sameUnit } from './zoom.js';
+
+export { FC_EDITOR_OPS, sameRecipe } from './fc-scope.js';
+
+const labels = {
+  newTitle: ['New function trace {name}', '새 함수 트레이스 {name}'],
+  editTitle: ['Function {name}', '{name} 함수'],
+  operator: ['Operator', '연산'],
+  'group.arithmetic': ['Arithmetic', '사칙 연산'],
+  'group.functions': ['Functions', '함수'],
+  'group.scale': ['Scale and time', '배율과 시간'],
+  'group.samples': ['Segments and samples', '세그먼트와 샘플'],
+  source1: ['Source 1', '소스 1'],
+  source2: ['Source 2', '소스 2'],
+  settings: ['Settings', '설정'],
+  'param.multiplier': ['Multiplier', '곱할 값'],
+  'param.adder': ['Adder ({unit})', '더할 값 ({unit})'],
+  'param.override': ['Change the unit', '단위 바꾸기'],
+  'param.unit': ['Unit', '단위'],
+  'param.seconds': ['Time shift', '시간 이동'],
+  'param.index': ['Segment', '세그먼트'],
+  'param.factor': ['Sparsing factor', '간소화 배수'],
+  'param.phase': ['Sparsing phase', '시작 샘플'],
+  'param.source1Segment': ['Source 1 segment', '소스 1 세그먼트'],
+  'param.source2Segment': ['Source 2 segment', '소스 2 세그먼트'],
+  'param.pairing': ['Pair segments by number', '세그먼트를 번호대로 짝짓기'],
+  allSegments: ['All', '전체'],
+  segmentOf: ['of {count}', '/ {count}'],
+  deskewHint: ['Positive values move the trace to the right (later).', '양수면 오른쪽(나중)으로 옮깁니다.'],
+  unitHint: ['Leave the unit empty for a result without a unit.', '단위를 비워 두면 단위 없는 결과가 됩니다.'],
+  create: ['Create', '만들기'],
+  preparing: ['Preparing…', '준비 중…'],
+  loading: ['Loading {names}…', '{names} 읽는 중…'],
+  range: ['Enter a whole number from {min} to {max}.', '{min}–{max} 사이의 정수를 입력하세요.'],
+  rescaleRange: ['Enter a value between −1e15 and 1e15.', '−1e15와 1e15 사이의 값을 입력하세요.'],
+  needSequence: ['Segment needs a source with two or more segments ({source}).', '세그먼트 연산에는 세그먼트가 둘 이상인 소스가 필요합니다({source}).'],
+  needTime: ['Deskew needs a source in seconds ({source}).', '시간 보정에는 시간(s) 축 소스가 필요합니다({source}).'],
+  needUnitless: ['{operator} needs a source without a unit. Use Rescale, check “Change the unit” and leave the Unit field empty.',
+    '{operator} 연산에는 단위 없는 소스가 필요합니다. 스케일 조정에서 “단위 바꾸기”를 켜고 단위 입력란을 비워 두세요.'],
+  sameUnits: ['Both sources need the same unit ({unit1} and {unit2}).', '두 소스의 단위가 같아야 합니다({unit1}, {unit2}).'],
+  axes: ['Both sources need the same horizontal unit ({unit1} and {unit2}).', '두 소스의 가로축 단위가 같아야 합니다({unit1}, {unit2}).'],
+  badUnit: ['Enter a unit such as V, A, V/s or V·A. O‘ahu could not read “{unit}”.',
+    'V, A, V/s, V·A와 같은 단위를 입력하세요. “{unit}”을 단위로 읽을 수 없습니다.'],
+  pairingHint: ['Pick one segment from each sequence, or pair equal-length sequences by segment number.',
+    '각 시퀀스에서 세그먼트를 하나씩 고르거나, 개수가 같은 시퀀스의 세그먼트를 번호대로 짝지으세요.'],
+  empty: ['{name} would have no samples because the sources do not overlap.', '{name}: 두 소스의 범위가 겹치지 않아 샘플이 없습니다.'],
+  axisChange: ['This change would give {name} another horizontal unit ({from} → {to}). Make a new function trace instead.',
+    '이 변경으로 {name}의 가로축 단위가 바뀝니다({from} → {to}). 새 함수 트레이스를 만드세요.'],
+  breaksDependent: ['{dependent} uses {name} and would stop working. {reason}', '{dependent}에서 {name}을 사용하므로 이 변경을 적용할 수 없습니다. {reason}'],
+  timePane: ['Choose a time Pane for the function trace.', '함수 트레이스를 표시할 시간 Pane을 선택하세요.'],
+  cancelled: ['{name} was cancelled.', '{name} 계산을 취소했습니다.'],
+  newFunction: ['New function…', '새 함수…'],
+  editFunction: ['Edit function…', '함수 편집…'],
+  delete: ['Delete function trace', '함수 트레이스 삭제'],
+  deleteAlso: ['Also deletes {names}. Undo brings them back.', '{names}도 함께 지웁니다. 실행 취소로 되돌릴 수 있습니다.'],
+  deleteAll: ['Delete all', '모두 삭제'],
+};
+
+export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) =>
+  [lang, Object.fromEntries(Object.entries(labels).map(([key, label]) => ['fcEditor.' + key, label[i]]))]));
+
+export function operatorText(id, t, lang) {
+  const key = FC_OPERATORS[id].nameKey;
+  const label = t(key);
+  const english = MODEL_I18N.en[key];
+  return lang === 'ko' && label !== english ? `${label} (${english})` : label;
+}
+
+const choiceLimit = 1000;
+const segmentFields = ['source1Segment', 'source2Segment'];
+const wholeNumber = (raw) => /^\s*[+-]?\d+\s*$/.test(String(raw)) ? Number(raw) : NaN;
+const inputIssue = (field, key, vars = {}) => ({ field, key, vars });
+
+export const FIELD_TYPES = {
+  number: 'text', integer: 'text', choice: 'select', boolean: 'check', string: 'text',
+};
+
+function resultVUnit(unit, override) {
+  try { return resultUnit('rescale', unit, '', { override }); }
+  catch { return override ?? unit; }
+}
+
+export function paramFields(op, def, { segments1 = 1, segments2 = 1,
+  sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = {}) {
+  const params = def.params ?? {};
+  const fields = [];
+  for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
+    const value = params[key] ?? schema.default;
+    const field = { key, type: FIELD_TYPES[schema.type], value: String(value ?? '') };
+    if (segmentFields.includes(key)) {
+      const count = key === 'source1Segment' ? segments1 : segments2;
+      if (!(key === 'source1Segment' ? sequence1 : sequence2)) continue;
+      field.value = value === null ? '' : String(value + 1);
+      if (count <= choiceLimit) {
+        field.type = 'select';
+        field.options = ['', ...Array.from({ length: count }, (_, i) => String(i + 1))];
+      } else field.placeholder = 'fcEditor.allSegments';
+    }
+    if (key === 'pairing') {
+      if (!sequence1 || !sequence2 || segmentFields.some((name) => params[name] != null)) continue;
+      Object.assign(field, { type: 'check', value: value === 'byIndex' });
+    }
+    if (key === 'override') Object.assign(field, { type: 'unit', value, hint: 'fcEditor.unitHint' });
+    if (key === 'index') Object.assign(field, { value: String(value + 1), hint: 'fcEditor.segmentOf', vars: { count: segments1 } });
+    if (key === 'seconds') field.hint = 'fcEditor.deskewHint';
+    if (key === 'adder') field.labelVars = { unit: resultVUnit(unit, params.override ?? undefined) || '1' };
+    fields.push(field);
+  }
+  return fields;
+}
+
+export function readParams(op, values, { segments1 = 1, segments2 = 1,
+  sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = {}) {
+  const params = {};
+  for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
+    if (!Object.hasOwn(values, key)) continue;
+    const raw = values[key];
+    let value;
+    if (key === 'override') {
+      if (!raw.enabled) continue;
+      value = raw.text.trim();
+    } else if (key === 'pairing') {
+      if (!sequence1 || !sequence2 || segmentFields.some((n) => params[n] != null)) continue;
+      value = raw ? 'byIndex' : 'verified';
+    } else if (schema.type === 'integer') {
+      const isChoice = segmentFields.includes(key);
+      if (isChoice && !String(raw).trim()) continue;
+      const numbered = isChoice || key === 'index';
+      const min = numbered ? 1 : schema.min;
+      const max = key === 'phase' ? (params.factor ?? FC_OPERATORS[op].params.factor.default) - 1
+        : numbered ? (key === 'source2Segment' ? segments2 : segments1) : schema.max;
+      value = wholeNumber(raw);
+      if (!Number.isSafeInteger(value) || value < min || value > max) {
+        return inputIssue(key, 'fcEditor.range', { min, max });
+      }
+      if (numbered) value--;
+    } else {
+      value = key === 'seconds' ? parseTime(raw) : parseNumber(raw);
+      if (!Number.isFinite(value)) return inputIssue(key, 'trace.invalidNumber');
+      if (value < schema.min || value > schema.max) return inputIssue(key, 'fcEditor.rescaleRange');
+    }
+    if (value !== schema.default) params[key] = value;
+  }
+  return { params };
+}
+
+export function editorSources(names, { isZoom, defs, zooms, edit }) {
+  const excluded = edit ? new Set([edit, ...dependents(defs, edit, zooms)]) : new Set();
+  return names.filter((n) => !isZoom(n) && !excluded.has(n));
+}
+
+export function defaultSources(names, { source, selected, visible, def }) {
+  const firstVisible = names.find((n) => visible[n]);
+  const first = def?.sources[0] ?? [source, selected].find((n) => names.includes(n)) ?? firstVisible ?? names[0];
+  const second = names.find((n) => n !== first && visible[n]) ?? first;
+  return [first, second];
+}
+
+export function issueText(issue, def, info, t) {
+  const { key, vars } = issue;
+  const { unit = '', secondUnit = '', hUnit, secondHUnit, segments1, segments2,
+    sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = info;
+  const message = (key, vars, field = null) => ({ text: t(key, vars), field });
+  const [source1, source2] = def.sources;
+  if (key === 'fc.domain' && def.op === 'segment' && segments1 < 2) {
+    return message('fcEditor.needSequence', { source: source1 }, 'source1');
+  }
+  if (key === 'fc.domain' && def.op === 'deskew' && !sameUnit(hUnit, 's')) {
+    return message('fcEditor.needTime', { source: source1 }, 'source1');
+  }
+  if (key === 'fc.units') {
+    if (source2 && !sameUnit(hUnit, secondHUnit)) {
+      return message('fcEditor.axes', { unit1: hUnit || '1', unit2: secondHUnit || '1' }, 'source2');
+    }
+    if (['exp', 'exp10', 'ln', 'log10'].includes(def.op)) {
+      return message('fcEditor.needUnitless', { operator: t(FC_OPERATORS[def.op].nameKey) }, 'source1');
+    }
+    if (def.op === 'sum' || def.op === 'difference') {
+      return message('fcEditor.sameUnits', { unit1: unit || '1', unit2: secondUnit || '1' }, 'source2');
+    }
+    if (def.op === 'rescale' && def.params?.override != null) {
+      try { sameUnits(def.params.override, ''); }
+      catch { return message('fcEditor.badUnit', { unit: def.params.override }, 'override'); }
+    }
+  }
+  if (key === 'fc.parameter') {
+    const param = vars.param;
+    return message(key, { ...vars, param: t(`fcEditor.param.${param}`,
+      param === 'adder' ? { unit: resultVUnit(unit, def.params.override) || '1' } : undefined) }, param);
+  }
+  if (key === 'fc.pairing') {
+    return { text: `${t(key, vars)} ${t('fcEditor.pairingHint')}`,
+      field: sequence1 ? 'source1Segment' : sequence2 ? 'source2Segment' : null };
+  }
+  if (key === 'fc.empty' && source2) return message('fcEditor.empty', vars);
+  const field = ['fc.source', 'fc.source-grid', 'fc.source-read', 'fc.domain'].includes(key)
+    ? (source2 === vars.source && source1 !== source2 ? 'source2' : 'source1') : issue.field ?? null;
+  return { text: fcStatusText(issue, t), field };
+}
+
+let statusId = 0;
+
+export function openFunctionEditor(o) {
+  const { t } = o;
+  const doc = o.container.ownerDocument;
+  const el = (tag, props) => Object.assign(doc.createElement(tag), props);
+  const option = (textContent, value) => el('option', { textContent, value });
+  const form = el('form', { className: 'trace-editor fc-editor' });
+  form.setAttribute('role', 'dialog');
+  const title = t(o.edit ? 'fcEditor.editTitle' : 'fcEditor.newTitle', { name: o.name });
+  form.setAttribute('aria-label', title);
+  form.append(el('p', { className: 'trace-editor-title', textContent: title }));
+  function label(text, input) {
+    const row = el('label');
+    row.append(el('span', { textContent: text }), input);
+    return row;
+  }
+
+  const operator = el('select', { name: 'operator' });
+  for (const { group, ops } of FC_EDITOR_OPS) {
+    const choices = el('optgroup', { label: t(`fcEditor.group.${group}`) });
+    choices.append(...ops.map((id) => option(operatorText(id, t, o.lang), id)));
+    operator.append(choices);
+  }
+  operator.value = o.def.op;
+  form.append(label(t('fcEditor.operator'), operator));
+
+  const source = (name, i, text) => {
+    const select = el('select', { name });
+    for (const { name, text } of o.sources) select.append(option(text, name));
+    const initial = o.def.sources[i] ?? o.defaultSource2 ?? o.def.sources[0];
+    if (initial && !o.sources.some(({ name }) => name === initial)) {
+      select.append(el('option', { textContent: initial, value: initial, disabled: true }));
+    }
+    if (initial) select.value = initial;
+    const row = label(text, select);
+    form.append(row);
+    return { select, row };
+  };
+  const first = source('source1', 0, t('fcEditor.source1'));
+  const second = source('source2', 1, t('fcEditor.source2'));
+  const settings = el('fieldset');
+  settings.append(el('legend', { textContent: t('fcEditor.settings') }));
+  const summary = el('p', { className: 'fc-editor-summary' });
+  const status = el('p', { className: 'fc-editor-status', id: `fc-editor-status-${++statusId}` });
+  status.setAttribute('role', 'status');
+  form.append(settings, summary, status);
+
+  const pane = el('select', { name: 'pane' });
+  if (o.pane) {
+    for (let p = 0; p < o.pane.count; p++) {
+      const kind = o.pane.disabled[p];
+      const text = t('zoom.pane', { pane: p + 1 });
+      pane.append(el('option', { value: String(p), disabled: Boolean(kind), textContent: kind ? `${text} (${kind})` : text }));
+    }
+    form.append(label(t('zoom.showIn'), pane));
+  }
+  const actions = el('div', { className: 'trace-editor-actions' });
+  const error = el('p', { className: 'trace-editor-error', hidden: true });
+  error.setAttribute('role', 'alert');
+  const cancel = el('button', { type: 'button', textContent: t('trace.cancel') });
+  cancel.dataset.act = 'cancel';
+  const apply = el('button', { type: 'submit', className: 'primary',
+    textContent: t(o.edit ? 'trace.apply' : 'fcEditor.create') });
+  actions.append(cancel, apply);
+  form.append(error, actions);
+
+  const rows = new Map();
+  let draft = o.def.params;
+  let activeOp = o.def.op;
+  let touchedPane = false, busy = false, closed = false, loading = null, current = null;
+  let marked = null;
+
+  function mark(field) {
+    marked?.removeAttribute('aria-invalid');
+    marked?.removeAttribute('aria-describedby');
+    marked = field ? form.elements.namedItem(field === 'override' ? 'unit' : field) : null;
+    if (marked) {
+      marked.setAttribute('aria-invalid', 'true');
+      marked.setAttribute('aria-describedby', status.id);
+    }
+  }
+
+  function readFields() {
+    return Object.fromEntries([...rows].map(([key, row]) => [key, row.read()]));
+  }
+
+  function makeRow(field) {
+    const { key, type, value } = field;
+    const caption = el('span');
+    const input = el(type === 'select' ? 'select' : 'input', { name: key });
+    const row = el('div', { className: 'fc-editor-field' });
+    const fieldLabel = el('label');
+    fieldLabel.append(caption, input);
+    row.append(fieldLabel);
+    const hint = el('small', { className: 'trace-editor-hint', hidden: !field.hint });
+    row.append(hint);
+    let read;
+    if (type === 'unit') {
+      input.type = 'checkbox';
+      input.checked = value !== null;
+      fieldLabel.className = 'trace-editor-check';
+      fieldLabel.prepend(input);
+      const unit = el('input', { name: 'unit', type: 'text', value: value ?? '', spellcheck: false });
+      const unitLabel = label(t('fcEditor.param.unit'), unit);
+      row.insertBefore(unitLabel, hint);
+      const toggle = () => { unitLabel.hidden = hint.hidden = !input.checked; };
+      input.addEventListener('input', toggle);
+      toggle();
+      read = () => ({ enabled: input.checked, text: unit.value });
+    } else if (type === 'check') {
+      input.type = 'checkbox';
+      input.checked = value;
+      fieldLabel.className = 'trace-editor-check';
+      fieldLabel.prepend(input);
+      read = () => input.checked;
+    } else {
+      if (type === 'select') {
+        input.append(...field.options.map((value) => option(value || t('fcEditor.allSegments'), value)));
+      } else {
+        input.type = 'text';
+        input.inputMode = key === 'seconds' || key === 'multiplier' || key === 'adder' ? 'decimal' : 'numeric';
+        input.autocomplete = 'off';
+        if (field.placeholder) input.placeholder = t(field.placeholder);
+      }
+      input.value = value;
+      if (type === 'select' && input.selectedIndex < 0) input.selectedIndex = 0;
+      read = () => input.value;
+    }
+    return { row, caption, hint, read, type, options: field.options?.length };
+  }
+
+  function drawFields(fields) {
+    for (const [key, row] of rows) {
+      if (!fields.some((field) => field.key === key && field.type === row.type && field.options?.length === row.options)) {
+        row.row.remove();
+        rows.delete(key);
+      }
+    }
+    let at = settings.firstElementChild.nextElementSibling;
+    for (const field of fields) {
+      const entry = rows.get(field.key) ?? makeRow(field);
+      rows.set(field.key, entry);
+      entry.caption.textContent = t(`fcEditor.param.${field.key}`, field.labelVars);
+      if (field.hint) entry.hint.textContent = t(field.hint, field.vars);
+      if (entry.row !== at) settings.insertBefore(entry.row, at);
+      at = entry.row.nextElementSibling;
+    }
+    settings.hidden = fields.length === 0;
+  }
+
+  function refresh() {
+    if (busy || closed) return;
+    error.hidden = true;
+    const op = operator.value;
+    if (op !== activeOp) {
+      draft = {};
+      drawFields([]);
+      activeOp = op;
+    }
+    const sources = [first.select.value, second.select.value].slice(0, FC_OPERATORS[op].arity);
+    second.row.hidden = sources.length === 1;
+    const a = o.info(sources[0]);
+    const b = sources.length === 2 ? o.info(sources[1]) : null;
+    const info = { segments1: a?.segments?.length || 1, segments2: b?.segments?.length || 1,
+      sequence1: a?.segments?.length > 1 || Boolean(a?.sequencePart?.sequence),
+      sequence2: b?.segments?.length > 1 || Boolean(b?.sequencePart?.sequence),
+      unit: a?.vUnit, secondUnit: b?.vUnit, hUnit: a?.hUnit, secondHUnit: b?.hUnit };
+    if (o.pane && !touchedPane) {
+      const preferred = pane.options[a?.pane];
+      pane.value = preferred && !preferred.disabled ? preferred.value
+        : [...pane.options].find((item) => !item.disabled)?.value ?? '';
+    }
+    const selectedSegment = (key, count) => {
+      const index = rows.has(key) ? Number(rows.get(key).read() || 0) - 1 : draft[key];
+      return index >= 0 && index < count ? index : null;
+    };
+    const unit = rows.get('override')?.read();
+    const shown = { ...draft, source1Segment: selectedSegment('source1Segment', info.segments1),
+      source2Segment: selectedSegment('source2Segment', info.segments2),
+      override: unit ? (unit.enabled ? unit.text.trim() : null) : draft.override };
+    drawFields(paramFields(op, { params: shown }, info));
+    const parsed = readParams(op, readFields(), info);
+    const def = { op, sources, params: parsed.params ?? {} };
+    const validated = o.check(def);
+    const problem = validated.loading ? null : (parsed.params ? validated.issues[0] : parsed);
+    const issue = problem ? issueText(problem, def, info, t) : null;
+    let message = issue?.text ?? validated.infos.map(({ key, vars }) => t(key, vars)).join(' ');
+    if (validated.loading) {
+      message = t('fcEditor.loading', { names: validated.loadingNames.join(', ') });
+      const key = validated.loadingNames.join('\u0000');
+      if (loading !== key) {
+        loading = key;
+        validated.loading.then(() => {
+          if (loading === key) { loading = null; refresh(); }
+        });
+      }
+    }
+    const noPane = o.pane && pane.value === '';
+    if (noPane && !message) message = t('fcEditor.timePane');
+    status.hidden = !message;
+    status.textContent = message;
+    status.classList.toggle('is-issue', Boolean(issue) || Boolean(noPane));
+    mark(issue?.field ?? (noPane ? 'pane' : null));
+    summary.textContent = `${o.name} · ${fcSummary(def, t)}`;
+    apply.disabled = Boolean(issue || validated.loading || noPane);
+    current = apply.disabled ? null : def;
+  }
+
+  form.addEventListener('input', (e) => { if (e.target.tagName !== 'SELECT') refresh(); });
+  form.addEventListener('change', (e) => {
+    if (e.target === pane) touchedPane = true;
+    if (e.target.tagName === 'SELECT') refresh();
+  });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    refresh();
+    if (!current) return;
+    const def = current;
+    const target = o.pane ? Number(pane.value) : undefined;
+    const fields = [...form.elements].filter((control) => control !== cancel && !control.disabled);
+    busy = true;
+    form.focus({ preventScroll: true });
+    for (const control of fields) control.disabled = true;
+    status.hidden = false;
+    status.textContent = t('fcEditor.preparing');
+    const result = await o.onApply(def, { pane: target });
+    if (closed) return;
+    if (result.issue) {
+      for (const control of fields) control.disabled = false;
+      busy = false;
+      refresh();
+      const field = result.issue.key === 'fcEditor.timePane' ? 'pane' : issueText(result.issue, def, {}, t).field;
+      const target = field ? form.elements.namedItem(field === 'override' ? 'unit' : field) : null;
+      if (target) showError(form, target, result.text);
+      else { error.textContent = result.text; error.hidden = false; }
+      return;
+    }
+    handle.close({ restoreFocus: false });
+    o.onSuccess(result.name ?? o.name);
+  });
+
+  const handle = mountPopover({ ...o, onClosed: () => { closed = true; o.onClosed?.(); } },
+    form, operator, { kind: 'function', name: o.name });
+  refresh();
+  return handle;
+}

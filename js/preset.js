@@ -209,6 +209,26 @@ function isTraceName(name) {
 
 /** Zoom traces (R15) in a scope state: their names are the keys of state.zoom. */
 const isZoomOf = (state) => (n) => Object.hasOwn(state?.zoom ?? {}, n);
+const isFcOf = (state) => (n) => Object.hasOwn(state?.fc ?? {}, n);
+const isOwnOf = (state) => {
+  const zoom = isZoomOf(state), fc = isFcOf(state);
+  return (n) => zoom(n) || fc(n);
+};
+
+/** A session without recipes must keep the zoom aliases the live recipes still use. */
+export function keepFcSources(state) {
+  const keep = new Set();
+  const isZoom = isZoomOf(state);
+  for (const { sources } of Object.values(state.fc ?? {})) {
+    for (let name of sources ?? []) {
+      while (isZoom(name) && !keep.has(name)) {
+        keep.add(name);
+        name = state.zoom[name].source;
+      }
+    }
+  }
+  return keep;
+}
 
 /** A frame or time window with only its known fields (what the scope state keeps); null stays null. */
 const frameCopy = (f) => (f ? { center: f.center, perDiv: f.perDiv } : null);
@@ -386,9 +406,9 @@ export function presetFromState(state, lang, o = {}) {
   const base = o.base ?? null;
   const traces = {};
   for (const [n, entry] of Object.entries(base?.traces ?? {})) traces[n] = entry;
-  const isZoom = isZoomOf(state);
+  const isOwn = isOwnOf(state);
   for (const [n, c] of Object.entries(state.color ?? {})) {
-    if (!isTraceName(n) || isZoom(n)) continue;   // zoom traces belong to one notebook
+    if (!isTraceName(n) || isOwn(n)) continue;   // derived traces belong to one notebook
     const prev = traces[n] ?? {};
     traces[n] = {
       color: normalizeColor(c) ?? prev.color,
@@ -427,11 +447,11 @@ export function presetFromState(state, lang, o = {}) {
 export function applyPreset(preset, state, o = {}) {
   const color = { ...(state.color ?? {}) };
   const lineWidth = { ...(state.lineWidth ?? {}) };
-  const isZoom = isZoomOf(state);
+  const isOwn = isOwnOf(state);
   const lineMode = { ...(state.lineMode ?? {}) };
   for (const [n, entry] of Object.entries(preset.traces ?? {})) {
     if (!Object.hasOwn(color, n)) continue;   // trace not in this file
-    if (isZoom(n)) continue;                   // a zoom trace made here is no trace a preset knows
+    if (isOwn(n)) continue;                   // a zoom trace made here is no trace a preset knows
     if (entry.color) color[n] = entry.color;
     if (entry.lineWidth) lineWidth[n] = entry.lineWidth;
     if (lineModeOf(entry.mode)) lineMode[n] = entry.mode;
@@ -460,9 +480,9 @@ export function presetApplies(preset, state) {
   if (note(preset.decimationNote) !== note(state.decimationNote)) return true;
   if ((paneFontOf(preset.paneFont) ?? DEFAULT_PANE_FONT) !== (paneFontOf(state.paneFont) ?? DEFAULT_PANE_FONT)) return true;
   if ((gridDotsOf(preset.gridDots) ?? DEFAULT_GRID_DOTS) !== (gridDotsOf(state.gridDots) ?? DEFAULT_GRID_DOTS)) return true;
-  const isZoom = isZoomOf(state);
+  const isOwn = isOwnOf(state);
   return Object.entries(preset.traces ?? {}).some(([n, entry]) =>
-    Object.hasOwn(state.color ?? {}, n) && !isZoom(n) && Boolean(entry?.color || entry?.lineWidth));
+    Object.hasOwn(state.color ?? {}, n) && !isOwn(n) && Boolean(entry?.color || entry?.lineWidth));
 }
 
 /** localStorage, or null where it is missing (jsc) or blocked (privacy settings throw on access). */
@@ -722,14 +742,14 @@ export function validateSession(obj) {
  *        last, sorted), so it does not depend on the order the traces loaded in
  */
 export function sessionFromState(state, o = {}) {
-  const isZoom = isZoomOf(state);
+  const isOwn = isOwnOf(state);
   const rank = new Map();
   for (const n of [...(Array.isArray(o.names) ? o.names : []), ...Object.keys(state.color ?? {})]) {
     if (!rank.has(n)) rank.set(n, rank.size);
   }
   const byRank = ([a], [b]) => (rank.get(a) ?? rank.size) - (rank.get(b) ?? rank.size) || (a < b ? -1 : a > b ? 1 : 0);
   // The file's traces of a per-trace map, in the notebook's order.
-  const real = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)).sort(byRank));
+  const real = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isOwn(n)).sort(byRank));
   const frames = {};
   for (const [n, f] of Object.entries(real(state.frame))) {
     if (f) frames[n] = frameCopy(f);
@@ -849,7 +869,10 @@ export function sessionFromState(state, o = {}) {
  */
 export function applySession(session, state) {
   const isZoom = isZoomOf(state);
-  const realNames = Object.keys(state.color ?? {}).filter((n) => !isZoom(n));
+  const isOwn = isOwnOf(state);
+  const isFc = isFcOf(state);
+  const liveSources = keepFcSources(state);
+  const realNames = Object.keys(state.color ?? {}).filter((n) => !isOwn(n));
   const real = new Set(realNames);
   const inFile = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => real.has(n)));
   const grid = session.grid ? { rows: session.grid.rows, cols: session.grid.cols } : state.grid;
@@ -857,17 +880,17 @@ export function applySession(session, state) {
   // With zooms the current zoom traces are replaced, so no map of the patch keeps their entries
   // (patch.zooms alone describes the zoom traces); without zooms they are kept as they are.
   const kept = (map) => (session.zooms
-    ? Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n)))
+    ? Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n) || liveSources.has(n)))
     : { ...(map ?? {}) });
   // Line widths and modes: the session's are authoritative for the file's traces (one not listed
-  // goes back to the default 1 px line); only the kept zoom traces' own are carried over.
-  const keptZooms = (map) => Object.fromEntries(Object.entries(kept(map)).filter(([n]) => isZoom(n)));
+  // goes back to the default 1 px line); carry over the styles of retained Zc and Fc traces.
+  const keptOwn = (map) => Object.fromEntries(Object.entries(kept(map)).filter(([n]) => isOwn(n)));
   const patch = {
     paneOf: panes({ ...kept(state.paneOf), ...inFile(session.paneOf) }),
     visible: { ...kept(state.visible), ...inFile(session.visible) },
     color: { ...kept(state.color), ...inFile(session.colors) },
-    lineWidth: { ...keptZooms(state.lineWidth), ...inFile(session.lineWidths) },
-    lineMode: { ...keptZooms(state.lineMode), ...inFile(session.lineModes) },
+    lineWidth: { ...keptOwn(state.lineWidth), ...inFile(session.lineWidths) },
+    lineMode: { ...keptOwn(state.lineMode), ...inFile(session.lineModes) },
     // Frames as {center, perDiv}, like grid and view: their unknown fields stay in the session
     // file (scope.js spreads a frame over the trace name of its zero-level marker).
     frame: { ...kept(state.frame), ...mapValues(inFile(session.frames), frameCopy) },
@@ -875,12 +898,12 @@ export function applySession(session, state) {
   if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };
   if (session.units) patch.units = inFile(session.units);
   if (session.windows) {
-    const zoomWindows = Object.entries(kept(state.window)).filter(([n]) => isZoom(n));
+    const ownWindows = Object.entries(kept(state.window)).filter(([n]) => isOwn(n));
     const own = Object.entries(inFile(session.windows)).filter(([n]) => canOwnWindow(n)); // channels follow the global view
-    patch.window = Object.fromEntries([...zoomWindows, ...own].map(([n, w]) => [n, windowCopy(w)]));
+    patch.window = Object.fromEntries([...ownWindows, ...own].map(([n, w]) => [n, windowCopy(w)]));
   }
   if (session.zooms) {
-    const lower = new Set(realNames.map((n) => n.toLowerCase()));
+    const lower = new Set([...realNames, ...liveSources].map((n) => n.toLowerCase()));
     const zooms = session.zooms.filter((z) => real.has(z.source) && !lower.has(z.name.toLowerCase()));
     const moved = panes(Object.fromEntries(zooms.filter((z) => Object.hasOwn(z, 'pane')).map((z) => [z.name, z.pane])));
     // Known fields only, windows as {tStart, tEnd} and frames as {center, perDiv}, as for the
@@ -922,8 +945,9 @@ export function applySession(session, state) {
   // Pane kinds of panes the grid has (moved like paneOf); an axis naming a trace that is neither
   // the file's nor a zoom trace of the session (or of the state, without zooms) has none.
   if (session.panes) {
-    const zoomNames = session.zooms ? (patch.zooms ?? []).map((z) => z.name) : Object.keys(state.zoom ?? {});
-    const has = new Set([...realNames, ...zoomNames]);
+    const existing = session.zooms ? [...liveSources] : Object.keys(state.zoom ?? {});
+    const zoomNames = existing.filter((n) => !isFc(state.zoom[n].source));
+    const has = new Set([...realNames, ...zoomNames, ...(patch.zooms ?? []).map((z) => z.name)]);
     const kinds = keepPaneTraces(keepPaneKinds(session.panes, Math.min(count, MAX_PANES)), (n) => has.has(n));
     patch.paneKind = Object.fromEntries(Object.entries(kinds).map(([p, e]) => [p, { ...e }]));
     // The kinds a smaller layout set aside: of panes beyond the grid only.

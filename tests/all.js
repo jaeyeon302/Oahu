@@ -54,6 +54,8 @@ import './float-render.test.js';
 import './float-render-edge.test.js';
 import './fc-trace.test.js';
 import './fc-storage.test.js';
+import './fc-scope.test.js';
+import './fc-editor.test.js';
 import './fc-cache.test.js';
 import './fc-ops-more.test.js';
 import './correlate.test.js';

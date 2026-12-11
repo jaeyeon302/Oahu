@@ -3,7 +3,7 @@ import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks } from 
 import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
   sequenceEdgeStatistics } from './measure-edges.js';
-import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from './fc-model.js';
+import { FC_OPERATORS, dependencyOrder, inspectFcDefinition } from './fc-model.js';
 import * as fn from './functions.js';
 import { spectrum } from './fft.js';
 import { createEresStream } from './eres.js';
@@ -71,7 +71,8 @@ function sourceView(raw, range = {}) {
     const n = part.count ?? count / input.segments.length;
     next = start + n;
     return { first: start, base: part.base ?? start, count: n, index: i,
-      t0: part.t0 ?? part.triggerOffset ?? input.t0, triggerTime: part.triggerTime };
+      t0: part.t0 ?? part.triggerOffset ?? input.t0, triggerTime: part.triggerTime,
+      origin: part.origin, originIndex: part.index, sequence: part.sequence };
   }) : [{ first: 0, count, t0: input.t0 ?? 0, base: 0, index: 0 }];
   if (segment != null) {
     if (!index(segment) || !parts[segment]) throw fail('compute.range');
@@ -91,10 +92,10 @@ function sourceView(raw, range = {}) {
   });
   // Keep empty segments for explicit selection and pairing. The model packs nonempty output.
   let total = 0;
-  const segments = parts.map(({ t0, count, triggerTime }) => {
+  const segments = parts.map(({ t0, count, triggerTime, origin, originIndex, sequence }) => {
     const first = total;
     total += count;
-    return { t0, count, first, triggerTime };
+    return { t0, count, first, triggerTime, origin, index: originIndex, sequence };
   });
   return { input, parts, dt, hUnit, vUnit, format,
     meta: { count: total, dt, hUnit, vUnit, format, segments } };
@@ -179,12 +180,12 @@ export async function prepare(job, context, readSource) {
       ({ ...part, triggerTime: parts[j].index })) : meta.segments;
     return [name, { ...meta, segments }];
   }));
-  const { ok, errors } = validateFcDefinition(recipe, { traces });
-  if (!ok) throw fail(errors[0].key, errors[0].vars);
+  const { meta, errors } = inspectFcDefinition(recipe, { traces }, { provenance: context.fcProvenance });
+  if (!meta) throw fail(errors[0].key, errors[0].vars);
   const settings = Object.fromEntries(Object.entries(operator.params)
     .map(([key, { default: value }]) => [key, definition.params?.[key] ?? value]));
   const format = operator.format === 'source' ? views[0].format : operator.format;
-  return { views, definition, operator, settings, format, meta: resultMeta(recipe, { traces }) };
+  return { views, definition, operator, settings, format, meta };
 }
 
 function eventReservation(pool, reserve, limit = Infinity) {

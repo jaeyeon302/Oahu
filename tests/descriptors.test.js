@@ -3,7 +3,7 @@ import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
 import { defaultColor } from '../js/colors.js';
 import {
-  I18N, buildDescriptorModel, drawDescriptorStrip, formatSI, layoutDescriptorStrip, stripHeight, mathText,
+  I18N, bodyLines, buildDescriptorModel, drawDescriptorStrip, formatSI, layoutDescriptorStrip, stripHeight, mathText,
 } from '../js/descriptors.js';
 
 /** Setup.lss from the fixture builder plus extra VBScript lines (Horizontal, Trigger, Alias...). */
@@ -455,4 +455,23 @@ test('descriptors: formulas of signal names read as plain text in accessible nam
   assert.equal(mathText('\\Omega\\,\\{x\\}'), 'Ω {x}');      // spacing commands, escaped braces
   assert.equal(mathText('\\unknowncmd{a}b'), 'ab');
   assert.equal(mathText(''), '');
+});
+
+test('descriptor Fc summaries yield to aliases and status distinguishes calculation from a read', () => {
+  const status = { level: 'error', text: 'Synthetic calculation failed' };
+  const base = { names: ['Fc1', 'C1'], summaries: { Fc1: 'C1 + C1' },
+    failed: { Fc1: true, C1: true }, status: { Fc1: status } };
+  const [fc, channel] = buildDescriptorModel(base).traces;
+  const en = (key) => I18N.en[key];
+  const ko = (key) => I18N.ko[key];
+  assert.deepEqual(fc.header, ['Fc1', 'C1 + C1']);
+  assert.equal(fc.status, status);
+  assert.deepEqual(bodyLines(fc, en), ['calc failed', '']);
+  assert.deepEqual(bodyLines(fc, ko), ['계산 실패', '']);
+  assert.deepEqual(bodyLines(channel, en), ['read failed', '']);
+  const withLss = { ...base, lss: { traces: { Fc1: { alias: 'Saved alias' } } } };
+  assert.equal(buildDescriptorModel(withLss).traces[0].header[1], 'Saved alias');
+  assert.equal(buildDescriptorModel({ ...withLss, aliases: { Fc1: 'Edited alias' } }).traces[0].header[1], 'Edited alias');
+  const pending = buildDescriptorModel({ ...base, progress: { Fc1: 0.42 } }).traces[0];
+  assert.deepEqual(bodyLines(pending, en), ['42%', '']);
 });

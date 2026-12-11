@@ -30,26 +30,36 @@ function yieldToHost(signal) {
   };
 }
 
-function sourceTrace(source, codeScale) {
+/** Metadata shared by the scope validator and the streamed evaluator. */
+export function traceMeta(source) {
   const trace = source?.trace ?? source;
-  if (!trace || typeof trace.rawRange !== 'function') return null;
+  if (!trace) return null;
   const { count, dt, t0, hUnit, vUnit } = trace;
   const format = source.format ?? 'real';
-  const channels = source.channels ?? { values: trace };
   const table = trace.segments;
   const segments = Array.isArray(table) ? table : table?.sequence ? Array.from(table.starts, (t0, i) => ({
     ...(table.parts?.[i] ?? { first: i * table.P, count: table.P, t0 }),
+    origin: table.parts?.[i]?.origin ?? trace.name,
     triggerTime: table.parts?.[i]?.triggerTime ?? trace.header?.segments?.[i]?.triggerTime,
-  })) : [];
+  })) : trace.fcSequencePart ? [trace.fcSequencePart] : [];
+  return { count, dt, t0, hUnit, vUnit, format, segments };
+}
+
+function sourceTrace(source, codeScale) {
+  const trace = source?.trace ?? source;
+  if (!trace || typeof trace.rawRange !== 'function') return null;
+  const meta = traceMeta(source);
+  const { format } = meta;
+  const channels = source.channels ?? { values: trace };
   return {
-    count, dt, t0, hUnit, vUnit, format, segments,
-    async read(first, length, { signal, hold }) {
+    ...meta,
+    async read(first, length, { signal, hold, workPool }) {
       checkAborted(signal);
       const end = first + length;
       // Together: the channels of a tiled Fc source share one tile computation.
       const keys = keysFor(format);
       const reads = await Promise.all(keys.map((key) => channels[key].readRawRange
-        ? channels[key].readRawRange(first, end, { signal, hold })
+        ? channels[key].readRawRange(first, end, { signal, hold, workPool })
         : channels[key].rawRange(first, end, { fetch: false })));
       checkAborted(signal);
       const result = {};
@@ -112,7 +122,7 @@ function outputParts(prepared, eres) {
     if (!count) continue;
     const output = grid[parts.length];
     if (!output || output.count !== count) throw new Error('Invalid Fc output grid');
-    parts.push({ ...output, part, target, start, triggerTime: input.triggerTime });
+    parts.push({ ...output, part, target, start });
     total += count;
   }
   if (total !== meta.count) throw new Error('Fc output does not cover its grid');
@@ -192,7 +202,7 @@ export async function prepareFcRange(definition, sources, {
   const width = trace?.sampleBytes ?? (trace?.header ? trace.header.word ? 2 : 1 : 0);
   const codeScale = op === 'eres' && width === 1 ? 256 : op === 'eres' && width === 2 ? 1 : 0;
   const job = { kind: 'fc', spec: { definition } };
-  const prepared = await prepare(job, { signal }, (name) => sourceTrace(sourceOf(name), codeScale));
+  const prepared = await prepare(job, { signal, fcProvenance: true }, (name) => sourceTrace(sourceOf(name), codeScale));
   const { views: [view, other], settings: p, format } = prepared;
   const eres = op === 'eres' ? getEresFilter(p.bits, p.model) : null;
   const sections = op === 'fir' || op === 'iir' ? (p.sections?.length ? p.sections : [p]) : [];
@@ -200,8 +210,6 @@ export async function prepareFcRange(definition, sources, {
   const residentOnly = residentOps.has(op);
   const parts = residentOnly ? [] : outputParts(prepared, eres);
   const meta = { ...prepared.meta, name };
-  if (meta.segments.length && parts.length) meta.segments = parts.map(({ first, count, t0, triggerTime }) =>
-    ({ first, count, t0, triggerTime }));
   const ArrayType = codeScale ? Int16Array : floatType;
   const gain = codeScale ? trace.gain / codeScale : 1;
   const offset = codeScale ? trace.offset : 0;
@@ -209,9 +217,14 @@ export async function prepareFcRange(definition, sources, {
   const tileCount = Math.ceil(meta.count / tileSize);
   // A pass keeps HELD_TILES tiles of each source that is not resident (counted as work memory).
   let heldBytes = 0;
+  let sourceWorkBytes = 0;
   for (const name of new Set(definition.sources)) {
     const input = sourceOf(name)?.trace ?? sourceOf(name);
-    if (input?.resident === false) heldBytes += HELD_TILES * (input.rawTiles?.bytes ?? 0);
+    if (input?.resident === false) {
+      heldBytes += HELD_TILES * (input.rawTiles?.bytes ?? 0);
+      // A binary block reads Source 1, then Source 2. Only one source replays at a time.
+      sourceWorkBytes = Math.max(sourceWorkBytes, input.fcTileWorkBytes ?? 0);
+    }
   }
   const checkpointLength = Math.max(0, tileCount - 1) * state.width;
 
@@ -282,10 +295,10 @@ export async function prepareFcRange(definition, sources, {
       : { values: fn.pointwise(op, values, right, p) } };
   }
 
-  async function* firstPass(checkpoints, signal) {
+  async function* firstPass(checkpoints, signal, workPool) {
     checkCheckpoints(checkpoints);
     // One read session for the pass: each tile of a tiled source is computed once.
-    const context = { signal, hold: new Map() };
+    const context = { signal, hold: new Map(), workPool };
     const pause = yieldToHost(signal);
     if (residentOnly) {
       let first = 0;
@@ -318,13 +331,13 @@ export async function prepareFcRange(definition, sources, {
     }
   }
 
-  async function computeTile(tile, checkpoints, signal) {
+  async function computeTile(tile, checkpoints, signal, workPool) {
     if (residentOnly) throw new Error('Fc operator requires resident output');
     if (!Number.isSafeInteger(tile) || tile < 0 || tile >= tileCount) throw new RangeError('Invalid Fc tile');
     checkCheckpoints(checkpoints);
     checkAborted(signal);
     const pause = yieldToHost(signal);
-    const context = { signal, hold: new Map() };
+    const context = { signal, hold: new Map(), workPool };
     const start = tile * tileSize;
     const end = Math.min(start + tileSize, meta.count);
     const output = Object.fromEntries(fields.map((key) => [key, new ArrayType(end - start)]));
@@ -357,6 +370,6 @@ export async function prepareFcRange(definition, sources, {
 
   return { meta, format, fields, ArrayType, gain, offset, tileSize, residentOnly, firstPass, computeTile,
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
-    workBytes: reservation(job, prepared, block, true) + heldBytes,
+    workBytes: reservation(job, prepared, block, true) + heldBytes, sourceWorkBytes,
   };
 }

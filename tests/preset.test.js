@@ -1257,3 +1257,75 @@ test('preset: a stored preset whose fields all fail validation applies nothing',
   assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1', defaultLayout: '2x2' }).value, state), true);
   assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1', legendFontSize: 14 }).value, state), true);
 });
+
+test('preset and session notebook maps omit live functions while preserving real Fc-shaped names', () => {
+  const window = { tStart: 0, tEnd: 1 };
+  const frame = { center: 2, perDiv: 0.5 };
+  const state = { ...scopeState(), fc: { Fc1: { name: 'Fc1', op: 'absolute', sources: ['C1'], params: {} } },
+    zoom: { Zc1: { source: 'Fc1' } }, window: { Fc1: window, Zc1: window },
+    alias: { Fc1: 'Computed', Fc2: 'Saved' }, lineWidth: { Fc1: 3 }, lineMode: { Fc1: 'dots' } };
+  Object.assign(state.color, { Fc1: '#112233', Fc2: '#223344', Zc1: '#112233' });
+  Object.assign(state.paneOf, { Fc1: 3, Fc2: 1, Zc1: 2 });
+  Object.assign(state.visible, { Fc1: false, Fc2: true, Zc1: true });
+  state.frame.Fc1 = frame;
+  const remembered = { schema: 'oahu.preset/1', traces: { Fc1: { color: '#FFFFFF', lineWidth: 2 } } };
+  const preset = presetFromState(state, 'en');
+  assert.equal(preset.traces.Fc1, undefined);
+  assert.equal(preset.traces.Zc1, undefined);
+  assert.equal(preset.traces.Fc2.color, '#223344');
+  assert.equal(presetApplies(remembered, state), false);
+  assert.equal(applyPreset(remembered, state).color.Fc1, '#112233');
+  assert.equal(applyPreset(remembered, state).lineWidth.Fc1, 3);
+
+  const session = sessionFromState(state, { units: { Fc1: 'Hz', Fc2: 's' } });
+  for (const map of ['aliases', 'colors', 'frames', 'paneOf', 'visible', 'lineWidths', 'lineModes', 'windows', 'units']) {
+    assert.equal(Object.hasOwn(session[map] ?? {}, 'Fc1'), false, map);
+  }
+  assert.equal(session.colors.Fc2, '#223344');
+  assert.equal(session.zooms[0].source, 'Fc1');
+  for (const zooms of [session.zooms, null]) {
+    const patch = applySession({ ...session, grid: { rows: 2, cols: 1 }, zooms,
+      colors: { Fc1: '#888888' }, panes: { 0: { kind: 'xy', x: 'Fc1', y: 'Zc1' } },
+    }, state);
+    assert.equal(patch.color.Fc1, '#112233');
+    assert.equal(patch.paneOf.Fc1, 1);
+    assert.equal(patch.visible.Fc1, false);
+    assert.equal(patch.alias.Fc1, 'Computed');
+    assert.equal(patch.lineWidth.Fc1, 3);
+    assert.equal(patch.lineMode.Fc1, 'dots');
+    assert.deepEqual(patch.frame.Fc1, frame);
+    assert.deepEqual(patch.window.Fc1, window);
+    assert.deepEqual(patch.paneKind[0], { kind: 'xy', x: null, y: null });
+    if (zooms) assert.deepEqual(patch.zooms, []);
+  }
+});
+
+test('preset keeps notebook trace styles from its base when live traces reuse their names', () => {
+  const base = { schema: 'oahu.preset/1', traces: { Fc1: { color: '#AB1234' }, Zc1: { color: '#CD1234' } } };
+  const state = { ...scopeState(), fc: { Fc1: { op: 'absolute', sources: ['C1'] } },
+    zoom: { Zc1: { source: 'C1' } } };
+  Object.assign(state.color, { Fc1: '#112233', Zc1: '#223344' });
+  const saved = presetFromState(state, 'en', { base });
+  assert.deepEqual(saved.traces.Fc1, base.traces.Fc1);
+  assert.deepEqual(saved.traces.Zc1, base.traces.Zc1);
+  const next = scopeState();
+  Object.assign(next.color, { Fc1: '#334455', Zc1: '#445566' });
+  assert.equal(applyPreset(saved, next).color.Fc1, '#AB1234');
+  assert.equal(applyPreset(saved, next).color.Zc1, '#CD1234');
+});
+
+test('session application keeps a live Fc zoom source when saved zooms replace the other zooms', () => {
+  const state = scopeState();
+  const window = { tStart: 0, tEnd: 2 };
+  state.fc = { Fc1: { name: 'Fc1', op: 'absolute', sources: ['Zc1'], params: {} } };
+  state.zoom = { Zc1: { source: 'C1' }, Zc2: { source: 'C2' } };
+  state.window = { Zc1: window, Zc2: window };
+  state.color.Zc1 = '#112233';
+  state.color.Zc2 = '#223344';
+  const replacement = { ...state, zoom: { Zc1: { source: 'C2' } } };
+  const patch = applySession(sessionFromState(replacement), state);
+  assert.deepEqual(patch.zooms, []);
+  assert.equal(patch.color.Zc1, '#112233');
+  assert.equal(patch.color.Zc2, undefined);
+  assert.deepEqual(patch.window.Zc1, window);
+});
