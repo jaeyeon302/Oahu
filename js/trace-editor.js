@@ -385,6 +385,8 @@ function mountPopover(o, form, first, info) {
   return handle;
 }
 
+export { mountPopover, showError };
+
 /**
  * What the focus leaving a popover's form does (mountPopover): 'stay' open (it went nowhere, into
  * the form, or onto the anchor by a pointer or a script: the host handles the anchor's clicks),
@@ -436,7 +438,7 @@ function showError(form, input, message) {
   describe(input, true);
   input.addEventListener('input', () => describe(input, false), { once: true });
   input.focus();
-  input.select();
+  input.select?.();
 }
 
 /**

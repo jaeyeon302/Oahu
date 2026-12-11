@@ -1,4 +1,4 @@
-// Measure table (B1): the Setup.lss P slots measured over each source's current window, laid out
+// Measure table: the editable P slots, laid out
 // as on the instrument's screen (HDO4000 manual p. 53, WaveSurfer 4000HD manual p. 61): a label
 // column (Measure, value, the statistics, status), then one right-aligned column per slot.
 //
@@ -7,12 +7,17 @@
 
 import { formatSI, formatStep } from './descriptors.js';
 import { BUDGET_KEY } from './compute-jobs.js';
-import { CompensatedSum, relativeTo } from './measure.js';
+import { CompensatedSum, relativeTo, I18N as CORE_I18N } from './measure.js';
 import { blockPlan, readBlocks, codesToValues } from './range-decode.js';
 import { segmentTable } from './segments.js';
 import { combineUnits } from './functions.js';
-import { horizontalUnit } from './zoom.js';
-import { decimalBytes } from './format.js';
+import { horizontalUnit, sameUnit } from './zoom.js';
+import { decimalBytes, withUnit } from './format.js';
+import { MEASURE_ENGINES } from './lss-defs.js';
+import { MNEMONIC, MAX_COLUMNS, WINDOW, kindOf, emptySlot, createSlotState, columnsOf, nextFree, slotsUsing,
+  writtenSources, serializeMeasure, slotFromEntry } from './measure-slots.js';
+
+export { MAX_COLUMNS };
 
 export const I18N = {
   en: {
@@ -20,7 +25,17 @@ export const I18N = {
     'measure.turnOn': 'Turn the measure table on',
     'measure.turnOff': 'Turn the measure table off',
     'measure.table': 'Measurements',
-    'measure.about': "P slots from Setup.lss, measured over each source's current window. Each column is one slot; its rows are the value, the statistics and the status.",
+    'measure.about': "P slots from Setup.lss, each measured over its source's current window unless the note gives the column other settings. Each column is one slot; its rows are the value, the statistics and the status.",
+    'measure.aboutOwn': "Measurement slots, each measured over its source's current window unless the note gives the column other settings. Each column is one slot; its rows are the value, the statistics and the status.",
+    'measure.settings': 'Column settings: {list}.',
+    'measure.range.full': 'Full record',
+    'measure.range.rectangular': 'Rectangular',
+    'measure.range.fixedShort': '{start} to {end}',
+    'measure.range.segmentShort': 'Segment {n}',
+    'measure.setupTitle': 'Measure setup',
+    'measure.emptyName': '{slot}: empty, add a measurement',
+    'measure.live.computing': '{column}: computing…',
+    'measure.live.removed': '{slot} removed',
     'measure.gateIgnored': 'The Setup.lss measure gate is not applied.',
     'measure.wholeRange': "RMS and Sdev use every sample in the range; the instrument's cycle rule (HDO: up to 100 whole cycles) is not applied, so its screen can differ.",
     'measure.segments': 'Sources with several segments: value is the last segment; mean, min, max, sdev and num cover all saved segments.',
@@ -30,6 +45,16 @@ export const I18N = {
     'measure.status.ok': 'Valid value',
     'measure.status.not-computed': 'Not computed',
     'measure.status.last-segment-empty': 'The last segment has no samples in range',
+    'measure.status.no-source': 'Choose a source',
+    'measure.status.thd-f0': 'Enter the fundamental frequency',
+    'measure.status.no-segment': '{name} has no segment {segment}',
+    'measure.status.range-unit': "The fixed range is in {unit}, not in the source's unit",
+    'measure.status.range-unitless': 'A unitless fixed range requires a unitless source',
+    'measure.thd.status.time-axis': 'THD requires a time axis',
+    'measure.thd.status.no-harmonics': 'No harmonic below Nyquist',
+    'measure.thd.status.too-few-cycles': 'Less than one cycle of the fundamental in range',
+    'measure.thd.status.no-fundamental': 'No fundamental at the entered frequency',
+    'measure.thd.status.non-coherent': 'Rectangular needs a whole number of cycles in range',
     // Shared with the Fc boxes later (plan2-review §3).
     'compute.status.computing': 'Computing…',
     'compute.status.waiting': 'Reading {name}…',
@@ -43,6 +68,7 @@ export const I18N = {
     'compute.status.numeric-overflow': 'Result out of range',
     'compute.status.unit': 'Not defined for {unit}',
     'compute.status.failed': 'Could not compute: {detail}',
+    'compute.status.failedGeneric': 'Could not compute the measurement',
     'compute.memory-budget': 'Not enough memory: needs {bytes}, {available} free',
   },
   ko: {
@@ -50,7 +76,17 @@ export const I18N = {
     'measure.turnOn': '측정 표 켜기',
     'measure.turnOff': '측정 표 끄기',
     'measure.table': '측정값',
-    'measure.about': 'Setup.lss의 P 슬롯을 각 소스의 현재 표시 범위에서 측정합니다. 열마다 슬롯 하나이고, 행은 값·통계·상태입니다.',
+    'measure.about': 'Setup.lss의 P 슬롯을 열마다 하나씩, 아래 설명에 다른 설정이 적힌 열이 아니면 각 소스의 현재 표시 범위에서 측정합니다. 행은 값·통계·상태입니다.',
+    'measure.aboutOwn': '측정 슬롯을 열마다 하나씩, 아래 설명에 다른 설정이 적힌 열이 아니면 각 소스의 현재 표시 범위에서 측정합니다. 행은 값·통계·상태입니다.',
+    'measure.settings': '열 설정: {list}.',
+    'measure.range.full': '전체 기록',
+    'measure.range.rectangular': '직사각',
+    'measure.range.fixedShort': '{start}부터 {end}까지',
+    'measure.range.segmentShort': '세그먼트 {n}',
+    'measure.setupTitle': '측정 설정',
+    'measure.emptyName': '{slot}: 비어 있음, 측정 추가',
+    'measure.live.computing': '{column}: 계산 중…',
+    'measure.live.removed': '{slot} 삭제됨',
     'measure.gateIgnored': 'Setup.lss의 측정 게이트는 적용하지 않습니다.',
     'measure.wholeRange': 'RMS와 Sdev는 범위 안의 모든 샘플로 계산합니다. 장비의 주기 규칙(HDO: 최대 100주기)은 적용하지 않으므로 장비 화면과 다를 수 있습니다.',
     'measure.segments': '세그먼트가 여러 개인 소스: value는 마지막 세그먼트, mean·min·max·sdev·num은 저장된 세그먼트 전체입니다.',
@@ -60,6 +96,16 @@ export const I18N = {
     'measure.status.ok': '유효한 값',
     'measure.status.not-computed': '계산하지 않음',
     'measure.status.last-segment-empty': '마지막 세그먼트에는 범위 안 샘플 없음',
+    'measure.status.no-source': '소스를 고르세요',
+    'measure.status.thd-f0': '기본파 주파수를 입력하세요',
+    'measure.status.no-segment': '{name}에 세그먼트 {segment}이(가) 없음',
+    'measure.status.range-unit': '고정 범위의 단위({unit})가 소스와 다름',
+    'measure.status.range-unitless': '단위 없는 고정 범위에는 단위 없는 소스가 필요함',
+    'measure.thd.status.time-axis': 'THD에는 시간 축이 필요함',
+    'measure.thd.status.no-harmonics': '나이퀴스트 아래에 고조파 없음',
+    'measure.thd.status.too-few-cycles': '범위에 기본파가 한 주기도 없음',
+    'measure.thd.status.no-fundamental': '입력한 주파수에 기본파 없음',
+    'measure.thd.status.non-coherent': '직사각 창 함수는 범위에 정수 주기가 필요함',
     'compute.status.computing': '계산 중…',
     'compute.status.waiting': '{name} 읽는 중…',
     'compute.status.missing-source': '노트북에 없는 소스: {name}',
@@ -72,6 +118,7 @@ export const I18N = {
     'compute.status.numeric-overflow': '결과가 표현 범위를 넘음',
     'compute.status.unit': '{unit} 단위에는 정의되지 않음',
     'compute.status.failed': '계산 실패: {detail}',
+    'compute.status.failedGeneric': '측정을 계산하지 못함',
     'compute.memory-budget': '메모리 부족: {bytes} 필요, {available} 남음',
   },
 };
@@ -84,28 +131,19 @@ function fill(template, vars) {
 function translator(t) {
   return (key, vars) => {
     const s = typeof t === 'function' ? t(key, vars) : undefined;
-    return typeof s === 'string' && s !== key ? s : fill(I18N.en[key] ?? key, vars);
+    return typeof s === 'string' && s !== key ? s : fill(I18N.en[key] ?? CORE_I18N.en[key] ?? key, vars);
   };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Constants
 
-/** Parameters measure.js computes (createMeasurementAccumulator values). */
-const SCALAR = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'area', 'numPoints', 'first', 'last', 'xMax', 'xMin']);
 /** In the source's vertical unit: shown at the readout resolution of its V/div. */
 const VERTICAL = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'first', 'last']);
 const TWO_SOURCE = new Set(['skew', 'phase', 'dtimeAtLevel', 'setup', 'hold']);
-// Header text: the HDO manual's screen abbreviation where it gives one (pp. 51-52), else the MAUI
-// remote mnemonic in lower case (pp. 7-60 to 7-63). Screen texts: not translated.
-const MNEMONIC = Object.freeze({
-  max: 'max', min: 'min', peakToPeak: 'pkpk', mean: 'mean', rms: 'rms', sdev: 'sdev', area: 'area',
-  numPoints: 'npoints', first: 'frst', last: 'last', xMax: 'xmax', xMin: 'xmin', halfPeriod: 'hper', thd: 'thd',
-});
 /** Statistic rows with StatsOn, in the scope's order (HDO p. 53; MAUI p. 5-25). */
 export const STAT_ROWS = Object.freeze(['mean', 'min', 'max', 'sdev', 'num']);
 const ROW_LABELS = Object.freeze({ corner: 'Measure', value: 'value', status: 'status' });
-export const MAX_COLUMNS = 64;
 /** Tolerance in samples on a window edge, as Save ▸ Data (export-dialog.js). */
 const EDGE = 1e-6;
 const NONE = '---';
@@ -121,8 +159,10 @@ const ICONS = Object.freeze({
 });
 
 /** Status codes the model knows; any other maps to 'failed'. */
-const CODES = new Set(['ok', 'computing', 'waiting', 'missing-source', 'read-failed', 'no-range', 'no-data',
-  'insufficient-data', 'partial-data', 'clipped', 'numeric-overflow', 'unit', 'memory', 'failed', 'last-segment-empty', 'not-computed']);
+const MEASURE_STATUS = new Set(['ok', 'last-segment-empty', 'not-computed', 'no-source', 'thd-f0', 'no-segment', 'range-unit']);
+const THD_STATUS = new Set(['no-harmonics', 'too-few-cycles', 'no-fundamental', 'non-coherent']);
+const CODES = new Set([...MEASURE_STATUS, ...THD_STATUS, 'thd-warning', 'computing', 'waiting', 'missing-source',
+  'read-failed', 'no-range', 'no-data', 'insufficient-data', 'partial-data', 'clipped', 'numeric-overflow', 'unit', 'memory', 'failed']);
 
 // ---------------------------------------------------------------------------------------------
 // Columns
@@ -138,16 +178,16 @@ const rawNumber = (slot, key) => { const v = rawValue(slot, key); return Number.
 function column(slot, s) {
   const engine = typeof s?.engine === 'string' ? s.engine.trim() : '';
   // Off (MAUI pp. 2-17, 4-22), cleared (Null, None), or no slot of this index.
-  const off = !s || s.empty === true || /^none$/i.test(engine) || s.view === false || !engine;
-  const kind = off ? 'empty' : SCALAR.has(s.param) ? 'scalar' : 'other';
-  const source = rawText(s, 'source1');
+  if (!s || s.empty === true || /^none$/i.test(engine) || s.view === false || !engine) return emptySlot(slot);
+  const param = s.param ?? null, kind = kindOf(param), source = rawText(s, 'source1');
   return {
-    slot, kind, param: off ? null : s.param ?? null, engine: engine || null,
-    mnemonic: off ? null : Object.hasOwn(MNEMONIC, s.param ?? '') ? MNEMONIC[s.param] : engine.toLowerCase(),
+    slot, kind, param, engine,
+    mnemonic: Object.hasOwn(MNEMONIC, param) ? MNEMONIC[param] : engine.toLowerCase(),
     guess: kind === 'scalar' && s.engineConfidence === 'guess',
     source,
     sources: [source, rawText(s, 'source2')].filter(Boolean),
     gate: [rawNumber(s, 'gatestart'), rawNumber(s, 'gatestop')],
+    range: WINDOW, segment: 'all', thd: null,
   };
 }
 
@@ -178,14 +218,18 @@ export function initialShown(defs, columns) {
 /** "P1:mean(Ia)", "P5:skew(Ia,C2)", "P9:- - -". display(written) gives a written source's shown name. */
 export function headText(col, display = (w) => w) {
   if (col.kind === 'empty') return `${col.slot}:- - -`;
-  const sources = TWO_SOURCE.has(col.param) ? col.sources : col.source ? [col.source] : [];
+  const engine = col.engine?.toLowerCase();
+  const param = col.param ?? (Object.hasOwn(MEASURE_ENGINES, engine) ? MEASURE_ENGINES[engine].id : null);
+  const sources = col.kind === 'other' && TWO_SOURCE.has(param) ? col.sources : col.source ? [col.source] : [];
   return sources.length ? `${col.slot}:${col.mnemonic}(${sources.map(display).join(',')})` : `${col.slot}:${col.mnemonic}`;
 }
 
 /** The trace a written source names: exact, else one case-insensitive match; never a prefix. */
 export function resolveSource(written, names) {
-  if (typeof written !== 'string' || !written.trim() || !Array.isArray(names)) return null;
+  if (typeof written !== 'string' || !written || !Array.isArray(names)) return null;
+  if (names.includes(written)) return written;
   const w = written.trim();
+  if (!w) return null;
   if (names.includes(w)) return w;
   const folded = w.toLowerCase();
   const found = names.filter((n) => typeof n === 'string' && n.toLowerCase() === folded);
@@ -193,9 +237,9 @@ export function resolveSource(written, names) {
 }
 
 /** What a column's numbers depend on (plan2-review §3); columns with one key share a job. */
-export function rangeKey({ source, unit, window, segment = 'all', gate = null, revision = 0 }) {
+export function rangeKey({ source, unit, window, segment = 'all', gate = null, revision = 0, thd = null }) {
   return JSON.stringify([source, unit, window ? [window.tStart, window.tEnd] : 'record', segment,
-    gate && [gate.start, gate.stop], revision]);
+    gate && [gate.start, gate.stop], revision, thd && [thd.frequency, thd.window]]);
 }
 
 /**
@@ -205,9 +249,12 @@ export function rangeKey({ source, unit, window, segment = 'all', gate = null, r
  */
 export function columnInput(col, ctx) {
   if (col.kind === 'empty') return { status: null };
-  if (col.kind !== 'scalar') return { status: 'not-computed' };
+  if (col.kind === 'other') return { status: 'not-computed' };
+  if (col.source == null) return { status: 'no-source' };
+  const thd = col.kind === 'thd' ? col.thd : null;
+  if (col.kind === 'thd' && !thd) return { status: 'thd-f0' };
   const name = resolveSource(col.source, ctx.names());
-  if (!name) return { status: 'missing-source', vars: { name: col.source ?? '—' } };
+  if (!name) return { status: 'missing-source', vars: { name: col.source } };
   const src = ctx.sourceOf(name);
   const h = ctx.failed(src) ? null : ctx.header(src); // starts reading the header once
   if (h === null) return { name, status: 'read-failed', vars: { name } };
@@ -215,13 +262,24 @@ export function columnInput(col, ctx) {
   if (!h || typeof unit !== 'string') return { name, status: 'waiting', vars: { name } };
   const vUnit = typeof h.vUnit === 'string' ? h.vUnit.trim() : '';
   if (col.param === 'area' && /^dB/i.test(vUnit)) return { name, status: 'unit', vars: { unit: vUnit } };
-  const w = ctx.windowOf(name);
-  if (!w || !Number.isFinite(w.tStart) || !Number.isFinite(w.tEnd) || !(w.tEnd > w.tStart)) return { name, status: 'no-range' };
-  const window = { tStart: w.tStart, tEnd: w.tEnd };
+  const hu = horizontalUnit(unit);
+  if (thd && hu !== 's') return { name, status: 'unit', vars: { unit: hu } };
+  const segmentCount = Math.max(1, h.segmentCount | 0), segment = col.segment ?? 'all';
+  if (segment !== 'all' && segment >= segmentCount) return { name, status: 'no-segment', vars: { name, segment: segment + 1 } };
+  const range = col.range ?? WINDOW;
+  let window = null;
+  if (range.mode === 'window') {
+    const w = ctx.windowOf(name);
+    if (!w || !Number.isFinite(w.tStart) || !Number.isFinite(w.tEnd) || !(w.tEnd > w.tStart)) return { name, status: 'no-range' };
+    window = { tStart: w.tStart, tEnd: w.tEnd };
+  } else if (range.mode === 'fixed') {
+    if (!sameUnit(range.unit, hu)) return { name, status: 'range-unit', vars: { unit: range.unit } };
+    window = { tStart: range.tStart, tEnd: range.tEnd };
+  }
   return {
-    name, unit, vUnit, segmentCount: Math.max(1, h.segmentCount | 0),
-    key: rangeKey({ source: src, unit, window, revision: ctx.revision(src) }),
-    spec: { source: src, edges: false, window },
+    name, unit, vUnit, segmentCount, segment, last: segment === 'all' ? segmentCount - 1 : segment,
+    key: rangeKey({ source: src, unit, window, segment, revision: ctx.revision(src), thd }),
+    spec: { source: src, edges: false, window, ...(segment !== 'all' && { range: { segment } }), ...(thd && { thd }) },
   };
 }
 
@@ -277,22 +335,31 @@ function paramStatus(m, param) {
  * A column's numbers from a runner result (#43): value of the last acquired segment; mean, min,
  * max, population sdev and count over the finite per-segment values; one status for `param`.
  */
-export function summarize(result, param, segmentCount = 1) {
+function thdStatus(r) {
+  if (Number.isFinite(r?.value)) return r.warnings?.length ? 'thd-warning' : 'ok';
+  return typeof r?.status === 'string' && r.status !== 'ok' ? r.status : 'failed';
+}
+
+export function summarize(result, param, segmentCount = 1, valueSegment = segmentCount - 1) {
   const segs = result?.segments ?? [];
+  const thd = param === 'thd', warnings = new Set();
+  const valueOf = (m) => thd ? m.thd?.value : m.values?.[param];
+  const codeOf = (m) => thd ? thdStatus(m.thd) : paramStatus(m, param);
   const last = segs.at(-1);
-  const lastIn = last?.segment === segmentCount - 1;
-  const lastValue = lastIn ? last.measurements.values[param] : null;
+  const lastIn = last?.segment === valueSegment;
+  const lastValue = lastIn ? valueOf(last.measurements) : null;
   const value = Number.isFinite(lastValue) ? lastValue : null;
   const sum = new CompensatedSum();
   let n = 0, scale = 0, reference = 0, mean = 0, m2 = 0, min = Infinity, max = -Infinity;
   let warning = 'ok';
   for (const s of segs) {
-    const m = s.measurements, v = m.values[param];
+    const m = s.measurements, v = valueOf(m);
+    if (thd) for (const w of m.thd?.warnings ?? []) warnings.add(w);
     if (warning === 'ok') {
-      const code = paramStatus(m, param);
+      const code = codeOf(m);
       if (code !== 'no-data' && code !== 'insufficient-data') warning = code;
-      else if (m.flags?.includes('partial-data')) warning = 'partial-data';
-      else if (m.flags?.includes('clipped')) warning = 'clipped';
+      else if (!thd && m.flags?.includes('partial-data')) warning = 'partial-data';
+      else if (!thd && m.flags?.includes('clipped')) warning = 'clipped';
     }
     if (!Number.isFinite(v)) continue;
     // Center and scale Welford's moments to preserve small and large deviations.
@@ -314,22 +381,22 @@ export function summarize(result, param, segmentCount = 1) {
     if (v < min) min = v;
     if (v > max) max = v;
   }
-  const lastStatus = lastIn ? paramStatus(last.measurements, param) : null;
+  const lastStatus = lastIn ? codeOf(last.measurements) : null;
   const status = !segs.length ? 'no-data' : !lastIn ? 'last-segment-empty'
     : lastStatus !== 'ok' ? lastStatus : warning;
   return { value, mean: n ? Math.max(-1, Math.min(1, sum.value() / n)) * scale : null, min: n ? min : null, max: n ? max : null,
-    sdev: n > 1 ? Math.min(1, Math.sqrt(Math.max(0, m2 / n))) * scale : null, count: n, status };
+    sdev: n > 1 ? Math.min(1, Math.sqrt(Math.max(0, m2 / n))) * scale : null, count: n, status, warnings: [...warnings] };
 }
 
 /** summarize, kept per result and parameter (the model asks every frame). */
 export function summaryCache(fn = summarize) {
   const cache = new WeakMap();
-  return (result, param, segmentCount) => {
-    if (!result || typeof result !== 'object') return fn(result, param, segmentCount);
+  return (result, param, segmentCount = 1, valueSegment = segmentCount - 1) => {
+    if (!result || typeof result !== 'object') return fn(result, param, segmentCount, valueSegment);
     let byParam = cache.get(result);
     if (!byParam) cache.set(result, byParam = new Map());
-    const key = `${param}/${segmentCount}`;
-    if (!byParam.has(key)) byParam.set(key, fn(result, param, segmentCount));
+    const key = `${param}/${segmentCount}/${valueSegment}`;
+    if (!byParam.has(key)) byParam.set(key, fn(result, param, segmentCount, valueSegment));
     return byParam.get(key);
   };
 }
@@ -344,6 +411,7 @@ export function stepPower(perDiv) {
 
 /** Unit of a parameter's value; null for a count. */
 export function paramUnit(param, vUnit = '', hUnit) {
+  if (param === 'thd') return '%';
   if (param === 'numPoints') return null;
   const h = horizontalUnit(hUnit);
   if (param === 'xMin' || param === 'xMax') return h;
@@ -353,8 +421,16 @@ export function paramUnit(param, vUnit = '', hUnit) {
   return vUnit;
 }
 
+export function percentText(v) {
+  if (v === 0) return '0';
+  if (Math.abs(v) < 1e-3) return v.toExponential(2);
+  const rounded = Number(v.toPrecision(4));
+  return v.toFixed(Math.max(0, 3 - Math.floor(Math.log10(Math.abs(rounded)))));
+}
+
 /** (v) => text of a column's numbers: vertical and area at display resolution, others to 4 digits. */
 export function formatter(param, input, perDiv) {
+  if (param === 'thd') return (v) => withUnit(percentText(v), '%');
   if (param === 'numPoints') return (v) => (Number.isInteger(v) ? String(v) : formatSI(v, '', { digits: 4 }));
   const unit = paramUnit(param, input.vUnit ?? '', input.unit) ?? '';
   const window = input.spec?.window;
@@ -369,8 +445,8 @@ export function formatter(param, input, perDiv) {
 
 /**
  * Runs one runner job per range key the columns want. sync(columns, {continuous}) with columns
- * [{slot, key|null, spec}]: a continuous frame (wheel, pan) cancels running jobs and starts them
- * `delay` ms after the last one; other frames start new ranges at once. view(slot): {result,
+ * [{slot, key|null, spec, stable}]: a continuous frame (wheel, pan) restarts window jobs
+ * `delay` ms after the last one. Fixed and whole-record jobs can keep running. view(slot): {result,
  * error, pending}; a column waiting for a new range keeps its last result (pending: true).
  */
 export function createMeasureJobs({ runner, generation = 0, delay = 180, setTimer = setTimeout, clearTimer = clearTimeout,
@@ -409,13 +485,20 @@ export function createMeasureJobs({ runner, generation = 0, delay = 180, setTime
     sync(columns, { continuous = false } = {}) {
       const previous = want;
       want = new Map(columns.filter((c) => c.key).map((c) => [c.slot, c.key]));
+      for (const slot of shown.keys()) if (!want.has(slot)) shown.delete(slot);
       for (const c of columns) {
-        if (!c.key) shown.delete(c.slot);
-        else if (!entries.has(c.key)) entries.set(c.key, { spec: c.spec, id: null, done: false, result: null, error: null });
+        if (!c.key) continue;
+        if (!entries.has(c.key)) entries.set(c.key, { spec: c.spec, id: null, done: false, result: null, error: null });
         else if (entries.get(c.key).done) shown.set(c.slot, c.key);
       }
       prune();
-      if (continuous) for (const e of entries.values()) stop(e); // nothing runs during a gesture
+      if (continuous) {
+        const stable = new Set(columns.filter((c) => c.stable && c.key).map((c) => c.key));
+        for (const [key, e] of entries) {
+          if (!stable.has(key)) stop(e);
+          else if (!e.done && !e.id) start(e);
+        }
+      }
       if (![...entries.values()].some((e) => !e.done && !e.id)) return;
       if (continuous) {
         if (timer !== null) clearTimer(timer);
@@ -432,6 +515,11 @@ export function createMeasureJobs({ runner, generation = 0, delay = 180, setTime
       if (e?.done) return { result: e.result, error: e.error, pending: false };
       const old = e ? entries.get(shown.get(slot)) : null;
       return { result: old?.result ?? null, error: null, pending: Boolean(e) };
+    },
+    forget(slot) {
+      // A job can settle before the next frame. It must not set this slot's stale result again.
+      shown.delete(slot);
+      want.delete(slot);
     },
     pause,
     dispose() { pause(); runner.cancelGeneration(generation); },
@@ -461,12 +549,36 @@ function statusCode(input, view, s) {
   return { code: s.status };
 }
 
-function statusOf(code, vars, tx) {
-  if (!CODES.has(code)) return statusOf('failed', { detail: code }, tx);
+function statusOf(code, vars, tx, warnings = []) {
+  if (!CODES.has(code)) return statusOf('failed', { detail: code }, tx, warnings);
   const icon = code === 'ok' ? 'ok' : code === 'computing' || code === 'waiting' ? 'busy' : code === 'not-computed' ? 'off' : 'warn';
-  const text = code === 'ok' || code === 'not-computed' || code === 'last-segment-empty' ? tx(`measure.status.${code}`)
+  const text = code === 'range-unit' && vars?.unit === '' ? tx('measure.status.range-unitless')
+    : code === 'unit' && vars?.unit === '' ? tx('measure.thd.status.time-axis')
+    : MEASURE_STATUS.has(code) ? tx(`measure.status.${code}`, vars)
+    : THD_STATUS.has(code) ? tx(`measure.thd.status.${code}`)
+    : code === 'thd-warning' ? ''
+    : code === 'failed' && vars?.detail == null ? tx('compute.status.failedGeneric')
     : code === 'memory' ? tx('compute.memory-budget', vars) : tx(`compute.status.${code}`, vars);
-  return { code, icon, text };
+  const warningText = warnings.map((w) => {
+    const message = tx(`measure.thd.${w}`);
+    return message === `measure.thd.${w}` ? w : message;
+  }).join(' ');
+  return { code, icon, text: text && warningText ? `${text}. ${warningText}` : text || warningText };
+}
+
+export function settingsText(c, tx = translator()) {
+  const si = (v, u) => formatSI(v, u, { digits: 4, trim: true }), out = [];
+  if (c.kind === 'thd' && c.thd) {
+    out.push(si(c.thd.frequency, 'Hz'));
+    if (c.thd.window === 'rectangular') out.push(tx('measure.range.rectangular'));
+  }
+  if (c.range?.mode === 'record') out.push(tx('measure.range.full'));
+  if (c.range?.mode === 'fixed') {
+    const { tStart, tEnd, unit } = c.range;
+    out.push(tx('measure.range.fixedShort', { start: si(tStart, unit), end: si(tEnd, unit) }));
+  }
+  if (Number.isInteger(c.segment)) out.push(tx('measure.range.segmentShort', { n: c.segment + 1 }));
+  return out.join(', ');
 }
 
 /**
@@ -474,15 +586,19 @@ function statusOf(code, vars, tx) {
  * empty, stale, cells: {value, mean, min, max, sdev, num} | null, status: {code, icon, text} | null}]}.
  */
 export function buildMeasureModel({ columns, inputs = [], views = [], defs = null, profile = 'hdo', t, display = (w) => w,
-  perDivOf = () => null, total = columns.length, summaryOf = summarize }) {
+  stats = true, perDivOf = () => null, total = columns.length, summaryOf = summarize }) {
   const tx = translator(t);
-  const stats = defs?.statsOn !== false;
+  const settingsList = [];
   const out = columns.map((c, i) => {
     const head = headText(c, display);
-    if (c.kind === 'empty') return { slot: c.slot, head, empty: true, stale: false, cells: null, status: null };
+    if (c.kind === 'empty') return { slot: c.slot, head, title: head, say: null, empty: true, stale: false, cells: null, status: null };
+    const settings = settingsText(c, tx);
+    if (settings) settingsList.push(`${c.slot}: ${settings}`);
+    const title = settings ? `${head} — ${settings}` : head;
     const input = inputs[i] ?? { status: 'waiting', vars: { name: c.source ?? '—' } };
     const view = views[i] ?? { result: null, error: null, pending: false };
-    const s = c.kind === 'scalar' && view.result && !input.status ? summaryOf(view.result, c.param, input.segmentCount ?? 1) : null;
+    const computed = c.kind === 'scalar' || c.kind === 'thd';
+    const s = computed && view.result && !input.status ? summaryOf(view.result, c.param, input.segmentCount ?? 1, input.last) : null;
     const fmt = s ? formatter(c.param, input, perDivOf(input.name)) : null;
     const text = (v) => (fmt && typeof v === 'number' && Number.isFinite(v) ? fmt(v) : NONE);
     const cells = {
@@ -490,24 +606,56 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
       sdev: s && s.count > 1 ? text(s.sdev) : NONE, num: s ? String(s.count) : NONE,
     };
     const { code, vars } = statusCode(input, view, s);
-    return { slot: c.slot, head, empty: false, stale: Boolean(view.pending && s), cells, status: statusOf(code, vars, tx) };
+    const status = statusOf(code, vars, tx, view.pending ? undefined : s?.warnings);
+    const say = status.icon === 'busy' ? null : cells.value === NONE ? status.text
+      : status.icon === 'ok' ? cells.value : `${cells.value}, ${status.text}`;
+    return { slot: c.slot, head, title, say, empty: false, stale: Boolean(view.pending && s), cells, status };
   });
 
   const shownCols = columns.filter((c) => c.kind !== 'empty');
-  const notes = [];
+  const settingsNote = settingsList.length ? tx('measure.settings', { list: settingsList.join('; ') }) : '';
+  const notes = settingsNote ? [settingsNote] : [];
   if (movedGate(defs?.gate?.start ?? null, defs?.gate?.stop ?? null) || shownCols.some((c) => movedGate(c.gate[0], c.gate[1]))) {
     notes.push(tx('measure.gateIgnored'));
   }
   if (profile === 'hdo' && shownCols.some((c) => c.kind === 'scalar' && (c.param === 'rms' || c.param === 'sdev'))) {
     notes.push(tx('measure.wholeRange'));
   }
-  if (columns.some((c, i) => c.kind !== 'empty' && inputs[i]?.segmentCount > 1)) {
+  if (columns.some((c, i) => c.kind !== 'empty' && !Number.isInteger(c.segment) && inputs[i]?.segmentCount > 1)) {
     notes.push(tx(stats ? 'measure.segments' : 'measure.segmentsValue'));
   }
   const guessed = shownCols.filter((c) => c.guess).map((c) => c.slot);
   if (guessed.length) notes.push(tx('measure.guess', { slots: guessed.join(', ') }));
   if (total > MAX_COLUMNS) notes.push(tx('measure.capped', { shown: columns.length, total }));
-  return { label: tx('measure.table'), about: tx('measure.about'), statusNote: notes.join(' '), stats, columns: out };
+  const about = tx(defs?.slots?.length ? 'measure.about' : 'measure.aboutOwn');
+  return { label: tx('measure.table'), about, settingsNote, statusNote: notes.join(' '), stats, columns: out };
+}
+
+export function createAnnouncer({ write, t }) {
+  const tx = translator(t), expected = new Map();
+  return {
+    expect(slots) { for (const slot of slots) expected.set(slot, false); },
+    forget(slots) { for (const slot of slots) expected.delete(slot); },
+    reset() { expected.clear(); },
+    paint(columns) {
+      const out = [];
+      for (const [slot, told] of expected) {
+        const c = columns.find((x) => x.slot === slot);
+        if (!c) expected.delete(slot);
+        else if (c.empty) {
+          out.push(tx('measure.live.removed', { slot }));
+          expected.delete(slot);
+        } else if (c.say !== null) {
+          out.push(`${c.head}: ${c.say}`);
+          expected.delete(slot);
+        } else if (!told) {
+          out.push(tx('measure.live.computing', { column: c.head }));
+          expected.set(slot, true);
+        }
+      }
+      if (out.length) write(out.join(' '));
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,17 +673,19 @@ function setAttr(el, name, value) {
  * (the header's name of trace n) and perDivOf(n) (its V/div, or null). onLayout(): the table was
  * shown or hidden. Returns {available, shown(), toggle(on?), sync({continuous}), dispose()}.
  */
-export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, context, onLayout = () => {}, setTimer, clearTimer } = {}) {
+export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, context, history, onLayout = () => {},
+  onEditSlot = () => {}, onSetup = () => {}, onSlotsChanged = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const doc = host.ownerDocument;
   const win = doc.defaultView;
-  const { columns, total } = tableColumns(defs);
-  const available = columns.length > 0;
+  const imported = tableColumns(defs);
+  const state = createSlotState({ slots: imported.columns, history, onChange: slotsChanged });
+  const tx = translator(t);
   const summaryOf = summaryCache();
   const display = (w) => { const n = resolveSource(w, context.names()); return n ? context.sourceName(n) : w; };
   const perDivOf = (n) => (n ? context.perDivOf?.(n) ?? null : null);
   const jobs = createMeasureJobs({ runner, setTimer, clearTimer, onChange: () => paint() });
-  let inputs = columns.map(() => ({ status: null }));
-  let shown = false, disposed = false, tipFor = null;
+  let columns = [], inputs = [], signature = null, slotsDirty = false;
+  let shown = false, stats = defs?.statsOn !== false, disposed = false, tipFor = null;
 
   const make = (tag, className, text) => {
     const node = doc.createElement(tag);
@@ -546,7 +696,6 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   host.hidden = true;
   host.setAttribute('role', 'region');
   host.tabIndex = 0;
-  host.style.setProperty('--measure-cols', String(Math.max(1, columns.length)));
   const about = make('p', 'visually-hidden');
   about.id = 'scope-measure-about';
   const table = make('table', 'measure-table');
@@ -554,12 +703,22 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   const caption = make('caption', 'visually-hidden');
   const colgroup = make('colgroup');
   colgroup.append(make('col', 'measure-label-col'));
-  if (columns.length) { const col = make('col'); col.span = columns.length; colgroup.append(col); }
+  const slotCol = make('col');
+  colgroup.append(slotCol);
   const headRow = make('tr');
-  const corner = make('th', 'measure-corner', ROW_LABELS.corner);
+  const button = (cls, label) => {
+    const b = make('button', cls, label);
+    b.type = 'button';
+    b.setAttribute('aria-haspopup', 'dialog');
+    b.setAttribute('aria-expanded', 'false');
+    return b;
+  };
+  const corner = make('th', 'measure-corner');
   corner.scope = 'col';
-  const heads = columns.map(() => { const th = make('th'); th.scope = 'col'; return th; });
-  headRow.append(corner, ...heads);
+  const setup = button('measure-setup', ROW_LABELS.corner);
+  corner.append(setup);
+  headRow.append(corner);
+  const heads = [];
   const thead = make('thead');
   thead.append(headRow);
   const tbody = make('tbody');
@@ -569,23 +728,55 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     tr.dataset.row = r;
     const th = make('th', null, ROW_LABELS[r] ?? r);
     th.scope = 'row';
-    cells[r] = columns.map(() => make('td'));
-    tr.append(th, ...cells[r]);
+    tr.append(th);
     if (STAT_ROWS.includes(r)) tr.hidden = true;
     rows[r] = tr;
     tbody.append(tr);
   }
   const statusLabel = rows.status.firstElementChild;
   statusLabel.classList.add('measure-status-label');
-  // One icon per non-empty column, updated in place (a focused icon keeps its node).
-  const icons = columns.map((c, i) => {
-    if (c.kind === 'empty') return null;
-    const icon = make('span', 'measure-icon');
-    icon.setAttribute('role', 'img');
-    cells.status[i].append(icon);
-    return icon;
-  });
+  let icons = [];
+  function headerOf(name) {
+    return heads.find((th) => th.dataset.slot === name)?.firstElementChild ?? null;
+  }
+  function build(cols) {
+    hideTip();
+    const active = doc.activeElement, focused = active?.closest?.('[data-slot]')?.dataset.slot;
+    host.style.setProperty('--measure-cols', String(cols.length));
+    slotCol.span = cols.length;
+    // Slot indices are contiguous. Keep each surviving button as the popover's anchor.
+    while (heads.length > cols.length) heads.pop().remove();
+    for (const { slot } of cols.slice(heads.length)) {
+      const th = make('th'), b = button();
+      th.scope = 'col';
+      th.dataset.slot = b.dataset.slot = slot;
+      th.append(b);
+      heads.push(th);
+      headRow.append(th);
+    }
+    for (const [r, tr] of Object.entries(rows)) {
+      cells[r] = cols.map(() => make('td'));
+      tr.replaceChildren(tr.firstElementChild, ...cells[r]);
+    }
+    icons = cols.map((c, i) => {
+      if (c.kind === 'empty') return null;
+      const icon = make('span', 'measure-icon');
+      icon.dataset.slot = c.slot;
+      icon.setAttribute('role', 'img');
+      cells.status[i].append(icon);
+      return icon;
+    });
+    if (focused && !active.isConnected) (headerOf(focused) ?? setup).focus();
+  }
+  const clickHead = (e) => {
+    const b = e.target.closest('button');
+    if (b === setup) onSetup(b);
+    else if (b?.dataset.slot) onEditSlot(b.dataset.slot, b);
+  };
+  thead.addEventListener('click', clickHead);
   table.append(caption, colgroup, thead, tbody);
+  const settings = make('p', 'measure-settings');
+  settings.hidden = true;
   const note = make('span');
   note.id = 'scope-measure-status-note';
   note.hidden = true;
@@ -594,7 +785,30 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   tip.hidden = true;
   const probe = make('div', 'measure-probe');
   probe.setAttribute('aria-hidden', 'true');
-  host.replaceChildren(about, table, note, tip, probe);
+  host.replaceChildren(about, table, settings, note, tip, probe);
+  const live = make('p', 'visually-hidden');
+  live.setAttribute('aria-live', 'polite');
+  live.setAttribute('aria-atomic', 'true');
+  host.after(live);
+  let liveTimer = null;
+  function clearLive() {
+    if (liveTimer !== null) clearTimer(liveTimer);
+    liveTimer = null;
+    setText(live, '');
+  }
+  const announcer = createAnnouncer({ t, write(text) {
+    clearLive();
+    liveTimer = setTimer(() => { liveTimer = null; setText(live, text); }, 50);
+  } });
+
+  function slotsChanged(changed, reason) {
+    slotsDirty = true;
+    for (const slot of changed) jobs.forget(slot);
+    clearLive();
+    if (shown && (reason === 'edit' || reason === 'undo' || reason === 'redo')) announcer.expect(changed);
+    else announcer.forget(changed);
+    onSlotsChanged(changed, reason);
+  }
 
   // Column floor: the widest value or statistic text shown so far, measured in the table's font
   // (a probe with the cells' font), so values are never cut. It only grows: no jitter. A text is
@@ -669,15 +883,20 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     setAttr(host, 'aria-label', model.label);
     setText(caption, model.label);
     setText(about, model.about);
+    setText(settings, model.settingsNote);
+    settings.hidden = !model.settingsNote;
     setText(note, model.statusNote);
     setAttr(statusLabel, 'tabindex', model.statusNote ? '0' : doc.activeElement === statusLabel ? '-1' : null);
     setAttr(statusLabel, 'aria-describedby', model.statusNote ? note.id : null);
     const shownRows = model.stats ? ['value', ...STAT_ROWS] : ['value'];
     measure(model.columns.flatMap((m) => (m.cells ? shownRows.map((r) => m.cells[r]) : [])));
     for (const r of STAT_ROWS) rows[r].hidden = !model.stats;
+    setAttr(setup, 'title', tx('measure.setupTitle'));
     model.columns.forEach((m, i) => {
-      setText(heads[i], m.head);
-      setAttr(heads[i], 'title', m.head);
+      const b = heads[i].firstElementChild;
+      setText(b, m.head);
+      setAttr(b, 'title', m.title);
+      setAttr(b, 'aria-label', m.empty ? tx('measure.emptyName', { slot: m.slot }) : null);
       for (const r of ['value', ...STAT_ROWS]) {
         const td = cells[r][i];
         setText(td, m.cells ? m.cells[r] : '');
@@ -692,37 +911,80 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   }
 
   function paint() {
-    if (disposed || !shown) return;
+    if (disposed || !shown || slotsDirty) return;
     const views = columns.map((c) => jobs.view(c.slot));
-    update(buildMeasureModel({ columns, inputs, views, defs, profile, t, display, perDivOf, total, summaryOf }));
+    const model = buildMeasureModel({ columns, inputs, views, defs, profile, stats, t, display, perDivOf,
+      total: Math.max(imported.total, columns.length), summaryOf });
+    update(model);
+    announcer.paint(model.columns);
   }
 
   function toggle(on = !shown) {
-    on = Boolean(on) && available && !disposed;
+    on = Boolean(on) && !disposed;
     if (on === shown) return shown;
     shown = on;
     host.hidden = !on;
-    if (!on) { hideTip(); jobs.pause(); }
+    if (!on) { hideTip(); jobs.pause(); announcer.reset(); clearLive(); }
     onLayout();
     return shown;
   }
 
-  toggle(initialShown(defs, columns));
+  function setView(v) {
+    if (typeof v?.stats === 'boolean') stats = v.stats;
+    if (typeof v?.show === 'boolean') toggle(v.show);
+    paint();
+  }
+
+  const resolve = (w) => resolveSource(w, context.names());
+  toggle(initialShown(defs, imported.columns));
 
   return {
-    available,
+    available: true,
     shown: () => shown,
     toggle,
+    slot: (name) => state.slots().find((s) => s.slot === name) ?? null,
+    slots: state.slots,
+    edit: state.edit,
+    remove: state.remove,
+    nextFree: () => nextFree(state.slots()),
+    headerOf,
+    focusSlot: (name) => headerOf(name)?.focus(),
+    stats: () => stats,
+    setStats(on) { setView({ stats: Boolean(on) }); },
+    view: () => ({ show: shown, stats }),
+    setView,
+    serialize: () => serializeMeasure({ show: shown, stats, slots: state.slots() }),
+    load(v, { slots: withSlots = true } = {}) {
+      announcer.reset();
+      clearLive();
+      if (!v) return;
+      if (withSlots && Array.isArray(v.slots)) state.replace(v.slots.map(slotFromEntry));
+      setView(v);
+    },
+    slotSources: () => state.slots().map((s) => ({ slot: s.slot, sources: writtenSources(s).map((w) => resolve(w) ?? w) }))
+      .filter((e) => e.sources.length),
+    clearSources: (traces) => state.clear(slotsUsing(state.slots(), traces, resolve)),
+    clearSlots: state.clear,
+    restoreSlots: state.restore,
+    unresolved: () => [...new Set(state.slots().flatMap(writtenSources).filter((w) => !resolve(w)))],
     /** Once per scope frame: compares each column's range key, starts or cancels jobs, repaints. */
     sync({ continuous = false } = {}) {
       if (disposed || !shown) return;
+      columns = columnsOf(state.slots());
+      const sig = columns.map((c) => c.slot + c.kind).join();
+      if (sig !== signature) { signature = sig; build(columns); }
       inputs = columns.map((c) => columnInput(c, context));
-      jobs.sync(columns.map((c, i) => ({ slot: c.slot, key: inputs[i].key ?? null, spec: inputs[i].spec })), { continuous });
+      jobs.sync(columns.map((c, i) => ({ slot: c.slot, key: inputs[i].key ?? null, spec: inputs[i].spec,
+        stable: c.range.mode !== 'window' })), { continuous: continuous && !slotsDirty });
+      slotsDirty = false;
       paint();
     },
     dispose() {
       disposed = true;
       jobs.dispose();
+      clearLive();
+      live.remove();
+      thead.removeEventListener('click', clickHead);
       for (const [type, fn] of Object.entries(listeners)) host.removeEventListener(type, fn);
       win?.removeEventListener('scroll', hideTip, true);
       win?.removeEventListener('resize', hideTip);

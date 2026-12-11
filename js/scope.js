@@ -40,7 +40,8 @@ import {
 } from './descriptors.js';
 import { measureDefs, profileForModel } from './lss-defs.js';
 import { createRunner } from './compute-jobs.js';
-import { createMeasureTable, measureSource, traceReader } from './measure-table.js';
+import { MAX_COLUMNS, createMeasureTable, measureSource, traceReader } from './measure-table.js';
+import { openMeasureEditor, openMeasureSetup } from './measure-editor.js';
 import {
   isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane, legendRoom,
   axisCandidates, changedPaneKinds,
@@ -563,7 +564,7 @@ export function createScopeView(container, o) {
    * Names a new zoom trace must not take: every trace's, and those annotations still point at (e.g.
    * a zoom trace's that a session could not restore): it would inherit their labels and anchors.
    */
-  const takenNames = () => [...names, ...annotationTraces(annotations.list())];
+  const takenNames = () => [...names, ...annotationTraces(annotations.list()), ...measures.unresolved().map((n) => n.trim())];
 
   const isFraction = (v) => Number.isFinite(v) && v >= 0 && v <= 1;
   const inGrid = (p) => Number.isInteger(p) && p >= 0 && p < state.grid.rows * state.grid.cols;
@@ -648,6 +649,7 @@ export function createScopeView(container, o) {
     let spec = null;
     let before = null; // the annotations before they were detached from it
     let axes = [];     // [pane, axis] that plotted it
+    let measureBefore = null;
     // Done, and redone, from the state of that moment (its window, frame and pane may change after
     // an undo without an undo step): the annotation edits are worked out each time.
     history.perform({
@@ -685,10 +687,12 @@ export function createScopeView(container, o) {
           (PANE_AXES[e?.kind] ?? []).filter((a) => e[a] === n).map((a) => [Number(p), a]));
         state.paneKind = keepPaneTraces(state.paneKind, (m) => m !== n);
         if (axes.length) xy.clear();
+        measureBefore = measures.clearSources([n]);
         removeZooms([n]);
       },
       undo: () => {
         addZooms([spec]);
+        measures.restoreSlots(measureBefore);
         for (const [p, a] of axes) {
           if (paneKindOf(state.paneKind, p)[a] === null) state.paneKind = assignAxis(state.paneKind, p, a, n);
         }
@@ -957,7 +961,11 @@ export function createScopeView(container, o) {
     refreshStrip();
     // Every window, unit, Zc, undo, session, load and header change ends in a frame: the table
     // compares its range keys here (not in the PNG pass), before the canvas takes its new size.
-    if (pixelRatio === undefined) { measures.sync({ continuous: measureContinuous }); measureContinuous = false; }
+    if (pixelRatio === undefined) {
+      measures.sync({ continuous: measureContinuous });
+      measureContinuous = false;
+      if (editorOpen() && editor.kind === 'measure') editor.refresh();
+    }
     renderer.resize(pixelRatio);
     if (overlay.width !== glCanvas.width || overlay.height !== glCanvas.height) {
       overlay.width = glCanvas.width;
@@ -1783,6 +1791,50 @@ export function createScopeView(container, o) {
     });
   }
 
+  function editMeasure(slot, button) {
+    if (editorOpen() && editor.kind === 'measure' && editor.slot === slot) { editor.focus(); return; }
+    const record = measures.slot(slot);
+    editor = openMeasureEditor({
+      container, anchor: button.getBoundingClientRect(), anchorElement: button, t, slot, record,
+      sources: names.map((n) => {
+        const label = measureName(n);
+        return { name: n, label: label === n ? n : `${n} (${label})` };
+      }),
+      unitOf: (n) => {
+        measureHeader(sourceOf(n));
+        const u = unitOf(n);
+        return typeof u === 'string' ? horizontalUnit(u) : null;
+      },
+      windowOf,
+      headerFailed: (n) => measureHeader(sourceOf(n)) === null,
+      segmentsOf: (n) => {
+        const h = measureHeader(sourceOf(n));
+        return h ? Math.max(1, h.segmentCount | 0) : null;
+      },
+      onApply: (patch) => measures.edit(slot, patch),
+      onRemove: record && record.kind !== 'empty' ? () => measures.remove(slot) : undefined,
+      onClose: () => measures.focusSlot(slot),
+      onClosed: () => button.setAttribute('aria-expanded', 'false'),
+    });
+    button.setAttribute('aria-expanded', 'true');
+  }
+
+  function editMeasureSetup(button) {
+    if (editorOpen() && editor.kind === 'measureSetup') { editor.focus(); return; }
+    editor = openMeasureSetup({
+      container, anchor: button.getBoundingClientRect(), anchorElement: button, t,
+      stats: measures.stats(), canAdd: measures.nextFree() !== null, max: MAX_COLUMNS,
+      onStats: (on) => { measures.setStats(on); o.onTraceChange?.(null); },
+      onAdd: () => {
+        const slot = measures.nextFree(), b = slot && measures.headerOf(slot);
+        if (b) editMeasure(slot, b);
+      },
+      onClose: () => button.focus(),
+      onClosed: () => button.setAttribute('aria-expanded', 'false'),
+    });
+    button.setAttribute('aria-expanded', 'true');
+  }
+
   /**
    * Timebase box: edit the shown window (time/div and the time at the middle of the screen). With no
    * timebase window but own windows (only traces not in time, e.g. a lone FFT): Reset view only.
@@ -2355,9 +2407,8 @@ export function createScopeView(container, o) {
   glCanvas.addEventListener('webglcontextlost', contextLost);
   glCanvas.addEventListener('webglcontextrestored', contextRestored);
 
-  // Measure table (js/measure-table.js): the Setup.lss P slots over each source's window, laid out as
-  // on the scope. Computed only while shown, from headers and blocks read for it (never a TraceStore
-  // load), one job per range.
+  const measureName = (n) => plainSignalName(aliasOf(n)).replace(/\s+/g, ' ').trim() || n;
+  // Compute slots only while shown, reading headers and blocks without a TraceStore load.
   const measures = createMeasureTable(container.querySelector('.scope-measure'), {
     t, defs: measureDefs(o.lss), profile: profileForModel(o.lss),
     runner: createRunner({ concurrency: 1, readSource: (src, { job }) => {
@@ -2368,9 +2419,17 @@ export function createScopeView(container, o) {
       names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: () => 0,
       failed: (src) => Boolean(state.failed[src]),
       // The header names the source as the scope does: its signal name, else the trace name.
-      sourceName: (n) => plainSignalName(aliasOf(n)).replace(/\s+/g, ' ').trim() || n,
+      sourceName: measureName,
       // Readout resolution follows the trace's V/div as the strip shows it (the frame, else Setup.lss).
       perDivOf: (n) => { const p = (state.frame[n] ?? iv.channelFrame[n])?.perDiv; return p > 0 && Number.isFinite(p) ? p : null; },
+    },
+    history, onEditSlot: editMeasure, onSetup: editMeasureSetup,
+    onSlotsChanged: (changed, reason) => {
+      if (editorOpen() && (editor.kind === 'measureSetup' || (editor.kind === 'measure' && changed.includes(editor.slot)))) {
+        closeEditor();
+      }
+      if (reason === 'undo' || reason === 'redo' || reason === 'restore') o.onTraceChange?.(null);
+      schedule();
     },
     onLayout: () => schedule(),
   });
@@ -2469,8 +2528,15 @@ export function createScopeView(container, o) {
     history,
     /** Time window trace n is drawn with (its own, else the global view; a copy), or null. */
     windowOf: (n) => { const w = windowOf(n); return w ? { ...w } : null; },
-    /** Measure table: available (Setup.lss has P slots), shown(), toggle(on?) (not undoable, not saved). */
-    measure: { available: measures.available, shown: () => measures.shown(), toggle: (on) => measures.toggle(on) },
+    /** Measurement slots for sessions, plus display settings for sessions and presets. */
+    measure: {
+      available: true,
+      shown: measures.shown,
+      toggle: measures.toggle,
+      view: measures.view,
+      serialize: measures.serialize,
+      load: measures.load,
+    },
     /** Time window of pane p (its first visible trace's), or null. */
     paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
     /** Setup.lss own windows by notebook trace name (lssTraceWindows), given in load(). A copy. */
@@ -2543,7 +2609,7 @@ export function createScopeView(container, o) {
     applyState(patch, { preset = false } = {}) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      const { alias, window: windows, zooms, units, chosenPane: chosen, paneKindsAside: aside, ...rest } = patch;
+      const { alias, window: windows, zooms, units, chosenPane: chosen, paneKindsAside: aside, measureTable, ...rest } = patch;
       const presetGrid = preset && isObject(rest.grid) ? rest.grid : null;
       if (preset) { delete rest.grid; delete rest.paneOf; }   // changeGrid below
       const colors = state.color;
@@ -2618,6 +2684,7 @@ export function createScopeView(container, o) {
       if (presetGrid) changeGrid(presetGrid);
       xy.clear();
       for (const n of names) if (state.visible[n]) load(n);
+      if (isObject(measureTable)) measures.setView(measureTable);
       refreshStrip();
       schedule();
     },

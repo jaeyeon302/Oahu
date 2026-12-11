@@ -677,6 +677,24 @@ function documentInput(rng, docs, schemas) {
   return mutated(rng, doc);
 }
 
+function sessionInput(rng) {
+  const doc = documentInput(rng, SESSION_DOCS, SESSION_SCHEMAS);
+  if (!isObject(doc) || !rng.chance(0.4)) return doc;
+  const slots = Array.from({ length: rng.int(12) }, () => {
+    const slot = rng.pick(['P1', 'P2', 'P3', 'P10', 'P64', 'P65', 'p1', null]);
+    const source = rng.pick(BOUNDARIES.source);
+    return rng.pick([
+      { slot, empty: true }, { slot, param: 'mean', source, segment: rng.pick([0, 2, 'all', -1, 1.5, null]) },
+      { slot, param: 'area', range: { mode: 'fixed', tStart: rng.pick(NUMBERS), tEnd: 1, unit: rng.pick(BOUNDARIES.units) } },
+      { slot, param: 'thd', source, range: { mode: 'record' }, thd: { frequency: rng.pick([50, 60, 0, '1k']), window: rng.pick(['hann', 'rectangular', 'bad']) } },
+      { slot, param: null, engine: 'Skew', sources: [source, 'C2'], gate: [rng.pick(NUMBERS), null] },
+      randomValue(rng, 2),
+    ]);
+  });
+  return define(doc, 'measure', { version: rng.pick([1, 1, 2]), show: rng.pick([true, false, 'yes']),
+    stats: rng.pick([true, false, null]), slots: rng.pick([slots, slots, 'bad']) });
+}
+
 function annotationsInput(rng) {
   const r = rng.next();
   if (r < 0.08) return randomValue(rng, 4);
@@ -699,7 +717,7 @@ function annotationsInput(rng) {
 
 const GENERATORS = {
   preset: (rng) => documentInput(rng, PRESET_DOCS, PRESET_SCHEMAS),
-  session: (rng) => documentInput(rng, SESSION_DOCS, SESSION_SCHEMAS),
+  session: sessionInput,
   annotations: annotationsInput,
 };
 
@@ -1330,6 +1348,7 @@ function checkSession(input, rng, stats) {
     checkSaved(validateSession, saved, 'session');
     // What the session restored is what gets saved again.
     const lost = (what) => violation('session.round-trip-lost', `${what} (state ${makeState.name})`);
+    if (o.base && snap(saved.measure) !== snap(v.measure)) lost('measure');
     const grid = patch.grid ?? state.grid;
     const count = grid.rows * grid.cols;
     const has = (map, n) => Object.hasOwn(map, n);

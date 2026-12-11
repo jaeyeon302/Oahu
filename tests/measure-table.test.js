@@ -4,15 +4,18 @@ import { test, assert } from './harness.js';
 import { buildLss, buildTrc } from './fixtures.js';
 import { decodeText, fromBytes, parseLss } from '../js/lnb.js';
 import { measureDefs } from '../js/lss-defs.js';
+import { entryOf, slotFromEntry } from '../js/measure-slots.js';
 import { parseTrcHeader } from '../js/trc.js';
-import { boundary, createRunner } from '../js/compute-jobs.js';
-import { createMeasurementAccumulator } from '../js/measure.js';
-import { formatStep } from '../js/descriptors.js';
-import { UNIT_SPACE } from '../js/format.js';
+import { BUDGET_KEY, boundary, createBudget, createRunner } from '../js/compute-jobs.js';
+import { createHistory } from '../js/history.js';
+import { createMeasurementAccumulator, I18N as CORE_I18N } from '../js/measure.js';
+import { formatSI, formatStep } from '../js/descriptors.js';
+import { UNIT_SPACE, withUnit } from '../js/format.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 import {
-  I18N, MAX_COLUMNS, buildMeasureModel, columnInput, createMeasureJobs, createMeasureTable, headText, initialShown, measureSource,
-  rangeKey, resolveSource, stepPower, summarize, summaryCache, tableColumns, traceReader,
+  I18N, MAX_COLUMNS, buildMeasureModel, columnInput, createAnnouncer, createMeasureJobs, createMeasureTable, headText,
+  initialShown, measureSource, percentText, rangeKey, resolveSource, settingsText, stepPower, summarize, summaryCache,
+  tableColumns, traceReader,
 } from '../js/measure-table.js';
 
 const setup = (extra) => parseLss(decodeText(buildLss({ extra })));
@@ -46,7 +49,6 @@ test('measure table I18N: same keys and placeholders in EN and KO, every status 
   const { en, ko } = I18N;
   const holders = (s) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(',');
   assert.deepEqual(Object.keys(ko).sort(), Object.keys(en).sort());
-  assert.equal(Object.keys(en).length, 27);
   for (const key of Object.keys(en)) {
     assert.ok(en[key].trim() && ko[key].trim(), key);
     assert.equal(holders(ko[key]), holders(en[key]), key);
@@ -54,7 +56,12 @@ test('measure table I18N: same keys and placeholders in EN and KO, every status 
   }
   for (const code of ['computing', 'waiting', 'missing-source', 'read-failed', 'no-range', 'no-data', 'insufficient-data', 'partial-data',
     'clipped', 'numeric-overflow', 'unit', 'failed']) assert.ok(en[`compute.status.${code}`], code);
-  for (const code of ['ok', 'not-computed', 'last-segment-empty']) assert.ok(en[`measure.status.${code}`], code);
+  for (const code of ['ok', 'not-computed', 'last-segment-empty', 'no-source', 'thd-f0', 'no-segment', 'range-unit']) {
+    assert.ok(en[`measure.status.${code}`], code);
+  }
+  for (const code of ['no-harmonics', 'too-few-cycles', 'no-fundamental', 'non-coherent']) {
+    assert.ok(en[`measure.thd.status.${code}`], code);
+  }
   assert.ok(en['compute.memory-budget']);
   assert.ok(ko['measure.about'].includes('표시 범위'));
   assert.ok(!ko['measure.about'].includes('창'));
@@ -69,7 +76,8 @@ test('tableColumns: one column per slot index, gaps and off slots empty, mnemoni
   assert.deepEqual(columns.map((c) => c.slot), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12']);
   const kinds = Object.fromEntries(columns.map((c) => [c.slot, c.kind]));
   assert.deepEqual(kinds, { P1: 'scalar', P2: 'scalar', P3: 'scalar', P4: 'empty', P5: 'empty', P6: 'other', P7: 'empty',
-    P8: 'other', P9: 'other', P10: 'empty', P11: 'other', P12: 'scalar' });
+    P8: 'other', P9: 'thd', P10: 'empty', P11: 'other', P12: 'scalar' });
+  assert.ok(columns.every((c) => c.range.mode === 'window' && c.segment === 'all' && c.thd === null));
   assert.deepEqual(columns.filter((c) => c.kind !== 'empty').map((c) => c.mnemonic),
     ['mean', 'pkpk', 'npoints', 'skew', 'hper', 'thd', 'futureengine', 'rms']);
   assert.deepEqual(columns.filter((c) => c.guess).map((c) => c.slot), ['P3']);
@@ -78,10 +86,12 @@ test('tableColumns: one column per slot index, gaps and off slots empty, mnemoni
   assert.equal(columns[11].source, null);
   assert.equal(columns[0].source, 'C1');
   assert.deepEqual(columns[5].sources, ['C1', 'C2']);
+  assert.equal(entryOf(columns[5]).param, null);
+  assert.equal(headText(slotFromEntry(entryOf(columns[5]))), 'P6:skew(C1,C2)');
   assert.equal(columns[3].mnemonic, null);
 });
 
-test('initialShown follows ShowMeasure, else whether a slot is defined; no Setup.lss: unavailable', () => {
+test('initialShown follows ShowMeasure, else whether a slot is defined; no Setup.lss starts hidden', () => {
   const shown = (lines) => { const defs = measureDefs(setup(lines)); return initialShown(defs, tableColumns(defs).columns); };
   const nulls = [...slotLines(1, { ParamEngine: '"Null"', View: 'False' }), ...slotLines(2, { ParamEngine: '"Null"', View: 'False' })];
   assert.equal(shown(TABLE), true);
@@ -146,6 +156,8 @@ test('resolveSource: exact, else one case-insensitive match; never a prefix', ()
   assert.equal(resolveSource('C', ['C1']), null);
   assert.equal(resolveSource(3, ['C1']), null);
   assert.equal(resolveSource(null, ['C1']), null);
+  assert.equal(resolveSource('C1 ', ['C1', 'C1 ']), 'C1 ');
+  assert.equal(resolveSource(' C1 ', ['C1']), 'C1');
 });
 
 test('rangeKey: source, unit, window, record and revision matter; slot and parameter do not', () => {
@@ -178,7 +190,7 @@ test('columnInput: empty, not computed, missing source, read failure, waiting, u
   assert.deepEqual(columnInput({ kind: 'empty' }, fakeCtx().ctx), { status: null });
   assert.deepEqual(columnInput({ kind: 'other' }, fakeCtx().ctx), { status: 'not-computed' });
   assert.deepEqual(columnInput(scalar({ source: 'C9' }), fakeCtx().ctx), { status: 'missing-source', vars: { name: 'C9' } });
-  assert.deepEqual(columnInput(scalar({ source: null }), fakeCtx().ctx), { status: 'missing-source', vars: { name: '—' } });
+  assert.deepEqual(columnInput(scalar({ source: null }), fakeCtx().ctx), { status: 'no-source' });
   const failed = fakeCtx({ failed: ['C1'] });
   assert.equal(columnInput(scalar(), failed.ctx).status, 'read-failed');
   assert.deepEqual(failed.asked, []); // a failed load is not read again
@@ -559,7 +571,8 @@ const result = (values, o = {}) => ({ segments: [seg(0, values, o.flags)] });
 const done = (r) => ({ result: r, error: null, pending: false });
 const ready = (o = {}) => ({ name: 'C1', unit: 'S', vUnit: 'V', segmentCount: 1, key: 'K', ...o });
 function model(columns, inputs, views, o = {}) {
-  return buildMeasureModel({ columns, inputs, views, defs: { statsOn: true, gate: { start: null, stop: null }, ...o.defs },
+  return buildMeasureModel({ columns, inputs, views, stats: o.defs?.statsOn !== false,
+    defs: { slots: columns, gate: { start: null, stop: null }, ...o.defs },
     profile: o.profile ?? 'hdo', t: fillEn, display: (w) => (w === 'C1' ? 'Ia' : w), perDivOf: o.perDivOf ?? (() => 1),
     total: o.total ?? columns.length });
 }
@@ -694,7 +707,7 @@ test('buildMeasureModel: status tip notes for gates, whole-range RMS, segments, 
   assert.equal(model([plain], [ready()], [done(null)]).about, I18N.en['measure.about']);
 });
 
-test('status tips follow changed text, dismiss on Escape and scroll, and release listeners', async () => {
+function measureHost() {
   const events = () => {
     const handlers = new Map();
     return {
@@ -705,10 +718,10 @@ test('status tips follow changed text, dismiss on Escape and scroll, and release
     };
   };
   const doc = { defaultView: events(), documentElement: { clientWidth: 300, clientHeight: 200 } };
-  doc.createElement = () => {
+  doc.createElement = (tag) => {
     const attrs = new Map();
     const node = {
-      ...events(), ownerDocument: doc, children: [], style: { setProperty() {} }, className: '',
+      ...events(), tag, ownerDocument: doc, children: [], style: { setProperty() {} }, className: '',
       setAttribute: (name, value) => attrs.set(name, value), getAttribute: (name) => attrs.get(name) ?? null,
       removeAttribute: (name) => attrs.delete(name), hasAttribute: (name) => attrs.has(name),
       get firstElementChild() { return this.children[0]; },
@@ -716,9 +729,12 @@ test('status tips follow changed text, dismiss on Escape and scroll, and release
       offsetHeight: 20,
       getClientRects: () => [],
       getBoundingClientRect: () => ({ right: 298, top: 100, bottom: 112 }),
-      append(...children) { this.children.push(...children); },
-      replaceChildren(...children) { this.children = children; },
+      append(...children) { for (const child of children) child.parent = this; this.children.push(...children); },
+      after(node) { this.afterNode = node; },
+      remove() { this.removed = true; if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); },
+      replaceChildren(...children) { this.children = []; this.append(...children); },
       closest(selector) {
+        if (selector === 'button') return tag === 'button' ? this : null;
         return selector === '.measure-icon[tabindex="0"]' && this.className.startsWith('measure-icon') && attrs.get('tabindex') === '0'
           ? this : null;
       },
@@ -727,7 +743,11 @@ test('status tips follow changed text, dismiss on Escape and scroll, and release
     return node;
   };
   const descendants = (node) => [node, ...node.children.flatMap(descendants)];
-  const host = doc.createElement('div');
+  return { doc, host: doc.createElement('div'), descendants };
+}
+
+test('status tips follow changed text, dismiss on Escape and scroll, and release listeners', async () => {
+  const { doc, host, descendants } = measureHost();
   const runner = fakeRunner();
   const { setTimer, clearTimer } = fakeTimers();
   const { ctx } = fakeCtx();
@@ -752,4 +772,325 @@ test('status tips follow changed text, dismiss on Escape and scroll, and release
   table.dispose();
   assert.equal(host.handlers.size, 0);
   assert.equal(doc.defaultView.handlers.size, 0);
+});
+
+test('measure table mounts for loose traces, announces edits, and loads slot and display settings separately', async () => {
+  const { host, descendants } = measureHost(), history = createHistory(), runner = fakeRunner(), timers = fakeTimers();
+  const { ctx } = fakeCtx();
+  const clicks = [];
+  const table = createMeasureTable(host, { history, runner, ...timers, context: { ...ctx, sourceName: (n) => n },
+    onEditSlot: (slot) => clicks.push(slot), onSetup: () => clicks.push('setup') });
+  assert.equal(table.available, true);
+  assert.equal(table.shown(), false);
+  table.toggle();
+  table.sync();
+  const thead = descendants(host).find((el) => el.tag === 'thead');
+  const setup = descendants(thead).find((el) => el.className === 'measure-setup');
+  const p1 = table.headerOf('P1'), live = host.afterNode;
+  assert.equal(p1.textContent, 'P1:- - -');
+  assert.equal(p1.getAttribute('aria-label'), 'P1: empty, add a measurement');
+  assert.equal(setup.getAttribute('aria-label'), null);
+  thead.emit('click', { target: setup });
+  thead.emit('click', { target: p1 });
+  assert.deepEqual(clicks, ['setup', 'P1']);
+  table.edit('P1', { param: 'mean', source: 'C1' });
+  table.sync();
+  assert.equal(table.headerOf('P1'), p1);
+  assert.equal(p1.getAttribute('aria-label'), null);
+  assert.equal(table.headerOf('P2').textContent, 'P2:- - -');
+  timers.advance(50);
+  assert.equal(live.textContent, 'P1:mean(C1): computing…');
+  runner.resolve('m1', result({ mean: 2 }));
+  await tick();
+  timers.advance(50);
+  assert.equal(live.textContent, `P1:mean(C1): ${formatSI(2, 'V', { digits: 4 })}`);
+  history.undo();
+  table.sync();
+  timers.advance(50);
+  assert.equal(live.textContent, 'P1 removed');
+  assert.equal(table.headerOf('P2'), null);
+  history.redo();
+  table.sync();
+  const incoming = { show: false, stats: false, slots: [{ slot: 'P1', param: 'mean', source: 'zc2' }] };
+  table.load(incoming, { slots: false });
+  assert.deepEqual(table.view(), { show: false, stats: false });
+  assert.equal(table.slot('P1').source, 'C1');
+  assert.equal(live.textContent, '');
+  table.load({ ...incoming, show: true });
+  table.sync();
+  assert.deepEqual(table.unresolved(), ['zc2']);
+  assert.deepEqual(table.slotSources(), [{ slot: 'P1', sources: ['zc2'] }]);
+  assert.equal(table.serialize().stats, false);
+  const row = (name) => descendants(host).find((el) => el.dataset.row === name);
+  assert.equal(row('mean').hidden, true);
+  assert.equal(row('value').hidden, undefined);
+  assert.equal(live.textContent, '');
+  table.dispose();
+  assert.equal(thead.handlers.size, 0);
+  assert.equal(live.removed, true);
+});
+
+const harmonic = (patch = {}) => scalar({ slot: 'P4', kind: 'thd', param: 'thd', mnemonic: 'thd', source: 'C4',
+  thd: { frequency: 50, window: 'hann' }, range: { mode: 'record' }, ...patch });
+
+test('measurement range keys keep fixed and record ranges stable and separate segments and THD fits', () => {
+  const { ctx } = fakeCtx({ names: ['C1', 'C4'], headers: { C1: { segmentCount: 3 }, C4: { segmentCount: 1 } } });
+  const fixed = { mode: 'fixed', tStart: -0.001, tEnd: 0.001, unit: 's' };
+  const f = scalar({ range: fixed, segment: 1 });
+  const chosen = columnInput(f, ctx);
+  assert.deepEqual(chosen.spec.window, { tStart: -0.001, tEnd: 0.001 });
+  assert.deepEqual([chosen.spec.range, chosen.last], [{ segment: 1 }, 1]);
+  assert.equal(columnInput(scalar({ range: fixed }), ctx).last, 2);
+  assert.ok(chosen.key !== columnInput(scalar({ range: fixed }), ctx).key);
+  assert.equal(chosen.key, columnInput({ ...f, param: 'rms' }, ctx).key);
+  assert.deepEqual(columnInput({ ...f, segment: 5 }, ctx), { name: 'C1', status: 'no-segment', vars: { name: 'C1', segment: 6 } });
+  assert.equal(columnInput(f, { ...ctx, unitOf: () => 'Hz' }).status, 'range-unit');
+  const h = columnInput(harmonic(), ctx);
+  assert.equal(h.spec.window, null);
+  assert.ok(h.key.includes('"record"'));
+  for (const thd of [{ frequency: 60, window: 'hann' }, { frequency: 50, window: 'rectangular' }]) {
+    assert.ok(h.key !== columnInput(harmonic({ thd }), ctx).key);
+  }
+  assert.equal(columnInput(harmonic({ thd: null }), ctx).status, 'thd-f0');
+  assert.deepEqual(columnInput(harmonic(), { ...ctx, unitOf: () => 'Hz' }), { name: 'C4', status: 'unit', vars: { unit: 'Hz' } });
+  const panned = { ...ctx, windowOf: () => ({ tStart: 4, tEnd: 5 }) };
+  assert.equal(columnInput(f, panned).key, chosen.key);
+  assert.equal(columnInput(harmonic(), panned).key, h.key);
+});
+
+const harmonicResult = (thd) => ({ segments: [{ segment: 0, measurements: { thd } }] });
+
+test('one-segment summaries use the real index and THD keeps values and warnings', () => {
+  const r = { segments: [seg(1, { mean: 2 })] }, cached = summaryCache();
+  assert.equal(cached(r, 'mean', 3).value, null);
+  assert.equal(cached(r, 'mean', 3, 1).value, 2);
+  assert.equal(cached(r, 'mean', 3, 1).count, 1);
+  assert.equal(summarize(null, 'thd').status, 'no-data');
+  const warning = summarize(harmonicResult({ value: 5, status: 'f0-off-peak', warnings: ['f0-off-peak'] }), 'thd');
+  assert.deepEqual([warning.value, warning.status, warning.warnings], [5, 'thd-warning', ['f0-off-peak']]);
+  assert.equal(summarize(harmonicResult({ value: null, status: 'no-harmonics', warnings: [] }), 'thd').status, 'no-harmonics');
+  assert.equal(summarize(harmonicResult(null), 'thd').status, 'failed');
+});
+
+test('THD model formats percent, settings, warning details and spoken results', () => {
+  const build = (thd, pending = false) => buildMeasureModel({ columns: [harmonic()], inputs: [ready()],
+    views: [{ result: harmonicResult(thd), pending }], stats: false, defs: { statsOn: true } });
+  const ok = build({ value: 10, status: 'ok', warnings: [] }), p4 = ok.columns[0];
+  const frequency = formatSI(50, 'Hz', { digits: 4, trim: true });
+  assert.equal(ok.stats, false);
+  assert.equal(p4.title, `P4:thd(C4) — ${frequency}, Full record`);
+  assert.equal(ok.settingsNote, `Column settings: P4: ${frequency}, Full record.`);
+  assert.ok(ok.statusNote.startsWith(ok.settingsNote));
+  assert.equal(p4.say, withUnit('10.00', '%'));
+  assert.equal(build({ value: 10, warnings: [] }, true).columns[0].say, null);
+  const warnings = ['f0-off-peak', 'harmonic-unobservable', 'new-warning'];
+  const warn = build({ value: 0.0042, warnings }).columns[0];
+  const message = [CORE_I18N.en['measure.thd.f0-off-peak'], CORE_I18N.en['measure.thd.harmonic-unobservable'], 'new-warning'].join(' ');
+  assert.equal(warn.status.text, message);
+  assert.equal(warn.status.icon, 'warn');
+  assert.equal(warn.say, `${withUnit('0.004200', '%')}, ${message}`);
+  assert.equal(build({ value: null, status: 'new-status' }).columns[0].say, 'Could not compute: new-status');
+  assert.equal(build({ value: null, status: 'no-harmonics' }).columns[0].say, 'No harmonic below Nyquist');
+  assert.equal(percentText(0), '0');
+  assert.equal(percentText(1e-4), '1.00e-4');
+  assert.equal(percentText(0.99998), '1.000');
+  assert.equal(percentText(9.9998), '10.00');
+  assert.equal(settingsText(harmonic({ range: { mode: 'window' }, thd: { frequency: 50, window: 'rectangular' } })),
+    `${frequency}, Rectangular`);
+  const fixed = { mode: 'fixed', tStart: -0.001, tEnd: 0.001, unit: 's' };
+  const ms = (v) => formatSI(v, 's', { digits: 4, trim: true });
+  assert.equal(settingsText(scalar({ range: fixed })), `${ms(-0.001)} to ${ms(0.001)}`);
+  assert.equal(settingsText(scalar()), '');
+  const own = buildMeasureModel({ columns: [scalar({ segment: 1 })], inputs: [ready({ segmentCount: 3, last: 1 })] });
+  assert.equal(own.about, I18N.en['measure.aboutOwn']);
+  assert.equal(own.statusNote, 'Column settings: P1: Segment 2.');
+  assert.equal(build(null).columns[0].say, I18N.en['compute.status.failedGeneric']);
+  for (const value of [NaN, Infinity, -Infinity]) {
+    const p = build({ value, status: 'ok' }).columns[0];
+    assert.deepEqual([p.cells.value, p.cells.num, p.status.code], ['---', '0', 'failed']);
+  }
+});
+
+test('unitless traces support fixed bounds and get meaningful unit warnings', () => {
+  const trc = buildTrc({ raw: [1, 2, 3], hUnit: '' });
+  const h = parseTrcHeader(trc, trc.length);
+  assert.equal(h.hUnit, '');
+  const { ctx } = fakeCtx({ units: { C1: h.hUnit, C2: 's' } });
+  const range = { mode: 'fixed', tStart: 1, tEnd: 2, unit: '' };
+  const fixed = scalar({ range });
+  assert.deepEqual(columnInput(fixed, ctx).spec.window, { tStart: 1, tEnd: 2 });
+  const columns = [scalar({ range, source: 'C2' }), harmonic({ source: 'C1' })];
+  const inputs = columns.map((c) => columnInput(c, ctx));
+  const model = buildMeasureModel({ columns, inputs });
+  assert.deepEqual(model.columns.map((c) => c.status.text), [I18N.en['measure.status.range-unitless'], I18N.en['measure.thd.status.time-axis']]);
+});
+
+test('the streamed runner measures THD at the entered frequency and one saved segment by its index', async () => {
+  const n = 1024;
+  const raw = Array.from({ length: n }, (_, i) => {
+    const a = 2 * Math.PI * 16 * i / n;
+    return Math.round((2 + Math.sin(a) + 0.1 * Math.sin(3 * a)) / 1e-4);
+  });
+  const runner = fileRunner(buildTrc({ raw, gain: 1e-4, dt: 1 / n }));
+  for (const frequency of [16, 18, 18.25]) {
+    const { spec } = columnInput(harmonic({ thd: { frequency, window: 'hann' } }), fakeCtx({ names: ['C4'] }).ctx);
+    const r = await runner.submit({ id: String(frequency), generation: 0, kind: 'measure', spec });
+    const s = summarize(r, 'thd');
+    if (frequency === 16) {
+      assert.ok(Math.abs(s.value - 10) < 0.01, `THD was ${s.value}`);
+      assert.equal(s.status, 'ok');
+    } else if (frequency === 18) {
+      assert.equal(s.value, null);
+      assert.equal(s.status, 'no-fundamental');
+      assert.ok(s.warnings.includes('f0-off-peak'));
+    } else {
+      assert.ok(Number.isFinite(s.value));
+      assert.equal(s.status, 'thd-warning');
+      assert.ok(s.warnings.includes('f0-off-peak'));
+    }
+  }
+  const two = fileRunner(buildTrc({ raw: [1, 2, 3, 4, 5, 6, 7, 8], gain: 1, dt: 1, t0: -5, segments: 2,
+    trigTimes: [[0, -5], [1, 100]] }));
+  const { spec, last, segmentCount } = columnInput(scalar({ source: 'C2', segment: 1 }),
+    fakeCtx({ headers: { C2: { segmentCount: 2 } }, windows: { C2: { tStart: -4, tEnd: 102 } } }).ctx);
+  const r = await two.submit({ id: 'selected', generation: 0, kind: 'measure', spec });
+  assert.deepEqual(r.segments.map((s) => s.segment), [1]);
+  const s = summarize(r, 'mean', segmentCount, last);
+  assert.deepEqual([s.value, s.count, s.status], [6, 1, 'ok']);
+});
+
+test('forget prevents stale results after edits and a pan leaves fixed jobs running', async () => {
+  const { runner, jobs, timers } = jobsWith();
+  const stable = { ...col('P2', 'fixed'), stable: true };
+  jobs.sync([col('P1', 'old'), stable]);
+  runner.resolve('m1', { r: 1 });
+  await tick();
+  jobs.forget('P1');
+  jobs.sync([col('P1', 'new'), stable]);
+  assert.deepEqual(jobs.view('P1'), { result: null, error: null, pending: true });
+  jobs.sync([col('P1', 'panned'), stable], { continuous: true });
+  assert.ok(runner.held.has('m2'));
+  runner.resolve('m2', { r: 2 });
+  await tick();
+  assert.equal(jobs.view('P2').result.r, 2);
+  timers.advance(180);
+  assert.deepEqual(submits(runner), ['old', 'fixed', 'new', 'panned']);
+});
+
+test('a job that settles between an edit and the next frame cannot restore the old result', async () => {
+  const { runner, jobs } = jobsWith();
+  jobs.sync([col('P1', 'before'), col('P2', 'before')]);
+  jobs.forget('P1');
+  runner.resolve('m1', { r: 'before' });
+  await tick();
+  jobs.sync([col('P1', 'after'), col('P2', 'before')]);
+  assert.deepEqual(jobs.view('P1'), { result: null, error: null, pending: true });
+  assert.deepEqual(jobs.view('P2'), { result: { r: 'before' }, error: null, pending: false });
+});
+
+test('undo cancels an obsolete announcement even before the next table paint', async () => {
+  const { host } = measureHost(), history = createHistory(), runner = fakeRunner(), timers = fakeTimers();
+  const { ctx } = fakeCtx();
+  const table = createMeasureTable(host, { history, runner, ...timers, context: { ...ctx, sourceName: (n) => n } });
+  table.toggle();
+  table.edit('P1', { param: 'mean', source: 'C1' });
+  table.sync();
+  runner.resolve('m1', result({ mean: 2 }));
+  await tick();
+  history.undo();
+  timers.advance(50);
+  assert.equal(host.afterNode.textContent, '');
+  table.sync();
+  timers.advance(50);
+  assert.equal(host.afterNode.textContent, 'P1 removed');
+  table.dispose();
+});
+
+test('THD reports off-peak even if the entered frequency has no fundamental', async () => {
+  const n = 20_000, dt = 1e-5, t0 = -0.1;
+  const raw = Int16Array.from({ length: n }, (_, i) => {
+    const a = 2 * Math.PI * 50 * (t0 + i * dt);
+    return Math.round((2 + Math.sin(a) + 0.1 * Math.sin(3 * a)) / 1e-4);
+  });
+  const runner = fileRunner(buildTrc({ raw, gain: 1e-4, dt, t0 }));
+  const { ctx } = fakeCtx({ names: ['C4'] });
+  for (const frequency of [50, 60, 61.25]) {
+    const c = harmonic({ thd: { frequency, window: 'hann' } });
+    const input = columnInput(c, ctx);
+    const result = await runner.submit({ id: String(frequency), generation: 0, kind: 'measure', spec: input.spec });
+    assert.equal(result.segments[0].measurements.thd.enteredFrequency, frequency);
+    const ko = (key) => I18N.ko[key] ?? CORE_I18N.ko[key] ?? key;
+    const p4 = buildMeasureModel({ columns: [c], inputs: [input], views: [{ result }], t: ko }).columns[0];
+    if (frequency === 50) {
+      assert.equal(p4.status.code, 'ok');
+      assert.equal(p4.cells.value, withUnit('10.00', '%'));
+    } else {
+      assert.ok(p4.status.text.includes(CORE_I18N.ko['measure.thd.f0-off-peak']));
+      assert.ok(p4.say.includes(CORE_I18N.ko['measure.thd.f0-off-peak']));
+      if (frequency === 60) {
+        assert.equal(p4.status.code, 'no-fundamental');
+        assert.ok(p4.status.text.includes(I18N.ko['measure.thd.status.no-fundamental']));
+        assert.equal(p4.cells.value, '---');
+      } else {
+        assert.equal(p4.status.code, 'thd-warning');
+        assert.ok(p4.cells.value !== '---');
+      }
+    }
+  }
+});
+
+test('streamed THD handles one sample and non-finite blocks in saved segments', async () => {
+  const single = fileRunner(buildTrc({ raw: [1], dt: 1 }));
+  const thd = { frequency: 0.125, window: 'hann' };
+  const spec = { source: 'C4', edges: false, window: null, thd };
+  const one = await single.submit({ id: 'one', generation: 0, kind: 'measure', spec });
+  const short = summarize(one, 'thd');
+  assert.deepEqual([short.value, short.count, short.status], [null, 0, 'too-few-cycles']);
+
+  const samples = Float64Array.from({ length: 128 }, (_, i) => Math.sin(2 * Math.PI * i / 8));
+  samples.set([NaN, Infinity, -Infinity], 5);
+  const runner = createRunner({ block: 8, readSource: () => ({ count: samples.length, dt: 1, t0: 0,
+    segments: [{ first: 0, count: 64 }, { first: 64, count: 64 }], read: (first, n) => samples.subarray(first, first + n) }) });
+  const both = await runner.submit({ id: 'both', generation: 0, kind: 'measure', spec });
+  const all = summarize(both, 'thd', 2);
+  assert.equal(all.count, 1);
+  assert.equal(all.status, 'partial-data');
+  assert.ok(Number.isFinite(all.value));
+  const first = await runner.submit({ id: 'first', generation: 0, kind: 'measure', spec: { ...spec, range: { segment: 0 } } });
+  const bad = summarize(first, 'thd', 2, 0);
+  assert.deepEqual([bad.value, bad.count, bad.status], [null, 0, 'partial-data']);
+});
+
+test('the runner reserves THD memory before reading a sample block', async () => {
+  const budget = createBudget(128 * 1024);
+  let reads = 0;
+  const runner = createRunner({ budget, block: 32, readSource: () => ({ count: 8192, dt: 1, t0: 0,
+    read: (first, n) => { reads++; return new Float64Array(n); } }) });
+  const spec = { source: 'C4', edges: false, window: null, thd: { frequency: 0.125, window: 'hann' } };
+  try {
+    await runner.submit({ id: 'budget', generation: 0, kind: 'measure', spec });
+    assert.ok(false, 'Expected the fit reservation to exceed the budget');
+  } catch (error) {
+    assert.equal(error.key, BUDGET_KEY);
+  }
+  assert.equal(reads, 0);
+  assert.equal(budget.available, 128 * 1024);
+});
+
+test('measurement announcements speak once per pending edit and stop after it settles', () => {
+  const lines = [], a = createAnnouncer({ write: (text) => lines.push(text) });
+  const p2 = { slot: 'P2', head: 'P2:pkpk(Ia)', empty: false, say: null };
+  const value = withUnit('2.000', 'V');
+  a.paint([{ ...p2, say: value }]);
+  a.expect(['P2']);
+  a.paint([p2]);
+  a.paint([p2]);
+  a.paint([{ ...p2, say: value }]);
+  a.paint([p2]);
+  a.expect(['P2']);
+  a.paint([{ ...p2, empty: true }]);
+  a.expect(['P2']);
+  a.reset();
+  a.paint([p2]);
+  assert.deepEqual(lines, ['P2:pkpk(Ia): computing…', `P2:pkpk(Ia): ${value}`, 'P2 removed']);
 });
