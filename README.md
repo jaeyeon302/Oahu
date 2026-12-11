@@ -58,7 +58,7 @@ a click outside closes it.
 
 | Option | Choices |
 |---|---|
-| Font | The font of every text drawn on the panes: legends, zero-level names, trace labels, texts and other annotations, XY and 3D axis labels and read-outs. **Sans-serif (Pretendard)** (the default); **LaTeX (New Computer Modern)**, the font of LaTeX documents, which matches the math (`$…$`) in signal names and texts; **Times New Roman** (where it is not installed: Times, Liberation Serif or Tinos). With LaTeX and Times New Roman, Korean text uses a Korean serif font of the system (AppleMyungjo, Batang or Noto Serif CJK KR). Menus, dialogs, the descriptor strip and the rest of the page keep their font. A text annotation that fit in its pane and would cross its bottom or right edge in the new font moves up or left to fit (one undo step). |
+| Font | The font of every text drawn on the panes: legends, zero-level names, trace labels, texts and other annotations, XY and 3D axis labels and read-outs. **Sans-serif (Pretendard)** (the default); **LaTeX (New Computer Modern)**, the font of LaTeX documents, which matches the math (`$…$`) in signal names and texts; **Times New Roman** (where it is not installed: Times, Liberation Serif or Tinos). With LaTeX and Times New Roman, Korean text uses a Korean serif font of the system (AppleMyungjo, Batang or Noto Serif CJK KR). Menus, dialogs, the descriptor strip and the rest of the page keep their font. A text annotation that fit in its pane and would cross its bottom or right edge in the new font moves up or left to fit. Like the font change, that move is not an undo step: Undo and Redo leave the text where it moved, and a text they bring back as it was earlier, when it fit in the font of that time, moves to fit too. |
 | Grid dots | The opacity of the dotted division lines of time and XY panes, from 0 % (hidden) to 100 % (the default) in steps of 5 %. The frame, the solid center axes and their ticks stay as they are. |
 
 Both are kept in LNB sessions and display presets (one saved before they existed gives the
@@ -297,7 +297,7 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 | Line | `L` | `Shift` for 45° steps. |
 | Rectangle | `R` | |
 | Circle | `C` | `Shift` for a round one. |
-| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; one undo step). A text wider than the room to its pane's right edge wraps there at word boundaries, on screen and in the image; the text is not changed, so a wider pane (another layout) shows it as before. One wider than its pane stays where it is and moves left only as far as its longest word needs. |
+| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; not an undo step). A text wider than the room to its pane's right edge wraps there at word boundaries, on screen and in the image; the text is not changed, so a wider pane (another layout) shows it as before. One wider than its pane stays where it is and moves left only as far as its longest word needs. |
 
 - An annotation selected with the Select tool shows a properties bar: color (swatches or a custom
   color) for all; line width for arrows, lines, rectangles and circles; arrow heads (none,
@@ -311,12 +311,20 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   follows the time axis: when you zoom or pan in time, the annotation moves and stretches with the
   waveforms, and its height in the pane stays. It follows the time window of its pane when it was
   placed: the timebase when the pane showed a trace that follows the timebase (or no trace), else
-  the own time window of the pane's first trace. A point that follows a trace's own window goes
-  with that trace to the pane it moves to, as a point on its waveform does. A point on the time axis
-  is hidden while its pane shows only traces on other windows (traces moved in from other panes: a
-  point on the timebase where an FFT alone now is), and shows again when the pane shows its window
-  again. Points in XY and 3D panes stay where they are in the pane, and so do trace labels and, in
-  sessions saved by older versions, the points that are not on a waveform. An annotation on the time axis is hidden while its pane is an XY or 3D pane.
+  the own time window of the pane's first trace. A point of an arrow, line, rectangle or circle
+  whose other point is on a waveform in the same pane follows that waveform's window instead (an
+  FFT's frequency window, a zoom trace's own window, or the timebase), so the shape keeps its place
+  on that waveform. A point that follows a trace's own window goes with that trace to the pane it
+  moves to, as a point on its waveform does, and the annotation's other points in the pane it left
+  go along. One of those that follows a window the new pane does not show (the timebase, where an
+  FFT alone now is: in an annotation made by an earlier version, or where a point on a deleted zoom
+  trace was) is still drawn there, as far across the pane as its window puts it, so the annotation
+  stays in view; moved or resized there, it follows the window of the trace it went with. Otherwise
+  a point on the time axis is hidden while its pane shows only traces on other windows (traces moved
+  in from other panes: a point on the timebase where an FFT alone now is), and shows again when the
+  pane shows its window again. Points in XY and 3D panes stay where they are in the pane, and so do
+  trace labels and, in sessions saved by older versions, the points that are not on a waveform. An
+  annotation on the time axis is hidden while its pane is an XY or 3D pane.
   While a selected annotation is out of view, its properties bar is hidden and `Delete`,
   Duplicate, `Enter` and `F2` leave it alone; it stays selected.
 - **Trace labels**: the labels the scope showed on its traces (Setup.lss `LabelsText`) arrive as

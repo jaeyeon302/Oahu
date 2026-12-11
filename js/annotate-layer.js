@@ -1,6 +1,6 @@
 import {
   anchorToPoint, angledAnchor, ARROW_HEADS, becomesTooSmall, divLabelText, followTraces, freeAnchorAt, leaderLine,
-  paneAnchorAt, pointToAnchor, scopeLabelText, stackLabels, timeAnchorAt, traceView,
+  paneAnchorAt, pointToAnchor, scopeLabelText, stackLabels, timeAnchorAt, traceView, withTraceWindow,
 } from './annotate.js';
 import { withUnit } from './format.js';
 import {
@@ -592,6 +592,62 @@ export function visibleBounds(bounds, frames) {
   return box && { x: box[0], y: box[1], w: box[2] - box[0], h: box[3] - box[1] };
 }
 
+/** Text states fontRefit remembers (beyond this, the oldest are forgotten). */
+const SHOWN_LIMIT = 5000;
+
+/**
+ * The texts to move when the pane font changes, and when undo or redo brings texts back: a text
+ * that fit in its pane in the font it was last shown in and reaches past its right or bottom edge
+ * in `family` (a wider font) moves to fit (`fit`), as when it is typed or made bigger. A text that
+ * did not fit (put partly past the edge, or out of view) stays where it is. The move is not an undo
+ * step (nor is the font change), so the steps around it recorded the text where it was: when undo
+ * or redo brings back a text exactly as it was before such a move, it is where it moved to (and
+ * fits again in `family` as above); one it brings back as it was at another time moves to fit when
+ * it fit in the font it was then shown in. No step undone or redone puts a text past the edge that
+ * way, and none moves a text it did not change.
+ * `shown` holds what this needs, by a text's stored state (JSON): the font it was last shown in
+ * (`previous` for a state not there), and where a move took it. Returns the new list, or null when
+ * no text moves. Pure apart from `shown`.
+ * @param {Object[]} items  annotations.list()
+ * @param {Object} o
+ * @param {string} o.family                 CSS font family the texts are drawn in now
+ * @param {string} [o.previous]             the one before, for states `shown` does not have (default: family)
+ * @param {Map<string, {font:string, to?:Object}>} o.shown
+ * @param {(item:Object, family:string) => boolean} o.fits  drawn inside its pane in that font
+ * @param {(item:Object) => Object} o.fit   the text moved to fit in `family` (itself when it cannot move)
+ * @returns {Object[]|null}
+ */
+export function fontRefit(items, { family, previous = family, shown, fits, fit }) {
+  const remember = (key, entry) => {
+    shown.delete(key); // the most recent last
+    shown.set(key, entry);
+    if (shown.size > SHOWN_LIMIT) shown.delete(shown.keys().next().value);
+  };
+  let changed = false;
+  const next = items.map((item) => {
+    if (item?.kind !== 'text') return item;
+    // A state an earlier move replaced (undo or redo brought it back): where that move took it.
+    let state = item;
+    let key = JSON.stringify(item);
+    for (let hops = 0; hops < 16 && shown.get(key)?.to; hops++) {
+      remember(key, shown.get(key));
+      state = shown.get(key).to;
+      key = JSON.stringify(state);
+    }
+    const was = shown.get(key)?.font ?? previous;
+    const moved = was !== family && fits(state, was) && !fits(state, family) ? fit(state) : state;
+    if (moved === state) {
+      remember(key, { font: family });
+    } else {
+      remember(key, { font: was, to: moved });
+      remember(JSON.stringify(moved), { font: family });
+    }
+    if (moved !== item) changed = true;
+    return moved;
+  });
+  return changed ? next : null;
+}
+
 /**
  * @param {HTMLElement} container
  * @param {Object} o
@@ -1126,28 +1182,45 @@ export function createAnnotationLayer(container, {
     return { dx, dy };
   }
 
+  // What fontRefit knows of each text state (the font it was last shown in, where a move took it),
+  // and a refit under way.
+  const shownIn = new Map();
+  let refitting = false;
+
   /**
-   * The pane font changed from `previous` (a CSS font family) to fontFamily(): each text that fit
-   * in its pane in the old font (wrapped at its right edge where it is wider than the pane) and
-   * reaches past its right or bottom edge in the new one (a wider font) moves to fit, as fitText
-   * does when a text is typed or made bigger, all in one undo step. A text that did not fit before
-   * (put partly past the edge, or out of view) stays where it is.
+   * Texts that fit in their pane in the font they were last shown in (`previous` for those not
+   * seen yet; wrapped at its right edge where a text is wider than the pane) and reach past its right or bottom edge in fontFamily() move to fit, and texts undo
+   * or redo brought back as they were before such a move are where it took them (fontRefit);
+   * without an undo step (annotations.adjust). Runs after every change of the list.
    */
-  function refitTexts(previous) {
-    if (disposed || previous === fontFamily()) return;
+  function refit(previous) {
+    if (disposed || refitting) return;
     const panes = paneMap();
     const fits = (item, family) => {
       const shift = textShift(item, panes, family);
       return Boolean(shift) && Math.abs(shift.dx) <= 0.5 && Math.abs(shift.dy) <= 0.5;
     };
-    let changed = false;
-    const next = annotations.list().map((item) => {
-      if (item.kind !== 'text' || !fits(item, previous) || fits(item, fontFamily())) return item;
-      const fitted = fitText(item);
-      if (fitted !== item) changed = true;
-      return fitted;
-    });
-    if (changed) annotations.replace(next);
+    const next = fontRefit(annotations.list(), { family: fontFamily(), previous, shown: shownIn, fits, fit: fitText });
+    if (!next) return;
+    refitting = true;
+    try {
+      annotations.adjust(next);
+    } finally {
+      refitting = false;
+    }
+  }
+
+  /**
+   * The pane font changed from `previous` (a CSS font family) to fontFamily(): each text that fit
+   * in its pane in the old font and reaches past its right or bottom edge in the new one (a wider
+   * font) moves to fit, as fitText does when a text is typed or made bigger. Not an undo step (the
+   * font change is none): undo and redo of the steps around it keep the text where it moved (refit
+   * after each change). A text that did not fit before (put partly past the edge, or out of view)
+   * stays where it is.
+   */
+  function refitTexts(previous) {
+    if (disposed || previous === fontFamily()) return;
+    refit(previous);
   }
 
   function positionOverride(panes) {
@@ -1424,9 +1497,10 @@ export function createAnnotationLayer(container, {
       // and could not be clicked again. A new one is not made; an edited one keeps its old ends.
       // One that was already that small (both ends on a trace, then zoomed out) can still move.
     } else if (preview?.id) {
-      annotations.update(preview.id, preview);
+      // A point not on a waveform follows the window of the item's point on one (withTraceWindow).
+      annotations.update(preview.id, withTraceWindow(preview, paneMap()));
     } else if (preview) {
-      selectedId = annotations.add(preview);
+      selectedId = annotations.add(withTraceWindow(preview, paneMap()));
     } else if (!drag && creating === 'text') {
       const pane = paneMap().get(index);
       const point = layerPoint(event);
@@ -1662,6 +1736,7 @@ export function createAnnotationLayer(container, {
   doc.fonts?.addEventListener('loadingdone', fontsLoaded);
   const unsubscribe = annotations.subscribe(() => {
     cancelGesture();
+    refit(); // texts undo or redo brought back as they were in another font fit in this one
     render();
     onChange?.();
   });

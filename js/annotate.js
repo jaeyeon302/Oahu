@@ -240,6 +240,15 @@ export function createAnnotations(items = [], { history = createHistory() } = {}
       const next = readItems(items);
       if (JSON.stringify(next) !== JSON.stringify(current)) commit(next);
     },
+    /**
+     * Replace the whole list (checked like load; ids kept) without an undo step: what follows from
+     * a change that is not undoable itself (the pane font: texts moved to fit). Undo and redo still
+     * bring back the lists their steps recorded; the host adjusts those again (the layer's refit).
+     */
+    adjust(items) {
+      const next = readItems(items);
+      if (JSON.stringify(next) !== JSON.stringify(current)) set(next);
+    },
     // The shared timeline: the most recent step may be another kind of change (see above).
     undo: () => history.undo(),
     redo: () => history.redo(),
@@ -322,6 +331,51 @@ export function showsWindow(pane, name) {
 export function paneFollows(pane) {
   const name = pane?.follows;
   return isString(name) && isWindow(own(pane.windows, name)) ? name : null;
+}
+
+/** The window trace `trace`'s waveform is drawn with, as a time anchor's `window`: its own, else null. */
+function traceWindow(pane, trace) {
+  return isString(trace) && isWindow(own(pane?.windows, trace)) ? trace : null;
+}
+
+/**
+ * Time anchor `anchor` following `window` instead, at the same fraction of the window it follows
+ * now (so at the same place across a pane's width while both windows are drawn over it), and at
+ * the same height. null when either window is not valid.
+ */
+function rewindow(anchor, pane, window) {
+  const from = anchorWindow(pane, anchor.window);
+  const to = anchorWindow(pane, window);
+  if (!isWindow(from) || !isWindow(to)) return null;
+  const x = (anchor.t - from.tStart) / (from.tEnd - from.tStart);
+  const t = to.tStart + x * (to.tEnd - to.tStart);
+  return Number.isFinite(t) ? { ...anchor, window, t } : null;
+}
+
+/**
+ * An arrow, line, rectangle or circle as it is made or changed: a point not on a waveform (a time
+ * anchor) in the same pane as its other point on a waveform follows the window that waveform is
+ * drawn with (its trace's own window, an FFT's frequency window; else the timebase), at the same
+ * place. So the item keeps its shape when only that window changes, and its points go together with
+ * that trace to the pane it moves to (followTraces), which shows that window. `item` itself when
+ * there is nothing to change.
+ * @param {Object} item
+ * @param {Map<number, PaneInfo>} panes  by pane index
+ * @returns {Object}
+ */
+export function withTraceWindow(item, panes) {
+  if (!isObject(item?.from) || !isObject(item?.to)) return item;
+  const out = { ...item };
+  for (const [key, other] of [['from', 'to'], ['to', 'from']]) {
+    const anchor = item[key];
+    const data = item[other];
+    if (anchor.space !== 'time' || data.space !== 'data' || anchor.pane !== data.pane) continue;
+    const pane = panes.get(anchor.pane);
+    if (!hasTimeAxis(pane)) continue;
+    const window = traceWindow(pane, data.trace);
+    if (anchor.window !== window) out[key] = rewindow(anchor, pane, window) ?? anchor;
+  }
+  return out.from === item.from && out.to === item.to ? item : out;
 }
 
 /**
@@ -608,7 +662,12 @@ export function annotationTraces(items) {
  * and so does each time anchor that follows a trace's window (it stays on that trace's axis, an
  * FFT's Hz, as the wheel on that pane moves it); the item's other pane and time anchors in the pane
  * it left go along (a time anchor keeps the window it follows), so the item keeps pointing at the
- * same place on the waveform. Anchors on a trace shown in their own pane stay, and so do data
+ * same place on the waveform. A time anchor that goes along into a pane that does not show the
+ * window it follows (the timebase, where an FFT alone now is), where it would not be drawn
+ * (anchorToPoint) and the whole item with it, is drawn following the window of the trace it went
+ * along with instead, as far across the pane as its own window puts it now and as high (an item
+ * made before withTraceWindow, or whose point on a deleted trace became a time anchor); moved or
+ * resized, it is stored so. Anchors on a trace shown in their own pane stay, and so do data
  * anchors on a trace shown nowhere (off).
  * Scope labels have their own rule (the layer's placeLabel). Returns `item` itself when nothing
  * moves; the stored item is not changed.
@@ -621,7 +680,7 @@ export function followTraces(item, panes) {
   // The trace an anchor stays with: a data anchor's, or the one whose window a time anchor follows.
   const traceOf = anchor => (anchor.space === 'data' ? anchor.trace
     : anchor.space === 'time' && isString(anchor.window) ? anchor.window : null);
-  const moved = new Map(); // pane left -> pane that shows the trace now
+  const moved = new Map(); // pane left -> the pane that shows the trace now, and that trace
   const placed = new Set(); // keys whose trace places them
   const out = { ...item };
   for (const key of keys) {
@@ -634,16 +693,18 @@ export function followTraces(item, panes) {
       if (anchor.space === 'data') placed.add(key);
       continue;
     }
-    const index = home.index ?? 0;
-    out[key] = { ...anchor, pane: index };
+    out[key] = { ...anchor, pane: home.index ?? 0 };
     placed.add(key);
-    if (!moved.has(anchor.pane)) moved.set(anchor.pane, index);
+    if (!moved.has(anchor.pane)) moved.set(anchor.pane, { home, trace });
   }
   if (!moved.size) return item;
   for (const key of keys) {
     const anchor = item[key];
-    if (!placed.has(key) && (anchor.space === 'pane' || anchor.space === 'time') && moved.has(anchor.pane)) {
-      out[key] = { ...anchor, pane: moved.get(anchor.pane) };
+    if (placed.has(key) || (anchor.space !== 'pane' && anchor.space !== 'time') || !moved.has(anchor.pane)) continue;
+    const { home, trace } = moved.get(anchor.pane);
+    out[key] = { ...anchor, pane: home.index ?? 0 };
+    if (anchor.space === 'time' && hasTimeAxis(home) && !showsWindow(home, anchor.window)) {
+      out[key] = rewindow(out[key], home, traceWindow(home, trace)) ?? out[key];
     }
   }
   return out;

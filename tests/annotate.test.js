@@ -3,10 +3,10 @@ import {
   limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelRecolor, scopeLabelText, shortcutTool,
   isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall, traceView,
   followTraces, mergeSessionAnnotations, labelTracesKept, anchorWindow, paneFollows, hasTimeAxis, freeAnchorAt,
-  timeAnchorAt, paneAnchorAt, followedWindow, showsWindow,
+  timeAnchorAt, paneAnchorAt, followedWindow, showsWindow, withTraceWindow,
 } from '../js/annotate.js';
 import {
-  I18N, anchored, duplicatePlacement, moveItem, resizedAnchor, squareCorner, visibleBounds,
+  I18N, anchored, duplicatePlacement, fontRefit, moveItem, resizedAnchor, squareCorner, visibleBounds,
 } from '../js/annotate-layer.js';
 import { reassignPanes, timePaneTraces, wantedPanes } from '../js/layout.js';
 import { decodeText, parseLss } from '../js/lnb.js';
@@ -1510,4 +1510,145 @@ test('followTraces: a time anchor following a trace\'s window goes with that tra
   const both = { id: 'c', kind: 'arrow', from: timeAt(5000, 0.1, 1, 'F2'), to: { ...dataAt(0.5, 0, 'C1'), pane: 1 }, heads: 'end' };
   const split = followTraces(both, panes({ C1: 0, F2: 2 }));
   assert.deepEqual([split.from.pane, split.to.pane], [2, 0]);
+});
+
+// A Quattro notebook as the scope view describes it: C1 and C2 follow the timebase, F1 (a zoom of 4)
+// and F2 (an FFT, in Hz) have own windows. 1x1 shows all four in pane 0; Original one per pane.
+function quattro(paneOf) {
+  const timebase = { tStart: -0.1, tEnd: 0.1 };
+  const windows = { F1: { tStart: -0.005, tEnd: 0.045 }, F2: { tStart: 0, tEnd: 50000 } };
+  const indices = [...new Set(Object.values(paneOf))].sort();
+  return new Map(indices.map((index) => {
+    const inPane = Object.keys(paneOf).filter((n) => paneOf[n] === index);
+    const traces = Object.fromEntries(inPane.map((n) => [n,
+      { center: 0, perDiv: 1, unit: 'V', color: '#000000', view: windows[n] ?? timebase }]));
+    return [index, {
+      index, rect: { x: 0, y: 200 * index, w: 400, h: 200 }, view: windows[inPane[0]] ?? timebase, traces,
+      time: true, timebase, windows, follows: followedWindow(inPane, (n) => Object.hasOwn(windows, n)),
+    }];
+  }));
+}
+const ONE = quattro({ C1: 0, C2: 0, F1: 0, F2: 0 });
+const ORIGINAL = quattro({ C1: 0, F2: 1, F1: 2, C2: 3 });
+const drawnAt = (anchor, panes) => anchorToPoint(anchor, panes.get(anchor.pane));
+const near = (a, b) => Boolean(a && b) && Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6;
+
+test('withTraceWindow: a point not on a waveform follows the window of the item\'s point on one', () => {
+  // 1x1: an arrow from empty space (45 % across, on the timebase) to F2's 10 kHz peak.
+  const peak = { space: 'data', pane: 0, trace: 'F2', t: 10000, v: 2 };
+  const arrowToPeak = { id: 'a', kind: 'arrow', from: timeAt(-0.01, 0.05), to: peak, heads: 'end' };
+  const made = withTraceWindow(arrowToPeak, ONE);
+  assertNear(made.from, timeAt(22500, 0.05, 0, 'F2'), 'tail on F2\'s window, 45 % across');
+  assert.equal(made.to, peak);
+  assert.ok(near(drawnAt(made.from, ONE), drawnAt(arrowToPeak.from, ONE)), 'drawn at the same place');
+  // Original: both points go with F2 to its pane and are drawn there (the item does not vanish);
+  // back in 1x1 they are drawn where they were.
+  const original = followTraces(made, ORIGINAL);
+  assert.deepEqual([original.from.pane, original.to.pane], [1, 1]);
+  assert.ok(near(drawnAt(original.from, ORIGINAL), { x: 180, y: 210 }), JSON.stringify(drawnAt(original.from, ORIGINAL)));
+  assert.ok(drawnAt(original.to, ORIGINAL));
+  assert.equal(followTraces(made, ONE), made);
+  // Drawn first in Original (F2's pane follows F2): already so, nothing changes; then 1x1 as well.
+  const inF2 = { id: 'b', kind: 'rect', from: timeAt(5000, 0.1, 1, 'F2'), to: { ...peak, pane: 1 }, fill: null };
+  assert.equal(withTraceWindow(inF2, ORIGINAL), inF2);
+  const back = followTraces(inF2, ONE);
+  assert.deepEqual([back.from.pane, back.to.pane], [0, 0]);
+  assert.ok(drawnAt(back.from, ONE) && drawnAt(back.to, ONE));
+  // Either end; a trace with an own window in seconds (F1) the same way.
+  const reversed = withTraceWindow({ ...arrowToPeak, from: { ...peak, trace: 'F1', t: 0.02 }, to: timeAt(0, 0.5) }, ONE);
+  assertNear(reversed.to, timeAt(0.02, 0.5, 0, 'F1'), 'head on F1\'s window, half way');
+  // Unchanged: a point on a trace that follows the timebase, two points not on a waveform, two on
+  // waveforms, points in two panes, a text, an XY pane.
+  const onC1 = { ...arrowToPeak, to: { ...peak, trace: 'C1', t: 0.01 } };
+  assert.equal(withTraceWindow(onC1, ONE), onC1);
+  const free = { ...arrowToPeak, to: timeAt(0.02, 0.5) };
+  assert.equal(withTraceWindow(free, ONE), free);
+  const twoWaves = { ...arrowToPeak, from: { ...peak, trace: 'C1', t: 0 } };
+  assert.equal(withTraceWindow(twoWaves, ONE), twoWaves);
+  const across = { ...arrowToPeak, from: timeAt(0, 0.5, 0), to: { ...peak, pane: 1 } };
+  assert.equal(withTraceWindow(across, ORIGINAL), across);
+  const text = { id: 't', kind: 'text', at: timeAt(0, 0.5), box: {} };
+  assert.equal(withTraceWindow(text, ONE), text);
+  const xy = new Map([[0, { ...ONE.get(0), time: false }]]);
+  assert.equal(withTraceWindow(arrowToPeak, xy), arrowToPeak);
+});
+
+test('followTraces: a point that goes along into a pane not showing its window follows the trace it went with', () => {
+  // Stored as before withTraceWindow: the tail on the timebase, the head on F2's peak (1x1).
+  const arrowToPeak = { id: 'a', kind: 'arrow', from: timeAt(-0.01, 0.05), to: { space: 'data', pane: 0, trace: 'F2', t: 10000, v: 2 }, heads: 'end' };
+  const original = followTraces(arrowToPeak, ORIGINAL);
+  assert.equal(original.to.pane, 1);
+  assertNear(original.from, timeAt(22500, 0.05, 1, 'F2'), 'tail: F2\'s window, 45 % across, as high');
+  assert.ok(near(drawnAt(original.from, ORIGINAL), { x: 180, y: 210 }), 'drawn');
+  assert.ok(drawnAt(original.to, ORIGINAL), 'the head too');
+  assert.equal(followTraces(arrowToPeak, ONE), arrowToPeak, '1x1: as stored');
+  // A point on the timebase going along with C2 into its pane, which shows the timebase: as before.
+  const toC2 = { ...arrowToPeak, to: { space: 'data', pane: 0, trace: 'C2', t: 0.01, v: 0 } };
+  assert.deepEqual(followTraces(toC2, ORIGINAL).from, timeAt(-0.01, 0.05, 3));
+  // A pane anchor (older sessions) goes along as it is.
+  const pinned = { ...arrowToPeak, from: paneAt(0.45, 0.05) };
+  assert.deepEqual(followTraces(pinned, ORIGINAL).from, paneAt(0.45, 0.05, 1));
+  // Into an XY pane (no time axis): moved, still not drawn there.
+  const xy = new Map([...ORIGINAL].map(([i, p]) => [i, i === 1 ? { ...p, time: false } : p]));
+  assert.deepEqual(followTraces(arrowToPeak, xy).from, timeAt(-0.01, 0.05, 1));
+});
+
+test('annotations.adjust: the whole list without an undo step; undo and redo go on as recorded', () => {
+  const list = createAnnotations([]);
+  const a = list.add(arrow());
+  const b = list.add(rectangle());
+  const recorded = list.list();
+  list.adjust(list.list().map((item) => (item.id === b ? { ...item, color: '#FF0000' } : item)));
+  assert.equal(list.get(b).color, '#FF0000');
+  list.undo();
+  assert.deepEqual(list.list().map((item) => item.id), [a], 'the last step undone is adding b');
+  list.redo();
+  assert.deepEqual(list.list(), recorded, 'redo brings back what the step recorded');
+  list.undo();
+  list.undo();
+  assert.equal(list.canUndo(), false, 'no step of its own');
+  let calls = 0;
+  list.subscribe(() => calls++);
+  list.adjust(list.list());
+  assert.equal(calls, 0, 'no change: no notice');
+  assert.throws(() => list.adjust([{ kind: 'nope' }]), /unknown annotation kind/);
+});
+
+test('fontRefit: texts a wider font pushes past the edge move; undo and redo keep them inside and in place', () => {
+  // A pane 100 px wide; a character is 8 px in "narrow", 10 px in "wide".
+  const width = (family, item) => item.box.text.length * (family === 'wide' ? 10 : 8);
+  const fits = (item, family) => item.at.x >= 0 && item.at.x + width(family, item) <= 100;
+  const fitIn = (family) => (item) => (fits(item, family) ? item : { ...item, at: { ...item.at, x: Math.max(0, 100 - width(family, item)) } });
+  const text = (id, x, chars) => ({ id, kind: 'text', at: { space: 'pane', pane: 0, x, y: 0 }, box: { text: 'x'.repeat(chars) } });
+  const shown = new Map();
+  const near = text('t', 55, 5);    // 95 in narrow, 105 in wide
+  const before = text('t', 52, 5);  // where t was before a step moved it to 55 (fits narrow only)
+  const first = text('t', 53, 5);   // and before that
+  const over = text('o', 70, 4);    // 102: put past the edge on purpose
+  const other = { id: 'r', kind: 'rect', from: paneAt(0, 0), to: paneAt(1, 1) };
+  const xs = (items) => items.map((item) => item.at?.x);
+  const refit = (items, family, previous) => fontRefit(items, { family, previous, shown, fits, fit: fitIn(family) });
+  assert.equal(refit([first, over, other], 'narrow'), null, 'shown in narrow: nothing moves');
+  assert.equal(refit([before, over, other], 'narrow'), null);
+  assert.equal(refit([near, over, other], 'narrow'), null);
+  // narrow -> wide: the text that fit moves left to fit; the one over the edge stays.
+  const wide = refit([near, over, other], 'wide', 'narrow');
+  assert.deepEqual(xs(wide), [50, 70, undefined]);
+  assert.equal(wide[2], other);
+  assert.equal(refit(wide, 'wide'), null, 'then it stays');
+  // Undo or redo of a step around it brings the text back as it was before the move: where it
+  // moved to. One of its own steps brings back a state from before (52), which fit in narrow: it
+  // moves to fit as well.
+  assert.deepEqual(xs(refit([near, over], 'wide')), [50, 70]);
+  assert.deepEqual(xs(refit([before, over], 'wide')), [50, 70]);
+  // A text made in wide that does not fit (placed so) stays.
+  assert.equal(refit([text('n', 60, 5)], 'wide'), null);
+  // Back to narrow: nothing moves (it fits); a step undone there does not move it back either, and
+  // a state from before its own steps that no move replaced comes back as it was (it fits there).
+  assert.equal(refit([wide[0], over], 'narrow', 'wide'), null);
+  assert.deepEqual(xs(refit([near, over], 'narrow')), [50, 70]);
+  assert.deepEqual(xs(refit([before, over], 'narrow')), [50, 70]);
+  assert.equal(refit([first, over], 'narrow'), null);
+  // A text that is not drawn (fits is false in every font) stays.
+  assert.equal(refit([text('h', -1, 5)], 'wide', 'narrow'), null);
 });
