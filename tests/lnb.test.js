@@ -353,6 +353,64 @@ test('lss: trace objects (channels, OscilloSYNC slave channels, math, zoom, memo
   assert.equal(traces.TP01.verScale, 0.01);
 });
 
+test('lss: Measure("Pn") and Functions("Fn") collection items share the alias-form keys', () => {
+  // Invented Setup.lss text. The alias form is what saved notebooks use; the direct form is the
+  // documented collection syntax (MAUI automation manual pp. 4-20 and 4-22).
+  const alias = parseLss([
+    'Set Measure = XStreamDSO.Measure',
+    'Set P1 = Measure.P1',
+    'P1.ParamEngine = "Mean" : P1.Source1 = "C2" : P1.View = True',
+    'Set Math = XStreamDSO.Math',
+    'Set F2 = Math.F2',
+    'F2.View = True : F2.UseGrid = "YT2" : F2.Operator1 = "Rescale"',
+  ].join('\r\n'));
+  const direct = parseLss([
+    'XStreamDSO.Measure.Measure("P1").ParamEngine = "Mean"',
+    'XStreamDSO.Measure.Measure( "P1" ).Source1 = "C2"',
+    'Set m = XStreamDSO.Measure',
+    'm.Measure("P1").View = True',
+    'XStreamDSO.Math.Functions("F2").View = True',
+    'Set F = XStreamDSO.Math.Functions("F2")',
+    'F.UseGrid = "YT2" : F.Operator1 = "Rescale"',
+  ].join('\r\n'));
+  assert.deepEqual(direct.values, {
+    'XStreamDSO.Measure.P1.ParamEngine': 'Mean', 'XStreamDSO.Measure.P1.Source1': 'C2',
+    'XStreamDSO.Measure.P1.View': true, 'XStreamDSO.Math.F2.View': true,
+    'XStreamDSO.Math.F2.UseGrid': 'YT2', 'XStreamDSO.Math.F2.Operator1': 'Rescale',
+  });
+  assert.deepEqual(direct.values, alias.values);
+  assert.deepEqual(Object.keys(direct.traces), ['F2']);
+  assert.deepEqual(direct.traces, alias.traces);
+  assert.equal(direct.traces.F2.path, 'XStreamDSO.Math.F2');
+
+  const mixed = parseLss('Measure.P3.View = False\r\nmeasure.MEASURE("p3").view = True\r\n' +
+    'Math.Functions("F01").Source1 = "C1"');
+  assert.deepEqual(mixed.values, { 'Measure.P3.View': true, 'Math.F01.Source1': 'C1' },
+    'one key in any case, last value wins');
+
+  const skipped = parseLss([
+    'XStreamDSO.WebEditor.GetProcessor("Proc1").Multiplier = 2',
+    'XStreamDSO.Measure.Functions("F1").View = True',
+    'XStreamDSO.Math.Measure("P1").View = True',
+    'XStreamDSO.Math.Functions("P1").View = True',
+    'XStreamDSO.Measure.Measure(1).View = True',
+    'XStreamDSO.Measure.Measure("P1").Accept.Item("x").Value = 1',
+    'XStreamDSO.Measure.Measure("P1").ParamEngine = Engine()',
+    'Set A = XStreamDSO.Other.Measure("P2")',
+    'A.View = True',
+  ].join('\r\n'));
+  assert.deepEqual(skipped.values, { 'XStreamDSO.Other.Measure("P2").View': true },
+    'other calls are skipped in statements and kept in Set targets, as before');
+
+  const n = 100000;
+  const t = Date.now();
+  parseLss('A' + '.B("x")'.repeat(n / 7) + ' : X');
+  parseLss('A.Measure.Measure("P' + '1'.repeat(n) + ' = 1');
+  parseLss('Set A = X' + '.Math.Functions("F1"'.repeat(n / 20));
+  const ms = Date.now() - t;
+  assert.ok(ms < 1000, `took ${ms} ms`);
+});
+
 test('lss: empty and odd input never throws', () => {
   const empty = parseLss('');
   assert.deepEqual(empty, { values: {}, model: '', firmware: '', gridMode: '', traces: {} });
