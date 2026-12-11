@@ -2980,6 +2980,7 @@ export function createScopeView(container, o) {
     measure: {
       available: true,
       shown: measures.shown,
+      count: measures.count, snapshot: measures.snapshot, settled: measures.settled,
       toggle: measures.toggle,
       view: measures.view,
       serialize: measures.serialize,

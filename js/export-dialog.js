@@ -1,5 +1,5 @@
 // Export dialog (plan Phase 6; Save ▸ Data): choose traces, a range and a format, then save .mat,
-// .dat or the notebook's original files. Several files are joined into one ZIP. (A picture of the
+// .dat, measurement CSV or the notebook's original files. Several files are joined into one ZIP. (A picture of the
 // screen is Save ▸ Image, js/main.js, with downloadBlob and canvasBlob from here.)
 //
 // Memory: file and trace sizes are unbounded. Samples are read per trace and only for the chosen
@@ -18,6 +18,7 @@ import {
 } from './export.js';
 import { FC_OPERATORS, fcExportTitle, fcSummary } from './fc-model.js';
 import { withUnit } from './format.js';
+import { buildMeasureCsv, measureCsvFileName, MEASURE_CSV_MIME } from './measure-csv.js';
 import { checkAborted, createAbort, decodeCodes } from './range-decode.js';
 import { APP_VERSION } from './version.js';
 import { hasOwnAxis, recordWindow, sameWindow } from './zoom.js';
@@ -32,7 +33,7 @@ export const RAW_BUDGET = 256 * 2 ** 20;
 /** Outputs larger than this get a warning (1 GiB). */
 export const LARGE_OUTPUT = 2 ** 30;
 /** Format ids in dialog order. */
-export const FORMATS = ['mat', 'dat', 'dat-amplitude', 'original'];
+export const FORMATS = ['mat', 'dat', 'dat-amplitude', 'original', 'measurements'];
 
 const MAT_HEADER_BYTES = 128;            // every MAT v5 file starts with this header
 const CHUNK_SAMPLES = 1 << 22;           // samples per read (8 MiB of int16)
@@ -67,6 +68,12 @@ export const I18N = {
     'export.format.dat': '.dat, time and amplitude (MAUI MATLAB format)',
     'export.format.dat-amplitude': '.dat, amplitude only',
     'export.format.original': 'Original files from the notebook (.trc, .lss, .png)',
+    'export.format.measurements': 'Measurements (CSV), the values of the measure table',
+    'export.measure.count': '{count} measurements',
+    'export.measure.noScope': 'Open the Scope tab to export the measurement table (WebGL 2 required).',
+    'export.measure.none': 'This notebook has no configured measurements.',
+    'export.measure.hidden': 'Turn on the measurement table to export its values.',
+    'export.measure.waiting': 'Waiting for the measurements: {done} of {total} done…',
     'export.naming': 'File name',
     'export.name.title': 'Title',
     'export.name.counter': 'Number',
@@ -107,6 +114,12 @@ export const I18N = {
     'export.format.dat': '.dat, 시간과 진폭(MAUI MATLAB 형식)',
     'export.format.dat-amplitude': '.dat, 진폭만',
     'export.format.original': '노트북 원본 파일(.trc, .lss, .png)',
+    'export.format.measurements': '측정값(CSV), 측정 표의 값',
+    'export.measure.count': '측정 {count}개',
+    'export.measure.noScope': '측정값을 내보내려면 파형 탭을 여세요(WebGL 2 필요).',
+    'export.measure.none': '이 노트북에 설정된 측정이 없습니다.',
+    'export.measure.hidden': '측정 표를 켜면 값을 내보낼 수 있습니다.',
+    'export.measure.waiting': '측정 계산을 기다리는 중: {total}개 중 {done}개 완료…',
     'export.naming': '파일 이름',
     'export.name.title': '제목',
     'export.name.counter': '번호',
@@ -464,12 +477,25 @@ export function formatSeconds(seconds) {
  */
 export function planExport({
   traces, format, window = null, title = '', counter = 0, budget = RAW_BUDGET, originals = [],
+  measurements = null,
 }) {
   const plan = { format, items: [], files: [], archive: null, size: 0, exact: true, errors: [], warnings: [] };
   const error = (key, vars) => plan.errors.push({ key, vars });
   if (!FORMATS.includes(format)) throw new RangeError(`export: unknown format ${format}`);
   if (!Number.isInteger(counter) || counter < 0 || counter > COUNTER_MAX) {
     error('export.error.counter');
+    return plan;
+  }
+  if (format === 'measurements') {
+    const { status, count } = measurements ?? {};
+    if (status !== 'ok' || !count) {
+      const messages = { 'no-scope': 'export.measure.noScope', none: 'export.measure.none', hidden: 'export.measure.hidden' };
+      error(Object.hasOwn(messages, status) ? messages[status] : 'export.measure.noScope');
+      return plan;
+    }
+    plan.files.push({ name: measureCsvFileName({ title, counter }), size: 0 });
+    plan.exact = false;
+    plan.count = count;
     return plan;
   }
   const fileName = (source, ext) => exportFileName({ source, title, counter, ext });
@@ -795,7 +821,30 @@ export function canvasBlob(canvas) {
     (blob) => (blob ? resolve(blob) : reject(new Error('the picture could not be encoded'))), 'image/png'));
 }
 
-const BLOB_TYPE = { mat: 'application/octet-stream', dat: 'text/plain', 'dat-amplitude': 'text/plain', original: 'application/octet-stream' };
+/** Whether the user can export the current measurement table. */
+export function measurementStatus(measure) {
+  if (!measure) return { status: 'no-scope', count: 0 };
+  if (!measure.available) return { status: 'none', count: 0 };
+  if (!measure.shown()) return { status: 'hidden', count: 0 };
+  const count = measure.count?.() ?? 0;
+  return { status: count ? 'ok' : 'none', count };
+}
+
+/** Wait for the displayed jobs without changing or cancelling the table's own work. */
+export async function* measurementParts(measure, { signal, onProgress } = {}) {
+  checkAborted(signal);
+  await measure.settled({ signal, onProgress });
+  checkAborted(signal);
+  const csv = buildMeasureCsv(measure.snapshot());
+  if (!csv.ok) {
+    const first = csv.errors[0];
+    throw new Error(`measurement CSV: ${first.code} at ${first.path || 'snapshot'}`);
+  }
+  yield csv.text;
+}
+
+const BLOB_TYPE = { mat: 'application/octet-stream', dat: 'text/plain', 'dat-amplitude': 'text/plain',
+  original: 'application/octet-stream', measurements: MEASURE_CSV_MIME };
 
 /**
  * Open the export dialog (modal). Resolves with the saved file name, or null when cancelled.
@@ -927,12 +976,14 @@ export function openExportDialog(o) {
       title: titleInput.value,
       counter: counterValue(),
       budget,
+      measurements: measurementStatus(o.measurements),
       originals: format === 'original' ? originalEntries(o.doc, chosen.filter((td) => !td.fc).map(nameOf)) : [],
     });
   }
 
   function sizeText(plan) {
     if (!plan.files.length) return '';
+    if (plan.format === 'measurements') return t('export.measure.count', { count: plan.count });
     const size = formatBytes(plan.size);
     if (plan.exact) return t('export.size.exact', { size });
     return t(plan.archive ? 'export.size.zip' : 'export.size', { size });
@@ -948,8 +999,8 @@ export function openExportDialog(o) {
       label.classList.toggle('is-disabled', input.disabled);
     });
     const plan = currentPlan();
-    traceSet.disabled = busy;
-    rangeSet.disabled = busy || plan.format === 'original';
+    traceSet.disabled = busy || plan.format === 'measurements';
+    rangeSet.disabled = busy || plan.format === 'original' || plan.format === 'measurements';
     formatSet.disabled = namingSet.disabled = busy;
     const ok = !plan.errors.length;
     preview.textContent = !ok || !plan.files.length ? ''
@@ -998,6 +1049,16 @@ export function openExportDialog(o) {
 
   /** Output files of a plan: name, whether to deflate in a ZIP, and a part generator. */
   function outputs(plan) {
+    if (plan.format === 'measurements') {
+      const waiting = ({ done, total }) => {
+        progressText.textContent = t('export.measure.waiting', { done, total });
+        const percent = total ? Math.min(100, Math.round(100 * done / total)) : 0;
+        bar.style.width = `${percent}%`;
+        barTrack.setAttribute('aria-valuenow', String(percent));
+      };
+      return [{ name: plan.files[0].name, deflate: true,
+        parts: () => measurementParts(o.measurements, { signal: abort.signal, onProgress: waiting }) }];
+    }
     if (plan.format === 'mat') {
       return [{ name: plan.files[0].name, deflate: false, parts: () => matFileParts(plan.items, load, { signal: abort.signal }) }];
     }

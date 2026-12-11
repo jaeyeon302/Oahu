@@ -618,7 +618,8 @@ async function openExport() {
     const scopeState = view
       ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, all) }
       : undefined;
-    openExportDialog({ doc: s.doc, traces: all, fcPending, fcUnavailable, scopeState, store: { file: s.blob }, t });
+    openExportDialog({ doc: s.doc, traces: all, fcPending, fcUnavailable, scopeState, store: { file: s.blob },
+      measurements: view?.measure, t });
   } finally {
     if (exportOpening === s.doc) exportOpening = null;
   }

@@ -15,7 +15,7 @@ export const dictionaries = {
     'menu.preset': 'Display preset…',
     'menu.save': 'Save',
     'menu.saveTitle': 'Save an LNB session, a display preset, data or an image of the screen',
-    'menu.saveData': 'Data (.mat, .dat, original files)…',
+    'menu.saveData': 'Data (.mat, .dat, CSV, original files)…',
     'menu.saveImage': 'Image (PNG, 2×)',
     'lang.label': 'Language',
 
@@ -224,7 +224,7 @@ export const dictionaries = {
     'menu.preset': '표시 프리셋…',
     'menu.save': '저장',
     'menu.saveTitle': 'LNB 세션, 표시 프리셋, 데이터 또는 화면 이미지 저장',
-    'menu.saveData': '데이터(.mat, .dat, 원본 파일)…',
+    'menu.saveData': '데이터(.mat, .dat, CSV, 원본 파일)…',
     'menu.saveImage': '이미지(PNG, 2×)',
     'lang.label': '언어',
 
