@@ -4,15 +4,15 @@ import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
   sequenceEdgeStatistics, EDGE_SAMPLE_BYTES } from './measure-edges.js';
 import { HISTICON_BYTES, createHisticon } from './histicon.js';
-import { FC_OPERATORS, dependencyOrder, fftLengthMode, inspectFcDefinition,
-  isFftFc, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
+import { FC_OPERATORS, commonGrid, dependencyOrder, fftLengthMode, inspectFcDefinition,
+  isFftFc, isIndexedFc, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
 import { createEventSink } from './fc-events.js';
 import { EVENT_PARAMS, atLevelOf } from './measure-params.js';
 import { MAX_HISTOGRAM_BINS, isHistogramSource } from './histogram-params.js';
 import * as fn from './functions.js';
 import { FFT_GAP, prepareSpectrum, spectrumWorkspace } from './fft.js';
 import { createEresStream } from './eres.js';
-import { correlationGrid, correlationPlan, createCorrelator } from './correlate.js';
+import { correlationGrid, correlationPlan, correlatorSteps } from './correlate.js';
 import { BUDGET_KEY, budgetError } from './compute-budget.js';
 
 const MiB = 2 ** 20;
@@ -340,16 +340,8 @@ async function* measure(spec, view, block, context, account) {
 }
 
 export function overlap(view, part, others) {
-  if (!part.count || others.some(([, p]) => !p.count)) return trim(part, view.dt, 0, 0);
-  let lo = part.t0;
-  let hi = timeAt(part, view.dt, part.count - 1);
-  for (const [other, p] of others) {
-    lo = Math.max(lo, p.t0);
-    hi = Math.min(hi, timeAt(p, other.dt, p.count - 1));
-  }
-  const start = boundary(part, view.dt, lo);
-  return { ...trim(part, view.dt, start, Math.max(0, boundary(part, view.dt, hi, true) - start)),
-    grid: part, from: start };
+  const { count, from } = commonGrid(part, view.dt, others.map(([, p]) => p), others[0]?.[0].dt ?? view.dt);
+  return { ...trim(part, view.dt, from, count), grid: part, from };
 }
 
 export function pairs(views, settings) {
@@ -362,27 +354,28 @@ export function pairs(views, settings) {
 
 // Read at most one right-hand tile plus its interpolation neighbour at a time, even when
 // the second trace is sampled much faster than the first.
-async function* align(view, part, first, samples, other, target, block, context) {
+export async function* alignRight(view, part, first, count, other, target, block, context) {
   first += part.from ?? 0;
   part = part.grid ?? part;
-  const right = new Float64Array(samples.length);
-  let at = 0;
-  while (at < right.length) {
+  const right = new Float64Array(count);
+  const last = boundary(target, other.dt, timeAt(part, view.dt, first + count - 1));
+  const readSize = Math.min(block, count) + 1;
+  for (let at = 0; at < count;) {
     const t = timeAt(part, view.dt, first + at);
     const start = boundary(target, other.dt, t, true) - 1;
-    const n = Math.min(block, samples.length) + 1;
-    const length = Math.min(n, target.count - start);
-    const data = await pull(other, target, start, length, context);
-    const end = Math.min(first + samples.length,
-      boundary(part, view.dt, timeAt(target, other.dt, start + length - 1), true));
-    const next = end - first;
-    const aligned = fn.alignChunks(
-      { samples: samples.subarray(at, next), t0: part.t0, first: first + at, dt: view.dt, hUnit: view.hUnit },
-      { samples: data.values, t0: target.t0, first: start, dt: other.dt, hUnit: other.hUnit },
-    );
-    if (aligned.count !== next - at || !aligned.count) throw fail('compute.alignment');
-    right.set(aligned.right, at);
-    at = next;
+    const stop = Math.min(last + 1, start + readSize);
+    const { values } = await pull(other, target, start, stop - start, context);
+    const end = Math.min(count, boundary(part, view.dt, timeAt(target, other.dt, stop - 1), true) - first);
+    if (end <= at) throw fail('compute.alignment');
+    let j = start;
+    for (; at < end; at++) {
+      const time = timeAt(part, view.dt, first + at);
+      while (j + 1 < stop && timeAt(target, other.dt, j + 1) <= time) j++;
+      const lo = timeAt(target, other.dt, j);
+      const a = values[j - start];
+      right[at] = time === lo ? (Number.isFinite(a) ? a : NaN)
+        : fn.linear(a, values[j + 1 - start], (time - lo) / (timeAt(target, other.dt, j + 1) - lo));
+    }
     yield;
   }
   return right;
@@ -413,7 +406,7 @@ function streamOperator(op, settings, dt) {
 }
 
 export function fcBlockSize(op, settings, block) {
-  if (isStreamFc(op) || isFftFc(op)) block = Math.min(block, BLOCK_SAMPLES);
+  if (isStreamFc(op) || isFftFc(op) || isIndexedFc(op)) block = Math.min(block, BLOCK_SAMPLES);
   if (op !== 'fir' && op !== 'iir') return block;
   const sections = settings.sections?.length ? settings.sections : [settings];
   const width = sections.reduce((sum, { a, b }) => sum + Math.max(a?.length ?? 0, b.length), 0);
@@ -421,10 +414,11 @@ export function fcBlockSize(op, settings, block) {
 }
 
 export async function interpolate(view, part, method, factor, first, count, context) {
+  if (!count) return new Float64Array(0);
   const options = { method, factor, first, end: first + count };
-  const range = fn.interpolationInputRange(part.count, options);
-  const { values } = await pull(view, part, range.first, range.end - range.first, context);
-  return fn.interpolateBlock({ samples: values, offset: range.first, length: part.count }, options);
+  const { first: offset, end } = fn.interpolationInputRange(part.count, options);
+  const { values: samples } = await pull(view, part, offset, end - offset, context);
+  return fn.interpolateBlock({ samples, offset, length: part.count }, options);
 }
 
 async function* segmentFc(prepared, block, context) {
@@ -458,7 +452,7 @@ async function* segmentFc(prepared, block, context) {
         output = fn.sparseChunk({ samples: data.values, first, t0: part.t0,
           dt: view.dt, hUnit: view.hUnit }, p.factor, p.phase);
       } else {
-        const right = target ? yield* align(view, part, first, data.values, other, target, block, context) : null;
+        const right = target ? yield* alignRight(view, part, first, data.values.length, other, target, block, context) : null;
         output = op === 'phaseShift' ? fn.phaseShift(data.values, right, p.degrees)
           : { values: fn.pointwise(op, data.values, right, p) };
       }
@@ -473,7 +467,7 @@ export async function* sweepBlock({ definition: { op }, views: [view], settings 
   let state = fold((await pull(view, part, first, count, context)).values, settings);
   yield;
   for (let i = 1; i < used; i++) {
-    const samples = yield* align(view, part, first, state.values ?? state.low, view, view.parts[i], block, context);
+    const samples = yield* alignRight(view, part, first, count, view, view.parts[i], block, context);
     state = fold(samples, settings, state);
     yield;
   }
@@ -584,27 +578,73 @@ async function* fftFc({ definition: { op }, views: [view], settings: p, meta }, 
   }
 }
 
-async function* correlate({ views, settings: p }, block, context) {
+export function correlationParts({ views, settings, meta }) {
   const [view, other] = views;
-  for (const [input, target] of pairs(views, p)) {
+  let first = 0;
+  const result = [];
+  for (const [input, target] of pairs(views, settings)) {
     const part = overlap(view, input, [[other, target]]);
-    const { length, count, start, templateStart } = correlationGrid(part.count, p);
-    if (!count) continue;
+    if (!part.count) continue;
+    const grid = correlationGrid(part.count, settings);
+    if (!grid.count) continue;
+    const { count } = grid;
+    result.push({ part, target, first, count, grid });
+    first += count;
+  }
+  if (first !== meta.count) throw fail('compute.output-grid');
+  return result;
+}
+
+// FFT checkpoints yield fractions internally. Correlation publishes only complete data blocks.
+function* correlationCheckpoints(steps) {
+  try {
+    for (;;) {
+      const { done, value } = steps.next();
+      if (done) return value;
+      yield;
+    }
+  } finally {
+    steps.return();
+  }
+}
+
+export async function* correlateRange({ views, settings }, parts, first, end, block, context) {
+  if (first >= end) return;
+  const [view, other] = views;
+  for (const { part, target, first: offset, count, grid } of parts) {
+    if (offset >= end) break;
+    if (offset + count <= first) continue;
+    const lo = Math.max(0, first - offset);
+    const hi = Math.min(count, end - offset);
+    const { length, start, templateStart } = grid;
+    const { blockLags } = correlationPlan(length, count);
+    const from = Math.floor(lo / blockLags) * blockLags;
+    const through = Math.min(count, Math.ceil(hi / blockLags) * blockLags);
+    checkAborted(context.signal);
     const template = new Float64Array(length);
     for (let at = 0; at < length; at += block) {
       const { values } = await pull(view, part, templateStart + at, Math.min(block, length - at), context);
       template.set(values, at);
       yield;
     }
-    const correlator = createCorrelator(template, { lags: count, normalize: p.normalize });
-    // align uses the left samples only for their grid. Read Source 1 only for the template.
-    const gridChunk = new Float64Array(Math.min(block, correlator.needed));
-    for (let at = 0; at < correlator.needed; at += block) {
-      const grid = gridChunk.subarray(0, Math.min(block, correlator.needed - at));
-      const right = yield* align(view, part, start + at, grid, other, target, block, context);
-      yield* emitTiles({ values: correlator.push(right) }, block);
+    const engine = yield* correlationCheckpoints(correlatorSteps(template, { lags: count, from, normalize: settings.normalize }));
+    let read = from;
+    for (let at = from; at < through; at += blockLags) {
+      const stop = Math.min(count, at + blockLags) + (length - 1);
+      while (read < stop) {
+        const size = Math.min(block, stop - read);
+        const samples = yield* alignRight(view, part, start + read, size, other, target, block, context);
+        const values = yield* correlationCheckpoints(engine.push(samples));
+        checkAborted(context.signal);
+        if (values.length) {
+          const begin = Math.max(lo, at);
+          yield { first: offset + begin,
+            data: { values: values.subarray(begin - at, Math.min(hi - at, values.length)) } };
+        }
+        read += size;
+      }
     }
-    correlator.finish();
+    if (through === count) engine.finish();
   }
 }
 
@@ -612,7 +652,10 @@ export function runFc(prepared, block, context, bins) {
   const op = prepared.definition.op;
   block = fcBlockSize(op, prepared.settings, block);
   if (isFftFc(op)) return fftFc(prepared, block, context, bins);
-  if (op === 'correlate') return correlate(prepared, block, context);
+  if (op === 'correlate') {
+    const { first = 0, end = prepared.meta.count } = bins ?? {};
+    return correlateRange(prepared, correlationParts(prepared), first, end, block, context);
+  }
   if (isSweepFc(op)) return sweepFc(prepared, block, context);
   if (op === 'histogram' && prepared.settings.mode === 'samples') return sampleHistogram(prepared, block, context);
   if (['histogram', 'track', 'trend'].includes(op)) return eventReducer(prepared, block, context);
@@ -649,13 +692,9 @@ export function reservation(job, prepared, block, stream, bins = prepared.meta?.
     * (Math.min(block, Math.max(view.meta.count, meta.count)) + 17);
   if (op === 'correlate') {
     let max = 0;
-    for (const [left, right] of pairs(prepared.views, p)) {
-      const part = overlap(view, left, [[prepared.views[1], right]]);
-      const { length, count } = correlationGrid(part.count, p);
-      if (!count) continue;
+    for (const { grid: { length, count } } of correlationParts(prepared)) {
       const plan = correlationPlan(length, count);
-      const output = Math.min(count, plan.blockLags + block - 1);
-      max = Math.max(max, plan.bytes + 8 * (length + output));
+      max = Math.max(max, plan.bytes + 8 * (length + Math.min(count, plan.blockLags)));
     }
     bytes += max;
   }

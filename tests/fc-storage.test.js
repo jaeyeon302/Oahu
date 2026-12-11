@@ -200,7 +200,7 @@ test('complex Fc channels share each tile: one computation, one onUpdate, one er
   const def = { name: 'Fc1', op: 'phaseShift', sources: ['C1', 'C2'], params: { degrees: 30 } };
   let updates = 0;
   const options = { tileSize: 50, block: 50, onUpdate: () => updates++ };
-  const resident = await createFcTrace(def, { C1, C2 }, options);
+  const reference = await createFcTrace(def, { C1: source(raw), C2 }, { tileSize: 50, block: 50 });
   const fc = await smallestFc(def, { C1, C2 }, options);
   assert.equal(fc.trace.resident, false);
   reads.length = 0;
@@ -210,19 +210,21 @@ test('complex Fc channels share each tile: one computation, one onUpdate, one er
   assert.equal(reads.length, 1);
   assert.equal(updates, 1);
   for (const key of ['real', 'imaginary']) {
-    sameValues(fc.channels[key].rawRange(100, 110), resident.channels[key].rawRange(100, 110), key);
+    sameValues(fc.channels[key].rawRange(100, 110), await reference.channels[key].readRawRange(100, 110), key);
   }
   reads.length = 0;
   const both = await Promise.all(['real', 'imaginary'].map((key) => fc.channels[key].readRawRange(300, 310)));
   assert.equal(reads.length, 1);
-  sameValues(both[0], resident.channels.real.rawRange(300, 310));
-  sameValues(both[1], resident.channels.imaginary.rawRange(300, 310));
+  sameValues(both[0], await reference.channels.real.readRawRange(300, 310));
+  sameValues(both[1], await reference.channels.imaginary.readRawRange(300, 310));
   assert.equal(updates, 1);
   // A chained Fc reads both channels of a block together: one source tile computation.
   const magnitude = { name: 'Fc2', op: 'spack', sources: ['Fc1'], params: {} };
   const chained = await createFcTrace(magnitude, { Fc1: fc }, { tileSize: 50, block: 50 });
+  const [real, imaginary] = await Promise.all(
+    ['real', 'imaginary'].map((key) => reference.channels[key].readRawRange(200, 250)));
   reads.length = 0;
-  sameValues(await chained.computeTile(4), chained.trace.rawRange(200, 250));
+  sameValues(await chained.computeTile(4), Float64Array.from(real, (re, i) => Math.hypot(re, imaginary[i])));
   assert.equal(reads.length, 1);
   assert.equal(updates, 1);
 
@@ -237,7 +239,7 @@ test('complex Fc channels share each tile: one computation, one onUpdate, one er
   }
   assert.equal(attempts, 1);
   assert.deepEqual(errors, ['source gone']);
-  for (const result of [resident, chained, fc, broken]) result.dispose();
+  for (const result of [reference, chained, fc, broken]) result.dispose();
 });
 
 test('cancelling a source Fc does not drop a dependent Fc tile in flight', async () => {

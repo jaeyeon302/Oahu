@@ -1049,13 +1049,13 @@ export function applySession(session, state, { fcRestore } = {}) {
   patch.decimationNote = decimationNoteOf(session.decimationNote) ?? DECIMATION_NOTE;
   patch.paneFont = paneFontOf(session.paneFont) ?? DEFAULT_PANE_FONT;
   patch.gridDots = gridDotsOf(session.gridDots) ?? DEFAULT_GRID_DOTS;
-  // Pane kinds of panes the grid has (moved like paneOf); an axis naming a trace that is neither
-  // the file's nor a zoom trace of the session (or of the state, without zooms) has none.
+  // A saved axis binds only to a notebook trace or a derived name accepted for this session.
   if (session.panes) {
     const existing = session.zooms ? [...liveSources] : Object.keys(state.zoom ?? {});
     const zoomNames = existing.filter((n) => !isFc(zoomRoot(n, liveZooms)));
-    const has = new Set([...realNames, ...zoomNames, ...(patch.zooms ?? []).map((z) => z.name)]);
-    const allowed = (n) => has.has(n) && !fcRestore?.derived.has(n) && !fcRestore?.skipped.has(n);
+    const has = new Set([...realNames, ...zoomNames, ...(patch.zooms ?? []).map((z) => z.name),
+      ...(fcRestore?.defs ?? []).map(({ name }) => name)]);
+    const allowed = (n) => has.has(n) && !fcRestore?.skipped.has(n);
     const kinds = keepPaneTraces(keepPaneKinds(session.panes, Math.min(count, MAX_PANES)), allowed);
     patch.paneKind = Object.fromEntries(Object.entries(kinds).map(([p, e]) => [p, { ...e }]));
     // The kinds a smaller layout set aside: of panes beyond the grid only.

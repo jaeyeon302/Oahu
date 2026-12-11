@@ -223,19 +223,19 @@ export function keepPaneTraces(map, has) {
  * @param {(name:string) => void} load   start loading a trace (no-op when loading or loaded)
  */
 export function createLoadGate(load) {
-  const panes = new Map();   // pane -> {entry, asked: Set of names}
+  const panes = new Map();   // pane -> {entry, asked: Map of names to request keys}
   const askedOf = (p, entry) => {
     let a = panes.get(p);
-    if (!a || a.entry !== entry) { a = { entry, asked: new Set() }; panes.set(p, a); }
+    if (!a || a.entry !== entry) { a = { entry, asked: new Map() }; panes.set(p, a); }
     return a.asked;
   };
   return {
     /** Trace `name` is needed by pane p (kind entry `entry`); `loaded`: its data is there. */
-    need(p, entry, name, loaded) {
+    need(p, entry, name, loaded, key = 0) {
       const asked = askedOf(p, entry);
       if (loaded) { asked.delete(name); return; }
-      if (asked.has(name)) return;
-      asked.add(name);
+      if (asked.get(name) === key) return;
+      asked.set(name, key);
       load(name);
     },
     /** Pane p asked for `name`, which is neither loaded nor loading: its load failed. */

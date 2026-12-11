@@ -528,7 +528,7 @@ function interpolateValues(samples, offset, length, { method, factor, first, end
       sincRow(weights, 0, m / factor);
       value = sincAt(samples, offset, length, j, weights, 0);
     }
-    values[i - first] = value;
+    values[i - first] = finiteOrGap(value);
   }
   return values;
 }

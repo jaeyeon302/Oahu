@@ -17,12 +17,12 @@ test('Fc editor offers arithmetic, streaming and measurement operators with thei
   const ids = FC_EDITOR_OPS.flatMap(({ ops }) => ops);
   assert.deepEqual(ids, [
     'sum', 'difference', 'product', 'ratio', 'absolute', 'invert', 'reciprocal', 'square', 'sqrt',
-    'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'derivative', 'integral',
+    'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'interpolate', 'sinx', 'derivative', 'integral',
     'eres', 'fir', 'iir', 'average', 'envelope',
-    'trend', 'track', 'histogram',
-    'fft', 'fftAverage',
+    'trend', 'track', 'histogram', 'correlate',
+    'fft', 'fftAverage', 'phaseShift', 'spack',
   ]);
-  assert.deepEqual(ids.map((id) => FC_OPERATORS[id].arity), ids.map((_, i) => i < 4 ? 2 : 1));
+  assert.deepEqual(ids.map((id) => FC_OPERATORS[id].arity), ids.map((id, i) => i < 4 || id === 'correlate' || id === 'phaseShift' ? 2 : 1));
   assert.equal(operatorText('sum', t('en'), 'en'), 'Sum');
   assert.equal(operatorText('sum', t('ko'), 'ko'), '합 (Sum)');
   assert.equal(operatorText('fft', t('ko'), 'ko'), 'FFT');

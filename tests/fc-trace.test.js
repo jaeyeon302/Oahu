@@ -1,7 +1,7 @@
 import { assert, test } from './harness.js';
 import { createBudget, createRunner } from '../js/compute-jobs.js';
 import { ERES_MODELS, createEresStream, getEresFilter } from '../js/eres.js';
-import { isStreamFc, resultMeta, validateFcDefinition } from '../js/fc-model.js';
+import { isIndexedFc, isStreamFc, resultMeta, validateFcDefinition } from '../js/fc-model.js';
 import { prepareFcRange } from '../js/fc-range.js';
 import { createComputedTraceBuilder, createFcTrace, planFcMemory } from '../js/fc-trace.js';
 import { createAbort } from '../js/range-decode.js';
@@ -68,7 +68,7 @@ async function comparePassAndTiles(def, sources, options) {
   const firstPass = await createFcTrace(def, sources, { ...options, onUpdate: ready });
   const lazy = await createFcTrace(def, sources, { ...options, ...tiledBudget(range, 2, firstPass.plan.metadata) });
   let expected = firstPass.trace.rawRange(0, firstPass.trace.count, { fetch: false });
-  const forced = def.op === 'eres' || isStreamFc(def.op);
+  const forced = def.op === 'eres' || isStreamFc(def.op) || isIndexedFc(def.op);
   if (forced) {
     expected = new range.ArrayType(range.meta.count);
     const checkpoints = new Float64Array(range.checkpointBytes / 8);
@@ -300,7 +300,7 @@ test('Fc non-local outputs use the existing kernels and FFT replays tiles', asyn
   }
 });
 
-test('Fc complex pointwise tiles and a downstream magnitude match their resident channels', async () => {
+test('Fc complex pointwise tiles and a downstream magnitude match the first pass', async () => {
   const raw = Float64Array.from({ length: 77 }, (_, i) => i % 9 === 0 ? NaN : Math.sin(i));
   const C1 = synthetic(raw, { sizes: lengths, times: starts });
   const C2 = synthetic(raw, { sizes: lengths, times: starts.map((t) => t - 0.1) });
@@ -308,18 +308,27 @@ test('Fc complex pointwise tiles and a downstream magnitude match their resident
   const sources = { C1, C2 };
   const options = { tileSize: 7, block: 3 };
   const range = await prepareFcRange(def, sources, options);
-  const resident = await createFcTrace(def, sources, options);
-  const tiled = await createFcTrace(def, sources, { ...options, ...tiledBudget(range) });
+  const base = await createFcTrace(def, sources, options);
+  const tiled = await createFcTrace(def, sources, { ...options, ...tiledBudget(range, 2, base.plan.metadata) });
+  assert.equal(base.trace.resident, false);
   assert.equal(tiled.trace.resident, false);
+  const expected = { real: new Float64Array(range.meta.count), imaginary: new Float64Array(range.meta.count) };
+  for await (const { first, data } of range.firstPass()) {
+    for (const key of range.fields) expected[key].set(data[key], first);
+  }
   const tile = await tiled.computeTile(2);
   for (const [key, channel] of Object.entries(tiled.channels)) {
-    sameBits(tile[key], resident.channels[key].rawRange(14, 21));
-    sameBits(await channel.readRawRange(0, channel.count), resident.channels[key].rawRange(0, channel.count));
+    sameBits(tile[key], expected[key].subarray(14, 21));
+    sameBits(await channel.readRawRange(0, channel.count), expected[key]);
   }
   const magnitude = definition('spack', {}, ['Fc1'], 'Fc2');
-  const { expected } = await comparePassAndTiles(magnitude, { Fc1: tiled }, { tileSize: 9, block: 4 });
-  const reference = await createFcTrace(magnitude, { Fc1: resident }, options);
-  sameBits(expected, reference.trace.rawRange(0, reference.trace.count));
+  const { firstPass, lazy, expected: magnitudes } =
+    await comparePassAndTiles(magnitude, { Fc1: tiled }, { tileSize: 9, block: 4 });
+  sameBits(magnitudes, Float64Array.from(expected.real, (re, i) => {
+    const value = Math.hypot(re, expected.imaginary[i]);
+    return Number.isFinite(value) ? value : NaN;
+  }));
+  for (const result of [firstPass, lazy, base, tiled]) result.dispose();
 });
 
 test('Fc plans enforce retained memory and release shared storage after failure or disposal', async () => {

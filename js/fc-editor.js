@@ -1,5 +1,5 @@
 // Function editor. Field parsing and validation hints are independent of the DOM.
-import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary, isFftFc, isStreamFc, isSweepFc } from './fc-model.js';
+import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary, isFftFc, isIndexedFc, isStreamFc, isSweepFc } from './fc-model.js';
 import { FC_EDITOR_OPS, fcStatusText } from './fc-scope.js';
 import { resultUnit, sameUnits } from './functions.js';
 import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
@@ -18,6 +18,25 @@ export { readCoefficients, streamEditorInfo } from './fc-stream-editor.js';
 const labels = {
   ...streamLabels,
   ...fftLabels,
+  'group.comparison': ['Comparison', '비교'],
+  interpolateMethod: ['Method', '방식'],
+  interpolateFactor: ['Factor', '배율'],
+  templateStart: ['Template start', '템플릿 시작'],
+  templateLength: ['Template length', '템플릿 길이'],
+  searchStart: ['Search start', '검색 시작'],
+  lags: ['Lags', '지연 점 수'],
+  normalization: ['Normalization', '정규화'],
+  correlationIndices: ['Start indices count from 0 after alignment.', '시작 인덱스는 정렬 후 0부터 셉니다.'],
+  correlationPlan: ['{length} template samples · {lags} lags', '템플릿 샘플 {length}개 · 지연 점 {lags}개'],
+  correlationPairs: ['Segment pairs with complete windows: {count}', '완전한 검색 구간이 있는 세그먼트 쌍 {count}개'],
+  correlationPairError: ['Segment pair {pair} · {error}', '세그먼트 쌍 {pair} · {error}'],
+  phaseReal: ['Source 1 (real)', '소스 1 (실수부)'],
+  phaseImaginary: ['Source 2 (imaginary)', '소스 2 (허수부)'],
+  phaseAngle: ['Angle (°)', '각도 (°)'],
+  phaseRange: ['Enter an angle from −1,000,000° to 1,000,000°.', '−1,000,000°–1,000,000° 사이의 각도를 입력하세요.'],
+  needComplex: ['Choose a complex function trace.', '복소수 함수 트레이스를 선택하세요.'],
+  invalidChoice: ['Choose a value from the list.', '목록에서 값을 고르세요.'],
+  deleteAxes: ['Axis assignments to clear: {count}', '해제할 축 할당 {count}개'],
   newTitle: ['New function trace {name}', '새 함수 트레이스 {name}'],
   editTitle: ['Function {name}', '{name} 함수'],
   operator: ['Operator', '연산'],
@@ -130,16 +149,31 @@ export function eresEditorFields(def, t, source = {}) {
   ];
 }
 
+const indexedLabels = {
+  interpolate: { method: 'fcEditor.interpolateMethod', factor: 'fcEditor.interpolateFactor' },
+  correlate: { templateStart: 'fcEditor.templateStart', length: 'fcEditor.templateLength',
+    start: 'fcEditor.searchStart', lags: 'fcEditor.lags', normalize: 'fcEditor.normalization' },
+  phaseShift: { degrees: 'fcEditor.phaseAngle' },
+};
+const fieldLabel = (op, key) => indexedLabels[op]?.[key] ?? `fcEditor.param.${key}`;
+
 export function paramFields(op, def, info = {}) {
   const { segments1 = 1, segments2 = 1, sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = info;
   const params = def.params ?? {};
   if (isFftFc(op)) return fftParamFields(op, params, info);
   if (isStreamFc(op)) return streamParamFields(op, params, info);
   if (isEventFc(op)) return eventEditorFields(op, params, info.eventProfile);
+  if (op === 'sinx') return [{ key: 'fixedFactor', type: 'output', text: '10', label: 'fcEditor.interpolateFactor' }];
   const fields = [];
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
     const value = params[key] ?? schema.default;
-    const field = { key, type: FIELD_TYPES[schema.type], value: String(value ?? '') };
+    const field = { key, type: FIELD_TYPES[schema.type], value: String(value ?? ''),
+      label: fieldLabel(op, key) };
+    if (key === 'method' || key === 'normalize') {
+      Object.assign(field, { options: schema.choices, optionLabel: (choice) => `fc.${key}.${choice}` });
+    }
+    if (key === 'templateStart') field.hint = 'fcEditor.correlationIndices';
+    if (key === 'degrees') field.inputMode = 'decimal';
     if (segmentFields.includes(key)) {
       const count = key === 'source1Segment' ? segments1 : segments2;
       if (!(key === 'source1Segment' ? sequence1 : sequence2)) continue;
@@ -180,10 +214,12 @@ export function readParams(op, values, { segments1 = 1, segments2 = 1,
       value = raw ? 'byIndex' : 'verified';
     } else if (schema.type === 'choice') {
       value = key === 'bits' ? Number(raw) : raw;
-      if (!schema.choices.includes(value)) return inputIssue(key, 'fcEditor.eres.bitsChoice');
+      if (!schema.choices.includes(value)) {
+        return inputIssue(key, key === 'bits' ? 'fcEditor.eres.bitsChoice' : 'fcEditor.invalidChoice');
+      }
     } else if (schema.type === 'integer') {
       const isChoice = segmentFields.includes(key);
-      if (isChoice && !String(raw).trim()) continue;
+      if (schema.default === null && !String(raw).trim()) continue;
       const numbered = isChoice || key === 'index';
       const min = numbered ? 1 : schema.min;
       const max = key === 'phase' ? (params.factor ?? FC_OPERATORS[op].params.factor.default) - 1
@@ -194,9 +230,10 @@ export function readParams(op, values, { segments1 = 1, segments2 = 1,
       }
       if (numbered) value--;
     } else {
-      value = key === 'seconds' ? parseTime(raw) : parseNumber(raw);
+      value = key === 'seconds' ? parseTime(raw)
+        : parseNumber(key === 'degrees' ? String(raw).replace(/\s*°\s*$/, '').replace('−', '-') : raw);
       if (!Number.isFinite(value)) return inputIssue(key, 'trace.invalidNumber');
-      if (value < schema.min || value > schema.max) return inputIssue(key, 'fcEditor.rescaleRange');
+      if (value < schema.min || value > schema.max) return inputIssue(key, key === 'degrees' ? 'fcEditor.phaseRange' : 'fcEditor.rescaleRange');
     }
     if (value !== schema.default || op === 'eres') params[key] = value;
   }
@@ -235,6 +272,7 @@ export function issueText(issue, def, info, t) {
   if (key === 'fc.domain' && def.op === 'deskew' && !sameUnit(hUnit, 's')) {
     return message('fcEditor.needTime', { source: source1 }, 'source1');
   }
+  if (key === 'fc.domain' && def.op === 'spack') return message('fcEditor.needComplex', {}, 'source1');
   if (key === 'fc.units') {
     if (source2 && !sameUnit(hUnit, secondHUnit)) {
       return message('fcEditor.axes', { unit1: hUnit || '1', unit2: secondHUnit || '1' }, 'source2');
@@ -242,7 +280,7 @@ export function issueText(issue, def, info, t) {
     if (['exp', 'exp10', 'ln', 'log10'].includes(def.op)) {
       return message('fcEditor.needUnitless', { operator: t(FC_OPERATORS[def.op].nameKey) }, 'source1');
     }
-    if (def.op === 'sum' || def.op === 'difference') {
+    if (['sum', 'difference', 'phaseShift'].includes(def.op)) {
       return message('fcEditor.sameUnits', { unit1: unit || '1', unit2: secondUnit || '1' }, 'source2');
     }
     if (def.op === 'rescale' && def.params?.override != null) {
@@ -259,13 +297,15 @@ export function issueText(issue, def, info, t) {
     if (def.op === 'iir' && ['a', 'b', 'sections'].includes(param)) {
       return message('fcEditor.stream.denominator', {}, param === 'sections' ? 'layout' : param);
     }
-    return message(key, { ...vars, param: t(`fcEditor.param.${param}`,
-      param === 'adder' ? { unit: resultVUnit(unit, def.params.override) || '1' } : undefined) }, param);
+    const text = t(key, { ...vars, param: t(fieldLabel(def.op, param),
+      param === 'adder' ? { unit: resultVUnit(unit, def.params.override) || '1' } : undefined) });
+    return { field: param, text: vars.pair ? t('fcEditor.correlationPairError', { pair: vars.pair, error: text }) : text };
   }
   if (key === 'fc.pairing') {
     return { text: `${t(key, vars)} ${t('fcEditor.pairingHint')}`,
       field: sequence1 ? 'source1Segment' : sequence2 ? 'source2Segment' : null };
   }
+  if (key === 'fc.empty' && isIndexedFc(def.op)) return message(key, vars);
   if (key === 'fc.empty' && source2) return message('fcEditor.empty', vars);
   const field = ['fc.source', 'fc.source-grid', 'fc.source-read', 'fc.domain'].includes(key)
     ? (source2 === vars.source && source1 !== source2 ? 'source2' : 'source1') : issue.field ?? null;
@@ -497,14 +537,21 @@ export function openFunctionEditor(o) {
     if (isStreamFc(op) || isEventFc(op)) for (const [key, row] of rows) if (row.read) savedFields.set(key, row.read());
     const eres = op === 'eres';
     const fft = isFftFc(op);
-    for (const item of first.select.options) {
-      const info = eres || fft ? o.info(item.value) : null;
-      const incompatible = info && ((info.hUnit != null && !sameUnit(info.hUnit, 's')) ||
-        (info.format != null && info.format !== 'real') ||
-        (op === 'fftAverage' && info.count != null && (info.segments?.length ?? 0) < 2));
-      item.disabled = !availableSources.has(item.value) || (incompatible && (!fft || !item.selected));
+    const indexed = isIndexedFc(op);
+    const caption = (source, key) => { source.row.firstElementChild.textContent = t(key); };
+    caption(first, op === 'phaseShift' ? 'fcEditor.phaseReal' : 'fcEditor.source1');
+    caption(second, op === 'phaseShift' ? 'fcEditor.phaseImaginary' : 'fcEditor.source2');
+    for (const candidate of indexed && FC_OPERATORS[op].arity === 2 ? [first, second] : [first]) {
+      for (const item of candidate.select.options) {
+        const info = eres || fft || indexed ? o.info(item.value) : null;
+        const format = info?.format;
+        const incompatible = info && ((format != null && !FC_OPERATORS[op].input.formats.includes(format)) ||
+          ((eres || fft || op === 'correlate') && info.hUnit != null && !sameUnit(info.hUnit, 's')) ||
+          (op === 'fftAverage' && info.count != null && (info.segments?.length ?? 0) < 2));
+        item.disabled = !availableSources.has(item.value) || (incompatible && (!(fft || indexed) || !item.selected));
+      }
     }
-    if (!o.edit && first.select.selectedOptions[0]?.disabled) {
+    if (!o.edit && !indexed && first.select.selectedOptions[0]?.disabled) {
       first.select.value = [...first.select.options].find((item) => !item.disabled)?.value ?? '';
     }
     const sources = [first.select.value, second.select.value].slice(0, FC_OPERATORS[op].arity);
@@ -559,6 +606,12 @@ export function openFunctionEditor(o) {
     const notices = preview ? fftEditorNotices(def, validated.meta, preview, t)
       : stream?.notices.map(({ key, vars }) => t(key, vars)) ?? [];
     if (preview?.issue) notices.push(fcStatusText(preview.issue, t));
+    const grids = validated.meta?.correlation ?? [];
+    if (grids.length === 1) {
+      notices.push(t('fcEditor.correlationPlan', { length: grids[0].length, lags: grids[0].count }));
+    } else if (grids.length) notices.push(t('fcEditor.correlationPairs', { count: grids.length }));
+    if (op === 'sinx' || (op === 'interpolate' && def.params.method === 'sinc')) notices.push(t('fc.sinc-approx'));
+    if (op === 'phaseShift') notices.push(t('fc.primary-real'));
     help.textContent = notices.join(' ');
     help.hidden = !help.textContent;
     const event = isEventFc(op);

@@ -691,7 +691,7 @@ export function createPlotRenderer(canvas, opts = {}) {
      * @param {{width:number, mode:'line'|'dots'}} [style]  line-style.js lineStyleOf; omitted: the
      *        1 px line. Dots: one dot per sample
      */
-    drawRaw(rect, xs, raw, count, scale, color, style = null) {
+    drawRaw(rect, xs, raw, count, scale, color, style = null, packed = false) {
       if (!(count > 0)) return;
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
@@ -700,7 +700,7 @@ export function createPlotRenderer(canvas, opts = {}) {
         drawFloatGeometry(floatRawGeometry(xs, raw, count, scale, style, g), color, style);
         return;
       }
-      const attrs = packTraceAttributes(xs, raw, count, ensureScratch(count));
+      const attrs = packed ? { x: xs, y: raw } : packTraceAttributes(xs, raw, count, ensureScratch(count));
       upload(attrs, count);
       if (style?.mode === 'dots') {
         drawQuads(count, 1, 0, scale, color, style);
@@ -714,6 +714,13 @@ export function createPlotRenderer(canvas, opts = {}) {
       bindThin(false);
       gl.drawArrays(count === 1 ? gl.POINTS : gl.LINE_STRIP, 0, count);
       gl.bindVertexArray(null);
+    },
+
+    releaseRawBuffers() {
+      for (const buffer of [xBuf, rawBuf]) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STREAM_DRAW);
+      }
     },
 
     /** Free GPU resources. */

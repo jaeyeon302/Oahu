@@ -1,5 +1,5 @@
 import { assert, test } from './harness.js';
-import { correlationGrid, correlationPlan, correlatorBytes, createCorrelator } from '../js/correlate.js';
+import { correlationGrid, correlationPlan, correlatorBytes, correlatorSteps, createCorrelator } from '../js/correlate.js';
 import { alignChunks, correlateChunk } from '../js/functions.js';
 import {
   I18N, deletePlan, dependents, fcExportTitle, fcSummary, parseFcs, resultMeta, serializeFcs, validateFcDefinition,
@@ -273,10 +273,12 @@ test('Correlate stores unequal segments with their own lag axes and gaps', async
   const C1 = input(Float64Array.of(1, 4, 9, 16, 25, 4, 3, 2, 1));
   const C2 = input(Float64Array.of(1, 2, 3, 4, 5, 1, -Infinity, 1, 2));
   const def = recipe({ length: 2, templateStart: 1, normalize: 'mean' });
-  const { trace: stored } = await createFcTrace(def, { C1, C2 }, { block: 2, tileSize: 3 });
+  const { trace: stored, dispose } = await createFcTrace(def, { C1, C2 }, { block: 2, tileSize: 3 });
+  assert.equal(stored.resident, false);
   assert.equal(stored.t0, -0.5);
   assert.equal(stored.segments.parts[1].t0, -0.5);
-  sameSamples(stored.rawRange(0, 7), Float64Array.of(11, 17.5, 24, 30.5, NaN, NaN, 3.5));
+  sameSamples(await stored.readRawRange(0, 7), Float64Array.of(11, 17.5, 24, 30.5, NaN, NaN, 3.5));
+  dispose();
 });
 
 function throwsType(action, kind) {
@@ -359,7 +361,12 @@ test('Correlate Fc validation and sessions preserve parameter names and values',
   const context = { traces: { C1: trace(10), C2: trace(10) } };
   const def = recipe({ length: 5, start: 1, templateStart: 3, lags: 2, normalize: 'coefficient' });
   const json = JSON.parse(JSON.stringify(serializeFcs([def])));
-  assert.deepEqual(parseFcs(json, context), { defs: [def], warnings: [] });
+  const restored = parseFcs(json, context);
+  assert.deepEqual(restored.warnings, []);
+  assert.equal(restored.defs.length, 1);
+  const [{ name, op, sources, params }] = restored.defs;
+  assert.deepEqual({ name, op, sources }, { name: def.name, op: def.op, sources: def.sources });
+  assert.deepEqual(Object.entries(params).sort(), Object.entries(def.params).sort());
   for (const [params, param] of [
     [{ templateStart: 5, length: 6 }, 'templateStart'], [{ length: 11 }, 'length'],
     [{ start: 11 }, 'start'], [{ normalize: 'peak' }, 'normalize'],
@@ -377,4 +384,24 @@ test('Autocorrelation is a single dependent of its source', () => {
   assert.deepEqual(dependents(defs, 'C1'), ['Fc1']);
   const { fcNames, deleteOrder, restoreOrder } = deletePlan(defs, 'C1');
   assert.deepEqual({ fcNames, deleteOrder, restoreOrder }, { fcNames: ['Fc1'], deleteOrder: ['Fc1'], restoreOrder: ['Fc1'] });
+});
+
+
+test('staged correlation yields during template and input transforms with bit-identical output', () => {
+  const length = 2000, lags = 600;
+  const template = noise(length, 29);
+  const samples = noise(length + lags - 1, 31);
+  const options = { lags, normalize: 'coefficient' };
+  const expected = collect(template, samples, options);
+  const staged = correlatorSteps(template, options);
+  let step = staged.next();
+  assert.equal(step.done, false, 'template transform has a checkpoint');
+  while (!step.done) step = staged.next();
+  const job = step.value;
+  const pending = job.push(samples);
+  step = pending.next();
+  assert.equal(step.done, false, 'input transform has a checkpoint');
+  while (!step.done) step = pending.next();
+  sameSamples(step.value, expected);
+  job.finish();
 });

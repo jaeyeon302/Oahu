@@ -1,5 +1,5 @@
 // Function trace validation, reservations and compute lifecycle. The scope owns display state.
-import { dependencyOrder, dependents, FC_OPERATORS, fftLengthMode, inspectFcDefinition, isFcName, isFftFc, isStreamFc, isSweepFc, nextFcName } from './fc-model.js';
+import { dependencyOrder, dependents, FC_OPERATORS, fftLengthMode, inspectFcDefinition, isFcName, isFftFc, isIndexedFc, isStreamFc, isSweepFc, nextFcName } from './fc-model.js';
 import { createFcTrace } from './fc-trace.js';
 import { traceMeta } from './fc-range.js';
 import { BUDGET_KEY } from './compute-jobs.js';
@@ -15,12 +15,13 @@ export const FC_EDITOR_OPS = [
   { group: 'arithmetic', ops: ['sum', 'difference', 'product', 'ratio'] },
   { group: 'functions', ops: ['absolute', 'invert', 'reciprocal', 'square', 'sqrt', 'exp', 'exp10', 'ln', 'log10'] },
   { group: 'scale', ops: ['rescale', 'deskew'] },
-  { group: 'samples', ops: ['segment', 'sparse'] },
+  { group: 'samples', ops: ['segment', 'sparse', 'interpolate', 'sinx'] },
   { group: 'calculus', ops: ['derivative', 'integral'] },
   { group: 'filters', ops: ['eres', 'fir', 'iir'] },
   { group: 'savedSegments', ops: ['average', 'envelope'] },
   { group: 'measurements', ops: EVENT_FC_OPERATORS },
-  { group: 'frequency', ops: ['fft', 'fftAverage'] },
+  { group: 'comparison', ops: ['correlate'] },
+  { group: 'frequency', ops: ['fft', 'fftAverage', 'phaseShift', 'spack'] },
 ];
 const editorOps = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
 const issue = (key, vars = {}) => ({ key, vars });
@@ -239,16 +240,16 @@ export function createFcRuns(host) {
         onUpdate: () => { if (current()) host.onUpdate?.(); },
         onTileReady: () => {
           if (!current()) return;
-          if (isFftFc(def.op) && run.tileError?.key === 'fc.memory') {
+          if ((isFftFc(def.op) || isIndexedFc(def.op)) && run.tileError?.key === 'fc.memory') {
             run.tileError = null;
             host.onTileError?.(name, { key: 'fc.ready', vars: { name } });
           }
         },
         onReadError(error) {
           if (!current()) return;
-          if (isFftFc(def.op) || def.op === 'eres' || isStreamFc(def.op)) {
+          if (isFftFc(def.op) || isIndexedFc(def.op) || def.op === 'eres' || isStreamFc(def.op)) {
             run.tileError = error?.key === FC_WORKER_ERROR
-              ? issue(FC_WORKER_ERROR, { name }) : error?.key === BUDGET_KEY && isFftFc(def.op)
+              ? issue(FC_WORKER_ERROR, { name }) : error?.key === BUDGET_KEY && (isFftFc(def.op) || isIndexedFc(def.op))
                 ? runError(error, name) : issue('fc.read-result', { name });
             host.onTileError?.(name, run.tileError);
           }
@@ -579,7 +580,7 @@ export function createFcCommands(host, runs) {
       if (checked.issues.length) return refuse(checked.issues[0]);
       const def = freezeRecipe({ ...recipe, name });
       if (sameRecipe(before, def)) return { ok: true };
-      if (isFftFc(def.op) || isFftFc(before.op)) {
+      if ([def.op, before.op].some((op) => isFftFc(op) || isIndexedFc(op))) {
         const graph = checked.changes.map(({ name }) => host.state.fc[name]);
         try {
           await runs.admitEdit(def, {

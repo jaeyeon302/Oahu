@@ -1433,7 +1433,7 @@ test('ERes sessions restore recipes, display fields and Fc-backed zooms on the m
   assert.equal(first.alias, 'Invented filter');
   assert.equal(first.chosen, 3);
   assert.equal(patch.zooms[0].source, 'Fc1');
-  assert.equal(patch.paneKind[0].y, null);
+  assert.equal(patch.paneKind[0].y, 'Zc1');
 
   const different = await prepareSessionFcs(session, state, { match: 'different', readMeta });
   const differentPatch = applySession(session, state, { fcRestore: different });
