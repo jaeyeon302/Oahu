@@ -299,7 +299,7 @@ test('preset: sessionFromState and validateSession round-trip', () => {
     file: { name: 'run 12.lnb', size: 123456789, fingerprint: FP }, annotations: NOTES, plot3d: CAMERA, version: '0.1.0',
   });
   assert.deepEqual(s, {
-    schema: 'oahu.session/1',
+    schema: 'oahu.session/2',
     createdWith: 'oahu 0.1.0',
     file: { name: 'run 12.lnb', size: 123456789, fingerprint: FP },
     grid: { rows: 4, cols: 1 },
@@ -1258,6 +1258,19 @@ test('preset: a stored preset whose fields all fail validation applies nothing',
   assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1', legendFontSize: 14 }).value, state), true);
 });
 
+test('sessions accept version 1 and write version 2 for measurement and Fc state', () => {
+  const old = validateSession({ schema: 'oahu.session/1', measure: { version: 1, show: false, slots: [] } });
+  assert.equal(old.ok, true);
+  assert.equal(old.value.measure.show, false);
+  assert.equal(old.value.schema, 'oahu.session/2');
+  const saved = sessionFromState({ ...scopeState(), fc: {} }, { base: old.value });
+  assert.equal(saved.schema, 'oahu.session/2');
+  const restored = validateSession(roundTrip(saved)).value;
+  assert.equal(restored.measure.show, false);
+  assert.deepEqual(restored.fcs.defs, []);
+  assert.equal(validateSession({ schema: 'oahu.session/3' }).errors[0].code, 'newer-version');
+});
+
 test('session validates and saves the optional measurement field, including a base round trip', () => {
   const schema = 'oahu.session/1';
   const measure = { version: 1, show: true, stats: false, profile: 'wavesurfer', slots: [
@@ -1386,7 +1399,7 @@ test('ERes sessions restore recipes, display fields and Fc-backed zooms on the m
   state.paneKind = { 0: { kind: 'xy', x: 'C1', y: 'Zc1' } };
   const file = { name: 'Synthetic-ERes.lnb', size: 200, fingerprint: 'a'.repeat(64) };
   const saved = sessionFromState(state, { file, chosen: { Fc1: 3 } });
-  assert.equal(saved.schema, 'oahu.session/1');
+  assert.equal(saved.schema, 'oahu.session/2');
   assert.equal(saved.fcs.defs[1].params.model, 'noise-matched-v2');
   assert.equal(saved.fcs.defs[1].params.bits, 0.5);
   assert.equal(saved.fcs.defs[0].params.model, 'gaussian-v1');

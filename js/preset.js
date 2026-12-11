@@ -18,7 +18,7 @@
 //   paneFont and gridDots, and a preset without it, or with an invalid one, gives the default (true).
 //   measureTable?: {show?, stats?}; applied when a preset is opened explicitly. Setup.lss decides at notebook open.
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
-//   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
+//   { schema: "oahu.session/2", createdWith: "oahu <version>", file: {name, size, fingerprint},
 //     grid: {rows, cols}, paneOf, visible, colors, lineWidths, lineModes?, frames: {name: {center, perDiv}},
 //     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
 //     legendArrangements: {pane index: arrangement}, legendFontSize, decimationNote, paneFont, gridDots,
@@ -91,7 +91,7 @@ import {
 } from './display-options.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
-export const SESSION_SCHEMA = 'oahu.session/1';
+export const SESSION_SCHEMA = 'oahu.session/2';
 export const PRESET_STORAGE_KEY = 'oahu.preset';
 export const LANGUAGES = ['en', 'ko'];
 /** Trace line widths and modes (line-style.js). */
@@ -103,7 +103,7 @@ export const MAX_JSON_BYTES = 16 * 1024 * 1024;
 /** fileFingerprint hashes this many bytes at each end of the file. */
 export const FINGERPRINT_EDGE = 1024 * 1024;
 
-const SCHEMA_VERSION = { preset: 1, session: 1 };
+const SCHEMA_VERSION = { preset: 1, session: 2 };
 
 export const I18N = {
   en: {
@@ -306,7 +306,7 @@ function checkSchema(obj, kind) {
   }
   const version = Number(m[2]);
   if (version > SCHEMA_VERSION[kind]) return fatal(issue('newer-version', 'schema', obj.schema, expected));
-  if (version !== SCHEMA_VERSION[kind]) return fatal(issue('unknown-schema', 'schema', obj.schema, expected));
+  if (version < 1) return fatal(issue('unknown-schema', 'schema', obj.schema, expected));
   return null;
 }
 

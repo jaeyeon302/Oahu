@@ -848,7 +848,8 @@ async function openJson(file) {
     // file lacks, or has in another horizontal unit (mergeSessionAnnotations, zoom.js unitMoved);
     // labels of zoom traces stay unless it replaced them.
     const traces = Object.keys(scope.state.color).filter((n) => !fcRestore.skipped.has(n));
-    const own = labelTracesKept(traces, (n) => Object.hasOwn(scope.state.zoom ?? {}, n), !!v.value.zooms);
+    const own = labelTracesKept(traces, (n) => Object.hasOwn(scope.state.zoom ?? {}, n) ||
+      Object.hasOwn(scope.state.fc ?? {}, n), !!v.value.zooms || !!v.value.fcs);
     const sourceOf = Object.fromEntries([...Object.entries(scope.state.zoom ?? {}).map(([n, z]) => [n, z?.source]),
       ...(v.value.zooms ?? []).map((z) => [z.name, z.source])]);
     const moved = unitMoved(v.value.units, scope.units(), sourceOf, traces);
