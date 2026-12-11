@@ -981,7 +981,8 @@ export function createScopeView(container, o) {
   const onFonts = () => { exPx.clear(); xyz.restyle(); schedule(); };
   document.fonts?.addEventListener('loadingdone', onFonts);
   // Run after each frame: Safari never fires 'loadingdone', so fonts the frame started loading
-  // (Pretendard, a Hangul subset) redraw the legends once ready.
+  // (Pretendard and its Hangul subset: the strip, and the panes in sans-serif) redraw the legends
+  // once ready.
   const checkFonts = fontLoadWatcher(document.fonts, () => { if (!disposed) onFonts(); });
 
   /** Name shown for a trace in its pane's legend: the signal name, else the trace name. */
@@ -2539,8 +2540,8 @@ export function createScopeView(container, o) {
       schedule();
     },
     /**
-     * Font of every text drawn on the panes: 'sans' (Pretendard, the default), 'latex' (New
-     * Computer Modern) or 'times' (Times New Roman), see pane-font.js. setPaneFont(name) applies it
+     * Font of every text drawn on the panes: 'sans' (Pretendard), 'latex' (New Computer Modern)
+     * or 'times' (Times New Roman, the default), see pane-font.js. setPaneFont(name) applies it
      * to all panes at once (as soon as its faces are loaded) and returns false for another name;
      * not undoable, like the legends' font size, and a change is unsaved work (o.onTraceChange).
      * Sessions and presets set it through applyState({paneFont}).

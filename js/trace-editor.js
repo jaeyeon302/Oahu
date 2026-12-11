@@ -32,6 +32,7 @@ import {
   LINE_MODES, EDITOR_LINE_WIDTH_RANGE, formatLineWidth, parseLineWidth, stepLineWidth,
 } from './line-style.js';
 import { withUnit } from './format.js';
+import { DEFAULT_PANE_FONT } from './display-options.js';
 import { timebaseView } from './layout.js';
 
 /** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
@@ -1272,7 +1273,8 @@ export function openDisplayEditor(o) {
 
   const radios = [...form.querySelectorAll('input[name="paneFont"]')];
   for (const r of radios) r.nextElementSibling.textContent = o.t(`display.font.${r.value}`);
-  const current = radios.find((r) => r.value === o.paneFont) ?? radios[0];
+  const current = radios.find((r) => r.value === o.paneFont)
+    ?? radios.find((r) => r.value === DEFAULT_PANE_FONT) ?? radios[0];
   current.checked = true;
   let font = current.value;
   form.addEventListener('change', (e) => {

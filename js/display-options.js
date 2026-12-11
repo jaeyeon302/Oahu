@@ -4,11 +4,11 @@
 // display presets and LNB sessions (js/preset.js). DOM-free.
 
 /**
- * Fonts of the text on the panes: 'sans' (Pretendard, the default), 'latex' (New Computer Modern)
- * and 'times' (Times New Roman).
+ * Fonts of the text on the panes: 'sans' (Pretendard), 'latex' (New Computer Modern) and 'times'
+ * (Times New Roman, the default).
  */
 export const PANE_FONT_NAMES = Object.freeze(['sans', 'latex', 'times']);
-export const DEFAULT_PANE_FONT = 'sans';
+export const DEFAULT_PANE_FONT = 'times';
 
 /** Opacity of the dotted division lines in %: 0 hides them, 100 (the default) is their full look. */
 export const GRID_DOTS_RANGE = Object.freeze({ min: 0, max: 100, step: 5 });

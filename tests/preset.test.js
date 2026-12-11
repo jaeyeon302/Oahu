@@ -751,7 +751,7 @@ test('preset: pane legends: sessions keep their corners and font size, presets t
 
 test('preset: display options: pane font names and grid-dots opacities (display-options.js)', () => {
   assert.deepEqual([...PANE_FONT_NAMES], ['sans', 'latex', 'times']);
-  assert.deepEqual([DEFAULT_PANE_FONT, DEFAULT_GRID_DOTS], ['sans', 100]);
+  assert.deepEqual([DEFAULT_PANE_FONT, DEFAULT_GRID_DOTS], ['times', 100]);
   assert.deepEqual({ ...GRID_DOTS_RANGE }, { min: 0, max: 100, step: 5 });
   for (const name of PANE_FONT_NAMES) assert.equal(paneFontOf(name), name);
   for (const bad of ['Sans', ' latex', 'serif', 'Times New Roman', '', 0, null, undefined, {}, ['sans'], 'toString']) {
@@ -781,17 +781,17 @@ test('preset: display options in display presets: saved, read back, applied; old
   // them out, also when the preset in use had them, so that the file says what the panes show.
   const plain = presetFromState(scopeState(), 'en', { base: p });
   assert.equal(Object.hasOwn(plain, 'paneFont') || Object.hasOwn(plain, 'gridDots'), false);
-  // A preset saved before they existed gives the defaults (it was made with them).
+  // A preset saved before they existed gives the defaults.
   const old = validatePreset({ schema: 'oahu.preset/1', traces: { C1: { color: '#1D966B' } } });
   assert.deepEqual(old.warnings, []);
   const reset = applyPreset(old.value, state);
-  assert.deepEqual([reset.paneFont, reset.gridDots], ['sans', 100]);
+  assert.deepEqual([reset.paneFont, reset.gridDots], ['times', 100]);
   // Invalid values are ignored (the usual note lists them), which gives the defaults too.
   const bad = validatePreset({ schema: 'oahu.preset/1', paneFont: 'Comic Sans', gridDots: 33 });
   assert.deepEqual([bad.ok, paths(bad.warnings), codes(bad.warnings)], [true, ['paneFont', 'gridDots'], ['invalid-value', 'invalid-value']]);
   assert.equal(Object.hasOwn(bad.value, 'paneFont') || Object.hasOwn(bad.value, 'gridDots'), false);
   assert.equal(issueMessage(bad.warnings[1]), 'Ignored an invalid value at gridDots.');
-  assert.deepEqual([applyPreset(bad.value, state).paneFont, applyPreset(bad.value, state).gridDots], ['sans', 100]);
+  assert.deepEqual([applyPreset(bad.value, state).paneFont, applyPreset(bad.value, state).gridDots], ['times', 100]);
   for (const v of [-5, 105, 2.5, '50', true, {}]) {
     assert.deepEqual(paths(validatePreset({ schema: 'oahu.preset/1', gridDots: v }).warnings), ['gridDots'], String(v));
   }
@@ -803,12 +803,12 @@ test('preset: display options in display presets: saved, read back, applied; old
 });
 
 test('preset: a preset applies when its display options differ from the panes\'', () => {
-  const state = { color: { C1: '#ffff00' }, lineWidth: {}, paneFont: 'sans', gridDots: 100 };
+  const state = { color: { C1: '#ffff00' }, lineWidth: {}, paneFont: 'times', gridDots: 100 };
   const applies = (fields) => presetApplies(validatePreset({ schema: 'oahu.preset/1', ...fields }).value, state);
   assert.equal(applies({}), false, 'an older preset on panes with the defaults');
-  assert.equal(applies({ paneFont: 'sans', gridDots: 100 }), false);
+  assert.equal(applies({ paneFont: 'times', gridDots: 100 }), false);
   assert.equal(applies({ gridDots: 50 }), true);
-  assert.equal(applies({ paneFont: 'times' }), true);
+  assert.equal(applies({ paneFont: 'sans' }), true);
   assert.equal(applies({ gridDots: 'x' }), false, 'an ignored value gives the default');
   // On panes that differ from the defaults, an older preset changes them back.
   assert.equal(presetApplies(validatePreset({ schema: 'oahu.preset/1' }).value, { ...state, gridDots: 0 }), true);
@@ -825,16 +825,16 @@ test('preset: display options in LNB sessions: saved, read back, restored; older
   // Saved again from the restored state: the same.
   const again = sessionFromState({ ...scopeState(), ...patch }, { version: '0.1.0' });
   assert.deepEqual([again.paneFont, again.gridDots], ['times', 0]);
-  // A session saved before they existed restores the defaults, as it was drawn then.
+  // A session saved before they existed restores the defaults.
   const old = validateSession({ schema: 'oahu.session/1', grid: { rows: 2, cols: 1 } });
   assert.deepEqual([old.warnings, old.value.paneFont, old.value.gridDots], [[], null, null]);
   const reset = applySession(old.value, { ...scopeState(), paneFont: 'latex', gridDots: 45 });
-  assert.deepEqual([reset.paneFont, reset.gridDots], ['sans', 100]);
+  assert.deepEqual([reset.paneFont, reset.gridDots], ['times', 100]);
   // Invalid values: ignored with a warning (the note), the defaults restored.
   const bad = validateSession({ schema: 'oahu.session/1', paneFont: 'LaTeX', gridDots: 101 });
   assert.deepEqual([bad.ok, paths(bad.warnings), bad.value.paneFont, bad.value.gridDots], [true, ['paneFont', 'gridDots'], null, null]);
   const fixed = applySession(bad.value, scopeState());
-  assert.deepEqual([fixed.paneFont, fixed.gridDots], ['sans', 100]);
+  assert.deepEqual([fixed.paneFont, fixed.gridDots], ['times', 100]);
 });
 
 test('preset: the XY decimation note setting in display presets: saved, read back, applied; older presets show the note', () => {
@@ -868,7 +868,7 @@ test('preset: the XY decimation note setting in display presets: saved, read bac
 });
 
 test('preset: a preset applies when its decimation note setting differs from the panes\'', () => {
-  const state = { color: { C1: '#ffff00' }, lineWidth: {}, paneFont: 'sans', gridDots: 100, decimationNote: true };
+  const state = { color: { C1: '#ffff00' }, lineWidth: {}, paneFont: 'times', gridDots: 100, decimationNote: true };
   const applies = (fields, s = state) => presetApplies(validatePreset({ schema: 'oahu.preset/1', ...fields }).value, s);
   assert.equal(applies({}), false, 'an older preset on panes that show the note');
   assert.equal(applies({ decimationNote: true }), false);
