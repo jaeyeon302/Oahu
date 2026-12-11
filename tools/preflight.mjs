@@ -1,6 +1,7 @@
 // Pre-publish check for Oahu. Node.js only, no packages: `node tools/preflight.mjs [--quick]`.
 //
-// 1. Runs the test suite (tests/all.js).
+// 1. Runs the test suite (tests/all.js), checks that every module parses and has no undefined
+//    names (tools/undef-check.mjs, when TypeScript is found), and checks the EN/KO strings.
 // 2. Scans the files that would be published for things that must never go public: measurement
 //    data (.lnb/.trc/.dat), instrument serial numbers, local paths, oversized files.
 // 3. Checks every relative import/src/href with exact case (GitHub Pages is case-sensitive,
@@ -33,6 +34,16 @@ const syntax = readdirSync(join(ROOT, 'js')).filter((f) => f.endsWith('.js'))
   .map((f) => [f, spawnSync(process.execPath, ['--check', join(ROOT, 'js', f)], { encoding: 'utf8' })])
   .filter(([, r]) => r.status !== 0);
 note(!syntax.length, `module syntax: ${syntax.length ? syntax.map(([f]) => f).join(', ') : 'all js/*.js parse'}`);
+
+// Names used out of scope (a ReferenceError only when that line runs; tools/undef-check.mjs).
+// Skipped, not failed, where TypeScript cannot be found.
+const undef = spawnSync(process.execPath, [join(ROOT, 'tools/undef-check.mjs')], { encoding: 'utf8' });
+const undefLines = (undef.stdout || '').trim().split('\n');
+if (undef.status === 2) console.log(`skip undefined names: ${undefLines.at(-1)}`);
+else {
+  note(undef.status === 0, `undefined names: ${undefLines.at(-1) || undef.stderr?.trim() || 'no output'}`);
+  if (undef.status !== 0) console.log(undefLines.filter((l) => l.startsWith('error')).map((l) => `     ${l}`).join('\n') || undef.stderr);
+}
 
 // 2b. EN/KO strings: key pairs, placeholders, app name, Korean terms, unknown keys (tools/i18n-check.mjs).
 const i18n = spawnSync(process.execPath, [join(ROOT, 'tools/i18n-check.mjs')], { encoding: 'utf8' });

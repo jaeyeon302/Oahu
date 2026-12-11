@@ -541,6 +541,7 @@ The file parsers have no DOM dependencies; no npm packages are needed:
 node tests/all.js                # Node.js
 sh tests/run-jsc.sh              # or macOS JavaScriptCore, without Node.js
 node tools/i18n-check.mjs        # English and Korean strings
+node tools/undef-check.mjs       # names used out of scope (needs TypeScript; finds the copy in VS Code)
 ```
 
 or open <http://localhost:8000/tests/> in a browser while the preview runs. Test files are
@@ -551,7 +552,7 @@ synthetic (`tests/fixtures.js`); real measurement data is never committed to thi
 Pushing `main` publishes the site. Check first:
 
 ```sh
-node tools/preflight.mjs         # tests, private-data scan, exact-case paths, headless browser run
+node tools/preflight.mjs         # tests, undefined names, private-data scan, exact-case paths, headless browser run
 node tools/preflight.mjs --quick # same without the browser run
 ```
 
