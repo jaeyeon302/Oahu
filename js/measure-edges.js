@@ -376,6 +376,9 @@ function consecutive(a, b) {
 const EVENT_BYTES = 112;
 const CROSSING_BYTES = 88;
 const RANGE_BYTES = 88;
+// At most one record for each of the 15 metrics, both crossing lists, and a coverage record
+// can be retained on a sample. The worker buys at least this much credit before resuming.
+export const EDGE_SAMPLE_BYTES = 15 * EVENT_BYTES + 2 * CROSSING_BYTES + RANGE_BYTES;
 
 class EventMetric {
   count = 0;
@@ -641,10 +644,11 @@ export function createEdgeAccumulator(levels, {
   let runStart = null;
 
   return {
-    push(samples, options = {}) {
+    push(samples, options = {}, first = 0, stop = null) {
       checkChunk(samples, options);
-      if (points + samples.length > levels.points) throw new RangeError('edge replay exceeds level pass length');
-      for (let i = 0; i < samples.length; i++) {
+      if (points + samples.length - first > levels.points) throw new RangeError('edge replay exceeds level pass length');
+      let i = first;
+      for (; i < samples.length && !stop?.(); i++) {
         const index = points++;
         const sample = samples[i];
         const flagged = isClipped(sample, i, options, levels.clipRange);
@@ -667,6 +671,7 @@ export function createEdgeAccumulator(levels, {
         outer();
         inner();
       }
+      return i;
     },
 
     result() {

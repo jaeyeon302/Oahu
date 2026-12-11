@@ -14,7 +14,24 @@ function checkLength(n) {
   if (!Number.isSafeInteger(n) || n < 1 || n > 2 ** 30) throw new RangeError('FFT length out of range');
 }
 
-function radix2(real, imaginary, inverse = false) {
+const TWIDDLE_TABLE = 32768; // factors of one small stage: 512 KiB for both tables
+const STREAMS = 16; // a stage with at most this many blocks steps the factor instead
+
+function twiddleCount(n) {
+  return Math.min(Math.floor(n / (4 * STREAMS)), TWIDDLE_TABLE);
+}
+
+export function fftTwiddleBytes(radixLength) {
+  const count = twiddleCount(radixLength);
+  return count > 1 ? 16 * count : 0;
+}
+
+function twiddles(n) {
+  const count = twiddleCount(n);
+  return count > 1 ? [new Float64Array(count), new Float64Array(count)] : [null, null];
+}
+
+function radix2(real, imaginary, inverse = false, [cosines, sines] = twiddles(real.length)) {
   const n = real.length;
   let reverse = 0;
   for (let i = 1; i < n; i++) {
@@ -33,9 +50,34 @@ function radix2(real, imaginary, inverse = false) {
       imaginary[reverse] = im;
     }
   }
+  // Small stages have many blocks: walk the blocks in order with a table of the stage's factors
+  // (the same values as the loop below computes, so results do not depend on the path). Large
+  // stages have few blocks, where stepping the factor keeps a few sequential streams.
+  const tableSize = cosines?.length ?? 0;
   for (let size = 2; size <= n; size *= 2) {
     const half = size / 2;
     const angle = (inverse ? 2 : -2) * Math.PI / size;
+    if (half > 1 && half <= tableSize && n / size > STREAMS) {
+      for (let i = 0; i < half; i++) {
+        cosines[i] = Math.cos(angle * i);
+        sines[i] = Math.sin(angle * i);
+      }
+      for (let start = 0; start < n; start += size) {
+        for (let i = 0; i < half; i++) {
+          const left = start + i;
+          const right = left + half;
+          const c = cosines[i];
+          const s = sines[i];
+          const re = real[right] * c - imaginary[right] * s;
+          const im = real[right] * s + imaginary[right] * c;
+          real[right] = real[left] - re;
+          imaginary[right] = imaginary[left] - im;
+          real[left] += re;
+          imaginary[left] += im;
+        }
+      }
+      continue;
+    }
     for (let i = 0; i < half; i++) {
       const c = Math.cos(angle * i);
       const s = Math.sin(angle * i);
@@ -85,14 +127,15 @@ function bluestein(real, imaginary) {
     }
     square = (square + 2 * i + 1) % (2 * n);
   }
-  radix2(ar, ai);
-  radix2(br, bi);
+  const tables = twiddles(size);
+  radix2(ar, ai, false, tables);
+  radix2(br, bi, false, tables);
   for (let i = 0; i < size; i++) {
     const re = ar[i] * br[i] - ai[i] * bi[i];
     ai[i] = ar[i] * bi[i] + ai[i] * br[i];
     ar[i] = re;
   }
-  radix2(ar, ai, true);
+  radix2(ar, ai, true, tables);
   square = 0;
   for (let i = 0; i < n; i++) {
     const angle = Math.PI * square / n;
@@ -193,7 +236,9 @@ export function spectrumPlan(count, { length, lengthMode = length === undefined 
   const convolution = (n & (n - 1)) === 0 ? 0 : nextPowerOfTwo(2 * n - 1);
   if (convolution) checkLength(convolution);
   const used = Math.min(n, count);
-  return { length: n, used, bytes: 8 * (used + 2 * n + 4 * convolution + Math.floor(n / 2) + 1) };
+  const bytes = 8 * (used + 2 * n + 4 * convolution + Math.floor(n / 2) + 1)
+    + fftTwiddleBytes(convolution || n);
+  return { length: n, used, bytes };
 }
 
 export function spectrumBytes(count, options) {

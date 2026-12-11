@@ -1,5 +1,5 @@
 // Spectral fundamental-frequency suggestions for a single, uniformly sampled THD range.
-import { fft, windowWeights } from './fft.js';
+import { fft, fftTwiddleBytes, windowWeights } from './fft.js';
 import { BLOCK_SAMPLES, checkAborted } from './range-decode.js';
 
 export const F0_DEFAULTS = Object.freeze({
@@ -96,7 +96,7 @@ export function planF0(count, dt, {
     conv = powerOfTwo;
     while (conv < 2 * length - 1) conv *= 2;
   }
-  const bytes = 8 * (4 * length + half + 1 + 4 * conv) + 12 * length + 65536;
+  const bytes = 8 * (4 * length + half + 1 + 4 * conv) + 12 * length + 65536 + fftTwiddleBytes(conv || length);
   return { count, dt, length, blocks, whole, df, limits,
     bins: half - nyquistGuard - minCycles + 1, bytes, total: blockCount * length + (whole?.count ?? 0) };
 }

@@ -1,5 +1,5 @@
 // Correlation of a copied template with complete windows on an aligned sample grid.
-import { fft } from './fft.js';
+import { fft, fftTwiddleBytes } from './fft.js';
 
 export const MAX_CORRELATION_LENGTH = 2 ** 24;
 export const CORRELATE_DIRECT_MAX = 64;
@@ -37,9 +37,9 @@ export function correlationPlan(length, lags) {
   const capacity = inputCapacity(length, lags, blockLags, fftSize);
   // 8L for the template copy, 17 bytes per buffered sample (two Float64s + gap flag),
   // and 48M for the template spectrum, forward/product spectrum and inverse FFT
-  // copies (three complex pairs). Power-of-two FFTs need no Bluestein workspace.
+  // copies (three complex pairs), plus the FFT's factor tables.
   // Input arrays and returned output samples belong to the caller.
-  const bytes = 8 * length + 17 * capacity + 48 * fftSize;
+  const bytes = 8 * length + 17 * capacity + 48 * fftSize + fftTwiddleBytes(fftSize);
   return { method: direct ? 'direct' : 'fft', fftSize, blockLags, bytes };
 }
 

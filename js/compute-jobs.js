@@ -2,23 +2,23 @@
 import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks } from './range-decode.js';
 import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
-  sequenceEdgeStatistics } from './measure-edges.js';
+  sequenceEdgeStatistics, EDGE_SAMPLE_BYTES } from './measure-edges.js';
 import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from './fc-model.js';
 import * as fn from './functions.js';
 import { spectrum } from './fft.js';
 import { createEresStream } from './eres.js';
 import { correlationGrid, correlationPlan, createCorrelator } from './correlate.js';
+import { BUDGET_KEY, budgetError } from './compute-budget.js';
 
 const MiB = 2 ** 20;
 const DEFAULT_BUDGET = 512 * MiB;
-export const BUDGET_KEY = 'compute.memory-budget';
+export { BUDGET_KEY };
 export const keysFor = (format) => format === 'complex' ? ['real', 'imaginary']
   : format === 'envelope' ? ['low', 'high'] : ['values'];
 const index = (n) => Number.isSafeInteger(n) && n >= 0;
 const step = (n) => Number.isFinite(n) && n > 0;
 const timeAt = (part, dt, i) => part.t0 + i * dt;
 const fail = (key, vars = {}) => Object.assign(new Error(key), { key, vars });
-const budgetError = (bytes, available) => fail(BUDGET_KEY, { bytes, available });
 
 export function boundary(part, dt, time, after = false) {
   let lo = 0;
@@ -47,12 +47,16 @@ function trcSource({ source, entry, header: h }) {
   }
   return {
     ...h, segments,
-    async read(first, count, { signal }) {
-      let result;
-      await readBlocks(source, entry, h, blockPlan(h, { first, count, block: count }),
-        (block) => { result = block; }, { signal });
-      return result;
-    },
+    read: trcSampleReader(source, entry, h),
+  };
+}
+
+export function trcSampleReader(source, entry, header) {
+  return async (first, count, { signal } = {}) => {
+    let result;
+    await readBlocks(source, entry, header, blockPlan(header, { first, count, block: count }),
+      (block) => { result = block; }, { signal });
+    return result;
   };
 }
 
@@ -204,6 +208,26 @@ function eventReservation(pool, reserve, limit = Infinity) {
   };
 }
 
+// A Worker cannot borrow synchronously from the TraceStore on the main thread. Borrow ahead of
+// the edge samples that can create events, then stop at a sample boundary to extend the grant.
+function workerEventReservation(reserve, limit = Infinity) {
+  let used = 0;
+  let granted = 0;
+  const room = () => granted - used;
+  return {
+    async refill() {
+      if (room() >= EDGE_SAMPLE_BYTES || granted >= limit) return;
+      granted += await reserve(Math.min(64 * 1024, limit - granted), true);
+    },
+    room,
+    add(bytes) {
+      if (used + bytes > limit) throw budgetError(used + bytes, limit);
+      if (bytes > room()) throw budgetError(bytes, room());
+      used += bytes;
+    },
+  };
+}
+
 async function* measure(spec, view, block, context, account) {
   const results = [];
   const useEdges = spec.edges !== false;
@@ -231,11 +255,22 @@ async function* measure(spec, view, block, context, account) {
     const levelResult = levels?.result() ?? null;
     let edges = null;
     if (levelResult) {
-      const accumulator = createEdgeAccumulator(levelResult, { ...spec.edges, ...axis, retainEvents, account });
+      const accumulator = createEdgeAccumulator(levelResult, { ...spec.edges, ...axis, retainEvents,
+        account: account.add ?? account });
       for (let first = 0; first < part.count; first += block) {
         const count = Math.min(block, part.count - first);
         const data = await pull(view, part, first, count, context);
-        accumulator.push(data.values, data);
+        if (retainEvents && account.refill) {
+          for (let at = 0; at < count;) {
+            await account.refill();
+            checkAborted(context.signal);
+            // A small final grant can still cover sparse events. The account checks each event.
+            const stop = account.room() >= EDGE_SAMPLE_BYTES ? () => account.room() < EDGE_SAMPLE_BYTES : null;
+            at = accumulator.push(data.values, data, at, stop);
+          }
+        } else {
+          accumulator.push(data.values, data);
+        }
         done += count;
         yield { phase: 'edges', done, total };
       }
@@ -647,7 +682,7 @@ export function createBudget(limit = DEFAULT_BUDGET) {
  * Completed results belong to the caller, which can use pool tokens for its cache lifetime.
  */
 export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOCK_SAMPLES,
-  concurrency = 2, onProgress } = {}) {
+  concurrency = 2, onProgress, workerBudget } = {}) {
   if (typeof readSource !== 'function' || !index(block) || !block || !index(concurrency) || !concurrency) {
     throw new TypeError('Invalid compute runner options');
   }
@@ -662,7 +697,7 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
   function schedule() {
     if (scheduled || !ready.length || active >= concurrency) return;
     scheduled = true;
-    // A macrotask gives the future Worker time to receive new jobs and cancellation messages.
+    // A macrotask gives the Worker time to receive new jobs and cancellation messages.
     setTimeout(() => {
       scheduled = false;
       while (ready.length && active < concurrency) {
@@ -681,13 +716,15 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
   }
 
   async function dispose(state) {
-    if (!state.iterator) return;
     const iterator = state.iterator;
     state.iterator = null;
     try {
-      await iterator.return();
+      if (iterator) await iterator.return();
     } finally {
-      for (const token of state.tokens) pool.release(token);
+      for (const token of state.tokens.splice(0)) {
+        if (workerBudget) workerBudget.release(token);
+        else pool.release(token);
+      }
     }
   }
 
@@ -749,12 +786,23 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
         if (token == null || token === false) throw budgetError(amount, pool.available);
         state.tokens.push(token);
       };
-      reserve(bytes);
+      const borrow = async (amount, partial = false) => {
+        const { bytes, token } = await workerBudget.reserve(job.id, amount, partial);
+        if (token != null) state.tokens.push(token);
+        checkAborted(signal);
+        return bytes;
+      };
+      if (workerBudget) await borrow(bytes);
+      else reserve(bytes);
+      checkAborted(signal);
+      const account = workerBudget ? workerEventReservation(borrow, job.spec.edgeBytes)
+        : eventReservation(pool, reserve, job.spec.edgeBytes);
       state.iterator = job.kind === 'fc' ? fcJob(prepared, block, context)
-        : measure(job.spec, prepared.views[0], block, context, eventReservation(pool, reserve, job.spec.edgeBytes));
+        : measure(job.spec, prepared.views[0], block, context, account);
       ready.push(state);
       schedule();
     } catch (error) {
+      await dispose(state);
       finish(state, error);
     }
   }

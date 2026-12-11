@@ -9,6 +9,7 @@
 
 import { parseTrcHeader } from './trc.js';
 import { PyramidBuilder } from './lod.js';
+import { decodeCodes } from './range-decode.js';
 import { segmentTable, overlayLayout, OverlayBuilder, overlayPyramid } from './segments.js';
 
 const HEAD_BYTES = 1 << 16;         // enough for #N prefix + WAVEDESC + user text/trigger times of most files
@@ -16,16 +17,6 @@ const CHUNK_SAMPLES = 1 << 22;      // 4 M samples per read
 
 async function readBytes(file, start, end) {
   return new Uint8Array(await file.slice(start, end).arrayBuffer());
-}
-
-/** Decode `bytes` (raw codes in file byte order) into a native typed array. */
-function decode(bytes, word, littleEndian) {
-  if (!word) return new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length);
-  const n = bytes.length >> 1;
-  const out = new Int16Array(n);
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  for (let i = 0; i < n; i++) out[i] = dv.getInt16(2 * i, littleEndian);
-  return out;
 }
 
 self.onmessage = async ({ data }) => {
@@ -40,6 +31,7 @@ self.onmessage = async ({ data }) => {
       h = parseTrcHeader(await readBytes(file, offset, offset + e.needBytes), size, { name });
     }
     const bps = h.word ? 2 : 1;
+    const decoding = { word: h.word, littleEndian: h.littleEndian, reuseBytes: true };
     const builder = new PyramidBuilder(h.count, { keepFrom: keepFrom ?? 1 });
     const raw = keepRaw ? (h.word ? new Int16Array(h.count) : new Int8Array(h.count)) : null;
     // Sequence: all segments overlaid on one trigger-relative axis, for drawing zoomed out.
@@ -48,10 +40,11 @@ self.onmessage = async ({ data }) => {
     for (let i = 0; i < h.count; i += CHUNK_SAMPLES) {
       const n = Math.min(CHUNK_SAMPLES, h.count - i);
       const a = offset + h.dataStart + i * bps;
-      const samples = decode(await readBytes(file, a, a + n * bps), h.word, h.littleEndian);
+      const bytes = await readBytes(file, a, a + n * bps);
+      if (bytes.length !== n * bps) throw new Error('Short trace read');
+      const samples = decodeCodes(bytes, decoding, raw?.subarray(i, i + n));
       builder.push(samples);
       overlay?.push(samples, i);
-      if (raw) raw.set(samples, i);
       self.postMessage({ id, type: 'progress', done: i + n, total: h.count });
     }
     const pyramid = builder.finish().result();

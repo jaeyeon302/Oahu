@@ -16,6 +16,7 @@ import {
   accumulate, datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
 } from './export.js';
 import { withUnit } from './format.js';
+import { decodeCodes } from './range-decode.js';
 import { hasOwnAxis, recordWindow, sameWindow } from './zoom.js';
 
 /** @typedef {import('./types.js').LnbDocument} LnbDocument */
@@ -42,7 +43,6 @@ const EDGE = 1e-6;                       // tolerance, in samples, for points on
 const COUNTER_MAX = 99999;
 const DAT_SUBFORMAT = { dat: 'time+amplitude', 'dat-amplitude': 'amplitude' };
 const UNSAFE_FILE_CHARS = /[\\/:*?"<>|\x00-\x1f\x7f]/g;
-const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 export const I18N = {
   en: {
@@ -470,21 +470,6 @@ function planTraces(plan, traces, window, budget, fileName) {
   }
 }
 
-/** Decode `bytes` (codes in the file's byte order) into `out` from index `pos`. */
-function decodeInto(out, pos, bytes, word, littleEndian) {
-  if (!word) {
-    out.set(new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length), pos);
-    return;
-  }
-  const n = bytes.length >> 1;
-  if (littleEndian === HOST_LITTLE_ENDIAN && bytes.byteOffset % 2 === 0) {
-    out.set(new Int16Array(bytes.buffer, bytes.byteOffset, n), pos);
-    return;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  for (let i = 0; i < n; i++) out[pos + i] = view.getInt16(2 * i, littleEndian);
-}
-
 /**
  * Raw codes of rows first .. first+rows-1 of every segment, read at most CHUNK_SAMPLES at a time.
  * Only rows * segmentCount codes are allocated; callers check that against the budget first.
@@ -514,7 +499,7 @@ export async function readRows(source, entry, h, first, rows) {
       const bytes = await source.read(base + (s * perSegment + first) * bytesPer, ((n - 1) * perSegment + rows) * bytesPer);
       for (let k = 0; k < n; k++, pos += rows) {
         const at = k * perSegment * bytesPer;
-        decodeInto(out, pos, bytes.subarray(at, at + rows * bytesPer), h.word, h.littleEndian);
+        decodeCodes(bytes.subarray(at, at + rows * bytesPer), h, out.subarray(pos, pos + rows));
       }
     }
     return out;
@@ -522,7 +507,8 @@ export async function readRows(source, entry, h, first, rows) {
   for (let s = 0; s < h.segmentCount; s++) {
     for (let i = 0; i < rows; i += CHUNK_SAMPLES) {
       const n = Math.min(CHUNK_SAMPLES, rows - i);
-      decodeInto(out, pos, await source.read(base + (s * perSegment + first + i) * bytesPer, n * bytesPer), h.word, h.littleEndian);
+      const bytes = await source.read(base + (s * perSegment + first + i) * bytesPer, n * bytesPer);
+      decodeCodes(bytes, h, out.subarray(pos, pos + n));
       pos += n;
     }
   }

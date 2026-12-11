@@ -135,9 +135,9 @@ test('Fc FFT has complex, phase, power and PSD outputs with declared units', () 
 });
 
 test('Fc spectrum defaults to one million points, with an explicit full-record policy', () => {
-  assert.deepEqual(spectrumPlan(1_048_576), { length: 1_000_000, used: 1_000_000, bytes: 95_108_872 });
+  assert.deepEqual(spectrumPlan(1_048_576), { length: 1_000_000, used: 1_000_000, bytes: 95_633_160 });
   assert.deepEqual(spectrumPlan(1_048_576, { lengthMode: 'exact' }),
-    { length: 1_048_576, used: 1_048_576, bytes: 29_360_136 });
+    { length: 1_048_576, used: 1_048_576, bytes: 29_622_280 });
   const signal = new Float64Array(1_048_576);
   signal[1_000_000] = 1_048_576;
   const capped = spectrum(signal, 1);

@@ -3,13 +3,16 @@
 export const BLOCK_SAMPLES = 262144;
 const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
-export function decodeCodes(bytes, { word, littleEndian }, out) {
+// Use reuseBytes only when the caller owns the read buffer and can keep it as a sample view.
+export function decodeCodes(bytes, { word, littleEndian, reuseBytes = false }, out) {
   if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected Uint8Array sample bytes');
   const Type = word ? Int16Array : Int8Array;
   const count = Math.floor(bytes.byteLength / Type.BYTES_PER_ELEMENT);
+  const native = !word || (littleEndian === HOST_LITTLE_ENDIAN && bytes.byteOffset % 2 === 0);
+  if (out == null && reuseBytes && native) return new Type(bytes.buffer, bytes.byteOffset, count);
   out ??= new Type(count);
   if (!(out instanceof Type) || out.length < count) throw new RangeError('Invalid code output buffer');
-  if (!word || (littleEndian === HOST_LITTLE_ENDIAN && bytes.byteOffset % 2 === 0)) {
+  if (native) {
     out.set(new Type(bytes.buffer, bytes.byteOffset, count));
   } else {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

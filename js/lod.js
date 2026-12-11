@@ -36,6 +36,25 @@ export function pyramidBytes(count, keepFrom = 1, factor = LOD_FACTOR, valueByte
   }
 }
 
+const TOP_PAIRS = 1024;
+
+function topLevel(count, factor, topPairs) {
+  let level = 1;
+  while (pairCount(count, level, factor) > topPairs) level++;
+  return level;
+}
+
+/** Bytes the default PyramidBuilder keeps, including its top level when it is below keepFrom. */
+export function storedPyramidBytes(count, keepFrom = 1, factor = LOD_FACTOR, valueBytes = 2) {
+  if (!Number.isFinite(count)) return Infinity;
+  const top = topLevel(count, factor, TOP_PAIRS);
+  let pairs = 0;
+  for (let k = Math.min(Math.max(1, keepFrom), top); k <= top; k++) {
+    pairs += pairCount(count, k, factor);
+  }
+  return 2 * valueBytes * pairs;
+}
+
 export class PyramidBuilder {
   /**
    * @param {number} count     Total number of samples that will be pushed.
@@ -50,10 +69,8 @@ export class PyramidBuilder {
   constructor(count, o = {}) {
     this.count = count;
     this.factor = o.factor ?? LOD_FACTOR;
-    const topPairs = o.topPairs ?? 1024;
     // Decide the levels up front so every level can be filled while streaming.
-    this.levelCount = 1;
-    while (pairCount(count, this.levelCount, this.factor) > topPairs) this.levelCount++;
+    this.levelCount = topLevel(count, this.factor, o.topPairs ?? TOP_PAIRS);
     this.keepFrom = Math.min(Math.max(1, o.keepFrom ?? 1), this.levelCount);
     const ArrayType = o.ArrayType ?? Int16Array;
     this.emptyMin = ArrayType === Int16Array ? 32767 : Infinity;

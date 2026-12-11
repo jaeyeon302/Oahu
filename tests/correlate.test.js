@@ -187,8 +187,8 @@ test('Correlation plans have stable block sizes and byte bounds', () => {
     [64, 10 ** 6, 'direct', 0, 4096, 71215],
     [65, 10, 'direct', 0, 4096, 1778],
     [5000, 3, 'direct', 0, 4096, 125034],
-    [65, 2 ** 20, 'fft', 8192, 8128, 533000],
-    [300000, 300001, 'fft', 1048576, 748577, 70557440],
+    [65, 2 ** 20, 'fft', 8192, 8128, 535048],
+    [300000, 300001, 'fft', 1048576, 748577, 70819584],
   ]) {
     assert.deepEqual(correlationPlan(length, lags), { method, fftSize, blockLags, bytes });
     assert.equal(correlatorBytes(length, lags), bytes);

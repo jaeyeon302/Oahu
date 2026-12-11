@@ -85,15 +85,15 @@ test('THD f0 plan bounds FFT and reads by block length', () => {
   assert.deepEqual(plan.blocks.map((b) => b.first), [0, 49868928, 99737856]);
   assert.ok(plan.blocks.every((b) => b.count === plan.length));
   assert.deepEqual(plan.whole, { first: 0, count: 99876864, factor: 381 });
-  assert.equal(plan.bytes, 12648456);
+  assert.equal(plan.bytes, 12713992);
   assert.equal(plan.total, 100663296);
   assert.equal(planF0(1e6, 1e-9).bytes, plan.bytes);
   assert.deepEqual(planF0(3000, 1), {
     count: 3000, dt: 1, length: 3000, blocks: [{ first: 0, count: 3000 }], whole: null,
     df: 1 / 3000, limits: { minF0: 4 * (1 / 3000), maxF0: 1496 * (1 / 3000) },
-    bins: 1493, bytes: 471688, total: 3000,
+    bins: 1493, bytes: 473736, total: 3000,
   });
-  assert.equal(planF0(L, 1).bytes, 262152);
+  assert.equal(planF0(L, 1).bytes, 263176);
   for (const [count, firsts, factor, wideCount] of [
     [5000, [452], null, null], [10240, [0, 6144], 2, 8192], [12293, [0, 4098, 8197], 3, 12288],
   ]) {
@@ -550,7 +550,7 @@ test('THD f0 job benchmarks bounded synthetic reads (10^6 unless OAHU_BENCH=1)',
   }, plan));
   assert.equal(maxRead, plan.length);
   assert.equal(samplesRead, plan.total);
-  assert.equal(plan.bytes, 12648456);
+  assert.equal(plan.bytes, 12713992);
   assert.equal(result.stage, 'refined');
   assert.equal(result.status, 'ok');
   assert.close((result.f0 - frequency) * count * dt, 0, 1e-4);

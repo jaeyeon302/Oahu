@@ -5,10 +5,11 @@
 //   very large traces drop level 1 to stay near 4%). A sequence trace also keeps its overlay
 //   (segments.js: 4 bytes per point of one segment, at most 16 MB, plus its pyramid), reserved
 //   with its pyramid.
-// - Pyramids and resident raw codes together stay under `rawBudget` bytes where they can (see
-//   planLoad): a trace drops its lowest pyramid levels when its pyramid would not fit, and keeps
-//   raw codes only when they fit too. `onMemory` fires once when a trace's raw codes are not kept
-//   or the pyramids alone exceed the budget.
+// - Pyramids, resident raw codes and compute reservations share `rawBudget`. A trace drops its
+//   lowest pyramid levels when its pyramid would not fit, and keeps raw codes only when they fit.
+//   The smallest pyramid is kept even when it exceeds the budget so the trace stays visible.
+//   In that case no more compute memory is available. `onMemory` fires once when raw codes
+//   are not kept or the smallest pyramid would exceed the budget.
 // - Other traces fetch raw codes on demand in 1 M-sample tiles (File.slice), kept in an LRU
 //   cache; `onUpdate` fires when a requested tile arrives so the view can redraw. A tile that
 //   cannot be read (the file was moved, changed or deleted) is not asked for again; `onReadError`
@@ -17,7 +18,8 @@
 //   traces are drawn early and planned (memory) in that order. If the worker fails to start or
 //   dies, every load rejects with an error whose `worker` is true, at once.
 
-import { pairType, PyramidBuilder, pyramidBytes } from './lod.js';
+import { budgetError } from './compute-budget.js';
+import { pairType, PyramidBuilder, pyramidBytes, storedPyramidBytes } from './lod.js';
 import { checkAborted, decodeCodes } from './range-decode.js';
 import { computedSegmentTable, OverlayBuilder, overlayBytes, overlayLayout, overlayPyramid, segmentTable } from './segments.js';
 import { parseTrcHeader } from './trc.js';
@@ -176,8 +178,8 @@ export class TraceStore {
    * @param {Blob} file  The .lnb (or .trc) file.
    * @param {{rawBudget?: number, tileBudget?: number, onUpdate?: () => void,
    *          onMemory?: () => void, onReadError?: (error: Error) => void, concurrency?: number,
-   *          worker?: Worker}} [o]  rawBudget: bytes for pyramids and resident raw codes; worker: a
-   *          Worker-like object instead of trace.worker.js (tests)
+   *          worker?: Worker}} [o]  rawBudget: bytes for pyramids, resident raw codes and compute
+   *          reservations; worker: a Worker-like object instead of trace.worker.js (tests)
    */
   constructor(file, o = {}) {
     this.file = file;
@@ -193,6 +195,31 @@ export class TraceStore {
     this.memoryWarned = false;
     this.rawUsed = 0;       // bytes of resident raw codes (reserved)
     this.pyramidUsed = 0;   // bytes of kept pyramid levels (reserved, then as built)
+    this.computeUsed = 0;
+    this.computeReservations = new Map();
+    this.disposed = false;
+    const available = () => this.disposed ? 0
+      : Math.max(0, this.rawBudget - this.rawUsed - this.pyramidUsed - this.computeUsed);
+    this.computeBudget = {
+      get available() { return available(); },
+      reserve: (bytes) => {
+        const free = available();
+        if (this.disposed || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > free) {
+          throw budgetError(bytes, free);
+        }
+        const token = {};
+        this.computeReservations.set(token, bytes);
+        this.computeUsed += bytes;
+        return token;
+      },
+      release: (token) => {
+        const bytes = this.computeReservations.get(token);
+        if (bytes === undefined) return false;
+        this.computeReservations.delete(token);
+        this.computeUsed -= bytes;
+        return true;
+      },
+    };
     this.tiles = new Map();     // key "name:tile" -> typed array (Map order = LRU order)
     this.tileBytes = 0;
     this.pendingTiles = new Set();
@@ -253,7 +280,8 @@ export class TraceStore {
         const table = h.segmentCount > 1 ? segmentTable(h) : null;
         const layoutBytes = table ? overlayBytes(overlayLayout(table, h.dt)) : 0;
         const overlay = Number.isFinite(layoutBytes) ? layoutBytes : 0;
-        plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes, overlay);
+        const used = this.rawUsed + this.pyramidUsed + this.computeUsed;
+        plan = planLoad(h.count * sampleBytes, used, this.rawBudget, sampleBytes, overlay, storedPyramidBytes);
         const { keepRaw, keepFrom } = plan;
         this.rawUsed += plan.raw;
         reserved = plan.pyramid;
@@ -299,6 +327,7 @@ export class TraceStore {
 
   _traceData(name, entry, h, pyramid, raw, segments = null, overlay = null) {
     const store = this;
+    const decoding = { word: h.word, littleEndian: h.littleEndian, reuseBytes: true };
     return {
       name,
       header: h,
@@ -345,7 +374,7 @@ export class TraceStore {
         const bytes = new Uint8Array(await store.file.slice(a, a + (end - start) * width).arrayBuffer());
         checkAborted(signal);
         if (bytes.length !== (end - start) * width) throw new Error('Short trace read');
-        return decodeCodes(bytes, h);
+        return decodeCodes(bytes, decoding);
       },
     };
   }
@@ -393,6 +422,7 @@ export class TraceStore {
       let bytes;
       try {
         bytes = new Uint8Array(await this.file.slice(a, a + n * bps).arrayBuffer());
+        if (bytes.length !== n * bps) throw new Error('Short trace read');
       } catch (e) {
         // The file cannot be read any more (moved, changed, deleted, its drive removed): the view
         // keeps drawing the pyramid there, without asking for this tile on every frame.
@@ -403,14 +433,7 @@ export class TraceStore {
         }
         return;
       }
-      let tile;
-      if (h.word) {
-        tile = new Int16Array(n);
-        const dv = new DataView(bytes.buffer);
-        for (let i = 0; i < n; i++) tile[i] = dv.getInt16(2 * i, h.littleEndian);
-      } else {
-        tile = new Int8Array(bytes.buffer);
-      }
+      const tile = decodeCodes(bytes, { word: h.word, littleEndian: h.littleEndian, reuseBytes: true });
       this.tiles.set(key, tile);
       this.tileBytes += tile.byteLength;
       while (this.tileBytes > this.tileBudget && this.tiles.size > 1) {
@@ -425,6 +448,9 @@ export class TraceStore {
   }
 
   dispose() {
+    this.disposed = true;
+    this.computeReservations.clear();
+    this.computeUsed = 0;
     this.worker.terminate();
     this.tiles.clear();
   }

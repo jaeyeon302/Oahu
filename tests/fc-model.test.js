@@ -287,11 +287,11 @@ test('Fc default FFT caps input at one million samples and exact mode reports th
   const exact = resultMeta(unary('fft', 'Long', { lengthMode: 'exact' }), context);
   assert.deepEqual(capped, {
     ...grid(500_001, 0.000004, 0, 'V', 'Hz'),
-    fft: { length: 1_000_000, used: 1_000_000, bytes: 103_108_872, capped: true },
+    fft: { length: 1_000_000, used: 1_000_000, bytes: 103_633_160, capped: true },
   });
   assert.deepEqual(exact, {
     ...grid(6_250_001, 0.00000032, 0, 'V', 'Hz'),
-    fft: { length: count, used: count, bytes: 1_523_741_832, capped: false },
+    fft: { length: count, used: count, bytes: 1_524_266_120, capped: false },
   });
 });
 
