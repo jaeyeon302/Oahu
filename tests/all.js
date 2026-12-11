@@ -66,6 +66,8 @@ import './fc-ops-more.test.js';
 import './correlate.test.js';
 import './thd-f0.test.js';
 import './measure-csv.test.js';
+import './measure-derived.test.js';
+import './measure-suggest.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

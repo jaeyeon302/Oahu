@@ -107,7 +107,7 @@ function readString(bytes, start, length) {
  * Shortest decimal that rounds to the same float32 (7.99999995e-8 -> 8e-8). HORIZ_INTERVAL is
  * stored as float32; the nominal value avoids a drift of up to ~1 sample over 20 M points.
  */
-function nominalFloat32(f) {
+export function nominalFloat32(f) {
   if (!Number.isFinite(f) || f === 0) return f;
   const exponent = Number(f.toExponential().split('e')[1]);
   for (let digits = 1; digits <= 9; digits++) {
@@ -382,20 +382,28 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
 /**
  * Read and parse only the header part of a .trc of `totalSize` bytes (see parseTrcHeader), with
  * `read(length)` giving its first `length` bytes: `first` bytes, then more while the header asks
- * for them (long user text, many sequence segments).
+ * for them (long user text, many sequence segments). `headerOnly` avoids fetching sample bytes.
  * @param {(length:number) => Promise<Uint8Array>} read
  * @param {number} totalSize
- * @param {{name?: string}} [opts]
+ * @param {{name?: string, headerOnly?: boolean}} [opts]
  * @param {number} [first]
  */
 export async function readTrcHeader(read, totalSize, opts = {}, first = 64 * 1024) {
-  let length = Math.min(first, totalSize);
-  for (let attempt = 0; ; attempt++) {
+  // Include the usual block header and the marker before asking for the exact descriptor length.
+  let length = Math.min(opts.headerOnly ? 17 + MARKER.length : first, totalSize);
+  let attempts = 0;
+  for (;;) {
     try {
       return parseTrcHeader(await read(length), totalSize, opts);
     } catch (e) {
+      const searchEnd = Math.min(totalSize, MARKER_SEARCH_LIMIT + MARKER.length);
+      if (opts.headerOnly && e.issue?.code === 'trc.noMarker' && length < searchEnd) {
+        // A later marker still has a full descriptor before its first sample.
+        length = Math.min(searchEnd, length - MARKER.length + 1 + DESC_LEN);
+        continue;
+      }
       // needBytes grows with each answer (descriptor, then the blocks it declares): a few rounds.
-      if (!e.needBytes || e.needBytes <= length || attempt >= 3) throw e;
+      if (!e.needBytes || e.needBytes <= length || attempts++ >= 3) throw e;
       length = e.needBytes;
     }
   }

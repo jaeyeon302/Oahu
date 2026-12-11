@@ -55,6 +55,10 @@ export const MEASURE_ENGINES = Object.freeze({
   'pos of max. data value': manual('xMax'),
   xmin: manual('xMin'),
   'pos of min. data value': manual('xMin'),
+  dur: manual('dur'),
+  'duration of acquisition': manual('dur'),
+  dtrig: manual('dtrig'),
+  'delta trigger time': manual('dtrig'),
 
   // HDO4000 operator's manual pp. 51 and 52.
   maximum: manual('max'),

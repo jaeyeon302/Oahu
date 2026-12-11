@@ -1,12 +1,40 @@
 // Editors for the measurement slots and table settings.
 import { mountPopover, showError, parseQuantity, fieldValue, formatSINumber } from './trace-editor.js';
-import { EDIT_PARAMS, MNEMONIC, THD_WINDOWS, WINDOW } from './measure-slots.js';
-import { resolveSource } from './measure-table.js';
+import { EDIT_PARAMS, MNEMONIC, THD_WINDOWS, WINDOW, f0From } from './measure-slots.js';
+import { headText, resolveSource } from './measure-table.js';
+import { CALC_OPS, HEADER_PARAMS, isCalc, calcWouldCycle } from './measure-derived.js';
+import { bindF0Suggestion } from './measure-f0-editor.js';
 import { settingsPatch, settingsMarkup, bindMeasureSettings } from './measure-settings.js';
 import { sameUnit } from './zoom.js';
 
 export const I18N = {
   en: {
+    'measure.calc.param': 'Math on parameters',
+    'measure.calc.first': 'First parameter',
+    'measure.calc.operator': 'Operation',
+    'measure.calc.second': 'Second parameter',
+    'measure.calc.op.add': 'Add (+)',
+    'measure.calc.op.sub': 'Subtract (−)',
+    'measure.calc.op.mul': 'Multiply (×)',
+    'measure.calc.op.div': 'Divide (÷)',
+    'measure.calc.choose': 'Choose two parameter slots.',
+    'measure.calc.wouldCycle': '{slot} would depend on itself.',
+    'measure.param.dur': 'Duration of acquisition',
+    'measure.param.dtrig': 'Delta trigger time',
+    'measure.thd.suggest': 'Suggest f0',
+    'measure.thd.stop': 'Stop',
+    'measure.thd.suggesting': 'Looking for the fundamental…',
+    'measure.thd.suggested': 'Suggested f0: {f0}',
+    'measure.thd.use': 'Use',
+    'measure.thd.useHint': 'Put the suggestion in the f0 field. Apply saves the change.',
+    'measure.thd.suggest.ambiguous': 'No clear fundamental. Enter f0 yourself.',
+    'measure.thd.suggest.too-few-cycles': 'The range is too short to find the fundamental.',
+    'measure.thd.suggest.no-peak': 'No tone stands out of the noise.',
+    'measure.thd.suggest.near-nyquist': 'The strongest tone is too close to the Nyquist frequency. Enter f0 yourself.',
+    'measure.thd.suggest.too-short': 'The range has too few samples to search.',
+    'measure.thd.suggest.partial-data': 'The range has samples that are not valid. Enter f0 yourself.',
+    'measure.thd.suggest.unavailable': 'No suggestion for this source.',
+    'measure.thd.other': 'No suggestion: {detail}',
     'measure.stats': 'Statistics (mean, min, max, sdev, num)',
     'measure.add': 'Add measurement',
     'measure.addFull': 'All {max} slots are in use.',
@@ -102,6 +130,32 @@ export const I18N = {
     'measure.param.thd': 'Total harmonic distortion',
   },
   ko: {
+    'measure.calc.param': '파라미터 연산',
+    'measure.calc.first': '첫째 파라미터',
+    'measure.calc.operator': '연산',
+    'measure.calc.second': '둘째 파라미터',
+    'measure.calc.op.add': '더하기(+)',
+    'measure.calc.op.sub': '빼기(−)',
+    'measure.calc.op.mul': '곱하기(×)',
+    'measure.calc.op.div': '나누기(÷)',
+    'measure.calc.choose': '파라미터 슬롯 두 개를 선택하세요.',
+    'measure.calc.wouldCycle': '{slot} 값이 자기 자신을 참조하게 됩니다.',
+    'measure.param.dur': '획득 길이',
+    'measure.param.dtrig': '트리거 시간 간격',
+    'measure.thd.suggest': 'f0 제안',
+    'measure.thd.stop': '중지',
+    'measure.thd.suggesting': '기본파를 찾는 중…',
+    'measure.thd.suggested': '제안 f0: {f0}',
+    'measure.thd.use': '사용',
+    'measure.thd.useHint': '제안값을 f0 입력란에 넣습니다. 적용해야 바뀝니다.',
+    'measure.thd.suggest.ambiguous': '기본파가 분명하지 않습니다. f0를 직접 입력하세요.',
+    'measure.thd.suggest.too-few-cycles': '범위가 짧아 기본파를 찾을 수 없습니다.',
+    'measure.thd.suggest.no-peak': '잡음보다 뚜렷한 성분이 없습니다.',
+    'measure.thd.suggest.near-nyquist': '가장 강한 성분이 나이퀴스트 주파수에 너무 가깝습니다. f0를 직접 입력하세요.',
+    'measure.thd.suggest.too-short': '범위의 샘플이 너무 적어 찾을 수 없습니다.',
+    'measure.thd.suggest.partial-data': '범위에 유효하지 않은 샘플이 있습니다. f0를 직접 입력하세요.',
+    'measure.thd.suggest.unavailable': '이 소스에서는 제안할 수 없습니다.',
+    'measure.thd.other': '제안 없음: {detail}',
     'measure.stats': '통계(평균, 최솟값, 최댓값, 표준편차, 개수)',
     'measure.add': '측정 추가',
     'measure.addFull': '슬롯 {max}개를 모두 쓰고 있습니다.',
@@ -200,12 +254,44 @@ export const I18N = {
 
 export const KEEP = '__keep';
 
+export function bindCalcValidation(form, t, slot) {
+  const { calcA, calcB } = form.elements;
+  const apply = form.querySelector('[data-act="apply"]');
+  const errorLine = form.querySelector('.trace-editor-error');
+  let shown = false;
+  return (cycle) => {
+    apply.disabled = cycle;
+    if (cycle) {
+      if (!shown) showError(form, calcA, t('measure.calc.wouldCycle', { slot }));
+      for (const field of [calcA, calcB]) {
+        field.setAttribute('aria-invalid', 'true');
+        field.setAttribute('aria-describedby', errorLine.id);
+      }
+    } else if (shown) {
+      errorLine.hidden = true;
+      for (const field of [calcA, calcB]) {
+        field.removeAttribute('aria-invalid');
+        field.removeAttribute('aria-describedby');
+      }
+    }
+    shown = cycle;
+    return cycle;
+  };
+}
+
 export function editorPatch(f, ctx) {
   const error = (key, field, vars) => ({ error: { field, key, vars } });
   const { param, source } = f;
   if (param === KEEP) return { patch: null };
   if (!EDIT_PARAMS.includes(param)) return error('measure.invalidParam', 'param');
+  if (param === 'calc') {
+    const calc = { op: f.calcOp, a: f.calcA, b: f.calcB };
+    if (!isCalc(calc)) return error('measure.calc.choose', 'calcA');
+    if (calcWouldCycle(ctx.operands ?? [], ctx.slot, calc)) return error('measure.calc.wouldCycle', 'calcA', { slot: ctx.slot });
+    return { patch: { param, source: null, calc } };
+  }
   if (!source) return error('measure.invalidSource', 'source');
+  if (Object.hasOwn(HEADER_PARAMS, param)) return { patch: { param, source } };
 
   const quantity = (key, unit) => fieldValue(f[key], ctx.shown?.[key], ctx.exact?.[key], (s) => parseQuantity(s, unit));
   let range = f.range === 'record' ? { mode: 'record' } : WINDOW;
@@ -231,7 +317,7 @@ export function editorPatch(f, ctx) {
   if (param === 'thd') {
     const frequency = quantity('f0', 'Hz');
     if (!Number.isFinite(frequency) || frequency <= 0) return error('measure.invalidFrequency', 'f0');
-    thd = { frequency, window: THD_WINDOWS.includes(f.thdWindow) ? f.thdWindow : 'hann' };
+    thd = { frequency, window: THD_WINDOWS.includes(f.thdWindow) ? f.thdWindow : 'hann', f0From: f0From(f.f0From) };
   }
   const extra = settingsPatch(f, ctx);
   return extra.error ? extra : { patch: { param, source, range, segment, thd, ...extra.patch } };
@@ -252,6 +338,11 @@ export function openMeasureEditor(o) {
     <p class="trace-editor-title"></p>
     <label><span>${t('measure.param')}</span><select name="param"></select></label>
     <label><span>${t('measure.source')}</span><select name="source"></select></label>
+    <fieldset class="measure-calc" hidden><legend>${t('measure.calc.param')}</legend>
+      <label><span>${t('measure.calc.first')}</span><select name="calcA" data-calc="a"></select></label>
+      <label><span>${t('measure.calc.operator')}</span><select name="calcOp" data-calc="op"></select></label>
+      <label><span>${t('measure.calc.second')}</span><select name="calcB" data-calc="b"></select></label>
+    </fieldset>
     ${settingsMarkup(t, textField)}
     <fieldset class="measure-range"><legend>${t('export.range')}</legend>
       ${radio('range', 'window', t('measure.range.window'))}
@@ -275,6 +366,9 @@ export function openMeasureEditor(o) {
         <input name="f0" type="text" inputmode="decimal" autocomplete="off" list="measure-f0-list">
         <span class="measure-unit">Hz</span>
       </label>
+      <button type="button" data-act="suggest-f0">${t('measure.thd.suggest')}</button>
+      <output class="measure-f0-suggestion" aria-live="polite"></output>
+      <button type="button" data-act="use-f0" title="${t('measure.thd.useHint')}" hidden>${t('measure.thd.use')}</button>
       <datalist id="measure-f0-list"><option value="50"></option><option value="60"></option></datalist>
       <label><span>${t('measure.thd.window')}</span><select name="thdWindow"></select></label>
       <p class="trace-editor-hint">${t('measure.thd.hint')}</p>
@@ -296,8 +390,19 @@ export function openMeasureEditor(o) {
   const empty = !record || record.kind === 'empty', imported = record?.kind === 'other';
   if (empty) addOption(f.param, '', t('measure.chooseParam'));
   if (imported) addOption(f.param, KEEP, t('measure.keepImported', { engine: record.engine ?? record.mnemonic }));
-  for (const id of EDIT_PARAMS) addOption(f.param, id, `${MNEMONIC[id]} — ${t(`measure.param.${id}`)}`);
+  for (const id of EDIT_PARAMS) addOption(f.param, id,
+    id === 'calc' ? t('measure.calc.param') : `${MNEMONIC[id]} — ${t(`measure.param.${id}`)}`);
   f.param.value = imported ? KEEP : record?.param ?? '';
+  const operands = o.operands ?? [], choices = operands.filter((c) => c.slot !== o.slot && c.kind !== 'empty');
+  for (const option of f.param.options) if (option.value === 'calc') option.disabled = !choices.length && !record?.calc;
+  for (const [select, operand] of [[f.calcA, record?.calc?.a], [f.calcB, record?.calc?.b]]) {
+    for (const c of choices) addOption(select, c.slot, headText(c, o.display));
+    if (operand && !choices.some((c) => c.slot === operand)) addOption(select, operand, operand);
+  }
+  for (const op of Object.keys(CALC_OPS)) addOption(f.calcOp, op, t(`measure.calc.op.${op}`));
+  f.calcA.value = record?.calc?.a ?? choices[0]?.slot ?? '';
+  f.calcOp.value = record?.calc?.op ?? 'add';
+  f.calcB.value = record?.calc?.b ?? choices[1]?.slot ?? f.calcA.value;
 
   const resolved = resolveSource(record?.source, names);
   if (record?.source && !resolved) addOption(f.source, record.source, t('measure.notInNotebook', { name: record.source }));
@@ -310,6 +415,7 @@ export function openMeasureEditor(o) {
   const fixed = form.querySelector('.measure-fixed');
   const range = form.querySelector('.measure-range'), segments = form.querySelector('.measure-segment');
   const thd = form.querySelector('.measure-thd'), of = form.querySelector('.measure-of');
+  const calc = form.querySelector('.measure-calc'), validateCalc = bindCalcValidation(form, t, o.slot);
   const unitLabels = fixed.querySelectorAll('.measure-unit');
   f.range.value = record?.range.mode ?? 'window';
   f.segment.setAttribute('aria-label', t('measure.segment.number'));
@@ -328,15 +434,28 @@ export function openMeasureEditor(o) {
   let prefillBounds = false;
   if (boundsUnit !== null) showBounds(record.range);
   showNumber('f0', record?.thd?.frequency);
+  const fields = () => Object.fromEntries(['param', 'source', 'range', 'start', 'end', 'segmentMode', 'segment', 'f0', 'thdWindow',
+    'calcA', 'calcOp', 'calcB'].map((key) => [key, f[key].value]));
+  const formula = () => ({ a: f.calcA.value, b: f.calcB.value, op: f.calcOp.value });
+  let cycleError = false;
 
   function refresh() {
     const source = f.source.value, known = names.includes(source);
     const unit = known ? o.unitOf(source) : null, count = known ? o.segmentsOf(source) : null;
-    const keep = f.param.value === KEEP;
-    f.source.disabled = range.disabled = segments.disabled = thd.disabled = keep;
+    const param = f.param.value, keep = param === KEEP, header = Object.hasOwn(HEADER_PARAMS, param);
+    const arithmetic = param === 'calc';
+    f.source.closest('label').hidden = arithmetic;
+    f.source.disabled = keep || arithmetic;
+    range.hidden = arithmetic || header;
+    range.disabled = segments.disabled = keep || range.hidden;
+    calc.hidden = !arithmetic;
+    calc.disabled = !arithmetic;
     fixed.hidden = f.range.value !== 'fixed';
-    segments.hidden = count === 1;
-    thd.hidden = f.param.value !== 'thd';
+    segments.hidden = range.hidden || count === 1;
+    thd.hidden = param !== 'thd';
+    thd.disabled = thd.hidden;
+    const draft = formula();
+    cycleError = validateCalc(arithmetic && isCalc(draft) && calcWouldCycle(operands, o.slot, draft));
     for (const el of unitLabels) if (el.textContent !== (unit ?? '…')) el.textContent = unit ?? '…';
     const countText = count == null ? '' : t('measure.segment.of', { count });
     if (of.textContent !== countText) of.textContent = countText;
@@ -348,23 +467,42 @@ export function openMeasureEditor(o) {
     }
     const sourceError = !known ? 'compute.status.missing-source'
       : unit === null && o.headerFailed(source) ? 'compute.status.read-failed' : null;
-    return { unit, segments: count, shown, exact, sourceError, ...extra.refresh(source, count) };
+    return { unit, segments: count, shown, exact, sourceError, operands, slot: o.slot, ...extra.refresh(source, count) };
+  }
+  const suggestion = bindF0Suggestion(form, { t, record, onUse() { delete shown.f0; delete exact.f0; }, async request(options) {
+    if (!names.includes(f.source.value)) return { status: 'unavailable' };
+    // Validate the draft range and segment independently of the real f0 field.
+    const ctx = refresh();
+    const { patch } = editorPatch({ ...fields(), f0: '1' }, { ...ctx, unit: ctx.unit ?? boundsUnit });
+    if (!patch || !o.suggestF0) return { status: 'unavailable' };
+    const window = patch.range.mode === 'record' ? null : patch.range.mode === 'fixed' ? patch.range : undefined;
+    return o.suggestF0(f.source.value, { ...options, window, segment: patch.segment });
+  } });
+  function autoSuggest() {
+    if (f.param.value === 'thd' && names.includes(f.source.value)) void suggestion.start(true);
   }
   form.addEventListener('change', (e) => {
-    if (e.target.name === 'range') prefillBounds = f.range.value === 'fixed' && !f.start.value && !f.end.value;
+    const name = e.target.name;
+    if (name === 'range') prefillBounds = f.range.value === 'fixed' && !f.start.value && !f.end.value;
     refresh();
+    if (name === 'source') { suggestion.sourceChanged(); suggestion.stop(); autoSuggest(); }
+    if (name === 'param') {
+      suggestion.stop();
+      if (!f.f0.value.trim()) autoSuggest();
+    }
+    if (name === 'range' || name === 'segmentMode') suggestion.stop();
   });
-  f.segment.addEventListener('input', () => { f.segmentMode.value = 'one'; });
+  f.segment.addEventListener('input', () => { f.segmentMode.value = 'one'; suggestion.stop(); });
+  for (const field of [f.start, f.end]) field.addEventListener('input', suggestion.stop);
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const ctx = refresh();
-    const fields = Object.fromEntries(['param', 'source', 'range', 'start', 'end', 'segmentMode', 'segment', 'f0', 'thdWindow']
-      .map((key) => [key, f[key].value]));
-    const { patch, error } = editorPatch({ ...fields, ...extra.fields() }, ctx);
+    if (cycleError) return;
+    const { patch, error } = editorPatch({ ...fields(), ...extra.fields(), f0From: suggestion.from() }, ctx);
     if (error) { showError(form, f[error.field], t(error.key, error.vars)); return; }
-    if (patch && patch.source === resolved) {
+    if (patch && resolved && patch.source === resolved) {
       patch.source = record.source;
-      if (patch.range.mode === 'fixed' && record.range.mode === 'fixed' && sameUnit(patch.range.unit, record.range.unit)) {
+      if (patch.range?.mode === 'fixed' && record.range.mode === 'fixed' && sameUnit(patch.range.unit, record.range.unit)) {
         patch.range.unit = record.range.unit;
       }
     }
@@ -378,7 +516,9 @@ export function openMeasureEditor(o) {
     remove.addEventListener('click', () => { handle.close(); o.onRemove(); });
   }
   refresh();
-  const handle = mountPopover(o, form, f.param, { kind: 'measure', slot: o.slot, refresh });
+  const handle = mountPopover({ ...o, onClosed() { suggestion.stop(); o.onClosed?.(); } },
+    form, f.param, { kind: 'measure', slot: o.slot, refresh });
+  if (!f.f0.value.trim()) autoSuggest();
   return handle;
 }
 

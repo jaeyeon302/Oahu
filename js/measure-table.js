@@ -9,18 +9,19 @@ import { formatSI, formatStep } from './descriptors.js';
 import { BUDGET_KEY, EDGE_CAP_KEY, BIN_CAP_KEY } from './compute-jobs.js';
 import { CompensatedSum, relativeTo, I18N as CORE_I18N } from './measure.js';
 import { blockPlan, readBlocks, codesToValues, windowSampleBounds } from './range-decode.js';
-import { segmentTable } from './segments.js';
+import { isFcName } from './fc-model.js';
 import { combineUnits } from './functions.js';
 import { horizontalUnit, sameUnit } from './zoom.js';
 import { decimalBytes, withUnit } from './format.js';
 import { PAIR_PARAMS, PAIR_SLOT, PAIR_CODES, pairInput, pairSummary, pairSummaryCache, formatDegrees, timeSource,
   I18N as PAIRS_I18N } from './measure-pairs.js';
-import { HISTOGRAM_PARAMS, HISTOGRAM_CODES, isHistogramSource, histogramSummary as summarizeHistogram, histogramSummaryCache,
+import { HISTOGRAM_PARAMS, HISTOGRAM_CODES, isHistogramSource, histogramParameter, histogramSummary as summarizeHistogram, histogramSummaryCache,
   I18N as HISTOGRAM_I18N } from './histogram-params.js';
 import { AT_LEVEL, I18N as PARAMS_I18N } from './measure-params.js';
 import { I18N as EVENTS_I18N } from './fc-events.js';
 import { createMeasureMenus, eventMenuState } from './measure-menu.js';
 import { histiconPath } from './histicon.js';
+import { calcInputs, calcText, evaluateCalcs, headerSummary, isCalc, sameAcquisition, segmentValues } from './measure-derived.js';
 import { MNEMONIC, EDGE_PARAMS, MEASURE_PROFILES, MAX_COLUMNS, WINDOW, kindOf, emptySlot, createSlotState, columnsOf, nextFree, slotsUsing,
   writtenSources, serializeMeasure, slotFromEntry } from './measure-slots.js';
 
@@ -63,6 +64,20 @@ export const I18N = {
     'measure.segmentsValue': 'Sources with several segments: value is the last segment.',
     'measure.guess': 'Unconfirmed measurement names: {slots}.',
     'measure.capped': 'Showing {shown} of {total} slots.',
+    'measure.status.dur-zero': 'The file stores a zero duration. The instrument fills it only for sequence, RIS and averaged acquisitions.',
+    'measure.status.header-bad': 'The file header has no valid {field}.',
+    'measure.status.needs-sequence': 'Needs a sequence of two or more segments.',
+    'measure.status.trigger-times': 'The segment trigger times in the file are incomplete.',
+    'measure.status.no-header': 'Needs the file header of a saved waveform.',
+    'measure.headerNote': 'dur and dtrig are read from the file header and ignore the range. O‘ahu interprets dtrig as the time between successive segment triggers (unconfirmed). Its statistics cover those intervals.',
+    'measure.status.calc-cycle': 'Circular reference: {path}',
+    'measure.status.calc-input': 'No value from {slot}',
+    'measure.status.calc-input-warning': 'Uses {slot}, which has a warning',
+    'measure.status.calc-unit-mismatch': 'Units differ: {a} and {b}',
+    'measure.status.calc-div-zero': 'Division by zero: {slot} is zero',
+    'measure.status.calc-unpaired': 'Statistics need both inputs from the same acquisition',
+    'measure.calc.noUnit': 'no unit',
+    'measure.calcNote': 'Math on parameters combines the values of two P slots. For sequences of one acquisition, the statistics combine them segment by segment.',
     'measure.status.ok': 'Valid value',
     'measure.status.not-computed': 'Not computed',
     'measure.status.last-segment-empty': 'The last segment has no samples in range',
@@ -128,6 +143,20 @@ export const I18N = {
     'measure.segmentsValue': '세그먼트가 여러 개인 소스: value는 마지막 세그먼트입니다.',
     'measure.guess': '추정한 측정 이름: {slots}.',
     'measure.capped': '슬롯 {total}개 중 {shown}개만 표시합니다.',
+    'measure.status.dur-zero': '파일에 저장된 획득 길이가 0입니다. 장비는 시퀀스·RIS·평균 획득에서만 이 값을 기록합니다.',
+    'measure.status.header-bad': '파일 헤더의 {field} 값이 올바르지 않습니다.',
+    'measure.status.needs-sequence': '세그먼트가 두 개 이상인 시퀀스가 필요합니다.',
+    'measure.status.trigger-times': '파일의 세그먼트 트리거 시각이 불완전합니다.',
+    'measure.status.no-header': '저장된 파형의 파일 헤더가 필요합니다.',
+    'measure.headerNote': 'dur와 dtrig는 파일 헤더에서 읽으며 범위와 관계없습니다. dtrig는 연속한 세그먼트 트리거 사이 시간으로 읽은 O‘ahu 추정이며, 통계는 그 간격들입니다.',
+    'measure.status.calc-cycle': '순환 참조: {path}',
+    'measure.status.calc-input': '{slot}에서 받은 값 없음',
+    'measure.status.calc-input-warning': '경고가 있는 {slot} 값을 사용함',
+    'measure.status.calc-unit-mismatch': '단위가 다름: {a}, {b}',
+    'measure.status.calc-div-zero': '0으로 나눔: {slot} 값이 0',
+    'measure.status.calc-unpaired': '통계는 두 입력이 같은 획득일 때만 계산함',
+    'measure.calc.noUnit': '단위 없음',
+    'measure.calcNote': '파라미터 연산은 두 P 슬롯의 값을 결합합니다. 같은 획득의 시퀀스는 통계를 세그먼트별로 결합합니다.',
     'measure.status.ok': '유효한 값',
     'measure.status.not-computed': '계산하지 않음',
     'measure.status.last-segment-empty': '마지막 세그먼트에는 범위 안 샘플 없음',
@@ -200,7 +229,9 @@ const ICONS = Object.freeze({
 
 /** Status codes the model knows; any other maps to 'failed'. */
 const MEASURE_STATUS = new Set(['ok', 'last-segment-empty', 'not-computed', 'no-source', 'thd-f0', 'no-segment', 'range-unit',
-  'flat', 'no-edges', 'one-edge', 'too-few-cycles', 'no-pulses', 'incomplete-transition', 'whole-range']);
+  'flat', 'no-edges', 'one-edge', 'too-few-cycles', 'no-pulses', 'incomplete-transition', 'whole-range',
+  'dur-zero', 'header-bad', 'needs-sequence', 'trigger-times', 'no-header',
+  'calc-cycle', 'calc-input', 'calc-input-warning', 'calc-unit-mismatch', 'calc-div-zero', 'calc-unpaired']);
 const THD_STATUS = new Set(['no-harmonics', 'too-few-cycles', 'no-fundamental', 'non-coherent']);
 const CODES = new Set([...MEASURE_STATUS, ...THD_STATUS, ...PAIR_CODES, ...HISTOGRAM_CODES, 'thd-warning', 'computing', 'waiting', 'missing-source',
   'read-failed', 'no-range', 'no-data', 'insufficient-data', 'partial-data', 'clipped', 'numeric-overflow', 'unit', 'memory', 'failed']);
@@ -218,12 +249,16 @@ const rawNumber = (slot, key) => { const v = rawValue(slot, key); return Number.
 
 function column(slot, s) {
   const engine = typeof s?.engine === 'string' ? s.engine.trim() : '';
+  const calc = s?.param === 'calc' && isCalc(s.calc) ? s.calc : null;
   // Off (MAUI pp. 2-17, 4-22), cleared (Null, None), or no slot of this index.
-  if (!s || s.empty === true || /^none$/i.test(engine) || s.view === false || !engine) return emptySlot(slot);
-  const param = s.param ?? null, kind = kindOf(param), source = rawText(s, 'source1');
-  const written2 = kind === 'edge' || kind === 'histogram' ? null : rawText(s, 'source2');
+  if (!s || s.empty === true || /^none$/i.test(engine) || (!engine && !calc)) return emptySlot(slot);
+  const hidden = s.view === false ? { hidden: true } : {};
+  if (calc) return { ...emptySlot(slot), kind: 'calc', param: 'calc', calc, ...hidden };
+  const param = s.param === 'calc' ? null : s.param ?? null, kind = kindOf(param), source = rawText(s, 'source1');
+  const written2 = ['edge', 'histogram', 'header'].includes(kind) ? null : rawText(s, 'source2');
   return {
     slot, kind, param, engine,
+    ...hidden,
     mnemonic: Object.hasOwn(MNEMONIC, param) ? MNEMONIC[param] : engine.toLowerCase(),
     guess: ['scalar', 'edge', 'pair', 'histogram'].includes(kind) && s.engineConfidence === 'guess',
     source, source2: kind === 'pair' || kind === 'other' ? written2 : null,
@@ -249,8 +284,17 @@ export function tableColumns(defs) {
     if (n <= MAX_COLUMNS) bySlot.set(n, s);
   }
   const columns = [];
-  for (let i = 1; i <= Math.min(total, MAX_COLUMNS); i++) columns.push(column(`P${i}`, bySlot.get(i)));
+  for (let i = 1; i <= Math.min(total, MAX_COLUMNS); i++) {
+    const s = bySlot.get(i);
+    columns.push(column(`P${i}`, s?.view === false ? null : s));
+  }
   return { columns, total };
+}
+
+/** Imported operands include View False and slots above the display cap. */
+export function operandColumns(defs) {
+  const slots = Array.isArray(defs?.slots) ? defs.slots : [];
+  return slots.filter((s) => /^P[1-9]\d*$/.test(s?.slot ?? '')).map((s) => column(s.slot, s));
 }
 
 /** Shown at open: Setup.lss ShowMeasure, else whether any slot is defined. */
@@ -261,6 +305,7 @@ export function initialShown(defs, columns) {
 /** "P1:mean(Ia)", "P5:skew(Ia,C2)", "P9:- - -". display(written) gives a written source's shown name. */
 export function headText(col, display = (w) => w) {
   if (col.kind === 'empty') return `${col.slot}:- - -`;
+  if (col.kind === 'calc') return `${col.slot}:${calcText(col.calc)}`;
   const label = `${col.slot}:${col.mnemonic}`;
   if (col.kind === 'pair') return `${label}(${[col.source, col.source2].map((w) => w ? display(w) : '—').join(',')})`;
   return col.source ? `${label}(${display(col.source)})` : label;
@@ -288,15 +333,18 @@ export function rangeKey({ source, unit, window, segment = 'all', gate = null, r
  * Resolve a source without depending on a plot window. ctx: {names(), sourceOf(n), header(src), failed(src), unitOf(n),
  * revision(src)}; header(src) is the parsed TRC header, undefined while read, null if unreadable.
  */
-export function sourceInput(written, ctx) {
+export function sourceInput(written, ctx, headerOnly = false) {
   if (written == null) return { status: 'no-source' };
   const name = resolveSource(written, ctx.names());
   if (!name) return { status: 'missing-source', vars: { name: written } };
   const src = ctx.sourceOf(name);
+  if (headerOnly && isFcName(src)) return { name, status: 'no-header' };
   const h = ctx.failed?.(src) ? null : ctx.header(src);
   if (h === null) return { name, status: 'read-failed', vars: { name } };
+  if (headerOnly && h) return { name, header: h, segmentCount: 1 };
+  if (!h) return { name, status: 'waiting', vars: { name } };
   const unit = ctx.unitOf(name);
-  if (!h || typeof unit !== 'string') return { name, status: 'waiting', vars: { name } };
+  if (typeof unit !== 'string') return { name, status: 'waiting', vars: { name } };
   const vUnit = typeof h.vUnit === 'string' ? h.vUnit.trim() : '';
   return { name, src, h, unit, vUnit, segmentCount: Math.max(1, h.segmentCount | 0),
     revision: ctx.revision?.(src), fcOp: ctx.fcOp?.(src) };
@@ -322,6 +370,8 @@ export const menuState = (col, ctx, busy = null) => eventMenuState(col,
 
 export function columnInput(col, ctx) {
   if (col.kind === 'empty') return { status: null };
+  if (col.kind === 'calc') return {};
+  if (col.kind === 'header') return sourceInput(col.source, ctx, true);
   if (col.kind === 'other') return { status: 'not-computed' };
   if (col.source == null) return { status: 'no-source' };
   const thd = col.kind === 'thd' ? col.thd : null;
@@ -338,7 +388,7 @@ export function columnInput(col, ctx) {
     if (a.status || b.status) return a.status ? a : b;
     const input = pairInput(col, a, b, ctx.profile ?? 'hdo');
     for (const job of input.jobs ?? []) job.key = rangeKey(job.range) + '|' + job.tag;
-    return input;
+    return { ...input, header: h, secondHeader: two.h };
   }
   const hu = horizontalUnit(unit);
   if (col.param === 'area' && /^dB/i.test(vUnit)) return { name, status: 'unit', vars: { unit: vUnit } };
@@ -353,7 +403,7 @@ export function columnInput(col, ctx) {
   const { window } = ranged;
   const key = rangeKey({ source: src, unit, window, segment, revision, thd });
   const spec = { source: src, edges: false, window, ...(segment !== 'all' && { range: { segment } }), ...(thd && { thd }) };
-  const input = { name, unit, vUnit, segmentCount, segment, last: segment === 'all' ? segmentCount - 1 : segment, key, spec };
+  const input = { name, header: h, unit, vUnit, segmentCount, segment, last: segment === 'all' ? segmentCount - 1 : segment, key, spec };
   if (!histogram) return input;
   return { ...input, key: key + '|hist', stable: window === null || range.mode === 'fixed', savedHistogram: !fcOp,
     spec: { ...spec, histogram: true } };
@@ -371,17 +421,24 @@ export function measureSource(h, window, read) {
   if (!h) return null;
   // An empty TRC need not declare a sample interval or a usable segment grid.
   if (h.count === 0) return { count: 0, dt: 1, t0: 0, hUnit: h.hUnit, vUnit: h.vUnit, segments: [], read };
-  const table = segmentTable(h), desc = h.header ?? {}, n = table.P, segments = [];
+  const count = Math.max(1, h.segmentCount | 0);
+  const segments = Array.from({ length: count }, (_, s) => measurePart(h, window, s));
+  return { count: h.count, dt: h.dt, t0: h.t0, hUnit: h.hUnit, vUnit: h.vUnit, segments, read };
+}
+
+/** The bounds of one segment, shared by the runner and the THD suggestion. */
+export function measurePart(h, window, segment = null) {
+  const count = Math.max(1, h.segmentCount | 0), s = segment ?? count - 1;
+  if (s < 0 || s >= count || !h.count) return null;
+  const desc = h.header ?? {}, n = count > 1 ? h.pointsPerSegment : h.count;
   const v0 = Math.min(n, Math.max(0, desc.FIRST_VALID_PNT ?? 0)); // per segment, as blockPlan
   const v1 = Math.max(v0, Math.min(n, (desc.LAST_VALID_PNT ?? n - 1) + 1));
-  for (let s = 0; s < table.S; s++) {
-    const t0 = table.starts[s], base = s * n; // t0: time of stored index `base`
-    const [start, end] = window ? windowSampleBounds(t0, h.dt, window) : [0, n];
-    const lo = Math.min(v1, Math.max(v0, start));
-    const hi = Math.max(lo, Math.min(v1, end));
-    segments.push({ first: base + lo, base, count: hi - lo, t0 });
-  }
-  return { count: h.count, dt: h.dt, t0: h.t0, hUnit: h.hUnit, vUnit: h.vUnit, segments, read };
+  const offset = count > 1 ? h.segments?.[s]?.triggerOffset : h.t0;
+  const t0 = Number.isFinite(offset) ? offset : h.t0, base = s * n;
+  const [start, end] = window ? windowSampleBounds(t0, h.dt, window) : [0, n];
+  const lo = Math.min(v1, Math.max(v0, start));
+  const hi = Math.max(lo, Math.min(v1, end));
+  return { first: base + lo, base, count: hi - lo, t0 };
 }
 
 /** read(first, n, {signal}) of a trace: through its TraceData when loaded, else from the file (#49). */
@@ -516,6 +573,7 @@ export function stepPower(perDiv) {
 
 /** Unit of a parameter's value; null for a count. */
 export function paramUnit(param, vUnit = '', hUnit) {
+  if (param === 'dur' || param === 'dtrig') return 's';
   if (param === 'thd') return '%';
   if (param === 'numPoints') return null;
   const h = horizontalUnit(hUnit);
@@ -707,7 +765,7 @@ function statusCode(input, view, s) {
     return { code: 'failed', vars: { detail: err.message ?? String(err) } };
   }
   if (!s) return { code: 'computing' };
-  return { code: s.status };
+  return { code: s.status, vars: s.vars };
 }
 
 function statusOf(code, vars, tx, warnings = [], thd = false) {
@@ -715,6 +773,9 @@ function statusOf(code, vars, tx, warnings = [], thd = false) {
   const icon = code === 'ok' ? 'ok' : code === 'computing' || code === 'waiting' ? 'busy' : code === 'not-computed' ? 'off' : 'warn';
   const text = code === 'range-unit' && vars?.unit === '' ? tx('measure.status.range-unitless')
     : code === 'unit' && vars?.unit === '' ? tx('measure.thd.status.time-axis')
+    : code === 'calc-unit-mismatch' ? tx('measure.status.calc-unit-mismatch', {
+      a: vars?.a || tx('measure.calc.noUnit'), b: vars?.b || tx('measure.calc.noUnit'),
+    })
     : thd && THD_STATUS.has(code) ? tx(`measure.thd.status.${code}`)
     : MEASURE_STATUS.has(code) ? tx(`measure.status.${code}`, vars)
     : code === 'thd-warning' ? ''
@@ -728,6 +789,7 @@ function statusOf(code, vars, tx, warnings = [], thd = false) {
 }
 
 export function settingsText(c, tx = translator()) {
+  if (c.kind === 'calc' || c.kind === 'header') return '';
   const si = (v, u) => formatSI(v, u, { digits: 4, trim: true }), out = [];
   if (c.kind === 'thd' && c.thd) {
     out.push(si(c.thd.frequency, 'Hz'));
@@ -742,13 +804,28 @@ export function settingsText(c, tx = translator()) {
   return out.join(', ');
 }
 
+function summaryKind(c, input, view, profile) {
+  if (c.kind === 'edge') return 'edge';
+  const cyclic = view.pending && view.result ? Boolean(view.result.segments?.[0] && 'cyclic' in view.result.segments[0])
+    : cycleRule(c, input, profile);
+  return cyclic && CYCLE_PARAMS.has(c.param) ? 'cyclic' : 'scalar';
+}
+
+function resultSummary(c, input, view, profile, kind, summaryOf, pairSummaryOf, histogramSummaryOf) {
+  if (!view.result || input.status || c.kind === 'other') return null;
+  if (c.kind === 'pair') return pairSummaryOf(c, view.input ?? input, ...view.result, view.profile ?? profile);
+  if (c.kind === 'histogram') return histogramSummaryOf(view.result, c.param, c.args, input.segmentCount, input.last);
+  return summaryOf(kind, view.result, c.param, input.segmentCount ?? 1, input.last);
+}
+
 /**
  * The table's texts for one frame: {label, about, statusNote, stats, columns: [{slot, head,
  * empty, stale, cells: {value, mean, min, max, sdev, num} | null, status: {code, icon, text} | null}]}.
  */
 export function buildMeasureModel({ columns, inputs = [], views = [], defs = null, profile = 'hdo', t, display = (w) => w,
   stats = true, level = 50, histo = false, perDivOf = () => null, total = columns.length, summaryOf = summarizeKind,
-  pairSummaryOf = pairSummary, histogramSummaryOf = histogramSummary, busy = null, flash = '' }) {
+  pairSummaryOf = pairSummary, histogramSummaryOf = histogramSummary, headerSummaryOf = headerSummary,
+  calcs = new Map(), busy = null, flash = '' }) {
   const tx = translator(t);
   const settingsList = [];
   const out = columns.map((c, i) => {
@@ -760,34 +837,34 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
     const input = inputs[i] ?? { status: 'waiting', vars: { name: c.source ?? '—' } };
     const view = views[i] ?? { result: null, error: null, pending: false };
     // A stale range keeps the same values and histogram it displayed before the rules change.
-    const cyclic = view.pending && view.result ? Boolean(view.result.segments?.[0] && 'cyclic' in view.result.segments[0])
-      : cycleRule(c, input, profile);
-    const kind = c.kind === 'edge' ? 'edge' : cyclic && CYCLE_PARAMS.has(c.param) ? 'cyclic' : 'scalar';
-    let s = null;
-    if (view.result && !input.status && c.kind !== 'other') {
-      if (c.kind === 'pair') s = pairSummaryOf(c, view.input ?? input, ...view.result, view.profile ?? profile);
-      else if (c.kind === 'histogram') s = histogramSummaryOf(view.result, c.param, c.args, input.segmentCount, input.last);
-      else s = summaryOf(kind, view.result, c.param, input.segmentCount ?? 1, input.last);
-    }
-    const fmt = s ? formatter(c.param, input, perDivOf(input.name)) : null;
+    const kind = summaryKind(c, input, view, profile);
+    const derived = c.kind === 'calc' || c.kind === 'header';
+    const calc = c.kind === 'calc' ? calcs.get(c.slot) : null;
+    const s = c.kind === 'calc' ? (calc?.state === 'ok' ? calc : null)
+      : c.kind === 'header' ? (!input.status ? headerSummaryOf(input.header, c.param) : null)
+      : resultSummary(c, input, view, profile, kind, summaryOf, pairSummaryOf, histogramSummaryOf);
+    const fmt = !s ? null : derived ? (v) => formatSI(v, calc?.unit ?? 's', { digits: 4 })
+      : formatter(c.param, input, perDivOf(input.name));
     const text = (v) => (fmt && typeof v === 'number' && Number.isFinite(v) ? fmt(v) : NONE);
     const cells = {
       value: text(s?.value), mean: text(s?.mean), min: text(s?.min), max: text(s?.max),
-      sdev: s && s.count > 1 ? text(s.sdev) : NONE, num: s ? String(s.count) : NONE,
+      sdev: s && s.count > 1 ? text(s.sdev) : NONE, num: s && (!derived || s.count) ? String(s.count) : NONE,
     };
-    const { code, vars } = statusCode(input, view, s);
-    const status = statusOf(code, vars, tx, view.pending ? undefined : s?.warnings, c.kind === 'thd');
+    const pending = c.kind === 'calc' ? !calc || calc.state === 'pending' || calc.stale : view.pending;
+    const { code, vars } = c.kind === 'calc' ? (pending ? { code: 'computing' } : { code: calc.status, vars: calc.vars })
+      : statusCode(input, view, s);
+    const status = statusOf(code, vars, tx, pending ? undefined : s?.warnings, c.kind === 'thd');
     const say = status.icon === 'busy' ? null : cells.value === NONE ? status.text
       : status.icon === 'ok' ? cells.value : `${cells.value}, ${status.text}`;
     let histicon = null;
-    if (histo && c.kind !== 'pair' && c.kind !== 'histogram') {
+    if (histo && !derived && c.kind !== 'pair' && c.kind !== 'histogram') {
       const name = kind === 'cyclic' ? (c.param === 'rms' ? 'cyclicRms' : 'cyclicSdev') : c.param;
       const h = view.result?.histicons?.[name];
       histicon = h && fmt ? { d: histiconPath(h.counts),
         label: tx('measure.histicon', { slot: c.slot, num: String(h.count), lo: fmt(h.lo), hi: fmt(h.hi) }) }
         : { d: '', label: tx('measure.histiconEmpty', { slot: c.slot }) };
     }
-    return { slot: c.slot, head, title, say, empty: false, stale: Boolean(view.pending && s), cells, status, histicon };
+    return { slot: c.slot, head, title, say, empty: false, stale: Boolean(pending && s), cells, status, histicon };
   });
 
   const shownCols = columns.filter((c) => c.kind !== 'empty');
@@ -812,6 +889,8 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   if (columns.some((c, i) => c.kind !== 'empty' && !Number.isInteger(c.segment) && inputs[i]?.segmentCount > 1)) {
     notes.push(tx(stats ? 'measure.segments' : 'measure.segmentsValue'));
   }
+  if (shownCols.some((c) => c.kind === 'header')) notes.push(tx('measure.headerNote'));
+  if (shownCols.some((c) => c.kind === 'calc')) notes.push(tx('measure.calcNote'));
   const guessed = shownCols.filter((c) => c.guess).map((c) => c.slot);
   if (guessed.length) notes.push(tx('measure.guess', { slots: guessed.join(', ') }));
   if (total > MAX_COLUMNS) notes.push(tx('measure.capped', { shown: columns.length, total }));
@@ -870,16 +949,24 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   const win = doc.defaultView;
   const defaultProfile = profile, level = levelPercent(defs), histo = defs?.histoOn === true;
   const imported = tableColumns(defs);
-  const state = createSlotState({ slots: imported.columns, history, onChange: slotsChanged });
+  const operands = new Map(operandColumns(defs).map((c) => [c.slot, c]));
+  const initial = imported.columns.map((c) => {
+    const record = operands.get(c.slot) ?? c;
+    operands.delete(c.slot);
+    return record;
+  }).concat([...operands.values()]);
+  const state = createSlotState({ slots: initial, history, onChange: slotsChanged });
   const tx = translator(t);
   const summaryOf = summaryCache(), pairSummaryOf = pairSummaryCache();
   const histogramSummaryOf = histogramSummaryCache(histogramSummary);
+  const headerSummaryOf = summaryCache((_, h, param) => headerSummary(h, param)).bind(null, 'header');
   const pairsShown = new Map();
   let menus = null, busy = null, flashText = '', flashTimer = null;
   const display = (w) => { const n = resolveSource(w, context.names()); return n ? context.sourceName(n) : w; };
   const perDivOf = (n) => (n ? context.perDivOf?.(n) ?? null : null);
   const jobs = createMeasureJobs({ runner, setTimer, clearTimer, onChange: () => paint() });
   let columns = [], inputs = [], signature = null, slotsDirty = false;
+  let computeRows = [], calcRows = [], inputBySlot = new Map(), calcMemo;
   let shown = false, stats = defs?.statsOn !== false, disposed = false, tipFor = null;
 
   const make = (tag, className, text) => {
@@ -978,7 +1065,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       return icon;
     });
     histicons = histo ? cols.map((c, i) => {
-      if (['empty', 'pair', 'histogram'].includes(c.kind)) return null;
+      if (['empty', 'pair', 'histogram', 'header', 'calc'].includes(c.kind)) return null;
       const ns = 'http://www.w3.org/2000/svg';
       const svg = doc.createElementNS(ns, 'svg'), path = doc.createElementNS(ns, 'path');
       svg.setAttribute('class', 'measure-histicon');
@@ -1180,21 +1267,84 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     }
   }
 
-  function paint() {
-    if (disposed || !shown || slotsDirty) return;
-    const views = columns.map((c, i) => {
+  function jobViews() {
+    return new Map(computeRows.map((c) => {
+      const slot = c.slot;
       const first = jobs.view(c.slot);
-      if (c.kind !== 'pair') return first;
+      if (c.kind !== 'pair') return [slot, first];
       const second = jobs.view(c.slot + PAIR_SLOT);
       const pending = first.pending || second.pending;
       const error = first.error ?? second.error;
       if (!pending && first.result && second.result) {
-        pairsShown.set(c.slot, { result: [first.result, second.result], input: inputs[i], profile });
+        pairsShown.set(slot, { result: [first.result, second.result], input: inputBySlot.get(slot), profile });
       } else if (!pending) pairsShown.delete(c.slot);
-      return { pending, error, ...pairsShown.get(c.slot) };
-    });
+      return [slot, { pending, error, ...pairsShown.get(slot) }];
+    }));
+  }
+
+  function calcResults(views) {
+    if (!calcRows.length) { calcMemo = null; return undefined; }
+    const deps = [profile], bySlot = new Map();
+    for (const c of calcRows) {
+      bySlot.set(c.slot, c);
+      const input = inputBySlot.get(c.slot), view = views.get(c.slot);
+      deps.push(c, input.status, input.header, input.secondHeader, input.unit, input.vUnit, input.last, view?.pending);
+      if (c.kind === 'pair') deps.push(view?.result?.[0], view?.result?.[1]);
+      else deps.push(view?.result);
+    }
+    if (calcMemo?.deps.length === deps.length && deps.every((d, i) => Object.is(d, calcMemo.deps[i]))) return calcMemo.results;
+    const operandOf = (slot) => {
+      const c = bySlot.get(slot), input = inputBySlot.get(slot), view = views.get(slot);
+      if (input?.status === 'waiting') return { state: 'pending' };
+      if (!c || input.status) return { state: 'none' };
+      const kind = summaryKind(c, input, view, profile);
+      const s = c.kind === 'header' ? headerSummaryOf(input.header, c.param)
+        : resultSummary(c, input, view, profile, kind, summaryOf, pairSummaryOf, histogramSummaryOf);
+      if (!Number.isFinite(s?.value)) return { state: view.pending ? 'pending' : 'none' };
+      const series = input.segmentCount > 1 && !Number.isInteger(c.segment);
+      const acq = (view.input ?? input).header;
+      let source = view.result, valueOf;
+      if (kind === 'cyclic') valueOf = (g) => cycleMeasurements(g).values?.[c.param];
+      if (c.kind === 'thd') valueOf = (g) => g.measurements?.thd?.value;
+      if (c.kind === 'edge') valueOf = (g) => g.edges?.parameters?.[c.param]?.value;
+      if (c.kind === 'histogram') valueOf = (g) => g.histogram && histogramParameter(c.param, g.histogram, c.args).value;
+      if (c.kind === 'pair') { source = s; valueOf = (g) => g.metric.value; }
+      const unit = c.kind === 'pair' ? (c.param === 'phase' ? '°' : 's')
+        : c.kind === 'histogram' ? (HISTOGRAM_PARAMS[c.param].count ? '' : horizontalUnit(input.unit))
+        : paramUnit(c.param, input.vUnit, input.unit) ?? '';
+      return { state: 'ok', value: s.value, unit, status: s.status, acq, stale: view.pending,
+        unpaired: series && c.kind === 'pair' && !sameAcquisition(acq, (view.input ?? input).secondHeader),
+        segments: series ? segmentValues(source, c.param, input.segmentCount, valueOf) : null };
+    };
+    const tokens = [];
+    let memoryLimited = false;
+    try {
+      const results = evaluateCalcs(calcRows, operandOf, {
+        keepSeries: false,
+        allocate(length) {
+          tokens.push(runner.reserve(length * Float64Array.BYTES_PER_ELEMENT));
+          return new Float64Array(length);
+        },
+        onError(error) {
+          if (error?.key !== BUDGET_KEY) throw error;
+          memoryLimited = true;
+          return { status: 'memory', vars: { bytes: decimalBytes(error.vars.bytes), available: decimalBytes(error.vars.available) } };
+        },
+      });
+      // A competing job can free memory without changing any operand.
+      calcMemo = memoryLimited ? null : { deps, results };
+      return results;
+    } finally {
+      for (const token of tokens) runner.release(token);
+    }
+  }
+
+  function paint() {
+    if (disposed || !shown || slotsDirty) return;
+    const bySlot = jobViews(), views = columns.map((c) => bySlot.get(c.slot));
     const model = buildMeasureModel({ columns, inputs, views, defs, profile, level, histo, stats, t, display, perDivOf,
-      total: Math.max(imported.total, columns.length), summaryOf, pairSummaryOf, histogramSummaryOf, busy, flash: flashText });
+      total: Math.max(imported.total, columns.length), summaryOf, pairSummaryOf, histogramSummaryOf, headerSummaryOf,
+      calcs: calcResults(bySlot), busy, flash: flashText });
     update(model);
     announcer.paint(model.columns);
   }
@@ -1222,8 +1372,12 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     const sig = columns.map((c) => c.slot + c.kind).join();
     if (sig !== signature) { signature = sig; build(columns); }
     const frameContext = { ...context, profile };
-    inputs = columns.map((c) => columnInput(c, frameContext));
-    jobs.sync(jobPlan(columns, inputs, { profile, level, histo }), { continuous: continuous && !slotsDirty });
+    computeRows = calcInputs(state.slots(), columns.filter((c) => c.kind !== 'empty'));
+    calcRows = calcInputs(computeRows, columns.filter((c) => c.kind === 'calc'));
+    const jobInputs = computeRows.map((c) => columnInput(c, frameContext));
+    inputBySlot = new Map(computeRows.map((c, i) => [c.slot, jobInputs[i]]));
+    inputs = columns.map((c) => inputBySlot.get(c.slot));
+    jobs.sync(jobPlan(computeRows, jobInputs, { profile, level, histo }), { continuous: continuous && !slotsDirty });
     slotsDirty = false;
     paint();
   }

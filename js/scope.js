@@ -41,8 +41,11 @@ import {
 import { mathDefs, measureDefs, profileForModel } from './lss-defs.js';
 import { timeSource } from './measure-pairs.js';
 import { createRunner } from './compute-jobs.js';
-import { MAX_COLUMNS, createMeasureTable, measureSource, traceReader } from './measure-table.js';
+import { MAX_COLUMNS, createMeasureTable, measureSource, resolveSource, traceReader } from './measure-table.js';
 import { openMeasureEditor, openMeasureSetup } from './measure-editor.js';
+import { suggestThdF0 } from './measure-suggest.js';
+import { isFcName } from './fc-model.js';
+import { createAbort } from './range-decode.js';
 import {
   isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane, legendRoom,
   axisCandidates, changedPaneKinds,
@@ -917,7 +920,7 @@ export function createScopeView(container, o) {
       const available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
       try {
         const h = await readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
-          available, { name });
+          available, { name, headerOnly: true });
         if (!disposed) settleUnit(name, h.hUnit, recordWindow(h));
       } catch {
         // load() says what is wrong with it
@@ -928,12 +931,14 @@ export function createScopeView(container, o) {
   // Measure table (js/measure-table.js): TRC headers of the traces it measures, read without loading
   // their samples (#49): name -> parsed header, a promise while it is read, or null (unreadable).
   const headers = nameMap();
+  const suggestStops = new Set();
   function measureHeader(name) {
     if (state.data[name]) return state.data[name].header;
     if (!Object.hasOwn(entryOf, name)) return null;
     if (!Object.hasOwn(headers, name)) {
       const e = entryOf[name], available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
-      headers[name] = readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)), available, { name })
+      headers[name] = readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
+        available, { name, headerOnly: true })
         .then((h) => { headers[name] = h; if (!disposed) { settleUnit(name, h.hUnit, recordWindow(h)); schedule(); } },
           () => { headers[name] = null; if (!disposed) schedule(); });
     }
@@ -1797,6 +1802,11 @@ export function createScopeView(container, o) {
     const record = measures.slot(slot);
     editor = openMeasureEditor({
       container, anchor: button.getBoundingClientRect(), anchorElement: button, t, slot, record,
+      operands: measures.slots(), display: (w) => {
+        const n = resolveSource(w, names);
+        return n ? measureName(n) : w;
+      },
+      suggestF0,
       sources: names.map((n) => {
         const label = measureName(n);
         return { name: n, label: label === n ? n : `${n} (${label})` };
@@ -2417,12 +2427,35 @@ export function createScopeView(container, o) {
   const mathOps = new Map(mathDefs(o.lss).map(({ name, op }) => [name.toLowerCase(), op]));
   const mathOp = (n) => mathOps.get(n.toLowerCase());
   // Compute slots only while shown, reading headers and blocks without a TraceStore load.
+  const measureRunner = createRunner({ concurrency: 1, readSource: (src, { job }) => {
+    const h = measureHeader(src);
+    return h ? measureSource(h, job.spec.window, traceReader(h, { data: state.data[src], source: o.doc.source, entry: entryOf[src] })) : null;
+  } });
+  async function suggestF0(name, { window, segment, auto, signal, onProgress } = {}) {
+    if (disposed || signal?.aborted) return { status: 'aborted' };
+    if (!names.includes(name)) return { status: 'unavailable' };
+    const src = sourceOf(name);
+    if (isFcName(src) || measureHeader(src) === null) return { status: 'unavailable' };
+    const own = createAbort();
+    const combined = { get aborted() { return own.signal.aborted || Boolean(signal?.aborted); } };
+    suggestStops.add(own);
+    try {
+      await headers[src];
+      if (combined.aborted) return { status: 'aborted' };
+      if (!names.includes(name) || sourceOf(name) !== src) return { status: 'unavailable' };
+      const h = measureHeader(src), range = window === undefined ? windowOf(name) : window;
+      if (!h || (window === undefined && !range)) return { status: 'unavailable' };
+      return await suggestThdF0({ h, window: range, segment, auto, signal: combined, onProgress,
+        reserve: measureRunner.reserve, release: measureRunner.release,
+        read: traceReader(h, { data: state.data[src], source: o.doc.source, entry: entryOf[src] }) });
+    } finally {
+      suggestStops.delete(own);
+      if (!disposed) schedule(); // CALC can retry its reservation after the suggestion releases memory.
+    }
+  }
   const measures = createMeasureTable(container.querySelector('.scope-measure'), {
     t, defs: measureDefs(o.lss), profile: profileForModel(o.lss),
-    runner: createRunner({ concurrency: 1, readSource: (src, { job }) => {
-      const h = measureHeader(src);
-      return h ? measureSource(h, job.spec.window, traceReader(h, { data: state.data[src], source: o.doc.source, entry: entryOf[src] })) : null;
-    } }),
+    runner: measureRunner,
     context: {
       names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: () => 0, mathOp,
       failed: (src) => Boolean(state.failed[src]),
@@ -2545,6 +2578,7 @@ export function createScopeView(container, o) {
       view: measures.view,
       serialize: measures.serialize,
       load: measures.load,
+      suggestF0,
     },
     /** Time window of pane p (its first visible trace's), or null. */
     paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
@@ -2769,6 +2803,7 @@ export function createScopeView(container, o) {
       stopPixelRatio();
       glCanvas.removeEventListener('webglcontextlost', contextLost);
       glCanvas.removeEventListener('webglcontextrestored', contextRestored);
+      for (const stop of suggestStops) stop.abort();
       measures.dispose();
       store.dispose();
       xyz.dispose();

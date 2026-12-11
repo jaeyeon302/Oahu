@@ -1541,3 +1541,57 @@ test('Measurement header menu dispatches only enabled actions and keeps Edit ava
   assert.equal(invoked[1], 'P1');
   table.dispose();
 });
+
+test('Header values skip jobs and CALC starts hidden and capped operand jobs only on demand', async () => {
+  const { host, descendants } = measureHost();
+  const runner = fakeRunner();
+  const { setTimer, clearTimer } = fakeTimers();
+  const acq = { count: 30, segmentCount: 3, hUnit: 's', vUnit: 'V',
+    segments: [0, 1e-3, 2e-3].map((triggerTime) => ({ triggerTime })), header: { ACQ_DURATION: Math.fround(1e-3) } };
+  const { ctx } = fakeCtx({ names: ['C1', 'C2', 'C3'], headers: { C1: acq, C2: acq, C3: { ...acq } } });
+  const defs = measureDefs(setup([
+    ...slotLines(1, { ParamEngine: '"dur"', Source1: '"C1"' }),
+    ...slotLines(2, { ParamEngine: '"max"', Source1: '"C2"', View: 'False' }),
+    ...slotLines(70, { ParamEngine: '"max"', Source1: '"C3"' }),
+  ]));
+  const reservations = [], active = new Set(), submitted = new Map();
+  const submit = runner.submit;
+  runner.submit = (job) => { submitted.set(job.spec.source, job.id); return submit(job); };
+  runner.reserve = (bytes) => { const token = {}; active.add(token); reservations.push(bytes); return token; };
+  runner.release = (token) => assert.ok(active.delete(token));
+  const table = createMeasureTable(host, { defs, runner, setTimer, clearTimer, history: createHistory(),
+    context: { ...ctx, sourceName: (n) => n } });
+  const cell = (r, i) => descendants(host).find((n) => n.dataset.row === r).children[i].textContent;
+  table.sync();
+  assert.equal(submitted.size, 0);
+  assert.equal(cell('value', 1), u('1.000 ms'));
+  table.edit('P3', { param: 'calc', calc: { op: 'add', a: 'P2', b: 'P70' } });
+  table.edit('P4', { param: 'calc', calc: { op: 'sub', a: 'P3', b: 'P70' } });
+  table.sync();
+  assert.deepEqual([...submitted.keys()], ['C2', 'C3']);
+  assert.equal(table.headerOf('P2').textContent, 'P2:- - -');
+  assert.equal(table.headerOf('P70'), null);
+  assert.equal(cell('value', 3), '---');
+  const settle = (source, step) => runner.resolve(submitted.get(source), { segments: [1, 2, 3].map((i) => ({
+    segment: i - 1, measurements: { values: { max: step * i } },
+  })) });
+  settle('C2', 1);
+  settle('C3', 10);
+  await tick();
+  assert.deepEqual([cell('value', 3), cell('mean', 3), cell('num', 3), cell('value', 4)],
+    [u('33.00 V'), u('22.00 V'), '3', u('3.000 V')]);
+  assert.deepEqual(reservations, [24]);
+  assert.equal(active.size, 0);
+  table.sync();
+  table.sync();
+  assert.deepEqual(reservations, [24]); // unchanged operands reuse the CALC result
+  const before = table.clearSources(['C3']);
+  table.sync();
+  assert.equal(cell('value', 3), '---');
+  table.restoreSlots(before);
+  table.sync();
+  settle('C3', 10);
+  await tick();
+  assert.equal(cell('value', 3), u('33.00 V'));
+  table.dispose();
+});
