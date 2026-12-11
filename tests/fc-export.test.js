@@ -136,6 +136,8 @@ test('Fc DAT and MAT abort the shared read of a tile while it is still computing
     const started = new Promise((resolve) => { onRead = resolve; });
     const holding = new Promise((resolve) => { giveSamples = resolve; });
     const data = trace(source, invert, { tiled: true, computeTile(_tile, ctl) { onRead(ctl); return holding; } });
+    let held = 0;
+    data.reserveRawRead = () => { held++; return () => { held--; }; };
     try {
       const parts = traceParts(data);
       const iterable = output === 'dat' ? datChunks(data, { parts, signal }) : matDataParts([{ trace: data, parts }], { signal });
@@ -144,9 +146,11 @@ test('Fc DAT and MAT abort the shared read of a tile while it is still computing
       signal.aborted = true;
       for (const mark of markers) mark();
       assert.equal(tile.aborted, true);
+      assert.equal(held, 1);
       giveSamples(source.slice(0, 3));
       await assert.rejects(() => done, /aborted/);
       assert.equal(markers.size, 0);
+      assert.equal(held, 0);
     } finally {
       giveSamples(source.slice(0, 3));
       data.dispose();
