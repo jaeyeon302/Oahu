@@ -1,5 +1,6 @@
 // The scope keeps source ownership. Only bounded copies leave it.
 import { describeFcSource, fcSourceReader } from './fc-range.js';
+import { isStreamFc } from './fc-model.js';
 import { checkAborted, createAbort } from './range-decode.js';
 
 export const FC_WORKER_ERROR = 'fc.worker';
@@ -52,7 +53,8 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
   }
 
   function openRange({ definition, sources, range, revision }) {
-    if (definition.op !== 'eres' || definition.sources.length !== 1) {
+    const persistent = isStreamFc(definition.op);
+    if ((!persistent && definition.op !== 'eres') || definition.sources.length !== 1) {
       throw new RangeError('Unsupported Fc compute range');
     }
     definition = { ...definition, sources: [...definition.sources], params: { ...definition.params } };
@@ -61,16 +63,24 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
     if (!descriptor) throw new Error('Fc source samples are unavailable');
     const reader = fcSourceReader(source, descriptor);
     const active = new Set();
-    const { block, tileSize, meta, ArrayType, eresRead } = range;
-    const options = { block, tileSize, float32: ArrayType === Float32Array };
+    const { block, tileSize, meta, ArrayType, fields, format, checkpointBytes, eresRead } = range;
+    const options = { block, tileSize, float32: ArrayType === Float32Array,
+      ...(persistent && { count: meta.count, t0: meta.t0, checkpointBytes }) };
     const sourceType = [null, Int8Array, Int16Array, null, Float32Array][descriptor.sampleBytes];
     let closed = false;
+    let rangeLink, rangeId;
 
     function start(type, tile, signal, workPool) {
       checkAborted(signal);
       if (closed) throw failure();
+      const opening = persistent && !rangeLink && type === 'pass';
+      if (persistent && !opening && (!rangeLink || rangeLink !== connection)) throw failure();
       const link = connect();
       const id = { task: ++nextTask, generation, name: definition.name, revision };
+      if (opening) {
+        rangeLink = link;
+        rangeId = id.task;
+      }
       const controller = createAbort();
       const context = { signal: controller.signal, workPool, hold: new Map() };
       let wake, packet, pendingRead, problem, shutdown;
@@ -98,14 +108,18 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
       };
       const onAbort = () => cancel();
       const read = ({ id, first: sourceFirst, count }) => {
-        const expected = eresRead(first, Math.min(end, (Math.floor(first / tileSize) + 1) * tileSize));
-        if (pendingRead || packet || blockLength || id !== nextRead++ ||
-            !expected || sourceFirst !== expected.first || count !== expected.count) {
+        const expected = eresRead?.(first, Math.min(end, (Math.floor(first / tileSize) + 1) * tileSize));
+        const valid = persistent ? unsigned(sourceFirst) && unsigned(count) &&
+          count > 0 && count <= block + 1 && sourceFirst <= descriptor.count - count
+          : expected && sourceFirst === expected.first && count === expected.count;
+        if (pendingRead || packet || blockLength || id !== nextRead++ || !valid) {
           link.crash();
           return;
         }
-        if (type === 'tile') first += expected.length;
-        else blockLength = expected.length;
+        if (!persistent) {
+          if (type === 'tile') first += expected.length;
+          else blockLength = expected.length;
+        }
         pendingRead = Promise.resolve().then(async () => {
           checkAborted(context.signal);
           const { values } = await reader.read(sourceFirst, count, context);
@@ -128,38 +142,44 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
       };
       const validOutput = (values) => values instanceof ArrayType && values.byteOffset === 0 &&
         values.byteLength === values.buffer.byteLength && values.length > 0;
+      const validData = (message, length) => fields.every((key) =>
+        validOutput(message[key]) && message[key].length === length);
       const receive = (message) => {
         if (message.type === 'error') {
           const error = message.error;
           finish(Object.assign(new Error(error?.message), error));
         } else if (message.type === 'done') {
           const valid = type === 'tile'
-            ? message.tile === tile && validOutput(message.values) &&
-              message.values.length === Math.min(tileSize, meta.count - tile * tileSize)
+            ? message.tile === tile && validData(message, end - tile * tileSize)
             : !packet;
           if (controller.signal.aborted) finish();
-          else if (pendingRead || first !== end || !valid) link.crash();
+          else if (pendingRead || ((!persistent || type === 'pass') && first !== end) || !valid) link.crash();
           else {
             packet = message;
             finish();
           }
         } else if (!controller.signal.aborted) {
           if (message.type === 'read') read(message);
-          else if (message.type === 'block' && type === 'pass' && !packet && !pendingRead &&
-              message.id === first && message.first === first && validOutput(message.values) &&
-              message.values.length === blockLength) {
-            first += blockLength;
+          else {
+            const length = message[fields[0]]?.length;
+            const expected = persistent ? Math.min(block, end - first, tileSize - first % tileSize) : blockLength;
+            if (message.type !== 'block' || type !== 'pass' || packet || pendingRead ||
+                message.id !== first || message.first !== first || length > expected || !validData(message, length)) {
+              link.crash();
+              return;
+            }
+            first += length;
             blockLength = 0;
             packet = message;
             notify();
-          } else link.crash();
+          }
         }
       };
       const task = { id, link, controller, cancel, finish, receive, terminal: false };
       tasks.set(id.task, task);
       active.add(task);
       signal?.addEventListener?.('abort', onAbort);
-      post('open', { definition, source: descriptor, options });
+      post('open', { range: rangeId, ...((!persistent || opening) && { definition, source: descriptor, options }) });
       if (!task.terminal) post(type, { tile });
       return {
         async next() {
@@ -192,14 +212,16 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
       };
     }
 
+    const unpack = (message) => Object.fromEntries(fields.map((field) => [field, message[field]]));
     return {
+      needsRebuild: () => persistent && rangeLink != null && rangeLink !== connection,
       async *firstPass(_checkpoints, signal, workPool) {
         const task = start('pass', undefined, signal, workPool);
         try {
           for (;;) {
             const message = await task.next();
             if (message.type === 'done') return;
-            yield { first: message.first, data: { values: message.values } };
+            yield { first: message.first, data: unpack(message) };
             task.ack(message);
           }
         } finally {
@@ -210,7 +232,8 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
         if (!unsigned(tile) || tile >= Math.ceil(meta.count / tileSize)) throw new RangeError('Invalid Fc tile');
         const task = start('tile', tile, signal, workPool);
         try {
-          return (await task.next()).values;
+          const data = unpack(await task.next());
+          return format === 'real' ? data.values : data;
         } finally {
           await task.stop();
         }
@@ -218,6 +241,13 @@ export function createFcComputeClient(port, { generation = ++lastGeneration } = 
       dispose() {
         closed = true;
         for (const task of active) task.cancel('close');
+        if (rangeLink && connection === rangeLink) {
+          try {
+            rangeLink.port.postMessage({ type: 'closeRange', range: rangeId, generation, name: definition.name, revision });
+          } catch {
+            rangeLink.crash();
+          }
+        }
       },
     };
   }

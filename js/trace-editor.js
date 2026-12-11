@@ -40,11 +40,9 @@ const SI = { p: 1e-12, n: 1e-9, u: 1e-6, 'µ': 1e-6, m: 1e-3, k: 1e3, K: 1e3, M:
 
 /** Parse "0.5", "-9.9", "500m", "2.5 k", "1e-3" -> number; NaN when not a number. */
 export function parseNumber(text) {
-  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([pnuµmkKMG]?)\s*$/i.exec(String(text));
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([pnuµmkKMG]?)\s*$/.exec(String(text));
   if (!m) return NaN;
-  // "m" is milli and "M" mega: only the exponent marker is case-insensitive.
-  const prefix = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?\s*([pnuµmkKMG]?)/.exec(String(text))[1];
-  return Number(m[1]) * (prefix ? SI[prefix] : 1);
+  return Number(m[1]) * (m[2] ? SI[m[2]] : 1);
 }
 
 /** A time in seconds: parseNumber, also with the unit written out ("20ms", "500 us", "1e-3 s"). */

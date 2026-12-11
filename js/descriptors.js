@@ -278,7 +278,7 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
   visible = null, progress = {}, failed = {}, windows = {}, sources = {}, hUnits = {}, summaries = {}, status = {},
-  eres = new Set(),
+  eres = new Set(), summaryFirst = new Set(), descriptions = {},
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -307,7 +307,7 @@ export function buildDescriptorModel({
     const userAlias = own(aliases, name);
     const summary = own(summaries, name);
     const label = typeof userAlias === 'string' && userAlias.trim() ? userAlias : lt?.alias || lt?.label;
-    const alias = eres.has(name) && label ? `${summary} · ${label}` : label || summary || '';
+    const alias = (eres.has(name) || summaryFirst.has(name)) && label ? `${summary} · ${label}` : label || summary || '';
     // Channels: V/div and offset as set on the scope (Setup.lss VerScale / VerOffset, which the
     // host also uses for the initial frame; the frame wins so a rescale in Oahu shows here).
     // Other traces: the frame's V/div (math zoom included) and the shown time/div.
@@ -347,6 +347,7 @@ export function buildDescriptorModel({
       progress: loading,
       failed: loading === null && own(failed, name) === true,
       ...(own(status, name) && { status: own(status, name) }),
+      ...(own(descriptions, name) && { description: own(descriptions, name) }),
     };
   });
 
@@ -833,6 +834,8 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     item.badge.hidden = !status;
     item.badge.classList.toggle('is-error', status?.level === 'error');
     setAttr(item.button, 'aria-label', status ? `${label}. ${status.text}` : label);
+    if (trace.description) setAttr(item.button, 'aria-description', trace.description);
+    else item.button.removeAttribute('aria-description');
     // The tooltip starts with the full name: a long one is cut with "…" in the box.
     const alias = plain(trace.header[1]);
     setAttr(item.button, 'title', `${alias ? `${trace.header[0]} ${alias}\n` : ''}${tx('descriptors.traceHint')}${status ? `\n${status.text}` : ''}`);

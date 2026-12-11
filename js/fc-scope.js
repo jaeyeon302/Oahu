@@ -1,5 +1,5 @@
 // Function trace validation, reservations and compute lifecycle. The scope owns display state.
-import { dependencyOrder, dependents, FC_OPERATORS, inspectFcDefinition, isFcName, nextFcName } from './fc-model.js';
+import { dependencyOrder, dependents, FC_OPERATORS, inspectFcDefinition, isFcName, isStreamFc, isSweepFc, nextFcName } from './fc-model.js';
 import { createFcTrace } from './fc-trace.js';
 import { traceMeta } from './fc-range.js';
 import { BUDGET_KEY } from './compute-jobs.js';
@@ -14,10 +14,16 @@ export const FC_EDITOR_OPS = [
   { group: 'functions', ops: ['absolute', 'invert', 'reciprocal', 'square', 'sqrt', 'exp', 'exp10', 'ln', 'log10'] },
   { group: 'scale', ops: ['rescale', 'deskew'] },
   { group: 'samples', ops: ['segment', 'sparse'] },
-  { group: 'filters', ops: ['eres'] },
+  { group: 'calculus', ops: ['derivative', 'integral'] },
+  { group: 'filters', ops: ['eres', 'fir', 'iir'] },
+  { group: 'savedSegments', ops: ['average', 'envelope'] },
 ];
 const editorOps = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
 const issue = (key, vars = {}) => ({ key, vars });
+
+export function defaultFunctionOperator(op, previous = 'sum') {
+  return editorOps.has(op) ? op : previous;
+}
 
 export function sortFcNames(list) {
   return [...new Set(list)].filter(isFcName).sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
@@ -152,10 +158,11 @@ export function createFcRuns(host) {
         },
         onProgress: (done, total) => { if (current()) host.onProgress(name, total ? done / total : 1); },
         onTileWorkReleased: host.onWorkReleased,
+        onStorageReleased: host.onReleased,
         onUpdate: () => { if (current()) host.onUpdate?.(); },
         onReadError(error) {
           if (!current()) return;
-          if (def.op === 'eres') {
+          if (def.op === 'eres' || isStreamFc(def.op)) {
             run.tileError = error?.key === FC_WORKER_ERROR
               ? issue(FC_WORKER_ERROR, { name }) : issue('fc.read-result', { name });
             host.onTileError?.(name, run.tileError);
@@ -182,7 +189,7 @@ export function createFcRuns(host) {
     }).finally(() => {
       run.busy = false;
       resolvePlanned(null);
-      if (!current() && run.reserved) host.onReleased?.();
+      if (run.reserved && (!current() || (!run.result && run.error?.key !== 'fc.memory'))) host.onReleased?.();
       else if (run.result && current()) host.onWorkReleased?.();
     });
     run.done = done;
@@ -216,6 +223,28 @@ export function createFcRuns(host) {
     return [...again];
   }
 
+  function dropLostRanges(name) {
+    const defs = host.defs();
+    const zooms = host.zooms();
+    const pending = [name];
+    const checked = new Set();
+    const lost = new Set();
+    while (pending.length) {
+      const next = pending.pop();
+      if (checked.has(next)) continue;
+      checked.add(next);
+      if (runs.get(next)?.result?.needsRebuild?.()) lost.add(next);
+      for (const source of defs[next]?.sources ?? []) pending.push(fcSource(source, zooms));
+    }
+    if (!lost.size) return false;
+    const ordered = dependencyOrder(defs, zooms);
+    for (const { name, sources } of ordered) {
+      if (sources.some((source) => lost.has(fcSource(source, zooms)))) lost.add(name);
+    }
+    for (const { name } of ordered.reverse()) if (lost.has(name)) drop(name);
+    return true;
+  }
+
   return {
     start, ensure, drop, retryMemory,
     result: (name) => runs.get(name)?.result ?? null,
@@ -227,12 +256,14 @@ export function createFcRuns(host) {
     busy: (name) => runs.get(name)?.busy ?? false,
     revision: (name) => runs.get(name)?.revision ?? 0,
     retryWorker(name) {
+      if (dropLostRanges(name)) return true;
       let run = runs.get(name);
       while (run?.blockedOn) {
         name = run.blockedOn;
         run = runs.get(name);
       }
-      if (run?.error?.key === FC_WORKER_ERROR) {
+      if (run?.error?.key === FC_WORKER_ERROR ||
+          (run?.tileError?.key === FC_WORKER_ERROR && isStreamFc(host.defs()[name]?.op))) {
         for (const child of orderedFcDependents(host.defs(), name, host.zooms()).reverse()) drop(child);
         drop(name);
       } else if (run?.tileError) {
@@ -254,23 +285,49 @@ export function createFcRuns(host) {
   };
 }
 
+const equalList = (a, b, equal) => a.length === b.length && a.every((value, i) => equal(value, b[i]));
+const equalSection = (a, b) => equalList(a.a, b.a, Object.is) && equalList(a.b, b.b, Object.is);
+
 export function sameRecipe(a, b) {
   return a.op === b.op && a.sources.length === b.sources.length && a.sources.every((s, i) => s === b.sources[i]) &&
-    Object.entries(FC_OPERATORS[a.op].params).every(([key, { default: value }]) =>
-      (a.params?.[key] ?? value) === (b.params?.[key] ?? value));
+    Object.entries(FC_OPERATORS[a.op].params).every(([key, { default: value, type }]) => {
+      const left = a.params?.[key] ?? value;
+      const right = b.params?.[key] ?? value;
+      if (type === 'numbers') return equalList(left, right, Object.is);
+      if (type === 'sections') return equalList(left, right, equalSection);
+      return left === right;
+    });
+}
+
+function copyCoefficients(params, max) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return params;
+  const copy = { ...params };
+  for (const key of ['a', 'b']) if (Array.isArray(copy[key])) copy[key] = copy[key].slice(0, max + 1);
+  return copy;
 }
 
 function copyRequest(recipe) {
-  const sources = recipe?.sources;
-  const params = recipe?.params;
-  return { op: recipe?.op, sources: Array.isArray(sources) ? [...sources] : sources,
-    params: params && typeof params === 'object' && !Array.isArray(params) ? { ...params } : params };
+  const { op, sources } = recipe ?? {};
+  let params = recipe?.params;
+  if (op === 'fir' || op === 'iir') {
+    const schema = FC_OPERATORS[op].params;
+    params = copyCoefficients(params, schema.b.maxLength);
+    if (op === 'iir' && Array.isArray(params?.sections)) {
+      params.sections = params.sections.slice(0, schema.sections.maxLength + 1)
+        .map((section) => copyCoefficients(section, schema.b.maxLength));
+    }
+  } else if (params && typeof params === 'object' && !Array.isArray(params)) params = { ...params };
+  return { op, sources: Array.isArray(sources) ? [...sources] : sources, params };
 }
 
 export function freezeRecipe(def) {
   const params = {};
-  for (const [key, { default: value }] of Object.entries(FC_OPERATORS[def.op].params)) {
-    if (Object.hasOwn(def.params ?? {}, key) && def.params[key] !== value) params[key] = def.params[key];
+  for (const [key, { default: value, type }] of Object.entries(FC_OPERATORS[def.op].params)) {
+    const raw = def.params?.[key];
+    if (!Object.hasOwn(def.params ?? {}, key) || raw === value) continue;
+    params[key] = type === 'numbers' ? Object.freeze([...raw])
+      : type === 'sections' ? Object.freeze(raw.map(({ a, b }) =>
+        Object.freeze({ b: Object.freeze([...b]), a: Object.freeze([...a]) }))) : raw;
   }
   return Object.freeze({ name: def.name, op: def.op, sources: Object.freeze([...def.sources]),
     params: Object.freeze(params) });
@@ -301,7 +358,9 @@ export function createFcCommands(host, runs) {
       issues, infos: meta?.source2Resampled ? [issue('fc.source2-resampled')] : [],
       meta, changes, loadingNames: [], loading: null,
     });
-    if (!editorOps.has(def.op)) return output([issue('fc.operator', { name, op: def.op ?? '' })]);
+    if (!editorOps.has(def.op) && !(edit && isSweepFc(def.op) && defs[edit]?.op === def.op)) {
+      return output([issue('fc.operator', { name, op: def.op ?? '' })]);
+    }
     if (edit && !Object.hasOwn(defs, edit)) return output([issue('fc.source', { name, source: edit })]);
 
     const visited = new Set();
@@ -322,8 +381,10 @@ export function createFcCommands(host, runs) {
     const ctx = context();
     const { meta, errors } = describe(def, ctx);
     if (!meta) return output(errors);
-    const empty = (n) => issue('fc.empty', { name: n });
-    if (!meta.count) return output([empty(name)]);
+    const empty = (n, recipe) => issue(recipe.op === 'derivative' ? 'fcEditor.stream.short'
+      : recipe.op === 'integral' && recipe.params?.start != null ? 'fcEditor.stream.noStart'
+      : isSweepFc(recipe.op) ? 'fcEditor.stream.noOverlap' : 'fc.empty', { name: n });
+    if (!meta.count) return output([empty(name, def)]);
     if (!edit) return output([], meta);
 
     const graph = { ...defs, [name]: def };
@@ -331,7 +392,7 @@ export function createFcCommands(host, runs) {
     for (const n of [name, ...orderedFcDependents(graph, name, zooms)]) {
       const old = host.meta(n);
       const info = n === name ? { meta, errors } : describe(defs[n], { ...ctx, defs: graph });
-      const failure = info.errors[0] ?? (!info.meta?.count ? empty(n) : null);
+      const failure = info.errors[0] ?? (!info.meta?.count ? empty(n, n === name ? def : defs[n]) : null);
       if (failure) return output([issue('fcEditor.breaksDependent', {
         name, dependent: n, reason: fcStatusText(failure, host.t),
       })]);

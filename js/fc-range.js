@@ -1,12 +1,13 @@
 // Indexed Fc evaluation. Segment positions stay relative to the original source grids.
-import { boundary, interpolate, keysFor, overlap, pairs, prepare, pull, reservation, runFc } from './compute-jobs.js';
+import { boundary, fcBlockSize, interpolate, keysFor, overlap, pairs, prepare, pull, reservation, runFc, sweepBlock } from './compute-jobs.js';
 import { createEresStream, getEresFilter } from './eres.js';
+import { isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
 import * as fn from './functions.js';
 import { BLOCK_SAMPLES, checkAborted, codesToValues } from './range-decode.js';
 import { TRACE_TILE_SAMPLES } from './trace-store.js';
 
 const residentOps = new Set([
-  'fft', 'fftAverage', 'average', 'floor', 'roof', 'envelope', 'histogram', 'trend', 'track', 'correlate',
+  'fft', 'fftAverage', 'histogram', 'trend', 'track', 'correlate',
 ]);
 const ERES_TRIGGER = new Float64Array(1);
 /**
@@ -231,7 +232,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
 } = {}) {
   if (!Number.isSafeInteger(tileSize) || tileSize <= 0 || !Number.isSafeInteger(block) || block <= 0 ||
       (floatType !== Float32Array && floatType !== Float64Array)) throw new RangeError('Invalid Fc range options');
-  block = Math.min(block, tileSize);
+  block = Math.min(block, tileSize, BLOCK_SAMPLES);
   definition = { ...definition, sources: [...definition.sources], params: copySettings(definition.params) };
   const sourceOf = (name) => sources.get(name);
   const { op, name } = definition;
@@ -239,15 +240,24 @@ export async function prepareFcRangeFromReaders(definition, sources, {
   const width = source?.sampleBytes;
   const codeScale = op === 'eres' && width === 1 ? 256 : op === 'eres' && width === 2 ? 1 : 0;
   const job = { kind: 'fc', spec: { definition } };
+  const pausePreparation = yieldToHost(signal);
   const prepared = await prepare(job, { signal, fcProvenance: true }, (name) => calibratedReader(sourceOf(name), codeScale));
+  if (isStreamFc(op)) await pausePreparation();
+  checkAborted(signal);
   const { views: [view, other], settings: p, format } = prepared;
+  block = fcBlockSize(op, p, block);
   const eres = op === 'eres' ? getEresFilter(p.bits, p.model) : null;
   const sections = op === 'fir' || op === 'iir' ? (p.sections?.length ? p.sections : [p]) : [];
   const state = stateLayout(op, sections);
   const residentOnly = residentOps.has(op);
-  const parts = residentOnly ? [] : outputParts(prepared, eres);
   const meta = { ...prepared.meta, name };
-  const ArrayType = codeScale ? Int16Array : floatType;
+  const sweep = isSweepFc(op) ? prepareSweep(view.parts, view.dt, p) : null;
+  if (sweep && (sweep.part.count !== meta.count || sweep.part.t0 !== meta.t0)) {
+    throw new Error('Invalid Fc sweep grid');
+  }
+  const parts = sweep ? (meta.count ? [{ first: 0, count: meta.count }] : [])
+    : residentOnly ? [] : outputParts(prepared, eres);
+  const ArrayType = codeScale ? Int16Array : isStreamFc(op) ? Float64Array : floatType;
   const gain = codeScale ? source.gain / codeScale : 1;
   const offset = codeScale ? source.offset : 0;
   const fields = keysFor(format);
@@ -301,7 +311,17 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     }));
   }
 
-  async function evaluate({ part, target, start }, first, count, previous, context, firHalo = false) {
+  async function evaluate({ part, target, start }, first, count, previous, context, pause) {
+    if (sweep) {
+      const fold = sweepBlock(prepared, sweep, first, count, block, context);
+      let next = await fold.next();
+      while (!next.done) {
+        await pause();
+        checkAborted(context.signal);
+        next = await fold.next();
+      }
+      return { data: next.value };
+    }
     if (op === 'interpolate' || op === 'sinx') {
       const values = await interpolate(view, part, op === 'sinx' ? 'sinx' : p.method,
         op === 'sinx' ? 10 : p.factor, first, count, context);
@@ -312,9 +332,8 @@ export async function prepareFcRangeFromReaders(definition, sources, {
       return { data: { values } };
     }
     // ERES window j starts at source j. Its final tap is at j + taps.length - 1.
-    const halo = firHalo ? Math.min(first, filterOrder(sections[0])) : 0;
     const extra = eres ? eres.taps.length - 1 : op === 'derivative' ? 1 : 0;
-    const data = await pull(view, part, start + first - halo, count + halo + extra, context);
+    const data = await pull(view, part, start + first, count + extra, context);
     const { values } = data;
     if (eres) {
       if (!eres.trimSamples) return { data };
@@ -331,13 +350,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
       return { data: next, state: next.state };
     }
     if (sections.length) {
-      if (halo) {
-        const delay = fn.filterChunk(values.subarray(0, halo), sections[0]).state;
-        // Overflow resets the kernel's delay. If earlier history affected a reset while
-        // warming up the halo, use the exact delay saved by the first pass at this boundary.
-        if (delay.every((value, i) => Object.is(value, previous[0][i]))) previous = [delay];
-      }
-      const next = filter(values.subarray(halo), sections, previous);
+      const next = filter(values, sections, previous);
       return { data: next, state: next.state };
     }
     if (op === 'spack') return { data: { values: fn.complexMagnitude(data.real, data.imaginary) } };
@@ -373,7 +386,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
         const tile = Math.floor(first / tileSize);
         if (state.width && at && first % tileSize === 0) state.save(checkpoint(checkpoints, tile), previous);
         const count = Math.min(block, part.count - at, (tile + 1) * tileSize - first);
-        const next = await evaluate(part, at, count, previous, context);
+        const next = await evaluate(part, at, count, previous, context, pause);
         previous = next.state;
         checkAborted(signal);
         await pause();
@@ -398,17 +411,15 @@ export async function prepareFcRangeFromReaders(definition, sources, {
       let at = Math.max(0, start - part.first);
       const stop = Math.min(part.count, end - part.first);
       let previous = at && state.width ? state.restore(checkpoint(checkpoints, tile)) : null;
-      let firHalo = op === 'fir' && !!previous;
       while (at < stop) {
         const count = Math.min(block, stop - at);
-        const next = await evaluate(part, at, count, previous, context, firHalo);
+        const next = await evaluate(part, at, count, previous, context, pause);
         checkAborted(signal);
         await pause();
         const data = stored(next.data);
         for (const key of fields) output[key].set(data[key], part.first + at - start);
         previous = next.state;
         at += count;
-        firHalo = false;
       }
     }
     return format === 'real' ? output.values : output;
@@ -416,8 +427,9 @@ export async function prepareFcRangeFromReaders(definition, sources, {
 
   // Include the expanded input, its transferred copy, the FIR ring and output hand-off.
   const transportBytes = eres ? 24 * (Math.min(block, meta.count) + eres.taps.length)
-    + 1024 * (source.segments?.length ?? 0) : 0;
-  return { meta, format, fields, ArrayType, gain, offset, block, tileSize, residentOnly, firstPass, computeTile,
+    + 1024 * (source.segments?.length ?? 0)
+    : isStreamFc(op) && meta.count ? 32 * (Math.min(block, view.meta.count) + 1) : 0;
+  return { definition, meta, format, fields, ArrayType, gain, offset, block, tileSize, residentOnly, firstPass, computeTile,
     ...(eres && { eresRead }),
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
     workBytes: reservation(job, prepared, block, true) + heldBytes + transportBytes, sourceWorkBytes,

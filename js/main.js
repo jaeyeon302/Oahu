@@ -694,7 +694,7 @@ let loadedSession = null; // the LNB session opened for this very file: its fiel
 let loadedPreset = null;  // the display preset opened or saved last in this tab
 let pendingJson = null;   // 'session' | 'preset' while the file picker is open
 let jsonOpenId = 0;
-const sessionFcOperators = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
+const sessionFcOperators = new Set([...FC_EDITOR_OPS.flatMap(({ ops }) => ops), 'floor', 'roof']);
 
 /**
  * Record which file(s) the scope view shows, for LNB sessions: name, size and fingerprint of the

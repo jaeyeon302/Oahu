@@ -24,6 +24,9 @@ const MAX_SWEEPS = 1_000_000;
 const MAX_INDEX = Number.MAX_SAFE_INTEGER;
 const MAX_NUMBER = Number.MAX_VALUE;
 
+export const isSweepFc = (op) => op === 'average' || op === 'envelope' || op === 'floor' || op === 'roof';
+export const isStreamFc = (op) => isSweepFc(op) || op === 'derivative' || op === 'integral' || op === 'fir' || op === 'iir';
+
 const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const own = (v, key) => v != null && Object.hasOwn(v, key) ? v[key] : undefined;
 const entries = (v) => v instanceof Map ? [...v] : record(v) ? Object.entries(v) : [];
@@ -98,6 +101,9 @@ const normalizeLabels = {
   none: ['None', '없음'], mean: ['Mean', '평균'], coefficient: ['Coefficient', '상관계수', 'Coef'],
 };
 const summaryLabels = {
+  integralPrinted: ['{operator} {source1} · 2×', '{operator} {source1} · 2배'],
+  savedSweeps: ['{operator} {source1} · first {sweeps} segments', '{operator} {source1} · 처음 {sweeps}개 세그먼트'],
+  continuous: ['{operator} {source1} · continuous', '{operator} {source1} · 연속'],
   segment: ['{operator} {index} of {source1}', '{source1} {operator} {index}'],
   unary: ['{operator} {source1}', '{operator} {source1}'],
   binary: ['{operator} {source1}, {source2}', '{operator} {source1}, {source2}'],
@@ -280,6 +286,15 @@ export function fcSummary(def, t = english) {
   const [source1, source2] = def.sources;
   if (Object.hasOwn(infix, op.id)) return t('fc.summary.infix', { source1, source2, symbol: infix[op.id] });
   const operator = t(op.nameKey);
+  if (op.id === 'integral' && paramOf(def, op, 'printedFormula')) {
+    return t('fc.summary.integralPrinted', { operator, source1 });
+  }
+  if (op.id === 'average' && paramOf(def, op, 'mode') === 'continuous') {
+    return t('fc.summary.continuous', { operator, source1 });
+  }
+  if (op.id === 'average' || op.id === 'envelope') {
+    return t('fc.summary.savedSweeps', { operator, source1, sweeps: paramOf(def, op, 'sweeps') });
+  }
   if (op.id === 'segment') return t('fc.summary.segment', { operator, source1, index: paramOf(def, op, 'index') + 1 });
   if (op.id === 'eres') return t('fc.summary.eres', { operator, bits: paramOf(def, op, 'bits') });
   if (isSpectrum(op)) return t('fc.summary.fft', {
@@ -613,18 +628,29 @@ function boundary(segment, dt, time, afterEqual = false) {
   return lo;
 }
 
-function commonGrid(first, dt, others, otherDt) {
-  if (!first.count) return first;
+export function commonGrid(first, dt, others, otherDt) {
+  if (!first.count) return { count: 0, t0: null, from: 0 };
   let lo = first.t0;
   let hi = sampleAt(first, dt, first.count - 1);
   for (const segment of others) {
-    if (!segment.count) return { ...first, count: 0 };
+    if (!segment.count) return { count: 0, t0: null, from: 0 };
     lo = Math.max(lo, segment.t0);
     hi = Math.min(hi, sampleAt(segment, otherDt, segment.count - 1));
   }
   const from = boundary(first, dt, lo);
   const count = Math.max(0, boundary(first, dt, hi, true) - from);
-  return { ...first, count, t0: count ? sampleAt(first, dt, from) : null };
+  return { ...first, count, t0: count ? sampleAt(first, dt, from) : null, from };
+}
+
+export function prepareSweep(parts, dt, { mode, sweeps }) {
+  const first = parts[0];
+  const used = mode === 'continuous' ? parts.length : Math.min(sweeps, parts.length);
+  function* others() {
+    for (let i = 1; i < used; i++) yield parts[i];
+  }
+  const grid = commonGrid(first, dt, others(), dt);
+  return { part: { count: grid.count, t0: grid.t0, first: (first.first ?? 0) + grid.from,
+    grid: first, from: grid.from }, used };
 }
 
 function verifiedPair(a, b) {
@@ -657,35 +683,38 @@ function exactGridArithmetic(left, dt, leftEnd, right, otherDt, rightEnd) {
 
 function alignPair(left, dt, right, otherDt) {
   const aligned = commonGrid(left, dt, [right], otherDt);
-  if (!aligned.count) return { ...aligned, resampled: false };
-  if (left.t0 === right.t0 && dt === otherDt) return { ...aligned, resampled: false };
+  return { ...aligned, resampled: isResampled(left, dt, right, otherDt, aligned) };
+}
+
+export function isResampled(left, dt, right, otherDt, aligned) {
+  if (!aligned.count || (left.t0 === right.t0 && dt === otherDt)) return false;
   const exactIndex = (t) => {
     const at = boundary(right, otherDt, t);
     return at < right.count && sampleAt(right, otherDt, at) === t ? at : -1;
   };
   const first = exactIndex(aligned.t0);
-  if (first < 0 || aligned.count === 1) return { ...aligned, resampled: first < 0 };
+  if (first < 0 || aligned.count === 1) return first < 0;
   const stride = Math.round(dt / otherDt);
   if (left.t0 === right.t0 && Number.isSafeInteger(stride) && stride >= 1 && dt === stride * otherDt) {
     // Test the product on the fine step's binary quantum. A rounded product can land off-grid.
     const quantum = 2 ** Math.max(-1074, Math.floor(Math.log2(otherDt)) - 53);
     if (BigInt(dt / quantum) === BigInt(otherDt / quantum) * BigInt(stride)) {
-      return { ...aligned, resampled: false };
+      return false;
     }
   }
-  const from = boundary(left, dt, aligned.t0);
+  const { from } = aligned;
   const end = from + aligned.count - 1;
   const last = exactIndex(sampleAt(left, dt, end));
-  if (last < 0) return { ...aligned, resampled: true };
+  if (last < 0) return true;
   // Coincident endpoints prove that the interior is coincident when positions are
   // exact multiples of a common binary quantum. For rounded grids check the actual coordinates.
   if (exactGridArithmetic(left, dt, end, right, otherDt, last)) {
-    return { ...aligned, resampled: (last - first) % (aligned.count - 1) !== 0 };
+    return (last - first) % (aligned.count - 1) !== 0;
   }
   for (let i = from + 1; i < end; i++) {
-    if (exactIndex(sampleAt(left, dt, i)) < 0) return { ...aligned, resampled: true };
+    if (exactIndex(sampleAt(left, dt, i)) < 0) return true;
   }
-  return { ...aligned, resampled: false };
+  return false;
 }
 
 function alignedSegments(a, b, p) {
@@ -764,9 +793,8 @@ function operationGrid(def, p, a, b) {
     case 'floor':
     case 'roof':
     case 'envelope': {
-      const n = p.mode === 'continuous' ? segments.length : p.sweeps;
-      const { count, t0 } = commonGrid(segments[0], dt, segments.slice(1, n), dt);
-      return { dt, segments: [{ count, t0 }] };
+      const { part: { count, t0 }, used } = prepareSweep(segments, dt, p);
+      return { dt, segments: [{ count, t0 }], sweep: { used, total: segments.length } };
     }
     case 'fft': {
       requireParam(!!segments[p.segment], 'segment');
@@ -858,6 +886,7 @@ function describe(def, found) {
       meta: { ...units, dt: grid.dt, segments,
         domain: grid.domain ?? a.domain, format: op.format === 'source' ? a.format : op.format,
         ...(b && { source2Resampled: grid.segments.some((s) => s.resampled) }),
+        ...(grid.sweep && { sweep: grid.sweep }),
         ...(grid.fft && { fft: grid.fft }) },
     };
   } catch (error) {
@@ -896,7 +925,7 @@ function collides({ taken, existing, reserved }, name) {
   return taken.has(folded) || (existing.get(folded) !== name && (existing.has(folded) || reserved.has(folded)));
 }
 
-function evaluate(context, names) {
+function evaluate(context, names, { requireStreamSamples = false } = {}) {
   const { defs, zooms, traces } = context;
   const graph = graphOf(defs, zooms);
   const wanted = [...names];
@@ -920,7 +949,9 @@ function evaluate(context, names) {
     if (!required.has(name)) continue;
     const errors = [];
     const def = readDefinition(defs.get(name), errors);
-    results.set(name, def ? describe(def, found) : { errors });
+    const result = def ? describe(def, found) : { errors };
+    results.set(name, requireStreamSamples && isStreamFc(def?.op) && result.meta?.segments.length === 0
+      ? { errors: [issue('empty', { name })] } : result);
   }
   for (const name of wanted) {
     if (results.has(name)) continue;
@@ -968,6 +999,7 @@ export function inspectFcDefinition(def, ctx, { provenance = false } = {}) {
     count, segments: segments.length > 1 ? segments : [],
     ...(provenance && segments.length === 1 && segments[0].origin !== undefined && { sequencePart: segments[0] }),
     ...(meta.source2Resampled !== undefined && { source2Resampled: meta.source2Resampled }),
+    ...(provenance && meta.sweep && { sweep: meta.sweep }),
     ...(meta.fft && { fft: meta.fft }),
   } };
 }
@@ -1031,7 +1063,7 @@ export function serializeFcs(defs) {
 }
 
 /** Load a decoded JSON value. Missing sections in older sessions represent an empty list. */
-export function parseFcs(json, ctx) {
+export function parseFcs(json, ctx, options) {
   const warnings = [];
   const defs = [];
   if (ctx?.sameNotebook === false) return { defs, warnings: [issue('session-notebook')] };
@@ -1067,7 +1099,7 @@ export function parseFcs(json, ctx) {
     wanted.set(name, def);
     context.defs.set(name, def);
   }
-  for (const [name, { errors }] of evaluate(context, wanted.keys())) {
+  for (const [name, { errors }] of evaluate(context, wanted.keys(), options)) {
     if (!wanted.has(name)) continue;
     warnings.push(...errors);
     if (!errors.length) defs.push(wanted.get(name));

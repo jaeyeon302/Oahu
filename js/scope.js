@@ -6,7 +6,7 @@
 // Wires lnb.js/layout.js/trace-store.js/plot.js/view.js/descriptors.js.
 
 import { createPlotRenderer, hexToRgba, watchPixelRatio } from './plot.js';
-import { drawTrace, formatPerDiv, sampleIndexAt, traceExtent } from './view.js';
+import { drawEnvelope, drawTrace, formatPerDiv, sampleIndexAt, traceExtent } from './view.js';
 import { withinOneSegment } from './segments.js';
 import { lineStyleOf } from './line-style.js';
 import { TraceStore } from './trace-store.js';
@@ -24,9 +24,9 @@ import {
 import { readTrcHeader } from './trc.js';
 import { createAbort } from './range-decode.js';
 import { createBudget } from './compute-jobs.js';
-import { deletePlan, dependencyOrder, fcSummary } from './fc-model.js';
-import { cachedTraceMeta, createFcAnnouncements, createFcCommands, createFcRuns, fcColor, fcRecordWindow, fcSource,
-  fcStatusText, freezeRecipe, sortFcNames } from './fc-scope.js';
+import { deletePlan, dependencyOrder, fcSummary, isStreamFc } from './fc-model.js';
+import { cachedTraceMeta, createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor,
+  fcRecordWindow, fcSource, fcStatusText, freezeRecipe, sortFcNames } from './fc-scope.js';
 import { defaultSources, editorSources, openFunctionEditor } from './fc-editor.js';
 import { createFcComputeClient } from './fc-compute-client.js';
 import { isEresChannel } from './eres-detail.js';
@@ -85,21 +85,28 @@ export function headerVerticalFrame(d) {
   return d.header === null ? topLevelFrame(d) : acquisitionFrame(d.header);
 }
 
-export function topLevelFrame(d) {
+function finiteExtremes(pyramid) {
+  if (pyramid.finite) return pyramid.finite;
+  let min = Infinity, max = -Infinity;
+  for (const value of pyramid.levels[pyramid.levelCount]) {
+    if (!Number.isFinite(value)) continue;
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  return [min, max];
+}
+
+export function topLevelFrame(d, upper) {
   const top = d.pyramid.levels[d.pyramid.levelCount];
   if (d.header === null) {
     // The finite samples' extremes (lod.js `finite`); ±Infinity is left out (plot.js draws it at
     // the pane's edge), so one such sample does not take the frame with it. A pyramid without
     // `finite`: the finite entries of its top level.
-    let mn = Infinity, mx = -Infinity;
-    if (d.pyramid.finite) [mn, mx] = d.pyramid.finite;
-    else {
-      for (let i = 0; i < top.length; i++) {
-        const v = top[i];
-        if (!Number.isFinite(v)) continue;
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
-      }
+    let [mn, mx] = finiteExtremes(d.pyramid);
+    if (upper) {
+      const [low, high] = finiteExtremes(upper.pyramid);
+      mn = Math.min(mn, low);
+      mx = Math.max(mx, high);
     }
     if (!(mn <= mx)) return autoVerticalFrame(1, 0, 0, 0);
     const frame = autoVerticalFrame(d.gain, d.offset, mn, mx);
@@ -318,6 +325,11 @@ export function createScopeView(container, o) {
   const sourceOf = (n) => (isZoom(n) ? state.zoom[n].source : n);
   /** TraceData trace n is drawn from (a zoom trace: its source's), or undefined. */
   const dataOf = (n) => state.data[sourceOf(n)];
+  const envelopeOf = (n) => {
+    const result = runs.result(sourceOf(n));
+    return result?.format === 'envelope' ? result.channels : null;
+  };
+  const verticalUnitOf = (n) => dataOf(n)?.vUnit ?? fcMeta[sourceOf(n)]?.vUnit ?? '';
   /** Horizontal unit of trace n's samples (a zoom trace: its source's), or undefined while unknown. */
   const unitOf = (n) => dataOf(n)?.hUnit ?? hUnit[sourceOf(n)];
   /** Loading progress (0..1) of trace n's samples, or undefined. */
@@ -334,7 +346,8 @@ export function createScopeView(container, o) {
   const computeClient = createFcComputeClient(() => new Worker(new URL('./compute.worker.js', import.meta.url), { type: 'module' }));
   const announcements = createFcAnnouncements(t, (text) => { computeStatus.textContent = text; });
   function announceFc(n, status) {
-    if (state.fc[n]?.op === 'eres') announcements.show(n, status);
+    const op = state.fc[n]?.op;
+    if (op === 'eres' || isStreamFc(op)) announcements.show(n, status);
   }
   const runs = createFcRuns({
     defs: () => state.fc, zooms: () => state.zoom, sourceData,
@@ -345,11 +358,11 @@ export function createScopeView(container, o) {
       schedule();
     },
     onDone(n, result) {
-      state.data[n] = result.trace;
+      if (result.format !== 'envelope') state.data[n] = result.trace;
       delete state.progress[n];
       delete state.failed[n];
-      state.frame[n] ??= copyFrameOf(overlayFrame(state.fc[n])) ?? topLevelFrame(result.trace);
-      if (!fcMeta[n]) settleFc(n, cachedTraceMeta(result));
+      state.frame[n] ??= copyFrameOf(overlayFrame(state.fc[n])) ?? topLevelFrame(result.trace, result.channels.high);
+      if (!fcMeta[n]) settleFc(n, result.meta);
       for (const z of familyOf(n).slice(1)) state.frame[z] ??= copyFrameOf(state.frame[n]);
       announceFc(n, { key: 'fc.ready', vars: { name: n } });
       schedule();
@@ -395,6 +408,10 @@ export function createScopeView(container, o) {
     annotations,
     getPanes: paneInfos,
     valueAt: (name, time) => valueAt(dataOf(name), time),
+    anchorValuesAt(name, time) {
+      const bounds = envelopeOf(name);
+      return bounds ? [valueAt(bounds.low, time), valueAt(bounds.high, time)] : valueAt(dataOf(name), time);
+    },
     t,
     onChange: () => o.onAnnotationsChange?.(),
     // A legend opens its settings instead; Alt/Option + press pans the panes with any tool.
@@ -909,7 +926,7 @@ export function createScopeView(container, o) {
         if (!state.frame[n]) continue;
         // alias: what a label with empty text shows (the channel name); view: the trace's window.
         traces[n] = {
-          ...state.frame[n], unit: dataOf(n)?.vUnit || '', color: state.color[n], alias: aliasOf(n),
+          ...state.frame[n], unit: verticalUnitOf(n), color: state.color[n], alias: aliasOf(n),
           view: windowOf(n) ?? { tStart: 0, tEnd: 1 },
         };
       }
@@ -1147,9 +1164,13 @@ export function createScopeView(container, o) {
       // over it like a time pane's.
       if (xy.isXY(p) && !glLost) xy.draw(p, r);
       for (const n of inPane) {
-        const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
-        if (d && w && !glLost) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles);
+        const bounds = envelopeOf(n);
+        const d = dataOf(n);
+        if ((!bounds && !d) || !w || glLost) continue;
+        const args = [w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles];
+        if (bounds) drawEnvelope(renderer, r, bounds, ...args);
+        else drawTrace(renderer, r, d, ...args);
       }
       if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
       drawLegend(r, p, inPane, dpr);
@@ -1213,7 +1234,8 @@ export function createScopeView(container, o) {
   /** Name shown for a trace in its pane's legend: the signal name, else the trace name. */
   function displayName(n) {
     const alias = aliasOf(n).replace(/[\r\n\t]+/g, ' ').trim();
-    if (state.fc[n]?.op === 'eres') return `${n} · ${fcSummary(state.fc[n], t)}${alias ? ` · ${alias}` : ''}`;
+    const op = state.fc[n]?.op;
+    if (op === 'eres' || isStreamFc(op)) return `${n} · ${fcSummary(state.fc[n], t)}${alias ? ` · ${alias}` : ''}`;
     return alias || (isFc(n) ? `${n} · ${fcSummary(state.fc[n], t)}` : n);
   }
 
@@ -1380,7 +1402,7 @@ export function createScopeView(container, o) {
       const pr = progressOf(n);
       const value = pr !== undefined ? `${Math.round(pr * 100)}%`
         : state.failed[sourceOf(n)] ? t(fcFamily(n) ? 'descriptors.calcFailed' : 'scope.readFailed')
-          : [f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '', Object.hasOwn(own, n) ? own[n] : '']
+          : [f ? formatPerDiv(f.perDiv, verticalUnitOf(n)) : '', Object.hasOwn(own, n) ? own[n] : '']
             .filter(Boolean).join(' · ');
       const { label, trace } = shownNames[i];
       const tail = [trace === null ? '' : `(${trace})`, value].filter(Boolean).join(' ');
@@ -1823,10 +1845,16 @@ export function createScopeView(container, o) {
 
   function stripModel() {
     const traces = { ...state.data };
-    const summaries = nameMap(), status = nameMap(), eres = new Set();
+    const summaries = nameMap(), status = nameMap(), descriptions = nameMap();
+    const eres = new Set(), summaryFirst = new Set();
     for (const n of Object.keys(state.fc)) {
-      traces[n] ??= { vUnit: fcMeta[n]?.vUnit };
+      traces[n] ??= envelopeOf(n)?.low ?? { vUnit: fcMeta[n]?.vUnit };
       summaries[n] = fcSummary(state.fc[n], t);
+      if (isStreamFc(state.fc[n].op)) summaryFirst.add(n);
+      const sweep = fcMeta[n]?.sweep;
+      if (sweep && state.fc[n].params.mode !== 'continuous' && sweep.used < (state.fc[n].params.sweeps ?? 1)) {
+        descriptions[n] = t('fcEditor.stream.used', sweep);
+      }
       const { error, info } = statusOf(n);
       if (error) status[n] = { level: 'error', text: fcStatusText(error, t) };
       else if (info) status[n] = { level: 'info', text: info };
@@ -1840,7 +1868,7 @@ export function createScopeView(container, o) {
     }
     return buildDescriptorModel({
       names, lss: o.lss, visible: state.visible, traces: withZooms(traces), frames: state.frame,
-      summaries, status: withZooms(status), eres,
+      summaries, summaryFirst, status: withZooms(status), descriptions: withZooms(descriptions), eres,
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
       progress: withZooms(state.progress), failed: withZooms(state.failed), windows: state.window,
       sources: Object.fromEntries(Object.entries(state.zoom).map(([z, { source }]) => [z, source])),
@@ -1894,7 +1922,8 @@ export function createScopeView(container, o) {
   let lastOp = 'sum';
   function openFunction({ edit, source, anchor, op = lastOp }) {
     if (editorOpen() && editor.kind === 'function' && editor.anchor === anchor) { editor.focus(); return; }
-    const eligible = editorSources(names, { isZoom, defs: state.fc, zooms: state.zoom, edit });
+    const eligible = editorSources(names, { isZoom, defs: state.fc, zooms: state.zoom, edit })
+      .filter((name) => state.fc[name]?.op !== 'envelope');
     const def = edit ? state.fc[edit] : null;
     const [first, second] = defaultSources(eligible, { source, selected: sourceOf(state.selected), visible: state.visible, def });
     if (!first && !edit) return;
@@ -1920,7 +1949,7 @@ export function createScopeView(container, o) {
       check: (def) => fc.check(def, edit),
       onApply: async (def, { pane }) => {
         const result = edit ? await fc.edit(edit, def, { signal: ctl.signal }) : await fc.create(def, { pane, token });
-        if (!result.issue) lastOp = def.op;
+        if (!result.issue) lastOp = defaultFunctionOperator(def.op, lastOp);
         return result;
       },
       onSuccess: (name) => strip.focus(name, { reveal: true }),
@@ -1950,7 +1979,7 @@ export function createScopeView(container, o) {
       anchor: box.getBoundingClientRect(),
       anchorElement: box,
       name: n,
-      unit: dataOf(n)?.vUnit ?? fcMeta[sourceOf(n)]?.vUnit ?? '',
+      unit: verticalUnitOf(n),
       alias: state.alias[n],
       perDiv: frame.perDiv,
       center: snapCenter(frame.center, 8 * frame.perDiv),
@@ -2492,7 +2521,7 @@ export function createScopeView(container, o) {
    * without a loaded trace opens nothing.
    */
   function openZoom(p, area, focus) {
-    const inPane = paneTraces(p).filter((n) => dataOf(n));
+    const inPane = paneTraces(p).filter((n) => dataOf(n) || envelopeOf(n));
     const back = () => { if (focus?.isConnected && focus !== document.body) focus.focus({ preventScroll: true }); };
     // A press outside on content that takes no focus moves it to <body> after the close: once more.
     const backAfterPress = () => {
@@ -2722,6 +2751,7 @@ export function createScopeView(container, o) {
     /** Function trace recipes (immutable, in numeric order) and status of their current runs. */
     fcDefs: () => sortFcNames(Object.keys(state.fc)).map((n) => state.fc[n]),
     async sessionTraceMeta(name) {
+      if (fcMeta[name]) return fcMeta[name];
       if (state.data[name]) return cachedTraceMeta(state.data[name]);
       if (disposed || !Object.hasOwn(entryOf, name)) return null;
       try {
