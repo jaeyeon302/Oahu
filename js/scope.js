@@ -2099,11 +2099,11 @@ export function createScopeView(container, o) {
     });
   }
 
-  function editMeasure(slot, button) {
+  function editMeasure(slot, button, { source } = {}) {
     if (editorOpen() && editor.kind === 'measure' && editor.slot === slot) { editor.focus(); return; }
     const record = measures.slot(slot);
     editor = openMeasureEditor({
-      container, anchor: button.getBoundingClientRect(), anchorElement: button, t, slot, record,
+      container, anchor: button.getBoundingClientRect(), anchorElement: button, t, slot, record, initialSource: source,
       sources: names.map((n) => {
         const label = measureName(n);
         return { name: n, label: label === n ? n : `${n} (${label})` };
@@ -2231,16 +2231,22 @@ export function createScopeView(container, o) {
    * it is and a copy of it (copyTrace) shows in that pane too: the outline is dashed and the
    * dragged box shows "+ Copy" while Alt is down (pressing or releasing it during the drag counts).
    * Over another box, that box is outlined and the drop copies this trace's scale and center to it,
-   * with or without Alt (zoom.js boxDropAction).
+   * with or without Alt (zoom.js boxDropAction). A measurement column accepts the trace as Source 1.
    */
   function startDrag(e, n) {
     if (e.button !== 0 || !e.isPrimary) return;
     const x0 = e.clientX, y0 = e.clientY;
     let ghost = null;
     let boxTarget = null;
+    let measureTarget = null;
     let alt = e.altKey; // Alt/Option is down (macOS Option sets altKey)
     const stage = container.querySelector('.scope-stage');
     const action = () => boxDropAction({ box: boxTarget, pane: state.dropTarget, altKey: alt });
+    const measureAt = (event) => {
+      const over = container.ownerDocument.elementFromPoint(event.clientX, event.clientY);
+      const slot = !disposed && measures.slotAt?.(over);
+      return slot && measures.canDropTrace?.(slot, n) ? slot : null;
+    };
     /** Show whether a drop now would copy the trace (dashed pane outline, "+ Copy" on the box). */
     const showIntent = () => {
       const copying = Boolean(ghost) && action()?.kind === 'copy';
@@ -2258,12 +2264,17 @@ export function createScopeView(container, o) {
       }
       ghost.style.left = `${ev.clientX + 10}px`;
       ghost.style.top = `${ev.clientY + 10}px`;
-      const over = strip.traceAt(ev.clientX, ev.clientY);
+      const target = measureAt(ev);
+      if (target !== measureTarget) {
+        measureTarget = target;
+        measures.setDropTarget?.(target);
+      }
+      const over = target ? null : strip.traceAt(ev.clientX, ev.clientY);
       const box = over && over !== n ? over : null;  // its own box: no target
       if (box !== boxTarget) { boxTarget = box; strip.setDropTarget(box); }
       const r = stage.getBoundingClientRect();
       const px = ev.clientX - r.left, py = ev.clientY - r.top;
-      const at = over ? -1 : paneAt(px, py);
+      const at = over || target ? -1 : paneAt(px, py);
       const canAssignAxis = !fcFamily(n);
       // An XY or 3D pane takes a box on an axis slot (the trace goes on that axis), not as a pane.
       const axis = at >= 0 && canAssignAxis ? xy.slotAt(at, rects()[at], px, py) ?? xyz.slotAt(at, rects()[at], px, py) : null;
@@ -2287,8 +2298,10 @@ export function createScopeView(container, o) {
       document.removeEventListener('pointercancel', cancel);
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('keyup', key, true);
-      const drop = how === 'drop' ? action() : null;
+      const droppedMeasure = how === 'drop' ? measureTarget : null;
+      const drop = how === 'drop' && !droppedMeasure ? action() : null;
       const slot = xyDrop;
+      measures.setDropTarget?.(null);
       state.dropTarget = -1;
       xyDrop = null;
       dropCopy = false;
@@ -2300,7 +2313,8 @@ export function createScopeView(container, o) {
         // Cancelled with Escape while the button is still down: its click comes with the pointerup.
         else if (how === 'escape') document.addEventListener('pointerup', swallowClick, { capture: true, once: true });
         if (alt) swallowAltRelease();
-        if (drop?.kind === 'scale') copyScale(n, drop.target);
+        if (droppedMeasure) measures.dropTrace?.(droppedMeasure, n);
+        else if (drop?.kind === 'scale') copyScale(n, drop.target);
         else if (drop?.kind === 'move') moveTrace(n, drop.pane);
         else if (drop?.kind === 'copy') {
           const made = copyTrace(n, drop.pane);
@@ -2313,7 +2327,11 @@ export function createScopeView(container, o) {
       }
       schedule();
     };
-    const up = (ev) => { alt = ev.altKey; finish('drop'); };
+    const up = (ev) => {
+      alt = ev.altKey;
+      if (ghost) measureTarget = measureAt(ev);
+      finish('drop');
+    };
     const cancel = () => finish('cancel');
     const key = (ev) => {
       if (ev.key === 'Escape' && ev.type === 'keydown') {

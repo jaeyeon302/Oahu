@@ -303,7 +303,8 @@ export function openMeasureEditor(o) {
   if (record?.source && !resolved) addOption(f.source, record.source, t('measure.notInNotebook', { name: record.source }));
   else if (!record?.source) addOption(f.source, '', t('measure.chooseSource'));
   for (const { name, label } of o.sources) addOption(f.source, name, label);
-  f.source.value = resolved ?? record?.source ?? (empty ? names[0] : '') ?? '';
+  const initialSource = empty && names.includes(o.initialSource) ? o.initialSource : null;
+  f.source.value = initialSource ?? resolved ?? record?.source ?? (empty ? names[0] : '') ?? '';
 
   const resolved2 = resolveSource(record?.source2, names);
   const extra = bindMeasureSettings(form, o, resolved2, addOption);
