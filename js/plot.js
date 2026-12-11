@@ -2,10 +2,11 @@
 //
 // One canvas covers every pane; each pane is drawn with gl.viewport + gl.scissor (one WebGL
 // context for the whole app avoids the browser's per-page context limit and makes PNG export a
-// single capture). Traces are uploaded as ADC codes (Int16) or physical samples (Float32).
-// The vertex shader applies gain/offset and the pane's vertical scale. The CPU draws at most two
-// samples per pixel column (min/max envelope from the LOD pyramid, see lod.js) or raw samples when
-// zoomed in, so the per-frame cost depends on the pane width, never on the record length.
+// single capture). ADC codes are uploaded as Int16 and the vertex shader applies gain/offset and
+// the pane's vertical scale; float samples are mapped to the pane on the CPU in double precision
+// and uploaded as Float32 (floatClip). The CPU draws at most two samples per pixel column (min/max
+// envelope from the LOD pyramid, see lod.js) or raw samples when zoomed in, so the per-frame cost
+// depends on the pane width, never on the record length.
 //
 // Coordinates: pane rectangles are in CSS pixels relative to the canvas; x positions handed to
 // the draw calls are normalised to [0, 1] across the pane (computed in double precision on the
@@ -24,21 +25,128 @@
 import { isHairline as hairline, quadSize as quadPixels } from './line-style.js';
 import { pairType } from './lod.js';
 
-function traceAttributes(size, floating) {
-  return { x: new Float32Array(size), y: floating ? new Float32Array(size) : new Int16Array(size), count: 0 };
+function traceAttributes(size) {
+  return { x: new Float32Array(size), y: new Int16Array(size), count: 0 };
 }
 
-/** Fill the arrays uploaded to WebGL. skipGaps compacts dots; polylines retain gap positions. */
-export function packTraceAttributes(xs, samples, count, out = traceAttributes(count, pairType(samples) !== Int16Array),
-  skipGaps = false) {
-  let n = 0;
+/** Fill the arrays uploaded to WebGL for ADC codes (x as float32, codes as Int16). */
+export function packTraceAttributes(xs, codes, count, out = traceAttributes(count)) {
   for (let i = 0; i < count; i++) {
-    if (skipGaps && !Number.isFinite(Math.fround(samples[i]))) continue;
-    out.x[n] = xs[i];
-    out.y[n++] = samples[i];
+    out.x[i] = xs[i];
+    out.y[i] = codes[i];
   }
-  out.count = n;
+  out.count = count;
   return out;
+}
+
+// Float traces (physical values, NaN = gap). The CPU maps each value to the pane's clip space in
+// double precision (floatClip) before the float32 upload, so a small variation on a large level
+// keeps its place; the shaders then get gain 1, offset 0, centre 0 and a half span of 1. The
+// geometry is one upload and at most three draws however many gaps there are: segment pairs
+// (GL.LINES, or one quad each), then one-device-pixel points that keep a stroke shorter than a
+// pixel visible, then points for samples with no finite neighbour.
+
+/** Clip-space bound (half pane heights) for values far off the pane, ±Infinity included. */
+const FLOAT_CLIP_LIMIT = 1e6;
+/** Uniforms for vertices already in clip space. */
+const CLIP_SCALE = { gain: 1, offset: 0, center: 0, perDiv: 0.25 };
+
+/**
+ * Value -> clip space of the pane: (gain*v - offset - center) / (4*perDiv), in double precision,
+ * clamped to ±FLOAT_CLIP_LIMIT (keeps the quad shader's pixel maths finite). NaN stays NaN.
+ * @param {{gain:number, offset:number, center:number, perDiv:number}} scale
+ * @returns {(v: number) => number}
+ */
+export function floatClip(scale) {
+  const { gain, offset, center } = scale;
+  const half = 4 * scale.perDiv;
+  return (v) => {
+    const y = (gain * v - offset - center) / half;
+    return y > FLOAT_CLIP_LIMIT ? FLOAT_CLIP_LIMIT : y < -FLOAT_CLIP_LIMIT ? -FLOAT_CLIP_LIMIT : y;
+  };
+}
+
+/** Scratch for float geometry: room for `size` vertices, up to `points` of them points (kept apart until packed). */
+export function floatGeometry(size, points = size) {
+  return { x: new Float32Array(size), y: new Float32Array(size), px: new Float32Array(points), py: new Float32Array(points),
+    segments: 0, ends: 0, singles: 0 };
+}
+
+/** Put the points after the segment pairs: [segments | ends | singles] in g.x / g.y. */
+function packPoints(g, n, ends, singles) {
+  const { x, y, px, py } = g;
+  x.set(px.subarray(0, ends), n);
+  y.set(py.subarray(0, ends), n);
+  x.set(px.subarray(px.length - singles), n + ends);
+  y.set(py.subarray(py.length - singles), n + ends);
+  g.segments = n;
+  g.ends = ends;
+  g.singles = singles;
+  return g;
+}
+
+/**
+ * Geometry of raw float samples (xs: normalised x per sample). Runs of non-NaN samples become
+ * segment pairs; the hairline also gets a one-pixel point at each run's last sample (a run shorter
+ * than a pixel would draw nothing) and a point per lone sample. Wide lines and dots have only pairs:
+ * a lone sample, or each sample for dots, is a pair of two equal ends (a square).
+ */
+export function floatRawGeometry(xs, samples, count, scale, style = null, g = floatGeometry(2 * count, count)) {
+  const clip = floatClip(scale);
+  const dots = style?.mode === 'dots', thin = hairline(style);
+  const { x, y, px, py } = g;
+  const cap = px.length;
+  let n = 0, ends = 0, singles = 0, run = 0, lastX = 0, lastY = 0;
+  const close = () => {
+    if (run === 1 && thin) { px[cap - 1 - singles] = lastX; py[cap - 1 - singles++] = lastY; }
+    else if (run === 1) { x[n] = lastX; y[n++] = lastY; x[n] = lastX; y[n++] = lastY; }
+    else if (run > 1 && thin) { px[ends] = lastX; py[ends++] = lastY; }
+    run = 0;
+  };
+  for (let i = 0; i < count; i++) {
+    const v = clip(samples[i]);
+    if (v !== v) { close(); continue; }
+    if (run && !dots) { x[n] = lastX; y[n++] = lastY; x[n] = xs[i]; y[n++] = v; }
+    lastX = xs[i]; lastY = v; run++;
+    if (dots) close();
+  }
+  close();
+  return packPoints(g, n, ends, singles);
+}
+
+/**
+ * Geometry of a float min/max envelope like the code path's zig-zag: per column a vertical stroke
+ * from one end to the other, joined to the previous column's stroke unless an empty column or a gap
+ * lies between them. `edges` (lod.js columnEnvelope): bit 1 = data in the column's first block,
+ * bit 2 = in its last; two columns join when the first has data at its end and the second at its
+ * start (no `edges`: every pair of non-empty columns joins). A joining segment lights its first
+ * column; the hairline also gets a one-pixel point at the last vertex of each run of joined
+ * columns, whose stroke alone may light nothing. Dots: one box per column from its min to its max.
+ */
+export function floatEnvelopeGeometry(env, columns, x0, x1, scale, style = null, edges = null,
+  g = floatGeometry(4 * columns + columns, columns)) {
+  const clip = floatClip(scale);
+  const dots = style?.mode === 'dots', thin = hairline(style);
+  const dx = (x1 - x0) / columns;
+  const { x, y, px, py } = g;
+  let n = 0, ends = 0, open = false, flip = false, lastX = 0, lastY = 0;
+  const close = () => {
+    if (open && thin) { px[ends] = lastX; py[ends++] = lastY; }
+    open = false;
+  };
+  for (let c = 0; c < columns; c++) {
+    const a = clip(env[2 * c]), b = clip(env[2 * c + 1]);
+    if (!(env[2 * c] <= env[2 * c + 1]) || a !== a || b !== b) { close(); continue; }
+    const at = x0 + (c + 0.5) * dx;
+    if (dots) { x[n] = at; y[n++] = a; x[n] = at; y[n++] = b; continue; }
+    if (open && edges && !((edges[c - 1] & 2) && (edges[c] & 1))) close();
+    const first = flip ? b : a, second = flip ? a : b;
+    if (open) { x[n] = lastX; y[n++] = lastY; x[n] = at; y[n++] = first; }
+    if (!thin || first !== second) { x[n] = at; y[n++] = first; x[n] = at; y[n++] = second; }
+    lastX = at; lastY = second; open = true; flip = !flip;
+  }
+  close();
+  return packPoints(g, n, ends, 0);
 }
 
 const VS_TRACE = `#version 300 es
@@ -314,16 +422,20 @@ export function createPlotRenderer(canvas, opts = {}) {
   gl.bindVertexArray(null);
 
   let dpr = 1;
-  let codeScratch = traceAttributes(4096, false);
-  let floatScratch = traceAttributes(4096, true);
+  let codeScratch = traceAttributes(4096);
+  let floatScratch = floatGeometry(4096);
 
-  function ensureScratch(n, floating) {
-    if (floating) {
-      if (floatScratch.x.length < n) floatScratch = traceAttributes(2 * n, true);
-      return floatScratch;
-    }
-    if (codeScratch.x.length < n) codeScratch = traceAttributes(2 * n, false);
+  function ensureScratch(n) {
+    if (codeScratch.x.length < n) codeScratch = traceAttributes(2 * n);
     return codeScratch;
+  }
+
+  /** Float geometry scratch with room for `size` vertices, `points` of them points. */
+  function ensureFloatScratch(size, points) {
+    if (floatScratch.x.length < size || floatScratch.px.length < points) {
+      floatScratch = floatGeometry(Math.max(2 * size, floatScratch.x.length), Math.max(2 * points, floatScratch.px.length));
+    }
+    return floatScratch;
   }
 
   /** Map a CSS-pixel rect to device pixels in GL's bottom-left origin and set viewport+scissor. */
@@ -391,37 +503,23 @@ export function createPlotRenderer(canvas, opts = {}) {
     gl.vertexAttribPointer(aRaw, 1, floating ? gl.FLOAT : gl.SHORT, false, 0, 0);
   }
 
-  function drawFloatEnvelope(attrs, env, columns, x0, dx, scale, color, style) {
-    const thin = hairline(style);
-    const { x, y } = attrs;
-    let n = 0, points = 2 * columns;
-    // A min/max pair has no information about the continuity within its block. Draw independent
-    // vertical strokes so a mixed block or column never joins the samples on either side of a gap.
-    for (let c = 0; c < columns; c++) {
-      const mn = Math.fround(env[2 * c]), mx = Math.fround(env[2 * c + 1]);
-      if (mn > mx || !Number.isFinite(mn) || !Number.isFinite(mx)) continue;
-      const at = x0 + (c + 0.5) * dx;
-      if (thin && mn === mx) {
-        // A zero-length GL.LINES primitive need not cover a pixel. Batch these as points.
-        x[--points] = at; y[points] = mn;
-      } else {
-        x[n] = at; y[n++] = mn;
-        x[n] = at; y[n++] = mx;
-      }
-    }
-    const pointCount = 2 * columns - points;
-    if (!n && !pointCount) return;
-    x.copyWithin(n, points, 2 * columns);
-    y.copyWithin(n, points, 2 * columns);
-    upload(attrs, n + pointCount);
-    if (!thin) {
-      drawQuads(n / 2, 2, 1, scale, color, style, true);
+  /** Draw floatRawGeometry / floatEnvelopeGeometry output: one upload, at most three draws. */
+  function drawFloatGeometry(g, color, style) {
+    const { segments: n, ends, singles } = g;
+    if (!(n + ends + singles)) return;
+    upload(g, n + ends + singles);
+    if (!hairline(style)) {
+      if (n) drawQuads(n / 2, 2, 1, CLIP_SCALE, color, style, true);
       return;
     }
-    setTraceUniforms(scale, color);
+    setTraceUniforms(CLIP_SCALE, color);
     bindThin(true);
     if (n) gl.drawArrays(gl.LINES, 0, n);
-    if (pointCount) gl.drawArrays(gl.POINTS, n, pointCount);
+    if (singles) gl.drawArrays(gl.POINTS, n + ends, singles);
+    if (ends) {
+      gl.uniform1f(traceU.u_pointSize, 1);
+      gl.drawArrays(gl.POINTS, n, ends);
+    }
     gl.bindVertexArray(null);
   }
 
@@ -502,18 +600,20 @@ export function createPlotRenderer(canvas, opts = {}) {
      * @param {number} [x1=1]  normalised x of the last column's right edge
      * @param {{width:number, mode:'line'|'dots'}} [style]  line-style.js lineStyleOf; omitted: the
      *        1 px line. Dots: one dot per column, stretched from its min to its max
+     * @param {Uint8Array|null} [edges]  float envelopes: where columns have data at their ends
+     *        (lod.js columnEnvelope); columns are not joined across a gap (floatEnvelopeGeometry)
      */
-    drawEnvelope(rect, env, columns, scale, color, x0 = 0, x1 = 1, style = null) {
+    drawEnvelope(rect, env, columns, scale, color, x0 = 0, x1 = 1, style = null, edges = null) {
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
-      const floating = pairType(env) !== Int16Array;
-      const attrs = ensureScratch(2 * columns, floating);
-      const { x: xScratch, y: rawScratch } = attrs;
-      const dx = (x1 - x0) / columns;
-      if (floating) {
-        drawFloatEnvelope(attrs, env, columns, x0, dx, scale, color, style);
+      if (pairType(env) !== Int16Array) {
+        const g = ensureFloatScratch(5 * columns, columns);
+        drawFloatGeometry(floatEnvelopeGeometry(env, columns, x0, x1, scale, style, edges, g), color, style);
         return;
       }
+      const attrs = ensureScratch(2 * columns);
+      const { x: xScratch, y: rawScratch } = attrs;
+      const dx = (x1 - x0) / columns;
       if (style?.mode === 'dots') {
         let n = 0;
         for (let c = 0; c < columns; c++) {
@@ -563,34 +663,24 @@ export function createPlotRenderer(canvas, opts = {}) {
       if (!(count > 0)) return;
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
-      const floating = pairType(raw) !== Int16Array;
-      const attrs = ensureScratch(count, floating);
-      const dots = style?.mode === 'dots';
-      const { count: n } = packTraceAttributes(xs, raw, count, attrs, floating && dots);
-      if (!n) return;
-      upload(attrs, n);
-      if (dots) {
-        drawQuads(n, 1, 0, scale, color, style, floating);
+      if (pairType(raw) !== Int16Array) {
+        const g = ensureFloatScratch(2 * count, count);
+        drawFloatGeometry(floatRawGeometry(xs, raw, count, scale, style, g), color, style);
         return;
       }
-      const thin = hairline(style);
-      if (thin) { setTraceUniforms(scale, color); bindThin(floating); }
-      const drawRun = (first, length) => {
-        if (thin) gl.drawArrays(length === 1 ? gl.POINTS : gl.LINE_STRIP, first, length);
-        else drawQuads(Math.max(1, length - 1), 1, length > 1 ? 1 : 0, scale, color, style, floating, first);
-      };
-      if (floating) {
-        // Explicit draw ranges prevent both LINE_STRIP and instanced quads from ever referencing
-        // a gap vertex. Upload once even when the visible data contains many separate runs.
-        let first = 0;
-        for (let i = 0; i <= n; i++) {
-          if (i < n && Number.isFinite(attrs.y[i])) continue;
-          if (i > first) drawRun(first, i - first);
-          first = i + 1;
-        }
-      } else {
-        drawRun(0, n);
+      const attrs = packTraceAttributes(xs, raw, count, ensureScratch(count));
+      upload(attrs, count);
+      if (style?.mode === 'dots') {
+        drawQuads(count, 1, 0, scale, color, style);
+        return;
       }
+      if (!hairline(style)) {
+        drawQuads(Math.max(1, count - 1), 1, count > 1 ? 1 : 0, scale, color, style);
+        return;
+      }
+      setTraceUniforms(scale, color);
+      bindThin(false);
+      gl.drawArrays(count === 1 ? gl.POINTS : gl.LINE_STRIP, 0, count);
       gl.bindVertexArray(null);
     },
 

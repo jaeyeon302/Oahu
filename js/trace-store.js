@@ -334,7 +334,8 @@ export class TraceStore {
         }
         if (raw) return raw.subarray(start, end);
         if (start === end) return h.word ? new Int16Array(0) : new Int8Array(0);
-        const cached = store._tileRange(name, entry, h, start, end, false);
+        // Cached tiles keep their LRU order: these reads must not change what the view keeps.
+        const cached = store._tileRange(name, entry, h, start, end, false, false);
         if (cached) return cached;
         const width = h.word ? 2 : 1;
         const a = entry.offset + h.dataStart + start * width;
@@ -348,9 +349,10 @@ export class TraceStore {
 
   /**
    * Raw samples [start, end) from cached tiles, or null while missing tiles are fetched (`fetch`
-   * false: not fetched; a tile that could not be read: never again).
+   * false: not fetched; a tile that could not be read: never again). `touch` false: hits keep
+   * their LRU place.
    */
-  _tileRange(name, entry, h, start, end, fetch = true) {
+  _tileRange(name, entry, h, start, end, fetch = true, touch = true) {
     const t0 = Math.floor(start / TILE), t1 = Math.floor((end - 1) / TILE);
     if (t1 - t0 > 3) return null; // never assemble huge ranges; the pyramid covers that zoom level
     const parts = [];
@@ -358,8 +360,10 @@ export class TraceStore {
     for (let t = t0; t <= t1; t++) {
       const key = `${name}:${t}`;
       const tile = this.tiles.get(key);
-      if (tile) { this.tiles.delete(key); this.tiles.set(key, tile); parts.push(tile); } // refresh LRU
-      else { missing = true; if (fetch) this._fetchTile(name, entry, h, t); }
+      if (tile) {
+        if (touch) { this.tiles.delete(key); this.tiles.set(key, tile); } // refresh LRU
+        parts.push(tile);
+      } else { missing = true; if (fetch) this._fetchTile(name, entry, h, t); }
     }
     if (missing) return null;
     const out = h.word ? new Int16Array(end - start) : new Int8Array(end - start);

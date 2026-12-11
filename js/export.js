@@ -1,5 +1,6 @@
 const exponentBits = new DataView(new ArrayBuffer(8));
 const PART_LIMIT = 8 * 1024 * 1024;
+const DAT_BLOCK = 65536; // samples read at a time from a resident trace
 
 function checkPrecision(precision) {
   if (!Number.isInteger(precision) || precision < 1 || precision > 17) {
@@ -200,13 +201,25 @@ function checkOptions(options) {
   }
 }
 
+/**
+ * .dat text of a trace in chunks of at most linesPerChunk lines. `trace` is a parsed TRC (raw
+ * codes) or TraceData (view.js): float samples (header null) or codes with gain and offset, such
+ * as an ERES Fc. A sequence writes its segments one after another; a window ({first, count})
+ * needs a single sweep. TraceData that is not resident (a tiled Fc, a trace read from its file)
+ * gives an async generator that awaits readRawRange tile by tile; anything else a generator.
+ */
 export function datChunks(trace, options = {}) {
-  const floating = trace?.header === null && typeof trace.rawRange === 'function';
-  const parts = floating ? trace.segments?.parts : null;
-  const segmentCount = floating ? (parts?.length ?? 1) : trace?.segmentCount;
-  if (floating) {
+  const data = typeof trace?.rawRange === 'function';
+  const floating = data && trace.header === null;
+  if (data) {
     if (!Number.isSafeInteger(trace.count) || trace.count < 0 || !Number.isFinite(trace.dt) || trace.dt <= 0 ||
-        !Number.isFinite(trace.t0)) throw new TypeError('export: invalid float trace grid');
+        !Number.isFinite(trace.t0)) throw new TypeError('export: invalid trace grid');
+    if (!floating && !(Number.isFinite(trace.gain) && Number.isFinite(trace.offset))) {
+      throw new TypeError('export: trace gain and offset must be numbers');
+    }
+    if (trace.resident === false && typeof trace.readRawRange !== 'function') {
+      throw new TypeError('export: a trace that is not resident needs readRawRange');
+    }
   } else {
     checkShape(trace);
     checkTrace(trace);
@@ -225,55 +238,93 @@ export function datChunks(trace, options = {}) {
   if (!Number.isSafeInteger(linesPerChunk) || linesPerChunk < 1) {
     throw new RangeError('export: linesPerChunk must be a positive integer');
   }
+  const table = data && trace.segments?.sequence ? trace.segments : null;
+  const segmentCount = data ? table?.S ?? 1 : trace.segmentCount;
   const range = exportRange({ count: trace.count, segmentCount }, first, count);
   const withTime = subformat === 'time+amplitude';
-  let dt = 0;
-  if (withTime) dt = floating ? trace.dt : nominalInterval(trace.dt);
-  return writeDat(trace, range, { dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk,
-    floating, parts, segmentCount });
+  const dt = !withTime ? 0 : floating ? trace.dt : nominalInterval(trace.dt);
+  // Per segment: record index of its first row, its rows and the time of that row (a window
+  // starts range.first samples after the segment's origin).
+  const rows = [];
+  for (let s = 0; s < segmentCount; s++) {
+    let index = range.first + s * range.rows, count = range.rows, origin;
+    if (!data) origin = segmentOrigin(trace, s);
+    else if (!table) origin = trace.t0;
+    else {
+      index = table.parts?.[s].first ?? s * table.P;
+      count = table.parts?.[s].count ?? table.P;
+      origin = table.parts?.[s].t0 ?? table.starts[s];
+    }
+    rows.push({ index, count, time: withTime ? accumulate(origin, dt, range.first) : 0 });
+  }
+  const settings = { dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk, floating };
+  if (!data) return writeDat(rows, settings, (start, end) => trace.raw.subarray(start, end), trace);
+  if (trace.resident !== false) return writeDat(rows, settings, (start, end) => trace.rawRange(start, end), trace);
+  return writeDatAsync(rows, settings, trace);
 }
 
-function* writeDat(trace, range, { dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk,
-  floating, parts, segmentCount }) {
-  if (!range.count) return;
-  const { raw, gain, offset } = trace;
-  let index = range.first;
+/** Lines into chunks of at most `linesPerChunk` lines (and about PART_LIMIT characters). */
+function chunker(linesPerChunk) {
   let lines = 0;
   let chunk = '';
-  for (let s = 0; s < segmentCount; s++) {
-    let time = 0;
-    if (withTime) {
-      time = floating ? accumulate(parts?.[s]?.t0 ?? trace.t0, dt, range.first) : firstTime(trace, s, range.first, dt);
-    }
-    const rows = parts?.[s]?.count ?? range.rows;
-    let samples, start;
-    for (let i = 0; i < rows; i++, index++) {
-      let value;
-      if (floating) {
-        if (!samples || index === start + samples.length) {
-          start = index;
-          samples = trace.rawRange(start, start + Math.min(rows - i, 65536));
-        }
-        value = samples[index - start];
-      } else {
-        value = gain * raw[index] - offset;
-      }
-      const amplitude = floating && Number.isNaN(value) ? 'NaN' : formatNumber(value, ampPrecision, expDigits);
-      if (withTime) {
-        chunk += formatNumber(time, timePrecision, expDigits) + ' ' + amplitude + '\r\n';
-        time += dt;
-      } else {
-        chunk += amplitude + '\r\n';
-      }
+  return {
+    add(line) {
+      chunk += line;
       // Keep buffering bounded even if the caller requests a very high line count.
-      if (++lines === linesPerChunk || chunk.length >= PART_LIMIT) {
-        yield chunk;
-        chunk = '';
-        lines = 0;
-      }
+      if (++lines < linesPerChunk && chunk.length < PART_LIMIT) return null;
+      const out = chunk;
+      chunk = '';
+      lines = 0;
+      return out;
+    },
+    rest() { return lines ? chunk : null; },
+  };
+}
+
+/** Lines of `samples` (codes scaled by gain and offset, or float values): full chunks. */
+function* datLines(samples, row, { withTime, timePrecision, ampPrecision, expDigits, floating, dt }, trace, sink) {
+  const { gain, offset } = trace;
+  for (let i = 0; i < samples.length; i++) {
+    const value = floating ? samples[i] : gain * samples[i] - offset;
+    const amplitude = floating && Number.isNaN(value) ? 'NaN' : formatNumber(value, ampPrecision, expDigits);
+    let line;
+    if (withTime) {
+      line = formatNumber(row.time, timePrecision, expDigits) + ' ' + amplitude + '\r\n';
+      row.time += dt;
+    } else {
+      line = amplitude + '\r\n';
+    }
+    const chunk = sink.add(line);
+    if (chunk) yield chunk;
+  }
+}
+
+function* writeDat(rows, settings, read, trace) {
+  const sink = chunker(settings.linesPerChunk);
+  for (const row of rows) {
+    for (let at = row.index, end = row.index + row.count; at < end;) {
+      const stop = Math.min(end, at + DAT_BLOCK);
+      yield* datLines(read(at, stop), row, settings, trace, sink);
+      at = stop;
     }
   }
-  if (lines) yield chunk;
+  const rest = sink.rest();
+  if (rest) yield rest;
+}
+
+async function* writeDatAsync(rows, settings, trace) {
+  const sink = chunker(settings.linesPerChunk);
+  // Reads end on tile edges, so each tile of a tiled Fc is computed once.
+  const step = trace.rawTiles?.size ?? DAT_BLOCK;
+  for (const row of rows) {
+    for (let at = row.index, end = row.index + row.count; at < end;) {
+      const stop = Math.min(end, (Math.floor(at / step) + 1) * step);
+      yield* datLines(await trace.readRawRange(at, stop), row, settings, trace, sink);
+      at = stop;
+    }
+  }
+  const rest = sink.rest();
+  if (rest) yield rest;
 }
 
 const unsafeFileChars = /[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/g;

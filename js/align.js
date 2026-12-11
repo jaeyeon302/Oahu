@@ -14,10 +14,13 @@
 //   stays in [0, 1) and is exactly 0 when an instant coincides with a sample, which then gives
 //   gain * raw - offset exactly (no interpolation error for shared time axes).
 //
-// Code traces use one rawRange call. TraceStore serves that as a view of resident codes, a
-// copy of at most 4 cached tiles, or null (wider spans, tiles still loading). When it is null
-// the finest kept pyramid level is used. Computed traces read in batches because a rawRange
-// spanning their stored blocks copies samples, even when only a few output instants are needed.
+// Code traces use one rawRange call. TraceStore and tiled Fcs serve that as a view of resident
+// codes, a copy of at most 4 cached tiles, or null (wider spans, tiles still loading). When it is
+// null the finest kept pyramid level is used. Float traces read in batches because a rawRange
+// spanning their stored blocks copies samples, even when only a few output instants are needed;
+// a float trace that is not resident (a tiled Fc) reads raw only where its span fits the tiles
+// one drawing may read (rawTiles.limit, at most 4), else it uses the pyramid like code traces,
+// so a redraw never refetches tiles the previous one evicted.
 
 /** @typedef {import('./view.js').TraceData} TraceData */
 /** @typedef {{tStart: number, tEnd: number}} TimeWindow  Closed interval [tStart, tEnd] in seconds. */
@@ -121,9 +124,20 @@ function pyramidCode(pyr, level, u) {
   return (1 - f) * mid(p) + f * mid(p + 1);
 }
 
+/** Most raw tiles one read of a non-resident trace may span (TraceStore's limit). */
+const MAX_TILES = 4;
+
+/** Whether samples [start, end) of a non-resident trace span more tiles than one read may. */
+function beyondTiles(tiles, start, end) {
+  if (!tiles || end <= start) return false;
+  const span = Math.floor((end - 1) / tiles.size) - Math.floor(start / tiles.size) + 1;
+  return span > Math.min(MAX_TILES, tiles.limit ?? MAX_TILES);
+}
+
 /**
  * Read physical values of `ax` at ascending instants inside its span. `write` gets null for a
- * float gap, including interpolation touching a gap. Returns true when raw data is unavailable.
+ * float gap, including interpolation touching a gap. Returns true when raw data is unavailable
+ * (then pyramid block midpoints are used; a float block of only NaN is a gap).
  */
 function valuesAt(ax, times, write) {
   const m = times.length;
@@ -132,19 +146,19 @@ function valuesAt(ax, times, write) {
   const jA = lastAtOrBefore(ax, times[0]);
   const jB = Math.min(n - 1, lastAtOrBefore(ax, times[m - 1]) + 1);
   const floating = trace.header === null;
+  const wide = beyondTiles(trace.rawTiles, first + jA, first + jB + 1);
   const batch = floating ? 65536 : jB - jA + 1;
   let base = jA, end = Math.min(jB + 1, base + batch);
-  let raw = trace.rawRange(first + base, first + end);
+  let raw = wide ? null : trace.rawRange(first + base, first + end);
   let approximate = !raw;
-  // Summary min/max intentionally ignores NaNs, so it cannot answer an exact float read.
-  const level = raw || floating ? 0 : finestLevel(trace.pyramid);
+  let level = -1; // finest kept pyramid level, looked up when raw samples are missing
   const { gain, offset } = trace;
   for (let k = 0; k < m; k++) {
     const t = times[k];
     const j = lastAtOrBefore(ax, t);
     const tj = timeOf(ax, j);
     const f = j < n - 1 ? (t - tj) / (timeOf(ax, j + 1) - tj) : 0;
-    if (floating && j + (f === 0 ? 0 : 1) >= end) {
+    if (floating && !wide && j + (f === 0 ? 0 : 1) >= end) {
       base = j;
       end = Math.min(jB + 1, base + batch);
       raw = trace.rawRange(first + base, first + end);
@@ -155,6 +169,7 @@ function valuesAt(ax, times, write) {
       const a = raw[j - base];
       code = f === 0 ? a : (1 - f) * a + f * raw[j + 1 - base];
     } else {
+      if (level < 0) level = finestLevel(trace.pyramid);
       code = level ? pyramidCode(trace.pyramid, level, first + j + f) : NaN;
     }
     write(k, floating ? (Number.isNaN(code) ? null : code) : gain * code - offset);
@@ -200,7 +215,7 @@ export function overlapWindow(traces, view = null, opts = {}) {
  * @returns {{t: Float64Array, values: Float64Array[], approximate: boolean, stride: number}}
  *          values[0] is the master, then `others` in order; all empty when there is no common
  *          instant. Float gaps are encoded as NaN in these typed arrays. approximate: some trace
- *          had no raw samples resident (code traces can be read from pyramid block midpoints).
+ *          had no raw samples resident (read from pyramid block midpoints instead).
  */
 export function alignedSeries(master, others, window, maxPoints, opts = {}) {
   if (!Number.isSafeInteger(maxPoints) || maxPoints < 1) throw new RangeError('align: maxPoints must be a positive integer');

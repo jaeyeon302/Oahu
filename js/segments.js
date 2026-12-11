@@ -96,9 +96,19 @@ export function overlayLayout(table, dt, o = {}) {
   const maxPairs = o.maxPairs ?? OVERLAY_PAIRS * 2 / (o.valueBytes ?? 2);
   const shifts = new Float64Array(table.S);
   let length = 0;
-  for (let s = 0; s < table.S; s++) {
-    if (dt > 0) shifts[s] = Math.round((table.starts[s] - table.tMin) / dt);
-    length = Math.max(length, shifts[s] + (table.parts?.[s].count ?? table.P));
+  if (dt > 0) {
+    for (let s = 0; s < table.S; s++) shifts[s] = Math.round((table.starts[s] - table.tMin) / dt);
+  }
+  if (table.parts) {
+    for (let s = 0; s < table.S; s++) {
+      const end = shifts[s] + table.parts[s].count;
+      if (end > length) length = end;
+    }
+  } else {
+    // Code tables: P plus the largest shift. A NaN shift (a malformed start) is ignored.
+    let last = 0;
+    for (let s = 0; s < table.S; s++) if (shifts[s] > last) last = shifts[s];
+    length = table.P + last;
   }
   let base = 0;
   while (pairCount(length, base, factor) > maxPairs) base++;
@@ -266,14 +276,16 @@ export function segmentIndexAt(table, dt, t) {
  * Raw tiles of `tile` samples read to draw `ranges` (segmentRanges) as polylines, with the one
  * extra sample at each edge that view.js reads; a tile shared by neighbouring segments counts once.
  * @param {{s: number, iA: number, iB: number}[]} ranges  In acquisition order.
- * @param {number} P      Points per segment.
+ * @param {number|null} P  Points per segment; null (unequal segments): the edge samples are not
+ *        clipped to the segment, which may count one tile more than is read.
  * @param {number} tile   Samples per tile.
  */
 export function rawTileCount(ranges, P, tile) {
+  const equal = Number.isSafeInteger(P) && P > 0;
   let count = 0, last = -1;
   for (const { s, iA, iB } of ranges) {
-    const a = Math.max(s * P, Math.floor(iA) - 1);
-    const b = Math.min((s + 1) * P, Math.ceil(iB) + 1);
+    const a = Math.max(equal ? s * P : 0, Math.floor(iA) - 1);
+    const b = equal ? Math.min((s + 1) * P, Math.ceil(iB) + 1) : Math.ceil(iB) + 1;
     if (b <= a) continue;
     const first = Math.max(Math.floor(a / tile), last + 1), end = Math.floor((b - 1) / tile);
     if (end >= first) { count += end - first + 1; last = end; }
@@ -284,5 +296,16 @@ export function rawTileCount(ranges, P, tile) {
 /** Whether samples [start, end) of a trace lie in one segment (always true for a single sweep). */
 export function withinOneSegment(table, start, end) {
   if (!table?.sequence) return true;
-  return end > start && Math.floor(start / table.P) === Math.floor((end - 1) / table.P);
+  if (!(end > start)) return false;
+  const { parts } = table;
+  if (!parts) return Math.floor(start / table.P) === Math.floor((end - 1) / table.P);
+  // Packed parts (computedSegmentTable): the last one starting at or before `start`.
+  let lo = 0, hi = parts.length - 1;
+  while (lo < hi) {
+    const mid = lo + Math.ceil((hi - lo) / 2);
+    if (parts[mid].first <= start) lo = mid;
+    else hi = mid - 1;
+  }
+  const part = parts[lo];
+  return start >= part.first && end <= part.first + part.count;
 }

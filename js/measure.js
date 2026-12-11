@@ -43,6 +43,8 @@ function integralValue(normalizedArea, scale, step) {
 }
 
 const TWO_PI = 2 * Math.PI;
+// Below one cycle the harmonic columns are nearly collinear and THD has no meaning.
+const MIN_FIT_CYCLES = 1;
 const MIN_CYCLES = 4;
 const LAST_HARMONIC = 10;
 const COHERENCE_TOLERANCE = 1e-3;
@@ -58,7 +60,7 @@ function peakGeometry(count, cycles) {
 
 export function thdBytes(sampleCount, frequency, step) {
   const cycles = (frequency * step) * sampleCount;
-  if (cycles < MIN_CYCLES || !(cycles < sampleCount / 2)) return 0;
+  if (cycles < MIN_FIT_CYCLES || !(cycles < sampleCount / 2)) return 0;
   const { length } = peakGeometry(sampleCount, cycles);
   // Raw, normalized and tapered input, plus the Hann/FFT work and small fit state.
   return 24 * length + spectrumPlan(length, { length }).bytes + 16 * 1024;
@@ -68,10 +70,12 @@ export const I18N = {
   en: {
     'measure.thd.f0-off-peak': 'The spectral peak is more than one bin from the entered fundamental frequency.',
     'measure.thd.harmonic-unobservable': 'A harmonic is too close to Nyquist to measure reliably.',
+    'measure.thd.too-few-cycles': 'The range holds fewer than four cycles of the entered fundamental, so THD is less reliable.',
   },
   ko: {
     'measure.thd.f0-off-peak': '스펙트럼 피크가 입력한 기본파 주파수에서 1빈보다 멀리 떨어져 있습니다.',
     'measure.thd.harmonic-unobservable': '나이퀴스트 주파수에 너무 가까운 고조파는 정확히 측정할 수 없습니다.',
+    'measure.thd.too-few-cycles': '범위에 입력한 기본파가 네 주기보다 적어 THD의 신뢰도가 낮습니다.',
   },
 };
 
@@ -242,6 +246,150 @@ function estimateCycles(samples, weights, entered) {
   return Number.isFinite(fm) ? Math.max(a, Math.min(b, vertex)) : peak;
 }
 
+// Hann-weighted fit of DC plus one tone within LOCAL_SPAN bins of the entered frequency, at the
+// resolution of the whole record. Blocks keep moments in their own time offset; each finished
+// block is shifted into Taylor coefficients of the frequency offset, so memory stays constant.
+// Harmonics are not in this fit: below about three cycles, strong harmonics move it by up to
+// a tenth of a bin (20% second harmonic at 1.5 cycles).
+const LOCAL_SPAN = 2;
+const LOCAL_BLOCK = 1024;
+const BLOCK_ORDER = 6;
+const SPAN_ORDER = 40;
+const BINOMIAL = Array.from({ length: SPAN_ORDER + 1 }, (_, m) => {
+  const row = new Float64Array(BLOCK_ORDER + 1);
+  for (let k = 0; k <= Math.min(m, BLOCK_ORDER); k++) row[k] = k ? row[k - 1] * (m - k + 1) / k : 1;
+  return row;
+});
+
+class LocalSpectrum {
+  constructor(count, cycles) {
+    this.count = count;
+    this.cycles = cycles;
+    this.dc = 0;
+    this.end = 0;
+    this.middle = 0;
+    this.blockRe = new Float64Array(BLOCK_ORDER + 1);
+    this.blockIm = new Float64Array(BLOCK_ORDER + 1);
+    this.re = new Float64Array(SPAN_ORDER + 1);
+    this.im = new Float64Array(SPAN_ORDER + 1);
+    this.powers = new Float64Array(SPAN_ORDER + 1);
+  }
+
+  // value is Hann-weighted; c and s give the entered tone's phase at time (index - count/2)/count.
+  add(index, value, c, s) {
+    if (index >= this.end) {
+      this.flush();
+      const start = index - index % LOCAL_BLOCK;
+      this.end = start + LOCAL_BLOCK;
+      this.middle = start + (LOCAL_BLOCK - 1) / 2;
+    }
+    const offset = (index - this.middle) / this.count;
+    const re = value * c;
+    const im = value * s;
+    this.dc += value;
+    let power = 1;
+    for (let k = 0; k <= BLOCK_ORDER; k++) {
+      this.blockRe[k] += re * power;
+      this.blockIm[k] += im * power;
+      power *= offset;
+    }
+  }
+
+  scale(ratio) {
+    this.dc *= ratio;
+    for (const sums of [this.blockRe, this.blockIm, this.re, this.im]) {
+      for (let i = 0; i < sums.length; i++) sums[i] *= ratio;
+    }
+  }
+
+  flush() {
+    const { powers, blockRe, blockIm } = this;
+    const time = (this.middle - this.count / 2) / this.count;
+    powers[0] = 1;
+    for (let j = 1; j <= SPAN_ORDER; j++) powers[j] = powers[j - 1] * time;
+    for (let m = 0; m <= SPAN_ORDER; m++) {
+      for (let k = 0; k <= Math.min(m, BLOCK_ORDER); k++) {
+        const weight = BINOMIAL[m][k] * powers[m - k];
+        this.re[m] += weight * blockRe[k];
+        this.im[m] += weight * blockIm[k];
+      }
+    }
+    blockRe.fill(0);
+    blockIm.fill(0);
+  }
+
+  // Weighted least squares for DC plus a tone `offset` bins from the entered frequency.
+  fit(offset, terms) {
+    const cycles = this.cycles + offset;
+    if (!(cycles >= 0.5 && cycles <= this.count / 2 - 0.25)) return null;
+    const y = TWO_PI * offset;
+    let re = terms.re[SPAN_ORDER];
+    let im = terms.im[SPAN_ORDER];
+    for (let m = SPAN_ORDER - 1; m >= 0; m--) {
+      const next = terms.re[m] - im * y;
+      im = terms.im[m] + re * y;
+      re = next;
+    }
+    const n = 2 / this.count;
+    const rhs = [this.dc * n, re * n, im * n];
+    const fit = solveHarmonics(rhs.slice(0, 2), rhs.slice(2), harmonicMoments(this.count, cycles, 1, true));
+    if (!fit) return null;
+    const { cosine: [a0, a1], sine: [b1] } = fit;
+    return { energy: a0 * rhs[0] + a1 * rhs[1] + b1 * rhs[2], amplitude: Math.hypot(a1, b1) };
+  }
+
+  // Strongest tone within the span: {offset, amplitude, interior}, or null.
+  peak() {
+    this.flush();
+    let factorial = 1;
+    const terms = { re: new Float64Array(SPAN_ORDER + 1), im: new Float64Array(SPAN_ORDER + 1) };
+    for (let m = 0; m <= SPAN_ORDER; m++) {
+      if (m) factorial *= m;
+      terms.re[m] = this.re[m] / factorial;
+      terms.im[m] = this.im[m] / factorial;
+    }
+    const energy = (offset) => this.fit(offset, terms)?.energy ?? -Infinity;
+    const step = 1 / 16;
+    const last = 2 * LOCAL_SPAN / step;
+    let best = -1;
+    let bestEnergy = -Infinity;
+    for (let i = 0; i <= last; i++) {
+      const value = energy(i * step - LOCAL_SPAN);
+      if (value > bestEnergy) {
+        best = i;
+        bestEnergy = value;
+      }
+    }
+    if (best < 0) return null;
+    let offset = best * step - LOCAL_SPAN;
+    const interior = best > 0 && best < last;
+    if (interior) {
+      // Golden section, then two parabola vertices: E is flat at the top.
+      const ratio = (Math.sqrt(5) - 1) / 2;
+      let a = offset - step;
+      let b = offset + step;
+      for (let i = 0; i < 12; i++) {
+        const c = b - ratio * (b - a);
+        const d = a + ratio * (b - a);
+        if (energy(c) >= energy(d)) b = d;
+        else a = c;
+      }
+      offset = (a + b) / 2;
+      for (const delta of [2e-4, 1e-4]) {
+        const left = energy(offset - delta);
+        const middle = energy(offset);
+        const right = energy(offset + delta);
+        const curvature = left + right - 2 * middle;
+        if (curvature < 0 && Number.isFinite(curvature)) {
+          offset += Math.max(-delta, Math.min(delta, delta * (left - right) / (2 * curvature)));
+        }
+      }
+    }
+    const fit = this.fit(offset, terms);
+    return fit ? { offset, amplitude: fit.amplitude, interior } : null;
+  }
+}
+
 class HarmonicFit {
   constructor(step, { frequency, sampleCount, window = 'hann' }) {
     if (!(Number.isFinite(frequency) && frequency > 0)) {
@@ -264,7 +412,7 @@ class HarmonicFit {
     this.scale = 0;
     this.first = null;
     this.invalid = false;
-    if (this.cycles < MIN_CYCLES || !(this.cycles < sampleCount / 2)) return;
+    if (this.cycles < MIN_FIT_CYCLES || !(this.cycles < sampleCount / 2)) return;
 
     this.moments = harmonicMoments(sampleCount, this.cycles, this.order, this.hann);
     this.re = Array.from({ length: this.order + 1 }, () => new CompensatedSum());
@@ -276,11 +424,17 @@ class HarmonicFit {
     this.peakStart = Math.floor((sampleCount - 1 - (length - 1) * stride) / 2);
     this.peakEnd = this.peakStart + (length - 1) * stride;
     this.peakSamples = new Float64Array(length);
+    // A capped or strided excerpt cannot resolve one bin of the record. Check near f0 exactly.
+    if (stride > 1 || length < sampleCount) this.local = new LocalSpectrum(sampleCount, this.cycles);
   }
 
   push(samples, from, clipped) {
     if (clipped || from + samples.length > this.sampleCount) this.invalid = true;
     if (this.invalid || !this.re) return;
+    const { local } = this;
+    // The local spectrum uses Hann weights and phases centered at sampleCount/2.
+    const shiftCos = this.hann ? 1 : Math.cos(this.angle / 2);
+    const shiftSin = this.hann ? 0 : Math.sin(this.angle / 2);
     for (let i = 0; i < samples.length; i++) {
       const sample = samples[i];
       if (!Number.isFinite(sample)) {
@@ -300,14 +454,19 @@ class HarmonicFit {
         const ratio = this.scale / magnitude;
         for (const sum of this.re) sum.scale(ratio);
         for (const sum of this.im) sum.scale(ratio);
+        local?.scale(ratio);
         this.scale = magnitude;
       }
       if (!magnitude) continue;
-      const weight = this.hann ? 0.5 - 0.5 * Math.cos(TWO_PI * index / this.sampleCount) : 1;
-      const value = relativeTo(sample, this.first, this.scale) * weight;
+      const hann = this.hann || local ? 0.5 - 0.5 * Math.cos(TWO_PI * index / this.sampleCount) : 1;
+      const relative = relativeTo(sample, this.first, this.scale);
+      const value = this.hann ? relative * hann : relative;
       const phase = (index - this.center) * this.angle;
       const c = Math.cos(phase);
       const s = Math.sin(phase);
+      if (local) {
+        local.add(index, relative * hann, c * shiftCos + s * shiftSin, s * shiftCos - c * shiftSin);
+      }
       this.re[0].add(value);
       let cos = c;
       let sin = s;
@@ -321,14 +480,40 @@ class HarmonicFit {
     }
   }
 
+  // Spectral peak minus the entered frequency, in bins of the whole record.
+  peakOffset(first, scale, span) {
+    const entered = this.cycles;
+    const samples = this.peakSamples.map((sample) => relativeTo(sample, first, scale) / span);
+    const weights = windowWeights('hann', samples.length);
+    const fraction = this.peakStride * (samples.length / this.sampleCount);
+    const coarse = estimateCycles(samples, weights, entered * fraction);
+    const offset = coarse / fraction - entered;
+    const local = this.local?.peak();
+    if (!local) return offset;
+    // The excerpt finds the strongest tone. The local spectrum refines it if it is the same tone.
+    const excerpt = fitHarmonics(samples, weights, coarse, 1);
+    const strongest = excerpt ? Math.hypot(excerpt.cosine[1], excerpt.sine[0]) : 0;
+    const amplitude = local.amplitude * (this.scale / scale) / span;
+    const same = amplitude >= 0.1 * strongest && Math.abs(offset - local.offset) <= 2 / fraction + LOCAL_SPAN;
+    if (same && local.interior) return local.offset;
+    // Otherwise the peak lies beyond the span. Report the coarse offset, or the span edge as a bound.
+    if (Math.abs(offset) > LOCAL_SPAN && !(same && offset * local.offset < 0)) return offset;
+    return local.offset < 0 ? -LOCAL_SPAN : LOCAL_SPAN;
+  }
+
   result(points, finite, clipped, { first, scale, span }) {
     const entered = this.cycles;
     let highestHarmonic = this.order;
+    const warnings = [];
     const info = {
       enteredFrequency: this.frequency, frequency: this.frequency, f0Estimate: null, offsetBins: null,
-      warning: null, highestHarmonic, window: this.window,
+      warning: null, warnings, highestHarmonic, window: this.window,
       coherenceError: Number.isFinite(entered) ? Math.abs(entered - Math.round(entered)) : null,
       droppedOrders: [],
+    };
+    const warn = (warning) => {
+      warnings.push(warning);
+      info.warning ??= warning;
     };
     function updateOrder(order) {
       info.highestHarmonic = order;
@@ -341,15 +526,15 @@ class HarmonicFit {
     if (clipped) return unavailable('clipped');
     if (finite !== points) return unavailable('partial-data');
     if (!(entered < points / 2)) return unavailable('no-harmonics');
-    if (entered < MIN_CYCLES) return unavailable('too-few-cycles');
+    if (this.invalid) return unavailable('partial-data');
+    if (entered < MIN_FIT_CYCLES) return unavailable('too-few-cycles');
+    // Decision #42: a short record keeps its value and gets a warning.
+    if (entered < MIN_CYCLES) warn('too-few-cycles');
     if (span === 0) return unavailable('no-fundamental');
 
-    const samples = this.peakSamples.map((sample) => relativeTo(sample, first, scale) / span);
-    const fraction = this.peakStride * (samples.length / points);
-    const estimated = estimateCycles(samples, windowWeights('hann', samples.length), entered * fraction) / fraction;
-    info.offsetBins = estimated - entered;
-    info.f0Estimate = this.frequency * (estimated / entered);
-    if (Math.abs(info.offsetBins) > 1 + PEAK_TOLERANCE) info.warning = 'f0-off-peak';
+    info.offsetBins = this.peakOffset(first, scale, span);
+    info.f0Estimate = this.frequency * ((entered + info.offsetBins) / entered);
+    if (Math.abs(info.offsetBins) > 1 + PEAK_TOLERANCE) warn('f0-off-peak');
     if (highestHarmonic < 2) return unavailable('no-harmonics');
     if (this.window === 'rectangular' && info.coherenceError > COHERENCE_TOLERANCE) {
       return unavailable('non-coherent');
@@ -372,8 +557,7 @@ class HarmonicFit {
     }
     if (highestHarmonic !== this.order) {
       updateOrder(highestHarmonic);
-      info.warnings = [info.warning, 'harmonic-unobservable'].filter(Boolean);
-      info.warning ??= 'harmonic-unobservable';
+      warn('harmonic-unobservable');
     }
     if (!fit) return unavailable('no-harmonics');
     const amplitude = (h) => Math.hypot(fit.cosine[h], fit.sine[h - 1]);
@@ -426,8 +610,10 @@ export function createMeasurementAccumulator({ step = 1, origin = 0, thd = null 
       if (!Number.isSafeInteger(points + samples.length)) {
         throw new RangeError('sample count exceeds safe integer range');
       }
-      if (samples.length && options.clipped) clipped = true;
-      harmonicFit?.push(samples, points, options.clipped);
+      // An empty chunk holds no clipped sample.
+      const chunkClipped = samples.length > 0 && Boolean(options.clipped);
+      if (chunkClipped) clipped = true;
+      harmonicFit?.push(samples, points, chunkClipped);
       for (let i = 0; i < samples.length; i++) {
         const index = points++;
         const sample = samples[i];

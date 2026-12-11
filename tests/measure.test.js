@@ -349,9 +349,12 @@ test('measure: THD diagnoses missing fundamental, missing data, short records an
   assert.equal(constant.result().thd.status, 'no-fundamental');
 
   const samples = tones([[1, 1]]);
+  // Decision #42: too few cycles is a warning. Here 2 cycles also hold no fundamental.
   const tooShort = thdMeter({ frequency: 2 });
   tooShort.push(samples);
-  assert.equal(tooShort.result().thd.status, 'too-few-cycles');
+  assert.equal(tooShort.result().thd.status, 'no-fundamental');
+  assert.equal(tooShort.result().thd.warning, 'too-few-cycles');
+  assert.deepEqual(tooShort.result().thd.warnings, ['too-few-cycles', 'f0-off-peak']);
   const clipped = thdMeter();
   clipped.push(samples, { clipped: true });
   assert.equal(clipped.result().thd.status, 'clipped');

@@ -40,6 +40,7 @@ import './trace-store.test.js';
 import './pane-font.test.js';
 import './measure.test.js';
 import './measure-edges.test.js';
+import './measure-fixes.test.js';
 import './eres.test.js';
 import './fft.test.js';
 import './functions.test.js';
@@ -49,7 +50,9 @@ import './range-decode.test.js';
 import './compute-jobs.test.js';
 import './float-trace.test.js';
 import './float-plot.test.js';
+import './float-render.test.js';
 import './fc-trace.test.js';
+import './fc-storage.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

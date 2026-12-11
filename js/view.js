@@ -37,6 +37,7 @@ const RAW_LIMIT = 16;
 const MAX_SEGMENTS = 64;
 
 const envScratch = new Map();
+let edgeScratch = new Uint8Array(4096);
 let xsScratch = new Float32Array(4096);
 
 /**
@@ -170,8 +171,15 @@ function drawRecord(renderer, rect, view, scale, color, style, pyr, rawRange, t0
     env = new ArrayType(Math.max(4096, 4 * cols));
     envScratch.set(ArrayType, env);
   }
-  columnEnvelope(pyr, level, iA, iB, cols, env);
-  renderer.drawEnvelope(rect, env, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span, style);
+  if (ArrayType === Int16Array) {
+    columnEnvelope(pyr, level, iA, iB, cols, env);
+    renderer.drawEnvelope(rect, env, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span, style);
+    return;
+  }
+  // Floats: where each column has data at its ends, so columns are not joined across a gap.
+  if (edgeScratch.length < cols) edgeScratch = new Uint8Array(2 * cols);
+  columnEnvelope(pyr, level, iA, iB, cols, env, edgeScratch);
+  renderer.drawEnvelope(rect, env, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span, style, edgeScratch);
 }
 
 /** Time window that shows the whole trace (a sequence: all segments overlaid). */

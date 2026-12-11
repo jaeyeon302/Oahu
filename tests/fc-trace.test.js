@@ -339,7 +339,8 @@ const settle = async (n = 50) => { for (let i = 0; i < n; i++) await null; };
 test('Fc tile LRU deduplicates requests, refreshes hits and bounds cache bytes', async () => {
   const raw = Float32Array.from({ length: 29 }, (_, i) => i);
   const meta = { count: raw.length, dt: 1, t0: 0 };
-  const plan = planFcMemory(meta, { ArrayType: Float32Array, tileSize: 5, cacheBudget: 40, budget: 100 });
+  // Three tiles of 20 bytes: two for the view, one for awaited reads.
+  const plan = { keepFrom: 1, keepRaw: false, tileSize: 5, cache: 60 };
   const calls = [];
   let updates = 0;
   const builder = createComputedTraceBuilder(meta, plan, { ArrayType: Float32Array,
@@ -349,6 +350,8 @@ test('Fc tile LRU deduplicates requests, refreshes hits and bounds cache bytes',
   builder.push(raw.subarray(0, 11));
   builder.push(raw.subarray(11));
   const trace = builder.finish();
+  assert.equal(trace.rawTiles.limit, 2);
+  assert.equal(trace.rawTiles.cacheBytes, 40);
   assert.equal(trace.rawRange(0, 2, { fetch: false }), null);
   await settle();
   assert.deepEqual(calls, []);
@@ -357,21 +360,30 @@ test('Fc tile LRU deduplicates requests, refreshes hits and bounds cache bytes',
   await settle();
   assert.deepEqual(calls, [0]);
   assert.equal(updates, 1);
-  await trace.readRawRange(5, 8);
+  assert.equal(trace.rawRange(4, 6), null);
+  await settle();
   sameBits(trace.rawRange(3, 8, { fetch: false }), raw.subarray(3, 8));
+  assert.equal(trace.rawRange(0, 11), null, 'three tiles: more than one drawing reads');
   trace.rawRange(0, 1, { fetch: false });
-  await trace.readRawRange(10, 11);
+  assert.deepEqual([...trace.rawTiles.cache.keys()], [1, 0]);
+  trace.rawRange(10, 11);
+  await settle();
   assert.deepEqual([...trace.rawTiles.cache.keys()], [0, 2]);
-  assert.equal(trace.rawRange(5, 6, { fetch: false }), null);
   assert.equal(updates, 3);
-  assert.equal([...trace.rawTiles.cache.values()].reduce((n, tile) => n + tile.buffer.byteLength, 0), 40);
+  assert.equal([...trace.rawTiles.cache.values()].reduce((n, tile) => n + tile.values.buffer.byteLength, 0), 40);
+  // Awaited reads use cached tiles as they are and compute the others without caching them.
   sameBits(await trace.readRawRange(4, 29), raw.subarray(4));
+  assert.deepEqual(calls, [0, 1, 2, 1, 3, 4, 5]);
+  assert.deepEqual([...trace.rawTiles.cache.keys()], [0, 2]);
+  assert.equal(updates, 3);
+  sameBits(await trace.readRawRange(26, 28), raw.subarray(26, 28));
+  assert.equal(calls.length, 7, 'the tile read last is kept for the next read');
 });
 
 test('Fc tile cancellation suppresses delivery and a read error is reported once without retry', async () => {
   const raw = new Float32Array(29);
   const meta = { count: raw.length, dt: 1, t0: 0 };
-  const plan = planFcMemory(meta, { ArrayType: Float32Array, tileSize: 5, budget: 100 });
+  const plan = { keepFrom: 1, keepRaw: false, tileSize: 5, cache: 60 };
   const ready = deferred();
   const release = deferred();
   const errors = [];
@@ -392,22 +404,28 @@ test('Fc tile cancellation suppresses delivery and a read error is reported once
   builder.push(raw);
   const trace = builder.finish();
   const controller = createAbort();
-  const reject = assert.rejects(() => trace.readRawRange(0, 1, { signal: controller.signal }), /aborted/);
+  assert.equal(trace.rawRange(0, 1, { signal: controller.signal }), null);
   const tileSignal = await ready.promise;
   controller.abort();
   release.resolve();
-  await reject;
+  await settle();
   assert.equal(tileSignal.aborted, true);
   assert.equal(updates, 0);
   assert.equal(trace.rawRange(0, 1, { fetch: false }), null);
   assert.equal(errors.length, 0);
-  await trace.readRawRange(0, 1);
+  trace.rawRange(0, 1);
+  await settle();
   assert.equal(updates, 1);
-  await assert.rejects(() => trace.readRawRange(5, 11), /tile 1 failed/);
-  await assert.rejects(() => trace.readRawRange(10, 11), /tile 2 failed/);
   for (let i = 0; i < 5; i++) assert.equal(trace.rawRange(5, 15), null);
   await settle();
   assert.deepEqual(calls, [0, 0, 1, 2]);
+  assert.deepEqual(errors, ['tile 1 failed']);
+  assert.equal(updates, 1);
+  // An awaited read reports its failure to its caller only, and its abort ends it.
+  await assert.rejects(() => trace.readRawRange(5, 11), /tile 1 failed/);
+  const stop = createAbort();
+  stop.abort();
+  await assert.rejects(() => trace.readRawRange(20, 21, { signal: stop.signal }), /aborted/);
   assert.deepEqual(errors, ['tile 1 failed']);
   assert.equal(updates, 1);
 });

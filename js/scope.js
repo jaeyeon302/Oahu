@@ -54,19 +54,19 @@ export function valueAt(d, time) {
   if (i < 0) return null;
   // Only samples in memory: a pointer move must not read a 1 M-sample tile from the file.
   const raw = d.rawRange(i, i + 1, { fetch: false });
-  if (d.header === null) {
-    const value = raw?.[0] ?? NaN;
-    return Number.isNaN(value) ? null : value;
+  if (raw) {
+    if (d.header !== null) return d.gain * raw[0] - d.offset;
+    return Number.isNaN(raw[0]) ? null : raw[0];
   }
-  if (raw) return d.gain * raw[0] - d.offset;
-  // Raw not resident: middle of the finest kept min/max block.
+  // Raw not resident: middle of the finest kept min/max block (a float block of NaN only: none).
   for (let k = 1; k <= d.pyramid.levelCount; k++) {
     const lv = d.pyramid.levels[k];
     if (!lv) continue;
     const block = d.pyramid.factor ** k, p = Math.floor(i / block);
     // A sequence trace: no value from a block that mixes two segments.
     if (!withinOneSegment(d.segments, p * block, Math.min((p + 1) * block, d.count))) return null;
-    return d.gain * (lv[2 * p] + lv[2 * p + 1]) / 2 - d.offset;
+    const value = d.gain * (lv[2 * p] + lv[2 * p + 1]) / 2 - d.offset;
+    return Number.isNaN(value) ? null : value;
   }
   return null;
 }
@@ -78,13 +78,23 @@ export function headerVerticalFrame(d) {
 
 export function topLevelFrame(d) {
   const top = d.pyramid.levels[d.pyramid.levelCount];
-  const floating = d.header === null;
-  let mn = floating ? Infinity : 32767, mx = floating ? -Infinity : -32768;
+  if (d.header === null) {
+    // Every finite min or max is a sample value; ±Infinity is left out (plot.js draws it at the
+    // pane's edge), so one such sample does not take the frame with it.
+    let mn = Infinity, mx = -Infinity;
+    for (let i = 0; i < top.length; i++) {
+      const v = top[i];
+      if (!Number.isFinite(v)) continue;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+    return mn <= mx ? autoVerticalFrame(d.gain, d.offset, mn, mx) : autoVerticalFrame(1, 0, 0, 0);
+  }
+  let mn = 32767, mx = -32768;
   for (let i = 0; i < top.length; i += 2) {
     if (top[i] < mn) mn = top[i];
     if (top[i + 1] > mx) mx = top[i + 1];
   }
-  if (floating && (!Number.isFinite(mn) || !Number.isFinite(mx))) return autoVerticalFrame(1, 0, 0, 0);
   return autoVerticalFrame(d.gain, d.offset, mn, mx);
 }
 

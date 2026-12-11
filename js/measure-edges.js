@@ -63,6 +63,30 @@ function peakCentroid(counts, centers, peak) {
   return { count, center };
 }
 
+// Top and Base must dominate the histogram. Beyond the pair, only lighter structure near a level
+// (overshoot, ringing, noise codes) may remain. Coherent sampling or few ADC codes give a comb of
+// narrow peaks: such a comb between the levels must hold less than the smaller level.
+const NEAR_LEVEL = 0.3;
+const FAR_PEAK = 0.4;
+const COMB_PEAK = 0.25;
+const COMB_MASS = 0.8;
+
+function dominates(peaks, counts, lower, upper) {
+  const reach = NEAR_LEVEL * (upper.bin - lower.bin);
+  const height = Math.min(lower.height, upper.height);
+  let comb = 0;
+  for (const peak of peaks) {
+    if (peak.bin > lower.bin + reach && peak.bin < upper.bin - reach) comb = Math.max(comb, peak.height);
+    if (peak.bin >= lower.bin && peak.bin <= upper.bin) continue;
+    const level = peak.bin < lower.bin ? lower : upper;
+    if (peak.height >= (Math.abs(peak.bin - level.bin) <= reach ? level.height : FAR_PEAK * height)) return false;
+  }
+  if (comb < COMB_PEAK * height) return true;
+  let between = 0;
+  for (let i = Math.floor(lower.bin + reach) + 1; i < upper.bin - reach; i++) between += counts[i];
+  return between < COMB_MASS * Math.min(lower.count, upper.count);
+}
+
 function findModes(counts, centers, finite) {
   const density = new Float64Array(BIN_COUNT);
   for (let i = 0; i < BIN_COUNT; i++) {
@@ -93,7 +117,7 @@ function findModes(counts, centers, finite) {
       const third = Math.floor((upper.bin - lower.bin) / 3);
       let valley = 0;
       for (let k = 0; k < third; k++) valley += density[lower.bin + third + k];
-      if (valley < third * Math.min(lower.height, upper.height) / 5) {
+      if (valley < third * Math.min(lower.height, upper.height) / 5 && dominates(peaks, counts, lower, upper)) {
         return { base: lower.center, top: upper.center };
       }
     }
@@ -693,6 +717,7 @@ export function createEdgeAccumulator(levels, {
   };
 }
 
+// Value is the last segment's Value under its aggregation; the statistics cover every segment.
 export function sequenceEdgeStatistics(segments) {
   const last = segments.at(-1)?.edges?.parameters;
   if (!last) return null;
@@ -700,7 +725,7 @@ export function sequenceEdgeStatistics(segments) {
     const metric = new EventMetric(false);
     for (const { edges } of segments) metric.merge(edges.parameters[name]);
     const stats = metric.result('last', entry.status);
-    return [name, { ...stats, value: entry.last, last: entry.last, status: entry.status }];
+    return [name, { ...stats, value: entry.value, last: entry.last, status: entry.status }];
   }));
 }
 

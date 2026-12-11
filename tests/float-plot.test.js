@@ -1,46 +1,44 @@
 import { assert, test } from './harness.js';
-import { createPlotRenderer, packTraceAttributes } from '../js/plot.js';
+import { createPlotRenderer, floatRawGeometry, packTraceAttributes } from '../js/plot.js';
 
-test('plot attributes: x and physical values are float32, while ADC codes are signed 16-bit', () => {
+test('plot attributes: x is float32, ADC codes are signed 16-bit, float values are clip space in float32', () => {
   const xs = new Float32Array([-0.125, 0.5, 1.25, 2]);
   const bytes = (array) => [...new Uint8Array(array.buffer, array.byteOffset, array.byteLength)];
-  for (const raw of [new Int8Array([-128, 34, 127]), new Int16Array([-32768, 260, 32767]),
-    new Float32Array([-0.125, 0.5, 40000.25]), new Float64Array([-0.125, 0.5, 40000.2501])]) {
+  for (const raw of [new Int8Array([-128, 34, 127]), new Int16Array([-32768, 260, 32767])]) {
     const attrs = packTraceAttributes(xs, raw, 3);
     assert.equal(attrs.count, 3);
-    assert.deepEqual(bytes(attrs.x), bytes(xs.subarray(0, 3)));
-    if (raw.BYTES_PER_ELEMENT <= 2) {
-      assert.ok(attrs.y instanceof Int16Array);
-      assert.deepEqual(bytes(attrs.y), bytes(Int16Array.from(raw)));
-    } else {
-      assert.ok(attrs.y instanceof Float32Array);
-      assert.deepEqual(bytes(attrs.y), bytes(new Float32Array([-0.125, 0.5, 40000.25])));
-    }
+    assert.deepEqual(bytes(attrs.x.subarray(0, 3)), bytes(xs.subarray(0, 3)));
+    assert.ok(attrs.y instanceof Int16Array);
+    assert.deepEqual(bytes(attrs.y.subarray(0, 3)), bytes(Int16Array.from(raw)));
   }
-  const raw = new Float64Array([NaN, 0.25, NaN, -1.5]);
-  const line = packTraceAttributes(xs, raw, 4);
-  assert.equal(line.count, 4);
-  assert.equal(line.y[0], NaN);
-  assert.equal(line.y[2], NaN);
-  const dots = packTraceAttributes(xs, raw, 4, undefined, true);
-  assert.equal(dots.count, 2);
-  assert.deepEqual([...dots.x.subarray(0, dots.count)], [0.5, 2]);
-  assert.deepEqual([...dots.y.subarray(0, dots.count)], [0.25, -1.5]);
+  // Floats: (gain*v - offset - center) / (4*perDiv), computed in double, stored as float32.
+  const scale = { gain: 1, offset: 0, center: 40000, perDiv: 0.25 };
+  const g = floatRawGeometry(xs, new Float64Array([39999.875, 40000.5, 40000.2501]), 3, scale, { mode: 'dots', width: 1 });
+  assert.ok(g.x instanceof Float32Array && g.y instanceof Float32Array);
+  assert.equal(g.segments, 6);
+  assert.deepEqual(bytes(g.y.subarray(0, 6)), bytes(new Float32Array([-0.125, -0.125, 0.5, 0.5, 0.2501, 0.2501])));
+  assert.deepEqual(bytes(g.x.subarray(0, 6)), bytes(new Float32Array([-0.125, -0.125, 0.5, 0.5, 1.25, 1.25])));
+  // NaN is a gap: no dot; a polyline keeps it out of every segment.
+  const dots = floatRawGeometry(xs, new Float64Array([NaN, 0.25, NaN, -1.5]), 4, { ...scale, center: 0 }, { mode: 'dots', width: 1 });
+  assert.deepEqual([...dots.x.subarray(0, dots.segments)], [0.5, 0.5, 2, 2]);
+  assert.deepEqual([...dots.y.subarray(0, dots.segments)], [0.25, 0.25, -1.5, -1.5]);
 });
 
-// Record the renderer's buffer and draw arguments without a WebGL context.
-function recordingPlot() {
+// Record the renderer's buffer, uniform and draw arguments without a WebGL context.
+export function recordingPlot() {
   const calls = [];
   const log = (name) => (...args) => calls.push([name, ...args]);
   const gl = new Proxy({
     getShaderParameter: () => true,
     getProgramParameter: () => true,
     getAttribLocation: (_, name) => name,
+    getUniformLocation: (_, name) => name,
     drawingBufferHeight: 60,
     vertexAttribPointer: log('pointer'),
     bufferData: log('upload'),
     drawArrays: log('draw'),
     drawArraysInstanced: log('instances'),
+    uniform1f: log('uniform'),
   }, {
     get(target, name) {
       if (Object.hasOwn(target, name)) return target[name];
@@ -52,33 +50,42 @@ function recordingPlot() {
   return { plot, calls };
 }
 
-test('float raw rendering: hairline and wide runs do not reference gap vertices and dots compact', () => {
+const uploads = (calls) => calls.filter(([kind]) => kind === 'upload').map(([, , array]) => [...array]);
+
+test('float raw rendering: one upload; segments, run ends and lone samples never reference a gap', () => {
   const { plot, calls } = recordingPlot();
+  plot.resize(2);
+  calls.length = 0;
   const rect = { x: 0, y: 0, w: 80, h: 60 };
-  const scale = { gain: 1, offset: 0, center: 0, perDiv: 1 };
+  const scale = { gain: 1, offset: 0, center: 0, perDiv: 1 };   // clip y = v / 4
   const xs = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
   const raw = new Float64Array([NaN, 0.125, NaN, -0.5, -0.25, 0.5, NaN, NaN]);
   plot.drawRaw(rect, xs, raw, 8, scale, []);
+  // LINES for the run 3..5, the lone sample 1 as a dpr-sized point, the run's end as a 1 px point.
   assert.deepEqual(calls.filter(([kind]) => kind === 'draw'),
-    [['draw', 'POINTS', 1, 1], ['draw', 'LINE_STRIP', 3, 3]]);
+    [['draw', 'LINES', 0, 4], ['draw', 'POINTS', 5, 1], ['draw', 'POINTS', 4, 1]]);
+  assert.deepEqual(calls.filter(([kind, name]) => kind === 'uniform' && name === 'u_pointSize').map(([, , v]) => v), [2, 1]);
+  assert.deepEqual(uploads(calls), [[0.375, 0.5, 0.5, 0.625, 0.625, 0.125], [-0.125, -0.0625, -0.0625, 0.125, 0.125, 0.03125]]);
   assert.ok(calls.some(([kind, attr, , type]) => kind === 'pointer' && attr === 'a_raw' && type === 'FLOAT'));
+  // Clip-space vertices: the shader gets gain 1, offset 0, centre 0, half span 1.
+  assert.deepEqual(calls.filter(([kind, name]) => kind === 'uniform' && /^u_(gain|offset|center|halfSpan)$/.test(name)),
+    [['uniform', 'u_gain', 1], ['uniform', 'u_offset', 0], ['uniform', 'u_center', 0], ['uniform', 'u_halfSpan', 1]]);
 
   calls.length = 0;
   plot.drawRaw(rect, xs, raw, 8, scale, [], { mode: 'line', width: 3 });
-  assert.deepEqual(calls.filter(([kind]) => kind === 'instances'),
-    [['instances', 'TRIANGLE_STRIP', 0, 4, 1], ['instances', 'TRIANGLE_STRIP', 0, 4, 2]]);
+  // One instanced draw: the lone sample as a pair of equal ends, then the two segments.
+  assert.deepEqual(calls.filter(([kind]) => kind === 'instances'), [['instances', 'TRIANGLE_STRIP', 0, 4, 3]]);
   assert.deepEqual(calls.filter(([kind, attr]) => kind === 'pointer' && ['a_ra', 'a_rb'].includes(attr)), [
-    ['pointer', 'a_ra', 1, 'FLOAT', false, 4, 4],
-    ['pointer', 'a_rb', 1, 'FLOAT', false, 4, 4],
-    ['pointer', 'a_ra', 1, 'FLOAT', false, 4, 12],
-    ['pointer', 'a_rb', 1, 'FLOAT', false, 4, 16],
+    ['pointer', 'a_ra', 1, 'FLOAT', false, 8, 0],
+    ['pointer', 'a_rb', 1, 'FLOAT', false, 8, 4],
   ]);
+  assert.deepEqual(uploads(calls)[0], [0.125, 0.125, 0.375, 0.5, 0.5, 0.625]);
 
   calls.length = 0;
   plot.drawRaw(rect, xs, raw, 8, scale, [], { mode: 'dots', width: 1 });
   assert.deepEqual(calls.filter(([kind]) => kind === 'instances'), [['instances', 'TRIANGLE_STRIP', 0, 4, 4]]);
-  const uploads = calls.filter(([kind]) => kind === 'upload').map(([, , array]) => [...array]);
-  assert.deepEqual(uploads, [[0.125, 0.375, 0.5, 0.625], [0.125, -0.5, -0.25, 0.5]]);
+  assert.deepEqual(uploads(calls), [[0.125, 0.125, 0.375, 0.375, 0.5, 0.5, 0.625, 0.625],
+    [0.03125, 0.03125, -0.125, -0.125, -0.0625, -0.0625, 0.125, 0.125]]);
 
   calls.length = 0;
   plot.drawRaw(rect, xs, new Int16Array([-32000, 31000]), 2, scale, []);
@@ -86,21 +93,26 @@ test('float raw rendering: hairline and wide runs do not reference gap vertices 
   assert.deepEqual(calls.filter(([kind]) => kind === 'draw'), [['draw', 'LINE_STRIP', 0, 2]]);
 });
 
-test('float envelope rendering: independent vertical strokes, singleton points and four-byte quad offsets', () => {
+test('float envelope rendering: joined zig-zag like the code path, a 1 px point per run end, no join across a gap', () => {
   const { plot, calls } = recordingPlot();
   const rect = { x: 0, y: 0, w: 80, h: 60 };
   const scale = { gain: 1, offset: 0, center: 0, perDiv: 1 };
   const envelope = new Float64Array([-1.125, -0.25, Infinity, -Infinity, 0.125, 0.125, 0.25, 1.5]);
   plot.drawEnvelope(rect, envelope, 4, scale, []);
-  assert.deepEqual(calls.filter(([kind]) => kind === 'draw'),
-    [['draw', 'LINES', 0, 4], ['draw', 'POINTS', 4, 1]]);
-  const uploads = calls.filter(([kind]) => kind === 'upload').map(([, , array]) => [...array]);
-  assert.deepEqual(uploads, [[0.125, 0.125, 0.875, 0.875, 0.625], [-1.125, -0.25, 0.25, 1.5, 0.125]]);
+  // Column 0 alone (column 1 is empty); columns 2 and 3 joined; column 2 has no extent.
+  assert.deepEqual(calls.filter(([kind]) => kind === 'draw'), [['draw', 'LINES', 0, 6], ['draw', 'POINTS', 6, 2]]);
+  assert.deepEqual(uploads(calls), [[0.125, 0.125, 0.625, 0.875, 0.875, 0.875, 0.125, 0.875],
+    [-0.28125, -0.0625, 0.03125, 0.0625, 0.0625, 0.375, -0.0625, 0.375]]);
 
-  for (const mode of ['line', 'dots']) {
+  // Column 2 has no data at its last block: no join to column 3.
+  calls.length = 0;
+  plot.drawEnvelope(rect, envelope, 4, scale, [], 0, 1, null, new Uint8Array([3, 0, 1, 3]));
+  assert.deepEqual(calls.filter(([kind]) => kind === 'draw'), [['draw', 'LINES', 0, 4], ['draw', 'POINTS', 4, 3]]);
+
+  for (const [mode, instances] of [['line', 4], ['dots', 3]]) {
     calls.length = 0;
     plot.drawEnvelope(rect, envelope, 4, scale, [], 0, 1, { mode, width: 3 });
-    assert.deepEqual(calls.filter(([kind]) => kind === 'instances'), [['instances', 'TRIANGLE_STRIP', 0, 4, 3]]);
+    assert.deepEqual(calls.filter(([kind]) => kind === 'instances'), [['instances', 'TRIANGLE_STRIP', 0, 4, instances]]);
     assert.deepEqual(calls.filter(([kind, attr]) => kind === 'pointer' && ['a_ra', 'a_rb'].includes(attr)), [
       ['pointer', 'a_ra', 1, 'FLOAT', false, 8, 0],
       ['pointer', 'a_rb', 1, 'FLOAT', false, 8, 4],

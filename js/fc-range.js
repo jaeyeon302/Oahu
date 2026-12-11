@@ -39,17 +39,20 @@ function sourceTrace(source, codeScale) {
   return {
     count, dt, t0, hUnit, vUnit, format, segments,
     async read(first, length, { signal }) {
+      checkAborted(signal);
+      const end = first + length;
+      // Together: the channels of a tiled Fc source share one tile computation.
+      const keys = keysFor(format);
+      const reads = await Promise.all(keys.map((key) => channels[key].readRawRange
+        ? channels[key].readRawRange(first, end, { signal })
+        : channels[key].rawRange(first, end, { fetch: false })));
+      checkAborted(signal);
       const result = {};
-      for (const key of keysFor(format)) {
-        const channel = channels[key];
-        checkAborted(signal);
-        const end = first + length;
-        const raw = channel.readRawRange ? await channel.readRawRange(first, end, { signal })
-          : channel.rawRange(first, end, { fetch: false });
-        checkAborted(signal);
+      for (const [i, key] of keys.entries()) {
+        const raw = reads[i];
         if (raw?.length !== length) throw new Error('Fc source samples are unavailable');
         result[key] = raw instanceof Int8Array || raw instanceof Int16Array
-          ? (codeScale ? Float64Array.from(raw, (value) => value * codeScale) : codesToValues(raw, channel))
+          ? (codeScale ? Float64Array.from(raw, (value) => value * codeScale) : codesToValues(raw, channels[key]))
           : raw;
       }
       return result;

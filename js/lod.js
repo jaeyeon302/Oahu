@@ -23,9 +23,11 @@ export function pairCount(count, level, factor = LOD_FACTOR) {
 
 /**
  * Bytes of the pyramid levels from `keepFrom` up for `count` samples, counting
- * every level down to one pair: an upper bound of what PyramidBuilder keeps.
+ * every level down to one pair: an upper bound of what PyramidBuilder keeps. A count that is not
+ * finite (a malformed overlay length) gives Infinity instead of a level loop that never ends.
  */
 export function pyramidBytes(count, keepFrom = 1, factor = LOD_FACTOR, valueBytes = 2) {
+  if (!Number.isFinite(count)) return Infinity;
   let bytes = 0;
   for (let k = Math.max(1, keepFrom); ; k++) {
     const pairs = pairCount(count, k, factor);
@@ -158,8 +160,11 @@ export function chooseLevel(pyr, samplesPerColumn) {
  * (it may extend by at most one block, which is less than half a column by chooseLevel).
  * Writes [min, max] into `out` (same type as the level, length >= 2*columns); empty columns
  * get min > max (32767, -32768 for codes, Infinity, -Infinity for floats). Returns `out`.
+ * `edges` (optional, length >= columns; for float levels, where an all-NaN block is empty): bit 1
+ * when the column's first block has data, bit 2 when its last block has; two neighbouring columns
+ * with data at their common edge show no gap there (plot.js floatEnvelopeGeometry).
  */
-export function columnEnvelope(pyr, level, start, end, columns, out) {
+export function columnEnvelope(pyr, level, start, end, columns, out, edges) {
   const data = pyr.levels[level];
   if (!data) throw new Error(`pyramid level ${level} is not kept`);
   const ArrayType = pairType(data);
@@ -172,7 +177,7 @@ export function columnEnvelope(pyr, level, start, end, columns, out) {
   for (let c = 0; c < columns; c++) {
     const s0 = Math.max(0, start + c * w);
     const s1 = Math.min(pyr.count, start + (c + 1) * w);
-    let mn = emptyMin, mx = emptyMax;
+    let mn = emptyMin, mx = emptyMax, edge = 0;
     if (s1 > s0) {
       const p0 = Math.floor(s0 / block);
       const p1 = Math.min(pairs, Math.ceil(s1 / block));
@@ -181,9 +186,11 @@ export function columnEnvelope(pyr, level, start, end, columns, out) {
         if (a < mn) mn = a;
         if (b > mx) mx = b;
       }
+      if (edges && p1 > p0) edge = (data[2 * p0] <= data[2 * p0 + 1] ? 1 : 0) | (data[2 * p1 - 2] <= data[2 * p1 - 1] ? 2 : 0);
     }
     out[2 * c] = mn;
     out[2 * c + 1] = mx;
+    if (edges) edges[c] = edge;
   }
   return out;
 }
