@@ -874,7 +874,7 @@ export async function prepareSessionFcs(session, state, { match, readMeta, opera
     for (const n of roots) traces.set(n, await readMeta(n));
   }
   const parsed = parseFcs(session.fcs, { traces, zooms, takenNames: real,
-    sameNotebook: match === 'match' || !candidates.length });
+    sameNotebook: match === 'match' || !candidates.length }, { requireStreamSamples: true });
   const defs = [];
   const restored = new Set();
   const unavailable = new Set();

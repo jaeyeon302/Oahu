@@ -83,6 +83,27 @@ export function drawTrace(renderer, rect, trace, view, vertical, color, style, f
   drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, frameRawRange(trace, frameTiles), trace.t0, trace.dt, 0, trace.count);
 }
 
+/** Both bounds use the same view and a single admission to their shared tile cache. */
+export function drawEnvelope(renderer, rect, { low, high }, view, vertical, color, style, frameTiles) {
+  if (!(view.tEnd > view.tStart) || !low.count) return;
+  const read = frameRawRange(low, frameTiles);
+  let pair;
+  const bounds = [
+    [low, (start, end) => {
+      const a = read(start, end);
+      const b = a && high.rawRange(start, end, { fetch: false });
+      if (!b) return null;
+      pair = { start, end, high: b };
+      return a;
+    }],
+    [high, (start, end) => pair?.start === start && pair.end === end ? pair.high : null],
+  ];
+  for (const [trace, raw] of bounds) {
+    const scale = { gain: trace.gain, offset: trace.offset, center: vertical.center, perDiv: vertical.perDiv };
+    drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, raw, trace.t0, trace.dt, 0, trace.count);
+  }
+}
+
 /**
  * Whether one drawing may read `count` raw tiles of a trace that is not resident; if so they are
  * taken from the frame's allowance. All drawings of a frame together read at most as many tile

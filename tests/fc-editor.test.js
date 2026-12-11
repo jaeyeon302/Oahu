@@ -1,7 +1,9 @@
 import { assert, test } from './harness.js';
 import { FC_OPERATORS, I18N as MODEL } from '../js/fc-model.js';
-import { FC_EDITOR_OPS, I18N, defaultSources, editorSources, eresEditorFields, issueText, operatorText, paramFields, readParams, sameRecipe } from '../js/fc-editor.js';
+import { FC_EDITOR_OPS, I18N, defaultSources, editorSources, eresEditorFields, issueText, operatorText, paramFields,
+  readCoefficients, readParams, sameRecipe, streamEditorInfo } from '../js/fc-editor.js';
 import { I18N as DETAIL } from '../js/eres-detail.js';
+import { defaultSavedSweepCount } from '../js/fc-stream-editor.js';
 import { I18N as LSS } from '../js/lss-defs.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 
@@ -10,11 +12,12 @@ const t = (lang) => (key, vars = {}) => (I18N[lang][key] ?? MODEL[lang][key] ?? 
 const recipe = (op, sources = ['C1'], params = {}) => ({ op, sources, params });
 const parse = (op, values, info) => readParams(op, values, info);
 
-test('Fc editor offers the B3 operators and ERes with their catalog arity', () => {
+test('Fc editor offers arithmetic and streaming operators with their catalog arity', () => {
   const ids = FC_EDITOR_OPS.flatMap(({ ops }) => ops);
   assert.deepEqual(ids, [
     'sum', 'difference', 'product', 'ratio', 'absolute', 'invert', 'reciprocal', 'square', 'sqrt',
-    'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'eres',
+    'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'derivative', 'integral',
+    'eres', 'fir', 'iir', 'average', 'envelope',
   ]);
   assert.deepEqual(ids.map((id) => FC_OPERATORS[id].arity), ids.map((_, i) => i < 4 ? 2 : 1));
   assert.equal(operatorText('sum', t('en'), 'en'), 'Sum');
@@ -140,4 +143,63 @@ test('Fc model and editor messages have matching English and Korean keys and pla
     'source-read', 'source-grid', 'domain', 'units', 'pairing', 'empty', 'grid', 'short-segment', 'fft-segments',
     'session-display', 'session-shape', 'session-version', 'session-limit', 'memory', 'memory-size', 'failed',
   ]) assert.ok(MODEL.en['fc.' + suffix], suffix);
+});
+
+test('B5 filter coefficient fields parse exact values and validate both IIR layouts', () => {
+  assert.deepEqual(readCoefficients(' -1.25, +.5 2e-3\t1E2 ').values, [-1.25, 0.5, 0.002, 100]);
+  for (const invalid of ['', '  ', ',1', '1,,2', '1, ,2', '1,', 'Infinity', 'NaN', '1e999', '0x10', '2m']) {
+    assert.equal(readCoefficients(invalid).key, 'fcEditor.stream.coefficients', invalid);
+  }
+  assert.equal(readCoefficients(new Array(1025).fill(1).join(',')).key, 'fcEditor.stream.coefficients');
+  assert.equal(parse('iir', { layout: 'direct', a: '0' }).key, 'fcEditor.stream.denominator');
+  assert.equal(parse('iir', { a: '1e-300', b: '1e300' }).field, 'b');
+  assert.equal(parse('iir', { layout: 'cascade', sectionCount: 0 }).field, 'layout');
+  assert.equal(parse('iir', { layout: 'cascade', sectionCount: 33 }).field, 'layout');
+  const exact = 0.12345678901234566;
+  const sections = [{ b: [exact, -0], a: [1, -0.5] }, { b: [2], a: [1] }];
+  const def = recipe('iir', ['C1'], { sections });
+  const fields = paramFields('iir', def);
+  const values = Object.fromEntries(fields.map(({ key, value }) => [key, value]));
+  const parsed = parse('iir', { ...values, sectionCount: 2, a: '0', b: 'invalid' });
+  assert.equal(parsed.params.sections[0].b[0], exact);
+  assert.equal(parsed.params.sections[0].b[1], -0);
+  assert.ok(sameRecipe(def, { ...def, ...parsed }));
+  assert.equal(Object.hasOwn(parsed.params, 'a'), false);
+  assert.deepEqual(parse('iir', { layout: 'direct', b: '1', a: '2', 'section-0-a': '0' }), { params: { b: [1], a: [2] } });
+  assert.equal(parse('iir', { ...values, sectionCount: 2, 'section-1-a': '0' }).field, 'section-1-a');
+});
+
+test('B5 editor settings distinguish an explicit time, requested sweeps, and effective overlap', () => {
+  const integral = recipe('integral', ['C1']);
+  assert.equal(paramFields('integral', integral, { unit: 'V' }).find(({ key }) => key === 'adder').labelVars.unit, 'V');
+  assert.deepEqual(parse('integral', { start: '', multiplier: '1', adder: '0' }), { params: {} });
+  assert.deepEqual(parse('integral', { start: '0 s', adder: '25m', printedFormula: true }),
+    { params: { adder: 0.025, start: 0, printedFormula: true } });
+  const scaled = parse('integral', { start: '1E-3 ms', multiplier: '2E-3 k', adder: '3E2 m' }).params;
+  assert.close(scaled.start, 1e-6, 1e-15);
+  assert.equal(scaled.multiplier, 2);
+  assert.close(scaled.adder, 0.3, 1e-15);
+  assert.equal(parse('integral', { start: '2 Ns' }).field, 'start');
+  assert.equal(parse('integral', { start: 'later' }).field, 'start');
+  assert.equal(parse('integral', { multiplier: '-2e15' }).field, 'multiplier');
+  const envelope = recipe('envelope', ['C1'], { sweeps: 7 });
+  assert.equal(paramFields('envelope', recipe('envelope'), { newSweepCount: 3 })[0].value, '3');
+  assert.equal(paramFields('envelope', envelope, { newSweepCount: 3 })[0].value, '7');
+  assert.equal(defaultSavedSweepCount('envelope', 1), undefined);
+  assert.equal(defaultSavedSweepCount('envelope', 4, 'derivative'), 4);
+  assert.equal(defaultSavedSweepCount('envelope', 4, 'envelope'), undefined);
+  assert.equal(defaultSavedSweepCount('average', 2_000_000), 1_000_000);
+  assert.deepEqual(parse('average', { mode: 'continuous', weightSweeps: '1', firstSweeps: '3' }),
+    { params: { mode: 'continuous' } });
+  assert.equal(parse('envelope', { firstSweeps: '1000001' }).field, 'firstSweeps');
+  const segments = [{ first: 0, count: 5, t0: 0 }, { first: 5, count: 3, t0: 0.5 }];
+  const info = streamEditorInfo(envelope, { segments, dt: 1, hUnit: 'Hz' });
+  assert.deepEqual(info.notices.find(({ key }) => key.endsWith('.used')).vars, { used: 2, total: 2 });
+  assert.ok(info.notices.some(({ key }) => key.endsWith('.overlap')));
+  assert.ok(info.notices.some(({ key }) => key.endsWith('.interpolated')));
+  assert.ok(info.notices.some(({ key, vars }) => key.endsWith('.axis') && vars.unit === 'Hz'));
+  assert.ok(info.notices.every(({ key, vars }) => t('ko')(key, vars) !== key));
+  const disjoint = streamEditorInfo(envelope, { segments: [segments[0], { ...segments[1], t0: 8 }], dt: 1 });
+  assert.equal(disjoint.fieldError.key, 'fcEditor.stream.noOverlap');
+  assert.deepEqual(disjoint.notices.find(({ key }) => key.endsWith('.used')).vars, { used: 2, total: 2 });
 });

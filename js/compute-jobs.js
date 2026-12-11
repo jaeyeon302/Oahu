@@ -4,7 +4,7 @@ import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
   sequenceEdgeStatistics, EDGE_SAMPLE_BYTES } from './measure-edges.js';
 import { HISTICON_BYTES, createHisticon } from './histicon.js';
-import { FC_OPERATORS, dependencyOrder, inspectFcDefinition } from './fc-model.js';
+import { FC_OPERATORS, dependencyOrder, inspectFcDefinition, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
 import * as fn from './functions.js';
 import { spectrum } from './fft.js';
 import { createEresStream } from './eres.js';
@@ -401,6 +401,14 @@ function streamOperator(op, settings, dt) {
   };
 }
 
+export function fcBlockSize(op, settings, block) {
+  if (isStreamFc(op)) block = Math.min(block, BLOCK_SAMPLES);
+  if (op !== 'fir' && op !== 'iir') return block;
+  const sections = settings.sections?.length ? settings.sections : [settings];
+  const width = sections.reduce((sum, { a, b }) => sum + Math.max(a?.length ?? 0, b.length), 0);
+  return Math.min(block, Math.max(1, Math.floor(BLOCK_SAMPLES / width)));
+}
+
 export async function interpolate(view, part, method, factor, first, count, context) {
   const options = { method, factor, first, end: first + count };
   const range = fn.interpolationInputRange(part.count, options);
@@ -448,22 +456,27 @@ async function* segmentFc(prepared, block, context) {
   }
 }
 
-async function* sweepFc({ definition: { op }, views: [view], settings }, block, context) {
-  const slices = view.parts.slice(0, settings.mode === 'continuous' ? view.parts.length : settings.sweeps);
-  const part = overlap(view, slices[0], slices.slice(1).map((s) => [view, s]));
+export async function* sweepBlock({ definition: { op }, views: [view], settings },
+  { part, used }, first, count, block, context) {
+  const fold = op === 'average' ? fn.averageSweep : fn.extremaSweep;
+  let state = fold((await pull(view, part, first, count, context)).values, settings);
+  yield;
+  for (let i = 1; i < used; i++) {
+    const samples = yield* align(view, part, first, state.values ?? state.low, view, view.parts[i], block, context);
+    state = fold(samples, settings, state);
+    yield;
+  }
+  return op === 'floor' ? { values: state.low } : op === 'roof' ? { values: state.high }
+    : op === 'envelope' ? { low: state.low, high: state.high } : { values: state.values };
+}
+
+async function* sweepFc(prepared, block, context) {
+  const { views: [view], settings } = prepared;
+  const sweep = prepareSweep(view.parts, view.dt, settings);
+  const { part } = sweep;
   for (let first = 0; first < part.count; first += block) {
     const count = Math.min(block, part.count - first);
-    const { values } = await pull(view, part, first, count, context);
-    let state = null;
-    const fold = op === 'average' ? fn.averageSweep : fn.extremaSweep;
-    for (let i = 0; i < slices.length; i++) {
-      const samples = i ? yield* align(view, part, first, values, view, slices[i], block, context) : values;
-      state = fold(samples, settings, state);
-      yield;
-    }
-    const data = op === 'floor' ? { values: state.low } : op === 'roof' ? { values: state.high }
-      : op === 'envelope' ? { low: state.low, high: state.high } : { values: state.values };
-    yield { data };
+    yield { data: yield* sweepBlock(prepared, sweep, first, count, block, context) };
   }
 }
 
@@ -562,9 +575,10 @@ async function* correlate({ views, settings: p }, block, context) {
 
 export function runFc(prepared, block, context) {
   const op = prepared.definition.op;
+  block = fcBlockSize(op, prepared.settings, block);
   if (op === 'fft' || op === 'fftAverage') return fftFc(prepared, block, context);
   if (op === 'correlate') return correlate(prepared, block, context);
-  if (['floor', 'roof', 'envelope', 'average'].includes(op)) return sweepFc(prepared, block, context);
+  if (isSweepFc(op)) return sweepFc(prepared, block, context);
   if (['histogram', 'track', 'trend'].includes(op)) return reducers(prepared, block, context);
   return segmentFc(prepared, block, context);
 }
@@ -587,7 +601,7 @@ export function reservation(job, prepared, block, stream) {
   const { definition: { op }, meta, format } = prepared;
   const width = keysFor(format).length * 8;
   let bytes = (stream ? 0 : meta.count * width + (Math.ceil(meta.count / block) + meta.segments.length) * 512) + 4096;
-  bytes += (prepared.views.length > 1 || ['floor', 'roof', 'envelope', 'average', 'correlate'].includes(op) ? 96 : 48)
+  bytes += (prepared.views.length > 1 || isSweepFc(op) || op === 'correlate' ? 96 : 48)
     * (Math.min(block, Math.max(meta.fft?.used ?? view.meta.count, meta.count)) + 17);
   bytes += meta.fft?.bytes ?? 0;
   if (op === 'fftAverage') bytes += 16 * meta.count;
@@ -609,7 +623,7 @@ export function reservation(job, prepared, block, stream) {
   if (op === 'trend') bytes += 16 * Math.min(block, view.parts.length);
   if (op === 'fir' || op === 'iir') {
     for (const section of p.sections?.length ? p.sections : [p]) {
-      bytes += 32 * Math.max(section.b.length, section.a?.length ?? 0);
+      bytes += 48 * Math.max(section.b.length, section.a?.length ?? 0);
     }
   }
   return bytes;
@@ -827,7 +841,8 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
     try {
       const prepared = await prepare(job, context, readSource);
       checkAborted(signal);
-      const bytes = reservation(job, prepared, block, onBlock);
+      const jobBlock = job.kind === 'fc' ? fcBlockSize(prepared.definition.op, prepared.settings, block) : block;
+      const bytes = reservation(job, prepared, jobBlock, onBlock);
       if (!index(bytes)) throw budgetError(bytes, pool.available);
       const reserve = (amount) => {
         const token = pool.reserve(amount);
@@ -845,7 +860,7 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
       checkAborted(signal);
       const account = workerBudget ? workerEventReservation(borrow, job.spec.edgeBytes)
         : eventReservation(pool, reserve, job.spec.edgeBytes);
-      state.iterator = job.kind === 'fc' ? fcJob(prepared, block, context)
+      state.iterator = job.kind === 'fc' ? fcJob(prepared, jobBlock, context)
         : measure(job.spec, prepared.views[0], block, context, account);
       ready.push(state);
       schedule();

@@ -1464,3 +1464,57 @@ test('ERes session recipes never bind a colliding zoom alias to a notebook trace
     { match: 'match', readMeta });
   assert.deepEqual(native.order, ['Fc1']);
 });
+
+test('B5 sessions restore cascade order, printed Integral and Envelope zoom display', async () => {
+  const state = scopeState();
+  const make = (name, op, params, source = 'C1') => ({ name, op, sources: [source], params });
+  const params = { sections: [{ b: [0.125, 1 / 3], a: [1, -0.5] }, { b: [2], a: [1] }] };
+  state.fc = {
+    Fc1: make('Fc1', 'iir', params),
+    Fc2: make('Fc2', 'integral', { start: 0, printedFormula: true }, 'Fc1'),
+    Fc3: make('Fc3', 'envelope', { sweeps: 3 }, 'C2'),
+  };
+  state.zoom = { Zc1: { source: 'Fc3' } };
+  Object.assign(state.paneOf, { Fc1: 0, Fc2: 1, Fc3: 2, Zc1: 3 });
+  Object.assign(state.color, { Fc1: '#112233', Fc2: '#223344', Fc3: '#334455', Zc1: '#445566' });
+  state.window = { Zc1: { tStart: 1, tEnd: 3 } };
+  state.frame.Fc3 = { center: 8, perDiv: 4 };
+  state.lineMode = { Fc3: 'dots' };
+  const saved = validateSession(roundTrip(sessionFromState(state))).value;
+  const readMeta = (name) => ({ count: 9, dt: 1, t0: 0, hUnit: 's', vUnit: 'V',
+    ...(name === 'C2' && { segments: [{ first: 0, count: 5, t0: 0 }, { first: 5, count: 4, t0: 0.5 }] }),
+  });
+  const notebook = scopeState();
+  const restore = await prepareSessionFcs(saved, notebook, { match: 'match', readMeta });
+  assert.deepEqual(restore.warnings, []);
+  assert.deepEqual(restore.order, ['Fc1', 'Fc2', 'Fc3', 'Zc1']);
+  const { fcs, zooms } = applySession(saved, notebook, { fcRestore: restore });
+  assert.deepEqual(fcs[0].params, params);
+  assert.deepEqual(fcs[1].params, { printedFormula: true, start: 0 });
+  assert.deepEqual(fcs[2].params, { sweeps: 3 });
+  assert.deepEqual(fcs[2].frame, state.frame.Fc3);
+  assert.equal(fcs[2].mode, 'dots');
+  assert.equal(zooms[0].source, 'Fc3');
+  assert.deepEqual(zooms[0].window, state.window.Zc1);
+  const preset = presetFromState(state);
+  assert.equal(preset.fcs, undefined);
+  for (const name of ['Fc1', 'Fc2', 'Fc3', 'Zc1']) assert.equal(preset.traces[name], undefined);
+});
+
+test('B5 session restore skips empty stream recipes and their dependents', async () => {
+  const window = { tStart: 0, tEnd: 4 };
+  const session = validateSession({
+    schema: 'oahu.session/1',
+    fcs: { version: 1, defs: [
+      { name: 'Fc2', op: 'absolute', sources: ['Zc1'] },
+      { name: 'Fc1', op: 'integral', sources: ['C1'], params: { start: 5 } },
+      { name: 'Fc3', op: 'integral', sources: ['C1'], params: { start: 3 } },
+    ] },
+    zooms: [{ name: 'Zc1', source: 'Fc1', window }, { name: 'Zc2', source: 'Fc3', window }],
+  }).value;
+  const restored = await prepareSessionFcs(session, scopeState(), { match: 'match',
+    readMeta: () => ({ count: 4, dt: 1, t0: 0, hUnit: 's', vUnit: 'V' }) });
+  assert.deepEqual(restored.order, ['Fc3', 'Zc2']);
+  assert.deepEqual([...restored.skipped].sort(), ['Fc1', 'Fc2', 'Zc1']);
+  assert.deepEqual(restored.warnings.map(({ key }) => key), ['fc.empty', 'fc.source']);
+});

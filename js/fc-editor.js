@@ -1,14 +1,18 @@
 // Function editor. Field parsing and validation hints are independent of the DOM.
-import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary } from './fc-model.js';
+import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary, isStreamFc, isSweepFc } from './fc-model.js';
 import { FC_EDITOR_OPS, fcStatusText } from './fc-scope.js';
 import { resultUnit, sameUnits } from './functions.js';
 import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
 import { sameUnit } from './zoom.js';
 import { ERES_MODELS, getEresFilter } from './eres.js';
+import { defaultSavedSweepCount, readStreamParams, sectionMax, streamEditorInfo, streamLabels,
+  streamParamFields } from './fc-stream-editor.js';
 
 export { FC_EDITOR_OPS, sameRecipe } from './fc-scope.js';
+export { readCoefficients, streamEditorInfo } from './fc-stream-editor.js';
 
 const labels = {
+  ...streamLabels,
   newTitle: ['New function trace {name}', '새 함수 트레이스 {name}'],
   editTitle: ['Function {name}', '{name} 함수'],
   operator: ['Operator', '연산'],
@@ -122,9 +126,10 @@ export function eresEditorFields(def, t, source = {}) {
   ];
 }
 
-export function paramFields(op, def, { segments1 = 1, segments2 = 1,
-  sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = {}) {
+export function paramFields(op, def, info = {}) {
+  const { segments1 = 1, segments2 = 1, sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = info;
   const params = def.params ?? {};
+  if (isStreamFc(op)) return streamParamFields(op, params, info);
   const fields = [];
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
     const value = params[key] ?? schema.default;
@@ -153,6 +158,7 @@ export function paramFields(op, def, { segments1 = 1, segments2 = 1,
 
 export function readParams(op, values, { segments1 = 1, segments2 = 1,
   sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = {}) {
+  if (isStreamFc(op)) return readStreamParams(op, values);
   const params = {};
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
     if (!Object.hasOwn(values, key)) continue;
@@ -207,6 +213,11 @@ export function issueText(issue, def, info, t) {
     sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = info;
   const message = (key, vars, field = null) => ({ text: t(key, vars), field });
   const [source1, source2] = def.sources;
+  if (key === 'fc.domain' && isStreamFc(def.op)) {
+    return message(isSweepFc(def.op) ? 'fcEditor.stream.needSequence' : 'fcEditor.stream.needTime', {}, 'source1');
+  }
+  if (key === 'fcEditor.stream.short') return message(key, vars, 'source1');
+  if (key === 'fcEditor.stream.noStart') return message(key, vars, 'start');
   if (key === 'fc.domain' && def.op === 'segment' && segments1 < 2) {
     return message('fcEditor.needSequence', { source: source1 }, 'source1');
   }
@@ -230,6 +241,9 @@ export function issueText(issue, def, info, t) {
   }
   if (key === 'fc.parameter') {
     const param = vars.param;
+    if (def.op === 'iir' && ['a', 'b', 'sections'].includes(param)) {
+      return message('fcEditor.stream.denominator', {}, param === 'sections' ? 'layout' : param);
+    }
     return message(key, { ...vars, param: t(`fcEditor.param.${param}`,
       param === 'adder' ? { unit: resultVUnit(unit, def.params.override) || '1' } : undefined) }, param);
   }
@@ -267,6 +281,9 @@ export function openFunctionEditor(o) {
     choices.append(...ops.map((id) => option(operatorText(id, t, o.lang), id)));
     operator.append(choices);
   }
+  if (o.edit && (o.def.op === 'floor' || o.def.op === 'roof')) {
+    operator.append(option(operatorText(o.def.op, t, o.lang), o.def.op));
+  }
   operator.value = o.def.op;
   form.append(label(t('fcEditor.operator'), operator));
 
@@ -288,9 +305,10 @@ export function openFunctionEditor(o) {
   const settings = el('fieldset');
   settings.append(el('legend', { textContent: t('fcEditor.settings') }));
   const summary = el('p', { className: 'fc-editor-summary' });
+  const help = el('p', { className: 'fc-editor-status', hidden: true });
   const status = el('p', { className: 'fc-editor-status', id: `fc-editor-status-${++statusId}` });
   status.setAttribute('role', 'status');
-  form.append(settings, summary, status);
+  form.append(settings, summary, help, status);
 
   const pane = el('select', { name: 'pane' });
   if (o.pane) {
@@ -312,8 +330,11 @@ export function openFunctionEditor(o) {
   form.append(error, actions);
 
   const rows = new Map();
-  let draft = o.def.params;
+  let draft = o.def.params ?? {};
   let activeOp = o.def.op;
+  let sectionCount = Math.max(1, draft.sections?.length ?? 0);
+  let newSweepCount, touchedSweep = false;
+  const savedFields = new Map();
   let touchedPane = false, busy = false, closed = false, loading = null, current = null;
   let marked = null;
 
@@ -328,11 +349,35 @@ export function openFunctionEditor(o) {
   }
 
   function readFields() {
-    return Object.fromEntries([...rows].map(([key, row]) => [key, row.read()]));
+    return Object.fromEntries([...rows].filter(([, row]) => row.read).map(([key, row]) => [key, row.read()]));
   }
 
   function makeRow(field) {
     const { key, type, value } = field;
+    if (type === 'section' || type === 'addSection') {
+      const row = el(type === 'section' ? 'fieldset' : 'div', { className: 'fc-editor-field' });
+      const button = el('button', { type: 'button' });
+      if (type === 'section') row.append(el('legend', { textContent: t('fcEditor.stream.section', { number: field.number }) }));
+      row.append(button);
+      button.addEventListener('click', () => {
+        for (const [name, entry] of rows) if (entry.read) savedFields.set(name, entry.read());
+        if (type === 'section') {
+          for (let i = field.number - 1; i < sectionCount; i++) {
+            for (const term of ['a', 'b']) {
+              const name = `section-${i}-${term}`;
+              if (i + 1 < sectionCount) savedFields.set(name, savedFields.get(`section-${i + 1}-${term}`));
+              else savedFields.set(name, '1');
+              rows.get(name)?.row.remove();
+              rows.delete(name);
+            }
+          }
+          sectionCount--;
+        } else sectionCount++;
+        refresh();
+        form.elements.namedItem(`section-${Math.min((field.number ?? sectionCount) - 1, sectionCount - 1)}-b`)?.focus();
+      });
+      return { row, button, type };
+    }
     const caption = el('span');
     const input = el(type === 'select' || type === 'output' ? type : 'input', { name: key });
     const row = el('div', { className: 'fc-editor-field' });
@@ -365,18 +410,19 @@ export function openFunctionEditor(o) {
       read = () => input.checked;
     } else {
       if (type === 'select') {
-        input.append(...field.options.map((value) => option(value || t('fcEditor.allSegments'), value)));
+        input.append(...field.options.map((value) => option(field.optionLabel ? t(field.optionLabel(value))
+          : value || t('fcEditor.allSegments'), value)));
       } else {
         input.type = 'text';
-        input.inputMode = key === 'seconds' || key === 'multiplier' || key === 'adder' ? 'decimal' : 'numeric';
+        input.inputMode = field.inputMode ?? (key === 'seconds' || key === 'multiplier' || key === 'adder' ? 'decimal' : 'numeric');
         input.autocomplete = 'off';
         if (field.placeholder) input.placeholder = t(field.placeholder);
       }
-      input.value = value;
+      input.value = savedFields.get(key) ?? value;
       if (type === 'select' && input.selectedIndex < 0) input.selectedIndex = 0;
       read = () => input.value;
     }
-    return { row, caption, hint, read, type, options: field.options?.length };
+    return { row, caption, hint, input, read, type, options: field.options?.length };
   }
 
   function drawFields(fields) {
@@ -387,17 +433,32 @@ export function openFunctionEditor(o) {
       }
     }
     let at = settings.firstElementChild.nextElementSibling;
+    let section, inside;
     for (const field of fields) {
       const entry = rows.get(field.key) ?? makeRow(field);
       rows.set(field.key, entry);
-      entry.caption.textContent = t(`fcEditor.param.${field.key}`, field.labelVars);
+      if (entry.button) {
+        entry.button.textContent = field.type === 'section' ? t('fcEditor.stream.removeSection', { number: field.number })
+          : t('fcEditor.stream.addSection');
+        entry.button.disabled = field.type === 'section' ? !field.removable : field.disabled;
+      } else entry.caption.textContent = t(field.label ?? `fcEditor.param.${field.key}`, field.labelVars);
       if (field.hint) entry.hint.textContent = t(field.hint, field.vars);
       if (field.notes) {
         entry.hint.hidden = false;
         entry.hint.replaceChildren(...field.notes.flatMap((note, i) => i ? [el('br'), note] : [note]));
       }
-      if (entry.row !== at) settings.insertBefore(entry.row, at);
-      at = entry.row.nextElementSibling;
+      if (section && field.key.startsWith(section.row.dataset.section + '-')) {
+        if (entry.row !== inside) section.row.insertBefore(entry.row, inside ?? section.button);
+        inside = entry.row.nextElementSibling;
+      } else {
+        if (entry.row !== at) settings.insertBefore(entry.row, at);
+        at = entry.row.nextElementSibling;
+        if (field.type === 'section') {
+          section = entry;
+          section.row.dataset.section = field.key;
+          inside = section.row.firstElementChild.nextElementSibling;
+        } else section = null;
+      }
     }
     settings.hidden = fields.length === 0;
   }
@@ -407,10 +468,15 @@ export function openFunctionEditor(o) {
     error.hidden = true;
     const op = operator.value;
     if (op !== activeOp) {
-      draft = op === o.def.op ? o.def.params : {};
+      draft = op === o.def.op ? o.def.params ?? {} : {};
       drawFields([]);
+      savedFields.clear();
+      sectionCount = Math.max(1, draft.sections?.length ?? 0);
+      touchedSweep = false;
+      newSweepCount = undefined;
       activeOp = op;
     }
+    if (isStreamFc(op)) for (const [key, row] of rows) if (row.read) savedFields.set(key, row.read());
     const eres = op === 'eres';
     for (const item of first.select.options) {
       const { hUnit, format } = eres ? o.info(item.value) ?? {} : {};
@@ -428,6 +494,14 @@ export function openFunctionEditor(o) {
       sequence1: a?.segments?.length > 1 || Boolean(a?.sequencePart?.sequence),
       sequence2: b?.segments?.length > 1 || Boolean(b?.sequencePart?.sequence),
       unit: a?.vUnit, secondUnit: b?.vUnit, hUnit: a?.hUnit, secondHUnit: b?.hUnit };
+    if (!touchedSweep && newSweepCount === undefined) {
+      newSweepCount = defaultSavedSweepCount(op, info.segments1, o.edit ? o.def.op : undefined);
+      if (newSweepCount !== undefined) {
+        savedFields.set('firstSweeps', String(newSweepCount));
+        const count = rows.get('firstSweeps')?.input;
+        if (count) count.value = String(newSweepCount);
+      }
+    }
     if (o.pane && !touchedPane) {
       const preferred = pane.options[a?.pane];
       pane.value = preferred && !preferred.disabled ? preferred.value
@@ -444,12 +518,20 @@ export function openFunctionEditor(o) {
     if (eres) {
       shown.bits = rows.get('bits')?.read() ?? shown.bits;
       drawFields(eresEditorFields({ params: shown }, t, a));
-    } else drawFields(paramFields(op, { params: shown }, info));
+    } else {
+      const mode = savedFields.get('mode') ?? shown.mode;
+      const params = isSweepFc(op) && mode !== (draft.mode ?? 'summed') ? { ...shown, mode, sweeps: undefined } : shown;
+      drawFields(paramFields(op, { params }, { ...info, layout: savedFields.get('layout'), sectionCount, newSweepCount }));
+    }
     apply.textContent = t(o.edit || eres ? 'trace.apply' : 'fcEditor.create');
-    const parsed = readParams(op, readFields(), info);
+    const parsed = readParams(op, { ...readFields(), sectionCount }, info);
     const def = { op, sources, params: parsed.params ?? {} };
     const validated = o.check(def);
-    const problem = validated.loading ? null : (parsed.params ? validated.issues[0] : parsed);
+    const sweepGridKnown = validated.meta || validated.issues[0]?.key === 'fcEditor.stream.noOverlap';
+    const stream = isStreamFc(op) ? streamEditorInfo(def, sweepGridKnown ? a : { hUnit: a?.hUnit }) : null;
+    help.textContent = stream?.notices.map(({ key, vars }) => t(key, vars)).join(' ') ?? '';
+    help.hidden = !help.textContent;
+    const problem = validated.loading ? null : (parsed.params ? validated.issues[0] ?? stream?.fieldError : parsed);
     const issue = problem ? issueText(problem, def, info, t) : null;
     let message = issue?.text ?? validated.infos.map(({ key, vars }) => t(key, vars)).join(' ');
     if (validated.loading) {
@@ -473,7 +555,10 @@ export function openFunctionEditor(o) {
     current = apply.disabled ? null : def;
   }
 
-  form.addEventListener('input', (e) => { if (e.target.tagName !== 'SELECT') refresh(); });
+  form.addEventListener('input', (e) => {
+    if (e.target.name === 'firstSweeps') touchedSweep = true;
+    if (e.target.tagName !== 'SELECT') refresh();
+  });
   form.addEventListener('change', (e) => {
     if (e.target === pane) touchedPane = true;
     if (e.target.tagName === 'SELECT') refresh();

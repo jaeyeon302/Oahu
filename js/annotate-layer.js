@@ -396,11 +396,13 @@ function nearestTrace(point, pane, valueAt) {
   let closest = null;
   for (const trace of Object.keys(pane.traces)) {
     const anchor = pointToAnchor(point, pane, 'data', trace);
-    const value = valueAt(trace, anchor.t);
-    if (!Number.isFinite(value)) continue;
-    anchor.v = value;
-    const distance = Math.abs(point.y - anchorToPoint(anchor, pane).y);
-    if (!closest || distance < closest.distance) closest = { anchor, distance };
+    const values = valueAt(trace, anchor.t);
+    for (const v of Array.isArray(values) ? values : [values]) {
+      if (!Number.isFinite(v)) continue;
+      const snapped = { ...anchor, v };
+      const distance = Math.abs(point.y - anchorToPoint(snapped, pane).y);
+      if (!closest || distance < closest.distance) closest = { anchor: snapped, distance };
+    }
   }
   return closest;
 }
@@ -439,7 +441,7 @@ function anchorLike(anchor, point, pane) {
  * @param {PaneInfo} pane               the pane under the pointer
  * @param {Anchor} fixed
  * @param {Anchor} dragged
- * @param {(trace:string, t:number) => number|null} valueAt
+ * @param {(trace:string, t:number) => number|number[]|null} valueAt
  */
 export function resizedAnchor(point, pane, fixed, dragged, valueAt) {
   const placed = anchored(point, pane, valueAt);
@@ -671,6 +673,8 @@ export function fontRefit(items, { family, previous = family, shown, fits, fit, 
 /**
  * @param {HTMLElement} container
  * @param {Object} o
+ * @param {(trace:string, t:number) => number|number[]|null} [o.anchorValuesAt]  candidates for
+ *        geometry snapping. Scope labels still use the scalar valueAt callback.
  * @param {(point:{x:number,y:number}, event:PointerEvent) => boolean} [o.isReserved]  presses that
  *        belong to the host (point in container px), e.g. on the scope's pane legends or its pan
  *        gesture: no annotation gesture starts, and the press goes on to the host
@@ -685,7 +689,7 @@ export function fontRefit(items, { family, previous = family, shown, fits, fit, 
  *        in it, so they do not move when it shows (refitTexts)
  */
 export function createAnnotationLayer(container, {
-  annotations, getPanes, valueAt = () => null, t = key => I18N.en[key] ?? key, onChange, isReserved,
+  annotations, getPanes, valueAt = () => null, anchorValuesAt = valueAt, t = key => I18N.en[key] ?? key, onChange, isReserved,
   keysEnabled = () => true, fontFamily = () => FONT_FAMILY, fontChosen = fontFamily,
 }) {
   const doc = container.ownerDocument;
@@ -1438,7 +1442,7 @@ export function createAnnotationLayer(container, {
     } else {
       const pane = paneUnder(panes, point);
       if (!pane) return;
-      const from = TWO_POINT.has(tool) ? anchored(point, pane, valueAt) : null;
+      const from = TWO_POINT.has(tool) ? anchored(point, pane, anchorValuesAt) : null;
       gesture = { pointer: event.pointerId, start: point, pane: pane.index, tool, from };
       root.setPointerCapture(event.pointerId);
     }
@@ -1474,7 +1478,7 @@ export function createAnnotationLayer(container, {
       const constrained = event.shiftKey && (item.kind === 'ellipse' ? squareCorner(fixed, point, panes)
         : item.kind === 'arrow' ? angledAnchor(fixed, point, panes) : null);
       if (constrained) gesture.preview = { ...item, [handle]: constrained };
-      else if (pane) gesture.preview = { ...item, [handle]: resizedAnchor(point, pane, fixed, item[handle], valueAt) };
+      else if (pane) gesture.preview = { ...item, [handle]: resizedAnchor(point, pane, fixed, item[handle], anchorValuesAt) };
     } else if (item) {
       gesture.preview = moveItem(item, dx, dy, panes);
     } else if (from) {
@@ -1484,7 +1488,7 @@ export function createAnnotationLayer(container, {
         const line = creating === 'arrow' || creating === 'line';
         const constrained = event.shiftKey && (creating === 'ellipse' ? squareCorner(from, point, panes)
           : line ? angledAnchor(from, point, panes) : null);
-        const to = constrained || anchored(point, pane, valueAt);
+        const to = constrained || anchored(point, pane, anchorValuesAt);
         // The Line tool draws an arrow without heads.
         gesture.preview = creating === 'line'
           ? { kind: 'arrow', heads: 'none', from, to, color: COLOR, width: WIDTH }
@@ -1537,7 +1541,7 @@ export function createAnnotationLayer(container, {
     } else if (!drag && creating === 'text') {
       const pane = paneMap().get(index);
       const point = layerPoint(event);
-      if (pane && contains(pane.rect, point)) editNewText(anchored(point, pane, valueAt));
+      if (pane && contains(pane.rect, point)) editNewText(anchored(point, pane, anchorValuesAt));
     }
     render();
   }

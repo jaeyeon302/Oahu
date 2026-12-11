@@ -2,7 +2,7 @@ import { assert, test } from './harness.js';
 import { createBudget } from '../js/compute-jobs.js';
 import { defaultColor, generatedColor } from '../js/colors.js';
 import { createHistory } from '../js/history.js';
-import { createFcAnnouncements, createFcCommands, createFcRuns, fcColor, fcRecordWindow, fcStatusText,
+import { createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor, fcRecordWindow, fcStatusText,
   sortFcNames } from '../js/fc-scope.js';
 import { deletePlan, I18N, validateFcDefinition } from '../js/fc-model.js';
 import { traceMeta } from '../js/fc-range.js';
@@ -24,7 +24,7 @@ function source(samples, options = {}) {
 }
 
 function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source([10, 20, 30, 40]) },
-  pool = createBudget(), workBudget = createBudget(), read = (n) => inputs[n], computeClient } = {}) {
+  pool = createBudget(), workBudget = createBudget(), read = (n) => inputs[n], computeClient, onReleased } = {}) {
   const log = [];
   const state = { fc: defs ? { ...defs } : { Fc1: def('sum', ['C1', 'C2']) }, zoom: { ...zooms },
     data: {}, failed: {} };
@@ -36,7 +36,7 @@ function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source
     return value;
   };
   const runs = createFcRuns({
-    defs: () => state.fc, zooms: () => state.zoom, sourceData, pool, workBudget, computeClient,
+    defs: () => state.fc, zooms: () => state.zoom, sourceData, pool, workBudget, computeClient, onReleased,
     onProgress: (n, progress) => log.push(['progress', n, progress]),
     onDone: (n) => log.push(['done', n]),
     onFail: (n) => log.push(['failed', n]),
@@ -522,4 +522,109 @@ test('Fc display helpers handle huge names, segment extents, palette collisions 
   assert.ok(memory(2 ** 30).includes('1\u202fGiB'));
   assert.ok(memory(2 ** 30).includes('512\u202fMiB'));
   assert.ok(memory(Infinity).includes('too large'));
+});
+
+test('B5 cascade edits take one history step and equal coefficient arrays are a no-op', async () => {
+  const sections = [{ b: [0.5, 1], a: [1, -0.5] }, { b: [2], a: [1] }];
+  const initial = def('iir', ['C1'], { sections });
+  const { commands, runs, state, history } = rig({ defs: { Fc1: initial } });
+  await runs.ensure('Fc1');
+  const copy = JSON.parse(JSON.stringify(initial));
+  assert.equal((await commands.edit('Fc1', copy)).ok, true);
+  assert.equal(history.canUndo(), false);
+  copy.params.sections.reverse();
+  copy.params.sections[1].b.reverse();
+  assert.equal((await commands.edit('Fc1', copy)).ok, true);
+  assert.deepEqual(state.fc.Fc1.params.sections, copy.params.sections);
+  assert.ok(Object.isFrozen(state.fc.Fc1.params.sections[0].b));
+  history.undo();
+  assert.deepEqual(state.fc.Fc1.params.sections, sections);
+  assert.equal(history.canUndo(), false);
+  history.redo();
+  assert.deepEqual(state.fc.Fc1.params.sections, copy.params.sections);
+  await runs.ensure('Fc1');
+  runs.dispose();
+});
+
+test('B5 scope rejects empty results before admission and rejects scalar Envelope consumers through zoom aliases', async () => {
+  const inputs = {
+    C1: source([2]),
+    C2: source([1, 2], { segments: [{ first: 0, count: 1, t0: 0 }, { first: 1, count: 1, t0: 5 }] }),
+  };
+  const { commands, runs, state, log } = rig({ inputs, defs: {
+    Fc1: def('envelope', ['C2'], { sweeps: 1 }),
+  }, zooms: { Zc1: { source: 'Fc1' } } });
+  assert.equal((await commands.create(def('derivative'))).issue.key, 'fcEditor.stream.short');
+  assert.equal((await commands.create(def('integral', ['C1'], { start: 1 }))).issue.key, 'fcEditor.stream.noStart');
+  assert.equal((await commands.create(def('average', ['C2'], { sweeps: 2 }))).issue.key, 'fcEditor.stream.noOverlap');
+  assert.equal((await commands.create(def('integral', ['Zc1']))).issue.key, 'fc.domain');
+  assert.deepEqual(Object.keys(state.fc), ['Fc1']);
+  assert.equal(log.some(([event]) => event === 'progress'), false);
+  runs.dispose();
+});
+
+test('B5 saved reducer metadata survives loading a previously hidden source', async () => {
+  const Fc1 = def('envelope', ['C1'], { sweeps: 7 });
+  const C1 = source([2, 3, 6, 7], { segments: [{ first: 0, count: 2, t0: 0 }, { first: 2, count: 2, t0: 0 }] });
+  const { commands, runs } = rig({ defs: { Fc1 }, inputs: { C1 } });
+  assert.equal(commands.describe(Fc1).meta, null);
+  const { meta } = await runs.ensure('Fc1');
+  assert.deepEqual(meta.sweep, { used: 2, total: 2 });
+  assert.equal(meta.format, 'envelope');
+  runs.dispose();
+});
+
+test('B5 Floor and Roof can be edited without becoming defaults for new functions', async () => {
+  const C1 = source([2, 3], { segments: [{ first: 0, count: 1, t0: 0 }, { first: 1, count: 1, t0: 0 }] });
+  for (const op of ['floor', 'roof']) {
+    const { commands, runs } = rig({ defs: { Fc1: def(op) }, inputs: { C1 } });
+    assert.equal((await commands.edit('Fc1', def(op, ['C1'], { sweeps: 2 }))).ok, true);
+    assert.equal((await commands.create(def(op))).issue.key, 'fc.operator');
+    assert.equal(defaultFunctionOperator(op, 'integral'), 'integral');
+    assert.equal(defaultFunctionOperator('average', 'integral'), 'average');
+    runs.dispose();
+  }
+});
+
+test('B5 snapshots filter settings before a source finishes loading', async () => {
+  const gate = deferred();
+  const C1 = source([1, 2, 3]);
+  const { commands, runs, state } = rig({ defs: {}, inputs: { C1 }, read: () => gate.promise });
+  const first = { b: [2], a: [1] };
+  const second = { b: [1, 0.5], a: [1] };
+  const sections = [first, second];
+  const pending = commands.create(def('iir', ['C1'], { sections }));
+  sections.reverse();
+  first.b[0] = 9;
+  second.a = [0];
+  gate.resolve(C1);
+  assert.deepEqual(await pending, { name: 'Fc1' });
+  assert.deepEqual(state.fc.Fc1.params.sections, [{ b: [2], a: [1] }, { b: [1, 0.5], a: [1] }]);
+  assert.deepEqual([...await (await runs.ensure('Fc1')).computeTile(0)], [2, 5, 8]);
+  runs.dispose();
+});
+
+test('B5 a failed admitted pass wakes runs blocked by its reservations', async () => {
+  for (const limited of ['storage', 'work']) {
+    const input = deferred();
+    const inputs = { C1: source([1, 2, 3, 4], { async readRawRange() {
+      await input.promise;
+      throw Object.assign(new Error('Synthetic read failure'), { key: 'fc.read-result' });
+    } }), C2: source([5, 6, 7, 8]) };
+    const pool = createBudget(limited === 'storage' ? 80 : undefined);
+    const workBudget = createBudget(limited === 'work' ? 8_000 : undefined);
+    const defs = { Fc1: def('integral'), Fc2: def('derivative', ['C2'], {}, 'Fc2') };
+    const retries = [];
+    const { runs } = rig({ defs, inputs, pool, workBudget, onReleased: () => retries.push(...runs.retryMemory()) });
+    const first = runs.start('Fc1');
+    assert.ok(await first.planned);
+    assert.equal(await runs.ensure('Fc2'), null);
+    assert.equal(runs.error('Fc2').key, 'fc.memory');
+    input.resolve();
+    assert.equal(await first.done, null);
+    assert.equal(runs.error('Fc1').key, 'fc.read-result');
+    assert.deepEqual(retries, ['Fc2']);
+    assert.ok(await runs.ensure('Fc2'));
+    runs.dispose();
+  }
 });

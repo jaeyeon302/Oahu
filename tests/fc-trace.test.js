@@ -1,7 +1,7 @@
 import { assert, test } from './harness.js';
 import { createBudget, createRunner } from '../js/compute-jobs.js';
 import { ERES_MODELS, createEresStream, getEresFilter } from '../js/eres.js';
-import { resultMeta } from '../js/fc-model.js';
+import { isStreamFc, resultMeta } from '../js/fc-model.js';
 import { prepareFcRange } from '../js/fc-range.js';
 import { createComputedTraceBuilder, createFcTrace, planFcMemory } from '../js/fc-trace.js';
 import { createAbort } from '../js/range-decode.js';
@@ -43,12 +43,12 @@ function sameBits(actual, expected) {
   for (let i = 0; i < left.length; i++) assert.equal(left[i], right[i], `byte ${i}`);
 }
 
-function tiledBudget(range, slots = 2) {
+function tiledBudget(range, slots = 2, metadata = 0) {
   const { meta, ArrayType, tileSize, checkpointBytes, fields } = range;
   const channels = fields.length;
   const cacheBudget = slots * tileSize * ArrayType.BYTES_PER_ELEMENT * channels;
   const room = planFcMemory(meta, { ArrayType, tileSize, checkpointBytes, channels });
-  return { budget: room.pyramid + checkpointBytes + cacheBudget, cacheBudget };
+  return { budget: room.pyramid + checkpointBytes + cacheBudget + metadata, cacheBudget };
 }
 
 async function comparePassAndTiles(def, sources, options) {
@@ -56,16 +56,18 @@ async function comparePassAndTiles(def, sources, options) {
   let ready;
   const viewUpdated = new Promise((resolve) => { ready = resolve; });
   const firstPass = await createFcTrace(def, sources, { ...options, onUpdate: ready });
-  const lazy = await createFcTrace(def, sources, { ...options, ...tiledBudget(range) });
+  const lazy = await createFcTrace(def, sources, { ...options, ...tiledBudget(range, 2, firstPass.plan.metadata) });
   let expected = firstPass.trace.rawRange(0, firstPass.trace.count, { fetch: false });
-  if (def.op === 'eres') {
+  const forced = def.op === 'eres' || isStreamFc(def.op);
+  if (forced) {
     expected = new range.ArrayType(range.meta.count);
-    for await (const { first, data } of range.firstPass(null)) expected.set(data.values, first);
+    const checkpoints = new Float64Array(range.checkpointBytes / 8);
+    for await (const { first, data } of range.firstPass(checkpoints)) expected.set(data.values, first);
     assert.equal(firstPass.plan.raw, 0);
     firstPass.trace.rawRange(0, 1);
     await viewUpdated;
   }
-  assert.equal(firstPass.trace.resident, def.op !== 'eres');
+  assert.equal(firstPass.trace.resident, !forced);
   assert.equal(lazy.trace.resident, false);
   assert.equal(lazy.plan.checkpoints, range.checkpointBytes);
   // Out of order, ending with a repeated tile to catch checkpoint mutation.
@@ -119,7 +121,7 @@ test('Fc tile replay matches packed first-pass samples for arithmetic, two-sourc
         for (let i = 0; i < want.length; i++) assert.equal(expected[i], want[i], `ERES sample ${i}`);
       } else if (op !== 'eres') {
         const standard = await reference.submit({ id: def.name, generation: 1, kind: 'fc', spec: { definition: def } });
-        const want = floatType.from(standard.blocks.flatMap((b) => [...b.values]));
+        const want = expected.constructor.from(standard.blocks.flatMap((b) => [...b.values]));
         // Some kernels produce different NaN payloads in JIT code. Compare those as gaps;
         // the byte-for-byte comparison above applies to Fc storage and replay.
         for (let i = 0; i < want.length; i++) assert.equal(expected[i], want[i], `${op} sample ${i}`);
@@ -138,7 +140,7 @@ test('Fc tile reads only its required range and causal history', async () => {
     ['rescale', {}, [21, 28]],
     ['derivative', {}, [21, 29]],
     ['eres', { bits: 1, model: 'gaussian-v1' }, [21, 32]],
-    ['fir', { b: [0.27, 0.21, 0.3, 0.22] }, [18, 28]],
+    ['fir', { b: [0.27, 0.21, 0.3, 0.22] }, [21, 28]],
     ['integral', {}, [21, 28]],
     ['iir', { b: [1, 0.5], a: [1, -0.4] }, [21, 28]],
   ];
@@ -216,7 +218,7 @@ test('Fc chained stateful traces replay across differently sized source and outp
   const a = await comparePassAndTiles(first, sources, { tileSize: 7, block: 4 });
   const b = await comparePassAndTiles(second, { Fc1: a.lazy }, { tileSize: 11, block: 5 });
   const reference = await createFcTrace(second, { Fc1: a.firstPass }, { tileSize: 9, block: 6 });
-  sameBits(b.expected, reference.trace.rawRange(0, reference.trace.count));
+  sameBits(b.expected, await reference.trace.readRawRange(0, reference.trace.count));
   assert.ok(a.lazy.plan.checkpoints > 0 && b.lazy.plan.checkpoints > 0);
 });
 
@@ -262,7 +264,7 @@ test('Fc non-local outputs stay resident and use the existing kernels', async ()
   const raw = Float64Array.from({ length: 96 }, (_, i) => Math.sin(i / 5));
   const C1 = synthetic(raw, { sizes: [32, 32, 32], times: [0, 0, 0] });
   const cases = [
-    ['fft', {}], ['fftAverage', {}], ['average', { sweeps: 3 }], ['envelope', { sweeps: 3 }],
+    ['fft', {}], ['fftAverage', {}],
     ['track', { count: 34, eventTimes: [0, 1, 2], dt: 0.1 }], ['trend', {}],
   ];
   const runner = createRunner({ block: 7, readSource: () => ({ ...C1,
@@ -314,12 +316,12 @@ test('Fc plans enforce retained memory and release shared storage after failure 
   const options = { tileSize: 7, floatType: Float32Array };
   const range = await prepareFcRange(def, { C1 }, options);
   const { meta, checkpointBytes, tileSize, ArrayType } = range;
-  const planOptions = { checkpointBytes, tileSize, ArrayType, cacheBudget: 28 };
+  const planOptions = { checkpointBytes, tileSize, ArrayType, cacheBudget: 56 };
   const error = planFcMemory(meta, { ...planOptions, budget: 0 });
-  assert.deepEqual(error, { code: 'fc.memory', need: checkpointBytes + 26 * 8 + 28, available: 0 });
+  assert.deepEqual(error, { code: 'fc.memory', need: checkpointBytes + 26 * 16 + 56, available: 0 });
   const edge = planFcMemory(meta, { ...planOptions, budget: error.need });
   assert.equal(edge.bytes, error.need);
-  assert.equal(edge.cache, 28);
+  assert.equal(edge.cache, 56);
   assert.equal(edge.keepRaw, false);
   assert.deepEqual(planFcMemory(meta, { ...planOptions, budget: edge.bytes - 1 }),
     { code: 'fc.memory', need: edge.bytes, available: edge.bytes - 1 });

@@ -1,6 +1,51 @@
 import { test, assert } from './harness.js';
-import { formatPerDiv } from '../js/view.js';
+import { drawEnvelope, formatPerDiv } from '../js/view.js';
+import { createFcTrace } from '../js/fc-trace.js';
+import { topLevelFrame } from '../js/scope.js';
+import { anchored } from '../js/annotate-layer.js';
 import { watchPixelRatio, dotsPerDivision, gridGeometry, gridDotColor, hexToRgba } from '../js/plot.js';
+
+test('view: Envelope uses one tile admission and draws both bounds in a union frame', async () => {
+  const raw = Float64Array.from({ length: 24 }, (_, i) => i < 12 ? i - 12 : i * 3);
+  const C1 = { count: 24, dt: 1, t0: 0, hUnit: 's', vUnit: 'V', gain: 1, offset: 0,
+    segments: [{ first: 0, count: 12, t0: 0 }, { first: 12, count: 12, t0: 0 }],
+    rawRange: (first, end) => raw.subarray(first, end),
+  };
+  let update;
+  const ready = new Promise((resolve) => { update = resolve; });
+  const result = await createFcTrace({ name: 'Fc1', op: 'envelope', sources: ['C1'], params: { sweeps: 2 } },
+    { C1 }, { tileSize: 4, cacheBudget: 64, onUpdate: update });
+  const { low, high } = result.channels;
+  assert.equal(low.rawTiles.cache, high.rawTiles.cache);
+  assert.equal(low.rawTiles.cacheBytes, 64);
+  const vertical = topLevelFrame(low, high);
+  assert.ok(vertical.center - 4 * vertical.perDiv <= -12 && vertical.center + 4 * vertical.perDiv >= 69);
+  const draws = [];
+  const renderer = { paneColumns: () => 60, drawEnvelope() { draws.push('summary'); },
+    drawRaw(_rect, x, y, n) { draws.push([[...x.subarray(0, n)], [...y]]); },
+  };
+  const rect = { x: 0, y: 0, w: 60, h: 60 };
+  const view = { tStart: 0, tEnd: 2 };
+  const color = [0, 0, 0, 1];
+  const frame = new Map();
+  drawEnvelope(renderer, rect, result.channels, view, vertical, color, undefined, frame);
+  assert.deepEqual(draws, ['summary', 'summary']);
+  assert.equal(frame.get(low.rawTiles.cache), 0);
+  await ready;
+  draws.length = 0;
+  drawEnvelope(renderer, rect, result.channels, view, vertical, color, undefined, new Map());
+  assert.deepEqual(draws, [[[0, 0.5, 1], [-12, -11, -10]], [[0, 0.5, 1], [36, 39, 42]]]);
+  result.dispose();
+});
+
+test('view: a geometry anchor can snap to either Envelope bound', () => {
+  const view = { tStart: 0, tEnd: 10 };
+  const pane = { index: 0, time: true, view, rect: { x: 0, y: 0, w: 100, h: 80 },
+    traces: { Zc1: { view, center: 0, perDiv: 1 } },
+  };
+  assert.deepEqual(anchored({ x: 50, y: 20 }, pane, () => [-2, 2]),
+    { space: 'data', pane: 0, trace: 'Zc1', t: 5, v: 2 });
+});
 
 test('view: per-division labels use SI prefixes like MAUI ("400 ns/div", "100 V/div")', () => {
   assert.equal(formatPerDiv(400e-9, 'S'), '400\u202fns/div');
