@@ -1,16 +1,16 @@
 // The font of every character drawn on the panes (legends, zero levels, XY and 3D labels and
 // read-outs, trace labels, text boxes): one choice for all panes, state.paneFont. The app's own
 // controls (top bar, descriptor strip, menus, popovers) keep their font.
-//   'sans'   Pretendard, as before (the default)
+//   'sans'   Pretendard (the default until 2026-12-11)
 //   'latex'  New Computer Modern, the LaTeX text font (MathJax draws formulas in its math sibling),
 //            served from vendor/web-computer-modern-1.1.0/ and loaded only when it is chosen
-//   'times'  Times New Roman of the system, else Times, Liberation Serif or Tinos
+//   'times'  Times New Roman of the system, else Times, Liberation Serif or Tinos (the default)
 // In 'latex' and 'times' Korean comes from a system Korean serif (New Computer Modern and Times
 // New Roman have no Hangul). Any other character New Computer Modern lacks comes from the Times
 // New Roman family list first (as all of the text does while its files cannot be fetched).
 
 export const PANE_FONTS = Object.freeze(['sans', 'latex', 'times']);
-export const DEFAULT_PANE_FONT = 'sans';
+export const DEFAULT_PANE_FONT = 'times';
 
 /** CSS family name of the vendored New Computer Modern faces (FontFace objects added by loadPaneFont). */
 export const LATEX_FAMILY = 'Oahu New Computer Modern';

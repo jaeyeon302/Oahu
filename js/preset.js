@@ -13,7 +13,7 @@
 //   (px) of the pane legends; only written when set. paneFont and gridDots: the Display options
 //   (display-options.js), the font of every text on the panes and the opacity (%, a multiple of 5)
 //   of the dotted division lines; a preset without one (saved before they existed) or with an
-//   invalid one gives the default ("sans", 100). decimationNote: whether the legends of XY panes
+//   invalid one gives the default ("times", 100). decimationNote: whether the legends of XY panes
 //   note that their curve is decimated (layout.js DECIMATION_NOTE), for all panes; written like
 //   paneFont and gridDots, and a preset without it, or with an invalid one, gives the default (true).
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
@@ -818,7 +818,8 @@ export function sessionFromState(state, o = {}) {
  * session without lineModes, gives the default 1 px line), plus the kept zoom traces' own.
  * Zoom entries carry their own lineWidth and mode for the scope to apply.
  * paneFont and gridDots (the Display options) and decimationNote are always in the patch: the
- * session's, else the defaults, as a session saved before they existed was drawn.
+ * session's, else the defaults (Times New Roman, 100 %; a session saved before they existed was
+ * drawn in sans-serif, the default font until 2026-12-11).
  * A session field that is missing (null) gives no patch key, so pre-R15 sessions change nothing
  * of the following:
  *   alias   {...state.alias, ...the session's aliases of the file's traces}

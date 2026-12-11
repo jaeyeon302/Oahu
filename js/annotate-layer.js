@@ -1181,7 +1181,7 @@ export function createAnnotationLayer(container, {
    */
   function fitText(item, { fresh = false } = {}) {
     const panes = paneMap();
-    const shift = textShift(item, panes);
+    const shift = textShift(item, panes, fontFamily(), { fresh });
     if (!shift) return item;
     const { dx, dy } = shift;
     return dx < 0 || dy < 0 ? moveItem(item, Math.min(0, dx), Math.min(0, dy), panes) : item;
@@ -1190,8 +1190,9 @@ export function createAnnotationLayer(container, {
   /**
    * How far text `item` must move to fit in its pane in font `family` (fitText): dx < 0 left,
    * dy < 0 up; dx or dy > 0 when it starts past the pane's left or top edge. null: not drawn.
+   * `fresh`: a text just typed, which goes to the pane's left edge when it is wider than the pane.
    */
-  function textShift(item, panes, family = fontFamily()) {
+  function textShift(item, panes, family = fontFamily(), { fresh = false } = {}) {
     const pane = panes.get(item.at?.pane);
     const at = pane && anchorToPoint(item.at, pane);
     if (!at) return null;

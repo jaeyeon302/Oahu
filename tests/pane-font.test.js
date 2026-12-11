@@ -42,9 +42,9 @@ function fakeDoc(net = { up: true }) {
   };
 }
 
-test('pane font: three choices, sans by default; other values are not pane fonts', () => {
+test('pane font: three choices, Times New Roman by default; other values are not pane fonts', () => {
   assert.deepEqual([...PANE_FONTS], ['sans', 'latex', 'times']);
-  assert.equal(DEFAULT_PANE_FONT, 'sans');
+  assert.equal(DEFAULT_PANE_FONT, 'times');
   for (const name of PANE_FONTS) assert.ok(isPaneFont(name), name);
   for (const v of ['', 'Sans', 'serif', 'tex', null, undefined, 0, {}, ['sans'], 'constructor', '__proto__']) {
     assert.equal(isPaneFont(v), false, String(v));
@@ -56,7 +56,7 @@ test('pane font: sans is the panes\' Pretendard stack of before, with the Korean
   assert.equal(paneFontFamily('sans'),
     '"Pretendard Variable", "Helvetica Neue", Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif');
   // An unknown name (an older or damaged file) draws in the default.
-  for (const v of ['comic', undefined, null, 42]) assert.equal(paneFontFamily(v), paneFontFamily('sans'));
+  for (const v of ['comic', undefined, null, 42]) assert.equal(paneFontFamily(v), paneFontFamily('times'));
 });
 
 test('pane font: latex is the vendored New Computer Modern, then the Times list, a Korean serif, serif', () => {
