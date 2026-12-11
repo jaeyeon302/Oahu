@@ -12,8 +12,8 @@ const packError = (error) => ({ name: error?.name ?? 'Error', message: error?.me
   key: error?.key, vars: error?.vars });
 const unpackError = ({ message, ...fields }) => Object.assign(new Error(message), fields);
 
-function sourceMeta({ count, dt, t0, hUnit, vUnit, format, segments }) {
-  return { count, dt, t0, hUnit, vUnit, format, segments };
+function sourceMeta({ count, dt, t0, hUnit, vUnit, format, segments, domain }) {
+  return { count, dt, t0, hUnit, vUnit, format, segments, domain };
 }
 
 function copyRead(value) {

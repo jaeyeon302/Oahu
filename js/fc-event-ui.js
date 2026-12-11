@@ -27,7 +27,7 @@ export function fcMeasurementHeader(trace) {
 /** Read a real Fc as physical samples. Unequal sequence parts stay on their own time grids. */
 export function fcMeasurementSource(trace, window) {
   if (!trace) return null;
-  const { count, dt, t0, hUnit, vUnit } = trace;
+  const { count, dt, t0, hUnit, vUnit, domain } = trace;
   const table = measurementParts(trace);
   const parts = table.map(({ first: base, count, t0, triggerTime }) => {
     const [first, end] = window ? windowSampleBounds(t0, dt, window) : [0, count];
@@ -36,7 +36,7 @@ export function fcMeasurementSource(trace, window) {
     return { first: base + lo, base, count: hi - lo, t0, triggerTime };
   });
   return {
-    count, dt, t0, hUnit, vUnit, segments: parts,
+    count, dt, t0, hUnit, vUnit, domain, segments: parts,
     async read(first, length, { signal } = {}) {
       checkAborted(signal);
       const samples = await trace.readRawRange(first, first + length, { signal });
