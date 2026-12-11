@@ -47,8 +47,8 @@ parts, missing trigger times) appear at the top of the notebook.
 - To move a trace to another pane, drag its box in the descriptor strip onto that pane (a Time
   pane; an XY or 3D pane takes a box only on an axis slot), or choose the **Pane** in its editor.
 - **Pane type**: a pane shows time traces (**Time**, the default), Y against X (**XY**) or a 3D
-  line (**3D**). Choose it in the pane's legend settings (click the legend); see
-  [XY and 3D panes](#xy-and-3d-panes).
+  line (**3D**). Choose it in the pane's legend settings (click the legend), or for every pane
+  at once with **Pane types…** next to **Layout**; see [XY and 3D panes](#xy-and-3d-panes).
 
 #### Display options
 
@@ -67,12 +67,17 @@ they count as unsaved work.
 
 ### XY and 3D panes
 
-Click a pane's legend and choose **XY** or **3D** under **Pane type**, with a trace for each axis
-(**None** leaves an axis empty). Choosing the type fills in its empty axes: first with the pane's
-own traces that are on, then with the other traces that are on, then with the rest of the
-notebook's traces (zoom traces included). A new 3D pane takes three traces; only a notebook with
-fewer than three traces gets time on X and its traces on Y and Z. The pane's time traces stay
-assigned to it and show again when you choose **Time**.
+There are two ways to make a pane XY or 3D. Click the pane's legend and choose **XY** or **3D**
+under **Pane type**. Or click **Pane types…** next to **Layout**: it shows every pane in its place
+on the screen with its type, and **Apply** changes them all at once. Choose a trace for each axis
+(**None** leaves an axis empty). Choosing the type fills in its empty axes, each with a trace
+that no other axis has: first with the pane's own traces that are on, then with the other traces
+that are on, then with the rest of the notebook's traces (zoom traces included). An axis the
+old type did not show (Z, when you go from 3D to XY and back) keeps its earlier trace only when
+no other axis has it. A new 3D pane takes three traces; only a notebook with fewer than three
+traces gets time on X and its traces on Y and Z. The pane's time traces stay assigned to it and
+show again when you choose **Time**. The **Pane types…** dialog opens below the button, as tall
+as the window allows; a map that does not fit scrolls inside it.
 
 - To put a trace on an axis, drag its box from the descriptor strip onto that axis's slot: X at the
   bottom and Y at the left edge of an XY pane, X, Y and Z side by side at the bottom of a 3D pane.
@@ -466,7 +471,7 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | 7 | Drag across a pane; in the Zoom dialog tick two waveforms, choose an empty pane, OK; Undo, Redo; click a Zc box, **Delete zoom**. | Zc boxes appear and the pane shows the area's time and value range; Undo removes both, Redo brings them back; Delete zoom removes the trace and its labels. |
 | 8 | Hold `Alt` (`Option`) and drop a trace box on another pane. | Dashed outline and "+ Copy" while `Alt` is down; a Zc copy with the same window, scale and color shows there, and the trace stays where it was. |
 | 9 | Click a box: choose a color, line width `3`, Dots; Apply; Undo. | The trace shows the color while you choose, then is drawn as dots in it; Undo puts back the color only. |
-| 10 | Click a legend: Pane type XY; in another pane, 3D. Drop trace boxes on their axis slots; in the 3D pane drag, wheel, the view buttons, double-click. | The XY pane plots Y against X with a read-out under the pointer; the 3D pane loads, rotates, zooms (one step per wheel step), turns to each view and back to ISO, and the time panes do not move. |
+| 10 | Click a legend: Pane type XY; in another pane, 3D (with **Pane types…** next to Layout). Drop trace boxes on their axis slots; in the 3D pane drag, wheel, the view buttons, double-click. | The XY pane plots Y against X with a read-out under the pointer; the 3D pane loads, rotates, zooms (one step per wheel step), turns to each view and back to ISO, and the time panes do not move. |
 | 11 | Open a notebook or `.trc` with a sequence (segmented) record; wheel in and out. | Each segment starts at its own trigger time on one time axis and is not joined to the next; with more than 64 segments in view they show as one band. |
 | 12 | Annotate: arrow, line, rectangle, circle, text with `$…$` and Korean; move, change properties, delete; Undo, Redo. Draw a rectangle around a pulse, then wheel and pan in time. | Each step works and undoes. Korean input is not cut off. The rectangle stays around the pulse. |
 | 13 | Click a legend: corner, arrangement, zero levels, font size. | The legend moves and changes; zero levels appear. |

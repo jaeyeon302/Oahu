@@ -31,13 +31,16 @@ import {
 } from './zoom.js';
 import { createAnnotationLayer } from './annotate-layer.js';
 import { issueVars } from './parser-messages.js';
-import { openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openEditor } from './trace-editor.js';
+import {
+  openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openPaneTypesEditor, openEditor,
+} from './trace-editor.js';
 import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow, fontLoadWatcher } from './textbox.js';
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
 } from './descriptors.js';
 import {
   isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane, legendRoom,
+  axisCandidates, changedPaneKinds,
 } from './panes.js';
 import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
@@ -1269,17 +1272,7 @@ export function createScopeView(container, o) {
       zeroLevels: state.zeroLevels.includes(p),
       fontSize: state.legendFontSize,
       fontRange: LEGEND_FONT_RANGE,
-      paneType: paneTypeSection(document, {
-        t, pane: p, entry: xy.kindOf(p),
-        // A <select> cannot typeset $..$: a signal name with a formula is left out of the option.
-        traces: names.map((n) => ({ name: n, text: displayName(n) === n || displayName(n).includes('$') ? n : `${n} · ${displayName(n)}` })),
-        // The pane's own time traces (kept while it is XY or 3D), the traces that are on, the rest.
-        candidates: [
-          ...names.filter((n) => state.visible[n] && state.paneOf[n] === p),
-          ...names.filter((n) => state.visible[n]),
-          ...names,
-        ],
-      }),
+      paneType: paneTypeSection(document, paneTypeOptions(p)),
       t,
       onApply: ({ corner: next, arrangement, zeroLevels, fontSize, paneType }) => {
         const before = legendSettings(p);
@@ -1303,6 +1296,49 @@ export function createScopeView(container, o) {
           schedule();
         }
       },
+    });
+    button.setAttribute('aria-expanded', 'true');
+  }
+
+  /**
+   * What the Pane type of pane p offers (xypane.js paneTypeSection), in its legend's settings and
+   * in the Layout's "Pane types" map alike: every trace for each axis, and as the defaults of a
+   * pane just made XY or 3D its own time traces, the traces that are on, the rest (axisCandidates).
+   */
+  function paneTypeOptions(p, extra = {}) {
+    return {
+      t, pane: p, entry: xy.kindOf(p),
+      // A <select> cannot typeset $..$: a signal name with a formula is left out of the option.
+      traces: names.map((n) => ({ name: n, text: displayName(n) === n || displayName(n).includes('$') ? n : `${n} · ${displayName(n)}` })),
+      candidates: axisCandidates(names, p, state.visible, state.paneOf),
+      ...extra,
+    };
+  }
+
+  /**
+   * "Pane types…" next to the Layout menu (`button`): every pane's type and axes on a map of the
+   * layout. Apply makes each pane whose type or axes changed that type, as a Pane type applied in
+   * its legend's settings: not undoable, an edit (unsaved work).
+   * @param {HTMLElement} button
+   */
+  function editPaneTypes(button) {
+    if (editorOpen() && editor.kind === 'paneTypes') { editor.focus(); return; }
+    const count = state.grid.rows * state.grid.cols;
+    editor = openPaneTypesEditor({
+      container,
+      anchor: button.getBoundingClientRect(),
+      anchorElement: button,
+      placement: 'below',
+      grid: state.grid,
+      cells: Array.from({ length: count }, (_, p) => paneTypeSection(document, paneTypeOptions(p, { compact: true }))),
+      t,
+      onApply: (entries) => {
+        const changed = changedPaneKinds(state.paneKind, entries);
+        for (const [p, entry] of changed) setPaneType(p, entry);
+        if (changed.length) o.onTraceChange?.(null); // an edit (unsaved work)
+      },
+      onClose: () => button.focus(),
+      onClosed: () => button.setAttribute('aria-expanded', 'false'),
     });
     button.setAttribute('aria-expanded', 'true');
   }
@@ -1520,7 +1556,7 @@ export function createScopeView(container, o) {
   });
   let suppressClick = false;
   let dropCopy = false; // a dragged trace box would be copied to the outlined pane (Alt/Option)
-  let editor = null; // the popover this view opened (trace, timebase, legend or zoom editor)
+  let editor = null; // the popover this view opened (trace, timebase, legend or zoom editor, pane types)
   let colorPreview = null; // {n, color}: the trace editor shows trace n in a draft colour; color: its own
   const editorOpen = () => editor !== null && openEditor() === editor;
   /** Close this view's popover without moving the focus (language change, drag, dispose). */
@@ -1907,8 +1943,9 @@ export function createScopeView(container, o) {
    * go are set aside until a layout has them again. Not an undo step.
    */
   function changeGrid(grid) {
-    // The zoom dialog lists the panes, and its area belongs to one: it closes.
-    if (editorOpen() && editor.kind === 'zoom') closeEditor();
+    // The zoom dialog lists the panes, and its area belongs to one; the Pane types map shows the
+    // grid: they close.
+    if (editorOpen() && (editor.kind === 'zoom' || editor.kind === 'paneTypes')) closeEditor();
     state.grid = grid;
     const count = grid.rows * grid.cols;
     // Each trace's chosen pane (or its pane now), then moved into the grid; the traces of panes
@@ -2503,6 +2540,8 @@ export function createScopeView(container, o) {
     paneKind: (p) => ({ ...xy.kindOf(p) }),
     /** Make pane p a time, XY or 3D pane (see paneKind; 3D axes may be 't', time). Not undoable. */
     setPaneKind: (p, entry) => setPaneType(p, entry),
+    /** Open the Pane types map of the layout, anchored to `button` ("Pane types…" by the Layout menu). */
+    editPaneTypes: (button) => editPaneTypes(button),
     /**
      * Opacity of the dotted division lines of the time and XY panes, in % (0: hidden, 100: the
      * default); setGridDots keeps it within 0..100 and rounds it to a step of 5, redraws every

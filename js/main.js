@@ -465,12 +465,14 @@ function renderLayoutOptions(s) {
 
 /**
  * The Layout menu shows the scope's grid, also after a display preset or an LNB session changed
- * it; a grid that is no preset (from a session) gets its own entry.
+ * it; a grid that is no preset (from a session) gets its own entry. It and "Pane types…" next to
+ * it work while a scope view is open.
  */
 function syncLayoutSelect(current = $('scope-layout').value) {
   const select = $('scope-layout');
   select.querySelector('[data-grid]')?.remove();
   select.disabled = !scope;
+  $('scope-pane-types').disabled = !scope;
   if (!scope) { select.value = 'original'; return; }
   const value = layoutChoice(scope.state.grid, scope.initialGrid, current);
   if (value !== 'original' && !LAYOUT_PRESETS.includes(value)) {
@@ -1441,6 +1443,7 @@ function bindEvents() {
   $('session-input').addEventListener('change', (e) => openJson(e.target.files[0]));
   $('scope-layout').addEventListener('change', (e) => changeLayout(e.target.value));
   $('scope-display').addEventListener('click', toggleDisplay);
+  $('scope-pane-types').addEventListener('click', (e) => scope?.editPaneTypes(e.currentTarget));
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
     b.addEventListener('click', () => { scope?.setTool(b.dataset.tool); renderAnnotateTools(); });
   }

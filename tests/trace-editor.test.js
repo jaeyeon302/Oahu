@@ -1,6 +1,6 @@
 import { test, assert } from './harness.js';
-import { parseNumber, parseTime, parseQuantity, formatNumber, formatSINumber, popoverPlacement, fieldValue, idList,
-  focusLeaveAction, submitForm, perDivWithin, givesWindow } from '../js/trace-editor.js';
+import { parseNumber, parseTime, parseQuantity, formatNumber, formatSINumber, popoverPlacement, popoverEdge,
+  popoverKept, fieldValue, idList, focusLeaveAction, submitForm, perDivWithin, givesWindow } from '../js/trace-editor.js';
 
 test('trace editor: numbers with SI prefixes', () => {
   assert.equal(parseNumber('0.5'), 0.5);
@@ -77,24 +77,111 @@ test('popovers: placed above or below the anchor, beside it when neither fits', 
   const size = { w: 220, h: 335 };
   const rect = (left, top, w, h) => ({ left, top, right: left + w, bottom: top + h });
   // A short legend low in the view: above it; asked for below, also above when below has no room.
-  assert.deepEqual(popoverPlacement(rect(100, 600, 130, 22), size, view), { left: 100, top: 259 });
-  assert.deepEqual(popoverPlacement(rect(100, 600, 130, 22), size, view, 'below'), { left: 100, top: 259 });
+  assert.deepEqual(popoverPlacement(rect(100, 600, 130, 22), size, view), { left: 100, top: 259, side: 'above' });
+  assert.deepEqual(popoverPlacement(rect(100, 600, 130, 22), size, view, 'below'), { left: 100, top: 259, side: 'above' });
   // A legend at the top: below it (no room above), and below a taller one after a new arrangement.
-  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 22), size, view, 'below'), { left: 37, top: 173 });
-  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 102), size, view, 'below'), { left: 37, top: 253 });
+  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 22), size, view, 'below'), { left: 37, top: 173, side: 'below' });
+  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 102), size, view, 'below'), { left: 37, top: 253, side: 'below' });
   // Kept inside the view on the right.
-  assert.deepEqual(popoverPlacement(rect(900, 600, 90, 22), size, view), { left: 776, top: 259 });
+  assert.deepEqual(popoverPlacement(rect(900, 600, 90, 22), size, view), { left: 776, top: 259, side: 'above' });
   // Neither above nor below fits (a tall legend): right of it, else left of it.
-  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 400), size, view, 'below'), { left: 174, top: 145 });
-  assert.deepEqual(popoverPlacement(rect(700, 145, 280, 600), size, view), { left: 474, top: 145 });
-  assert.deepEqual(popoverPlacement(rect(700, 300, 280, 300), size, view), { left: 474, top: 300 });
+  assert.deepEqual(popoverPlacement(rect(37, 145, 131, 400), size, view, 'below'), { left: 174, top: 145, side: 'right' });
+  assert.deepEqual(popoverPlacement(rect(700, 145, 280, 600), size, view), { left: 474, top: 145, side: 'left' });
+  assert.deepEqual(popoverPlacement(rect(700, 300, 280, 300), size, view), { left: 474, top: 300, side: 'left' });
   // No room anywhere: as low as the view allows, never above its top.
-  assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, view), { left: 10, top: 461 });
-  assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, { width: 1000, height: 300 }), { left: 10, top: 4 });
+  assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, view), { left: 10, top: 461, side: 'over' });
+  assert.deepEqual(popoverPlacement(rect(10, 100, 980, 600), size, { width: 1000, height: 300 }), { left: 10, top: 4, side: 'over' });
   // A button at the right end of a toolbar (Display ▾): below it, right edges aligned, kept inside.
-  assert.deepEqual(popoverPlacement(rect(900, 40, 70, 24), size, view, 'below', 'end'), { left: 750, top: 70 });
-  assert.deepEqual(popoverPlacement(rect(20, 40, 70, 24), size, view, 'below', 'end'), { left: 4, top: 70 });
-  assert.deepEqual(popoverPlacement(rect(900, 40, 70, 24), size, view, 'below'), { left: 776, top: 70 }, 'start: left edges');
+  assert.deepEqual(popoverPlacement(rect(900, 40, 70, 24), size, view, 'below', { align: 'end' }), { left: 750, top: 70, side: 'below' });
+  assert.deepEqual(popoverPlacement(rect(20, 40, 70, 24), size, view, 'below', { align: 'end' }), { left: 4, top: 70, side: 'below' });
+  assert.deepEqual(popoverPlacement(rect(900, 40, 70, 24), size, view, 'below'), { left: 776, top: 70, side: 'below' }, 'start: left edges');
+});
+
+test('popovers: one that scrolls inside (the Pane types map) opens on its side of the button, not over the toolbar', () => {
+  // "Pane types…" at the top right of a 1440 x 900 window; the map of six 3D panes is taller than
+  // the window (the style sheet keeps it at 100vh - 8 px).
+  const view = { width: 1440, height: 900 };
+  const button = { left: 1326, top: 56, right: 1416, bottom: 83 };
+  const tall = { w: 194, h: 892 };
+  // Without minH it would go beside the button, over the Layout menu and the drawing tools.
+  assert.deepEqual(popoverPlacement(button, tall, view, 'below'), { left: 1126, top: 4, side: 'left' });
+  // With it: below the button, from 6 px under it; popoverKept makes it as tall as the room there.
+  const at = popoverPlacement(button, tall, view, 'below', { minH: 200 });
+  assert.deepEqual(at, { left: 1242, top: 89, side: 'below' });
+  const edge = popoverEdge(at.side, at, tall.w, button);
+  assert.equal(edge, 89);
+  assert.deepEqual(popoverKept({ side: at.side, edge }, { left: 1242, top: 89, right: 1436, bottom: 89 + 892 }, 892, view),
+    { left: 1242, top: 89, maxHeight: 807, edge: 89 });
+  // A wide map (4 columns) at 1024 x 650: below, moved left to stay inside the window.
+  const small = { width: 1024, height: 650 };
+  const b2 = { left: 918, top: 81, right: 1008, bottom: 109 };
+  assert.deepEqual(popoverPlacement(b2, { w: 716, h: 642 }, small, 'below', { minH: 200 }), { left: 304, top: 115, side: 'below' });
+  // One that fits goes there as before; with too little room below, above (here: neither, beside).
+  assert.deepEqual(popoverPlacement(b2, { w: 716, h: 300 }, small, 'below', { minH: 200 }), { left: 304, top: 115, side: 'below' });
+  assert.deepEqual(popoverPlacement({ left: 300, top: 500, right: 390, bottom: 528 }, { w: 300, h: 600 }, small, 'below', { minH: 200 }),
+    { left: 300, top: 4, side: 'above' });
+  assert.deepEqual(popoverPlacement({ left: 300, top: 150, right: 390, bottom: 528 }, { w: 300, h: 600 }, small, 'below', { minH: 200 }),
+    { left: 396, top: 46, side: 'right' });
+});
+
+test('popovers: the edge facing the anchor stays as it grows, and moves only clear of an anchor that grew into it', () => {
+  const view = { width: 1024, height: 650 };
+  const box = (left, top, w, h) => ({ left, top, right: left + w, bottom: top + h });
+  // The settings of a bottom-left legend open above it; choosing 3D adds 60 px of axis rows: it grows
+  // up, its bottom staying 6 px above the legend, as far as 4 px under the window's top; the rest
+  // scrolls inside it. Never over its legend.
+  const legend = box(29, 441, 87, 54);
+  const at = popoverPlacement(legend, { w: 220, h: 401 }, view);
+  assert.deepEqual(at, { left: 29, top: 34, side: 'above' });
+  const spot = { side: 'above', edge: popoverEdge('above', at, 220, legend) };
+  assert.equal(spot.edge, 435);
+  assert.deepEqual(popoverKept(spot, box(29, 34, 220, 401), 401, view), { left: 29, top: 34, maxHeight: 431, edge: 435 });
+  const grown = popoverKept(spot, box(29, 34, 220, 431), 431, view); // as tall as maxHeight lets it
+  assert.deepEqual(grown, { left: 29, top: 4, maxHeight: 431, edge: 435 });
+  assert.ok(grown.top + 431 <= legend.top, 'clear of its legend');
+  // Back to Time: it shrinks towards its legend again.
+  assert.deepEqual(popoverKept(spot, box(29, 4, 220, 401), 401, view).top, 34);
+  // A legend that grew up into it (a larger font): it moves up just clear of it, same side.
+  const taller = box(29, 420, 93, 75);
+  assert.deepEqual(popoverKept(spot, box(29, 4, 220, 431), 461, view, taller, 120), { left: 29, top: 4, maxHeight: 410, edge: 414 });
+  // One that did not reach it: nothing moves (a smaller font, a shorter arrangement).
+  assert.deepEqual(popoverKept(spot, box(29, 34, 220, 401), 401, view, box(29, 438, 93, 57), 120),
+    { left: 29, top: 34, maxHeight: 431, edge: 435 });
+  // No room left above it: placed anew.
+  assert.equal(popoverKept(spot, box(29, 4, 220, 431), 461, view, box(29, 100, 93, 395), 120), null);
+
+  // Below a top-right legend: it grows down to 4 px above the window's bottom, then scrolls; a
+  // legend that grew down into it moves it down just clear of it.
+  const below = { side: 'below', edge: 190 };
+  assert.deepEqual(popoverKept(below, box(446, 190, 220, 459), 459, view), { left: 446, top: 190, maxHeight: 456, edge: 190 });
+  assert.deepEqual(popoverKept(below, box(446, 190, 220, 456), 459, view, box(441, 130, 63, 70), 120),
+    { left: 446, top: 206, maxHeight: 440, edge: 206 });
+  // Left of a legend (no room above or below): its right edge stays 6 px from the legend; one that
+  // widened into it (2 x N) moves it left by as much, its top staying (not up beside the legend).
+  const left = { side: 'left', edge: 906 };
+  assert.deepEqual(popoverKept(left, box(686, 355, 220, 409), 459, { width: 1024, height: 768 }, box(827, 355, 168, 40), 120),
+    { left: 601, top: 355, maxHeight: 409, edge: 821 });
+  assert.equal(popoverKept(left, box(686, 355, 220, 409), 459, { width: 1024, height: 768 }, box(100, 355, 895, 40), 120), null,
+    'no room left of it: placed anew');
+  // Right of its anchor: a wider anchor moves it right; past the window's edge, placed anew.
+  const right = { side: 'right', edge: 174 };
+  assert.deepEqual(popoverKept(right, box(174, 145, 220, 335), 335, { width: 1000, height: 800 }, box(37, 145, 160, 400)),
+    { left: 203, top: 145, maxHeight: 651, edge: 203 });
+  assert.equal(popoverKept(right, box(174, 145, 220, 335), 335, { width: 1000, height: 800 }, box(37, 145, 800, 400)), null);
+  // On its anchor (no room anywhere): placed anew when the anchor changes under it.
+  assert.equal(popoverKept({ side: 'over', edge: 4 }, box(10, 4, 220, 300), 300, view, box(10, 100, 980, 600)), null);
+  // It widened past the window's right edge (the Pane types map): moved left just enough.
+  assert.deepEqual(popoverKept(below, box(900, 190, 300, 200), 200, view), { left: 720, top: 190, maxHeight: 456, edge: 190 });
+  // Its anchor lies below the window (a short window, the page scrolls): it still ends 4 px inside.
+  const short = { width: 1024, height: 500 };
+  const tb = box(725, 512, 140, 40);
+  const above = popoverPlacement(tb, { w: 240, h: 226 }, short);
+  assert.deepEqual(above, { left: 725, top: 280, side: 'above' });
+  assert.deepEqual(popoverKept({ side: 'above', edge: popoverEdge('above', above, 240, tb) }, box(725, 280, 240, 226), 226, short),
+    { left: 725, top: 270, maxHeight: 492, edge: 506 });
+  // and one below an anchor above the window starts 4 px inside it.
+  assert.deepEqual(popoverKept({ side: 'below', edge: -20 }, box(100, -20, 220, 300), 300, short),
+    { left: 100, top: 4, maxHeight: 492, edge: -20 });
 });
 
 test('trace editor: an untouched field keeps its exact value, a typed one is parsed', () => {

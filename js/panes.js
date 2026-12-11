@@ -259,6 +259,82 @@ export function defaultXYZAxes(candidates) {
 }
 
 /**
+ * The axes of a pane whose kind was just chosen (xypane.js paneTypeSection: the legend's Pane type
+ * and the Layout's Pane types map): the axes already chosen stay, each empty one takes its default
+ * (`defaults`: defaultXYAxes / defaultXYZAxes of `candidates`) unless another axis has it, else
+ * the next candidate that no axis has; a 3D pane short of traces gets time on such an axis when no
+ * axis has it. So no trace is on two axes (an XY pane X = C3, Y = C1 made 3D gets Z = the next
+ * trace, not C3 again). An axis with nothing left stays null.
+ * `hidden`: axes of `kind` that were not on show under the kind before (Z of a pane that was XY,
+ * every axis of a time pane): the trace each still holds from earlier stays only when no axis on
+ * show has it (nor an earlier hidden one), else it is filled as an empty one. So 3D C1/C2/C3 made
+ * XY, Y set to C3, and 3D again gets Z = C2, not C3 on Y and Z; the axes on show keep even a trace
+ * chosen twice on purpose.
+ * @param {'xy'|'xyz'} kind
+ * @param {{x?:string|null, y?:string|null, z?:string|null}} chosen  the axes as the form shows them
+ * @param {{x:string|null, y:string|null, z?:string|null}} defaults
+ * @param {string[]} candidates   best first (axisCandidates)
+ * @param {string[]} [hidden]
+ * @returns {{x:string|null, y:string|null, z?:string|null}}
+ */
+export function fillAxes(kind, chosen, defaults, candidates, hidden = []) {
+  const axes = PANE_AXES[kind] ?? [];
+  const list = [...new Set(candidates.filter((n) => typeof n === 'string' && n && n !== TIME_AXIS))];
+  const out = {};
+  for (const axis of axes) out[axis] = hidden.includes(axis) ? null : chosen?.[axis] || null;
+  const used = new Set(axes.map((a) => out[a]).filter(Boolean));
+  for (const axis of axes) {
+    const v = chosen?.[axis];
+    if (!hidden.includes(axis) || !v || used.has(v)) continue;
+    out[axis] = v;
+    used.add(v);
+  }
+  for (const axis of axes) {
+    if (out[axis]) continue;
+    let v = defaults?.[axis] ?? null;
+    if (!v || used.has(v)) v = list.find((n) => !used.has(n)) ?? (kind === 'xyz' && !used.has(TIME_AXIS) ? TIME_AXIS : null);
+    out[axis] = v;
+    if (v) used.add(v);
+  }
+  return out;
+}
+
+/**
+ * The candidates of pane p for defaultXYAxes / defaultXYZAxes, best first: the pane's own traces
+ * that are on (kept while it is XY or 3D), then the traces that are on, then every trace (those
+ * functions drop the repeats).
+ * @param {string[]} names                     every trace, in strip order
+ * @param {number} p
+ * @param {Object<string, boolean>} visible
+ * @param {Object<string, number>} paneOf
+ * @returns {string[]}
+ */
+export function axisCandidates(names, p, visible, paneOf) {
+  return [
+    ...names.filter((n) => visible[n] && paneOf[n] === p),
+    ...names.filter((n) => visible[n]),
+    ...names,
+  ];
+}
+
+/**
+ * The panes whose new entry (`entries[p]`, as paneTypeSection reports it) differs from their kind
+ * in `map`, compared as setPaneKind stores them: [[p, entry], ...] in pane order. A pane left as it
+ * was is not listed (it keeps its entry as it is).
+ * @param {Object} map
+ * @param {Array<Object|null|undefined>} entries  by pane index
+ * @returns {Array<[number, Object]>}
+ */
+export function changedPaneKinds(map, entries) {
+  const stored = (p, entry) => JSON.stringify(setPaneKind({}, p, entry)[p] ?? null);
+  const out = [];
+  entries.forEach((entry, p) => {
+    if (entry && stored(p, entry) !== stored(p, paneKindOf(map, p))) out.push([p, entry]);
+  });
+  return out;
+}
+
+/**
  * What a 3D pane can draw: its axes (trace names that `isKnown` accepts, TIME_AXIS, else null),
  * the traces to align (each once, the master first: the first axis with a trace, whose sample
  * instants and time window are used) and the trace whose colour the trajectory takes (Z's, else

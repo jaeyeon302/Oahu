@@ -39,6 +39,9 @@ export const I18N = {
     'pane.axis': '{axis} trace',
     'pane.none': 'None',
     'pane.button': 'Legend of pane {pane}: pane type, position, arrangement, font size',
+    'pane.types': 'Pane types…',
+    'pane.typesHelp': 'Choose for each pane: time, XY or 3D, and its X, Y and Z traces',
+    'pane.typesTitle': 'Pane types',
   },
   ko: {
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
@@ -60,6 +63,9 @@ export const I18N = {
     'pane.axis': '{axis} 트레이스',
     'pane.none': '없음',
     'pane.button': '{pane}번 Pane 범례: Pane 종류, 위치, 배치, 글자 크기',
+    'pane.types': 'Pane 종류…',
+    'pane.typesHelp': 'Pane마다 시간, XY, 3D 중 하나와 X, Y, Z 트레이스를 고릅니다',
+    'pane.typesTitle': 'Pane 종류',
   },
 };
 

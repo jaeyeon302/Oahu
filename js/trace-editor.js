@@ -18,6 +18,8 @@
 //                         pane to show them in (XY and 3D panes are listed but cannot be chosen).
 //   openDisplayEditor()   the display options of all panes (Scope toolbar ▸ Display ▾): the font of
 //                         the text on the panes and the grid dots' opacity, applied at once.
+//   openPaneTypesEditor() every pane's type and axes on a map of the layout. Opened by "Pane
+//                         types…" next to the Layout menu.
 // Apply (OK / Enter) reports every field at once; Cancel / Escape changes nothing (the Display
 // options have neither: each change applies at once, Escape or Enter closes). Only one popover is
 // open at a time.
@@ -119,31 +121,54 @@ export function formatSINumber(v) {
 
 let open = null; // the open popover, if any
 
-/** The open popover: {kind: 'trace'|'timebase'|'legend'|'zoom', name?, pane?, close, focus}; null when none is open. */
+/** The open popover: {kind: 'trace'|'timebase'|'legend'|'zoom'|'paneTypes', name?, pane?, close, focus}; null when none is open. */
 export function openEditor() {
   return open;
 }
 
+/** Px a popover keeps from the viewport's edges, and from its anchor. */
+const EDGE = 4, GAP = 6;
+/** Px of a popover that must still show where its anchor grew into it, or it is placed anew. */
+const KEEP_MIN = 120;
+
 /**
  * Where a popover of size {w, h} goes next to its anchor (viewport px, {left, top, right, bottom}):
  * above it (placement 'below': below it first), else on the other side, else beside it (right,
- * then left) so the anchor stays in sight, else as low as the viewport allows. Above or below it,
- * its left edge is the anchor's (align 'end': its right edge is the anchor's, for a button at the
- * right end of a toolbar). Kept 4 px inside the viewport {width, height}.
- * @returns {{left:number, top:number}}
+ * then left) so the anchor stays in sight, else as low as the viewport allows. Kept 4 px inside
+ * the viewport {width, height}. Above or below it, its left edge is the anchor's (align 'end': its
+ * right edge is the anchor's, for a button at the right end of a toolbar). side says which it is
+ * ('over': on the anchor). A popover that scrolls inside (the Pane types map) gives minH: it goes
+ * above or below as soon as that side has room for minH px of it, and is then as tall as that room
+ * (popoverKept), not beside its anchor over the page.
+ * @returns {{left:number, top:number, side:'above'|'below'|'right'|'left'|'over'}}
  */
-export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, placement = 'above', align = 'start') {
-  const M = 4, G = 6;
+export function popoverPlacement(anchor, { w, h }, { width: vw, height: vh }, placement = 'above', { minH = h, align = 'start' } = {}) {
+  const M = EDGE, G = GAP;
   const x = (left) => Math.max(M, Math.min(left, vw - w - M));
   const y = (top) => Math.max(M, Math.min(top, vh - h - M));
-  const above = anchor.top - h - G;
-  const below = anchor.bottom + G;
-  const sides = [[above >= M, above], [below + h <= vh - M, below]];
+  const need = Math.min(h, minH);
+  const sides = [
+    [anchor.top - G - M >= need, Math.max(M, anchor.top - G - h), 'above'],
+    [vh - M - anchor.bottom - G >= need, anchor.bottom + G, 'below'],
+  ];
   if (placement === 'below') sides.reverse();
-  for (const [fits, top] of sides) if (fits) return { left: x(align === 'end' ? anchor.right - w : anchor.left), top };
-  if (anchor.right + G + w <= vw - M) return { left: anchor.right + G, top: y(anchor.top) };
-  if (anchor.left - G - w >= M) return { left: anchor.left - G - w, top: y(anchor.top) };
-  return { left: x(anchor.left), top: Math.max(M, vh - h - M) };
+  for (const [fits, top, side] of sides) if (fits) return { left: x(align === 'end' ? anchor.right - w : anchor.left), top, side };
+  if (anchor.right + G + w <= vw - M) return { left: anchor.right + G, top: y(anchor.top), side: 'right' };
+  if (anchor.left - G - w >= M) return { left: anchor.left - G - w, top: y(anchor.top), side: 'left' };
+  return { left: x(anchor.left), top: Math.max(M, vh - h - M), side: 'over' };
+}
+
+/**
+ * The edge of a popover placed at {left, top} with width w on `side` of its anchor
+ * (popoverPlacement) that faces the anchor, and stays (popoverKept): the bottom of one above it,
+ * the left of one right of it, the right of one left of it, else its top.
+ * @returns {number}
+ */
+export function popoverEdge(side, { left, top }, w, anchor) {
+  if (side === 'above') return anchor.top - GAP;
+  if (side === 'right') return left;
+  if (side === 'left') return left + w;
+  return top;
 }
 
 /** True when two rectangles {left, top, right, bottom} share some area. */
@@ -164,6 +189,46 @@ export function submitForm(form) {
 }
 
 /**
+ * Where a placed popover stays (mountPopover) while it grows (the axis rows of an XY or 3D pane
+ * type appear, cells of the Pane types map become 3D) and while its anchor changes (a legend
+ * redrawn with another arrangement or font size). spot: its side of the anchor and the edge that
+ * faces the anchor (popoverPlacement, popoverEdge). That edge stays, so it never grows over its
+ * anchor: one above its anchor grows up, the others down, to 4 px inside the viewport
+ * {width, height}; more scrolls inside it (maxHeight), Cancel and Apply in sight. Its left stays.
+ * It stays inside the viewport also when its anchor is outside it (a short window, the page
+ * scrolled). rect: where it is now (viewport px); h: its own height, unscrolled. anchor: the
+ * anchor now, when it changed: if it reaches into the popover, the edge moves just clear of it on
+ * the same side (edge: where it is then); the rest of it stays. null: that side has no room left
+ * for it (not min(h, minH) px high, or not its width): place it anew.
+ * @returns {{left:number, top:number, maxHeight:number, edge:number}|null}
+ */
+export function popoverKept({ side, edge }, rect, h, { width: vw, height: vh }, anchor = null, minH = 0) {
+  const M = EDGE, G = GAP;
+  const w = rect.right - rect.left;
+  let e = edge;
+  const moved = Boolean(anchor && overlaps(rect, anchor));
+  if (moved) {
+    e = { above: anchor.top - G, below: anchor.bottom + G, right: anchor.right + G, left: anchor.left - G }[side];
+    if (e === undefined) return null; // on its anchor: no side to keep
+  }
+  let left = Math.max(M, Math.min(rect.left, vw - w - M));
+  let top = rect.top;
+  let maxHeight;
+  if (side === 'above') {
+    const bottom = Math.min(e, vh - M);
+    maxHeight = bottom - M;
+    top = Math.max(M, bottom - Math.min(h, maxHeight));
+  } else {
+    if (side === 'below') top = Math.max(M, e);
+    if (side === 'right') left = e;
+    if (side === 'left') left = e - w;
+    maxHeight = vh - M - top;
+  }
+  if (moved && (maxHeight < Math.min(h, minH) || left < M || left + w > vw - M)) return null;
+  return { left, top, maxHeight: Math.max(0, maxHeight), edge: e };
+}
+
+/**
  * Show `form` as a popover anchored to an element (a strip box, a legend), with the shared
  * behaviour: placed by popoverPlacement in the viewport, Escape / Cancel close it, Enter during IME
  * composition does not submit, Enter on a check box, radio button or closed list applies, a pointer
@@ -173,8 +238,13 @@ export function submitForm(form) {
  * stays where it went. Escape while the focus is outside it (on nothing, after a click on its
  * text) closes it as well.
  * o.onClose runs when it closes and the focus is to go back; o.onClosed whenever it closes.
- * reposition(anchor) places it again when the anchor changed and now lies under it (a legend that
- * grew with a new arrangement); otherwise it stays put, so the buttons do not move under the pointer.
+ * o.minHeight: it scrolls inside (the Pane types map), so it opens above or below its anchor when
+ * that side has this much room (popoverPlacement).
+ * It stays on the side of the anchor it opened on, its edge facing the anchor where it was
+ * (popoverKept): growing, it grows away from the anchor and then scrolls inside; reposition(anchor)
+ * (a legend redrawn larger) moves it just clear of the anchor when that now reaches into it, on the
+ * same side, and places it anew only when that side has no room left. A change of the window's
+ * size places it anew by its anchor.
  * @returns {{close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
  *   reposition: (anchor: DOMRect) => void}}
  */
@@ -184,32 +254,68 @@ function mountPopover(o, form, first, info) {
   const win = doc.defaultView;
   o.container.append(form);
 
+  const view = () => ({
+    width: doc.documentElement.clientWidth || win.innerWidth,
+    height: doc.documentElement.clientHeight || win.innerHeight,
+  });
+  /** Its own height: without the room limit (the style sheet keeps it inside the window). */
+  const ownHeight = () => { form.style.maxHeight = ''; return form.offsetHeight; };
+  // Where it stays (popoverKept): its side of the anchor, and the edge facing the anchor in the
+  // container's px, which scroll with the page (in the viewport's px when asked for: spotNow).
+  let spot = null;
+  const across = (side) => (side === 'right' || side === 'left' ? 'left' : 'top');
+  const keep = (side, edge) => {
+    spot = { side, at: edge - o.container.getBoundingClientRect()[across(side)] };
+  };
+  const spotNow = () => ({ side: spot.side, edge: spot.at + o.container.getBoundingClientRect()[across(spot.side)] });
   // Viewport space first (the scope view may be shorter than the popover), then the container's.
-  const place = (anchor) => {
-    const vw = doc.documentElement.clientWidth || win.innerWidth;
-    const vh = doc.documentElement.clientHeight || win.innerHeight;
-    const { left, top } = popoverPlacement(anchor, { w: form.offsetWidth, h: form.offsetHeight },
-      { width: vw, height: vh }, o.placement, o.align);
+  // scrollTop: how far it was scrolled, kept (the + of the font size under the pointer).
+  const put = ({ left, top, maxHeight }, scrollTop = form.scrollTop) => {
     const host = o.container.getBoundingClientRect();
     form.style.left = `${left - host.left - o.container.clientLeft}px`;
     form.style.top = `${top - host.top - o.container.clientTop}px`;
+    form.style.maxHeight = `${maxHeight}px`;
+    form.scrollTop = scrollTop;
+  };
+  const place = (anchor, scrolled = form.scrollTop) => {
+    const v = view();
+    const h = ownHeight();
+    const w = form.offsetWidth;
+    const { left, top, side } = popoverPlacement(anchor, { w, h }, v, o.placement, { minH: o.minHeight, align: o.align });
+    keep(side, popoverEdge(side, { left, top }, w, anchor));
+    put(popoverKept(spotNow(), { left, top, right: left + w, bottom: top + h }, h, v), scrolled);
   };
   let anchorNow = o.anchor;
   place(anchorNow);
   const reposition = (anchor) => {
     anchorNow = anchor;
-    if (form.isConnected && overlaps(form.getBoundingClientRect(), anchor)) place(anchor);
-  };
-  // It grew (the axis rows of an XY or 3D pane type appeared) past the bottom or right of the
-  // window: placed again, so that Cancel and Apply stay in sight.
-  const grown = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(() => {
     if (!form.isConnected) return;
     const r = form.getBoundingClientRect();
-    const vw = doc.documentElement.clientWidth || win.innerWidth;
-    const vh = doc.documentElement.clientHeight || win.innerHeight;
-    if (r.bottom > vh || r.right > vw) place(anchorNow);
+    if (!overlaps(r, anchor)) return;
+    const scrolled = form.scrollTop;
+    const kept = popoverKept(spotNow(), r, ownHeight(), view(), anchor, o.minHeight ?? KEEP_MIN);
+    if (!kept) { place(anchor, scrolled); return; }
+    keep(spot.side, kept.edge);
+    put(kept, scrolled);
+  };
+  // It grew or shrank (the axis rows of an XY or 3D pane type, cells of the Pane types map): the
+  // edge facing its anchor stays, so what it grows into is not its anchor (popoverKept). Placed
+  // again, it would jump beside its anchor, over the page, away from the pointer.
+  const grown = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(() => {
+    if (!form.isConnected || !spot) return;
+    const r = form.getBoundingClientRect();
+    const kept = popoverKept(spotNow(), r, r.height, view());
+    if (Math.abs(kept.left - r.left) > 0.5 || Math.abs(kept.top - r.top) > 0.5) put(kept);
   }) : null;
   grown?.observe(form);
+  // The window changed size: placed again by its anchor where that is now, so that it stays in
+  // sight with Cancel and Apply.
+  const resized = () => {
+    if (!form.isConnected) return;
+    if (o.anchorElement?.isConnected) anchorNow = o.anchorElement.getBoundingClientRect();
+    place(anchorNow);
+  };
+  win.addEventListener('resize', resized);
 
   // A press on a part that takes no focus (its title, a legend, the hint, the padding) focuses
   // the form rather than the page, so Escape still closes it and keys stay out of the scope.
@@ -262,6 +368,7 @@ function mountPopover(o, form, first, info) {
   function close({ restoreFocus = true } = {}) {
     if (!form.isConnected && open !== handle) return;
     grown?.disconnect();
+    win.removeEventListener('resize', resized);
     doc.removeEventListener('pointerdown', outside, true);
     doc.removeEventListener('keydown', escapeOutside);
     form.remove();
@@ -912,6 +1019,65 @@ export function openLegendEditor(o) {
     o.onClosed?.();
   };
   const handle = mountPopover({ ...o, onClosed }, form, radio, { kind: 'legend', pane: o.pane });
+  return handle;
+}
+
+/** Px of the Pane types dialog that must fit beside its button: its title, a part of the map, its buttons. */
+const PANE_MAP_MIN = 200;
+
+/**
+ * Pane types of the whole layout ("Pane types…" next to the Layout menu): a map of the panes as
+ * they are placed on the screen (rows x columns, reading order), one cell per pane with its type
+ * and axes (xypane.js paneTypeSection with o.compact: the legend's Pane type in short). Apply / Enter
+ * reports every cell at once; Cancel, Escape or a press outside changes nothing. The dialog opens
+ * on its o.placement side of the button, as tall as the room there (the other side when that has
+ * not PANE_MAP_MIN px), so not over the Layout menu or the drawing tools beside the button: a map
+ * taller or wider than that scrolls inside the dialog, its title and buttons staying in sight; so
+ * does a map that grows as cells become XY or 3D, the dialog staying where it opened (mountPopover).
+ * @param {Object} o
+ * @param {HTMLElement} o.container
+ * @param {DOMRect} o.anchor                 the button (viewport coordinates)
+ * @param {HTMLElement} [o.anchorElement]
+ * @param {'above'|'below'} [o.placement]
+ * @param {{rows:number, cols:number}} o.grid
+ * @param {{element:HTMLElement, value:() => Object}[]} o.cells  one per pane, in reading order
+ * @param {(key:string, vars?:Object) => string} o.t
+ * @param {(entries:Object[]) => void} o.onApply  every cell's value(), by pane index
+ * @param {() => void} [o.onClose]
+ * @param {() => void} [o.onClosed]
+ * @returns {{kind:'paneTypes', close: (o?: {restoreFocus?: boolean}) => void, focus: () => void}}
+ */
+export function openPaneTypesEditor(o) {
+  const doc = o.container.ownerDocument;
+  const form = doc.createElement('form');
+  form.className = 'trace-editor pane-types-editor';
+  form.noValidate = true;
+  form.setAttribute('role', 'dialog');
+  form.setAttribute('aria-label', o.t('pane.typesTitle'));
+  form.innerHTML = `
+    <p class="trace-editor-title" data-k="pane.typesTitle"></p>
+    <div class="pane-map"></div>
+    <div class="trace-editor-actions">
+      <button type="button" data-act="cancel"></button>
+      <button type="submit" class="primary" data-act="apply"></button>
+    </div>`;
+  for (const node of form.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
+  form.querySelector('[data-act="cancel"]').textContent = o.t('trace.cancel');
+  form.querySelector('[data-act="apply"]').textContent = o.t('trace.apply');
+  const map = form.querySelector('.pane-map');
+  // Each cell in its pane's place: the columns of the layout, filled row by row.
+  map.style.gridTemplateColumns = `repeat(${Math.max(1, o.grid.cols)}, minmax(128px, 168px))`;
+  map.append(...o.cells.map((c) => c.element));
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const entries = o.cells.map((c) => c.value());
+    handle.close();
+    o.onApply(entries);
+  });
+
+  const first = form.querySelector('.pane-map select') ?? form.querySelector('[data-act="apply"]');
+  const handle = mountPopover({ ...o, minHeight: PANE_MAP_MIN }, form, first, { kind: 'paneTypes' });
   return handle;
 }
 

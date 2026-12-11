@@ -31,6 +31,7 @@ import { formatPerDiv } from './view.js';
 import { horizontalUnit, sameAxis } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
 import {
+  fillAxes,
   PANE_KINDS, SELECTABLE_PANE_KINDS, PANE_AXES, TIME_AXIS, paneKindOf, xySlots, slotAt, nearestPoint, xyToPane, formatValue,
   defaultXYAxes, defaultXYZAxes, createLoadGate, plotArea,
 } from './panes.js';
@@ -294,6 +295,9 @@ export function createXYPanes(o) {
  * at most). openLegendEditor
  * places `element` at the top of its form and reports value() with its Apply. The zero-level
  * option of the form is hidden while the pane is not a time pane (XY and 3D have no zero levels).
+ * o.compact: one cell of the Layout's "Pane types" map (openPaneTypesEditor) instead, named after
+ * its pane, with a list for the kind and no "Draw dots" (an XY pane keeps how it draws); the axes,
+ * their defaults and the Time rule are the same.
  * @param {Document} doc
  * @param {Object} o
  * @param {(key:string, vars?:Object) => string} o.t
@@ -301,26 +305,45 @@ export function createXYPanes(o) {
  * @param {{kind:string, x?:string|null, y?:string|null, z?:string|null}} o.entry   the pane's kind now
  * @param {{name:string, text:string}[]} o.traces       choices for the axes
  * @param {string[]} o.candidates                         traces for the defaults, best first
- *        (an axis left empty takes defaultXYAxes / defaultXYZAxes when the kind is chosen)
+ *        (an axis left empty takes defaultXYAxes / defaultXYZAxes when the kind is chosen, or a
+ *        trace no other axis has: panes.js fillAxes)
+ * @param {boolean} [o.compact]
  * @returns {{element: HTMLElement, value: () => {kind:string, x?:string|null, y?:string|null, z?:string|null, mode?:'points'}}}
  */
 export function paneTypeSection(doc, o) {
-  const id = `pane-type-${o.pane}`;
+  const id = `pane-type${o.compact ? 's' : ''}-${o.pane}`;
   const el = doc.createElement('fieldset');
-  el.className = 'pane-type';
+  el.className = o.compact ? 'pane-type pane-type-cell' : 'pane-type';
+  const kinds = o.compact
+    ? `<select id="${id}-kind" name="paneKind">${PANE_KINDS.map((k) => `<option value="${k}"></option>`).join('')}</select>`
+    : `<div class="legend-arrangement-row">${PANE_KINDS.map((k) => `
+      <label class="legend-arrangement pane-kind" data-kind="${k}"><input type="radio" name="paneKind" value="${k}"><span></span></label>`).join('')}
+    </div>`;
   el.innerHTML = `
     <legend data-k="pane.type"></legend>
-    <div class="legend-arrangement-row">${PANE_KINDS.map((k) => `
-      <label class="legend-arrangement pane-kind" data-kind="${k}"><input type="radio" name="paneKind" value="${k}"><span></span></label>`).join('')}
-    </div>
+    ${kinds}
     <div class="pane-axes">${PANE_AXES.xyz.map((axis) => `
       <label for="${id}-${axis}" data-axis="${axis}"><span>${axis.toUpperCase()}</span><select id="${id}-${axis}" name="pane-${axis}"></select></label>`).join('')}
     </div>
-    <label class="trace-editor-check pane-dots"><input name="paneDots" type="checkbox"><span></span></label>`;
-  el.querySelector('legend').textContent = o.t('pane.type');
-  const dots = el.querySelector('input[name="paneDots"]');
-  dots.nextElementSibling.textContent = o.t('xy.points');
-  dots.checked = o.entry.kind === 'xy' && o.entry.mode === 'points';
+    ${o.compact ? '' : '<label class="trace-editor-check pane-dots"><input name="paneDots" type="checkbox"><span></span></label>'}`;
+  const legend = el.querySelector('legend');
+  if (o.compact) {
+    legend.removeAttribute('data-k');
+    legend.textContent = o.t('zoom.pane', { pane: o.pane + 1 });
+  } else legend.textContent = o.t('pane.type');
+  const dots = el.querySelector('input[name="paneDots"]');   // null in a compact cell
+  if (dots) {
+    dots.nextElementSibling.textContent = o.t('xy.points');
+    dots.checked = o.entry.kind === 'xy' && o.entry.mode === 'points';
+  }
+  const kindList = el.querySelector('select[name="paneKind"]');   // a compact cell's
+  if (kindList) {
+    kindList.setAttribute('aria-label', o.t('pane.type'));
+    for (const option of kindList.options) {
+      option.textContent = o.t(`pane.kind.${option.value}`);
+      option.disabled = !SELECTABLE_PANE_KINDS.includes(option.value);
+    }
+  }
   for (const label of el.querySelectorAll('.pane-kind')) {
     const k = label.dataset.kind;
     label.querySelector('span').textContent = o.t(`pane.kind.${k}`);
@@ -353,12 +376,12 @@ export function paneTypeSection(doc, o) {
   }
   const axesRow = el.querySelector('.pane-axes');
   const zRow = axesRow.querySelector('[data-axis="z"]');
-  const current = () => el.querySelector('input[name="paneKind"]:checked')?.value ?? 'yt';
+  const current = () => (kindList ? kindList.value : el.querySelector('input[name="paneKind"]:checked')?.value) ?? 'yt';
   /** Rows and the Time choices for kind k. */
   const showAxes = (k) => {
     axesRow.hidden = k === 'yt';
     zRow.hidden = k !== 'xyz';
-    dots.closest('label').hidden = k !== 'xy';   // a 3D pane has its own Dots button
+    if (dots) dots.closest('label').hidden = k !== 'xy';   // a 3D pane has its own Dots button
     for (const axis of PANE_AXES.xyz) {
       const select = selects[axis], time = timeOptions[axis];
       if (k === 'xyz' && !time.parentNode) select.insertBefore(time, select.options[1] ?? null);
@@ -369,22 +392,31 @@ export function paneTypeSection(doc, o) {
     }
   };
   const kind = SELECTABLE_PANE_KINDS.includes(o.entry.kind) ? o.entry.kind : 'yt';
-  el.querySelector(`input[name="paneKind"][value="${kind}"]`).checked = true;
+  if (kindList) kindList.value = kind;
+  else el.querySelector(`input[name="paneKind"][value="${kind}"]`).checked = true;
   showAxes(kind);
   for (const axis of PANE_AXES[kind]) {
     const v = o.entry[axis];
     selects[axis].value = [...selects[axis].options].some((op) => op.value === v) ? v : '';
   }
+  let shown = kind; // the kind whose axes are on show
   /** fill: the kind was just chosen, so its empty axes take the defaults (not when the settings
    * open on a pane of that kind: an axis left empty, or emptied by a deleted zoom trace, stays so). */
   const sync = (fill = false) => {
     const k = current();
+    const before = shown;
+    shown = k;
     showAxes(k);
     // XY and 3D panes have no zero levels: hide that option of the legend settings meanwhile.
     const zero = el.closest('form')?.querySelector('input[name="zeroLevels"]')?.closest('label');
     if (zero) zero.hidden = k !== 'yt';
     if (fill && k !== 'yt') {
-      for (const axis of PANE_AXES[k]) if (!selects[axis].value && defaults[k][axis]) selects[axis].value = defaults[k][axis];
+      // Each empty axis: its default, else a trace no other axis has (panes.js fillAxes); an axis
+      // that was hidden (Z while the pane was XY) keeps its old trace only when no axis has it.
+      const chosen = Object.fromEntries(PANE_AXES[k].map((axis) => [axis, selects[axis].value]));
+      const hidden = PANE_AXES[k].filter((axis) => !PANE_AXES[before]?.includes(axis));
+      const filled = fillAxes(k, chosen, defaults[k], o.candidates ?? [], hidden);
+      for (const axis of PANE_AXES[k]) selects[axis].value = filled[axis] ?? '';
     }
   };
   el.addEventListener('change', (e) => {
@@ -402,7 +434,8 @@ export function paneTypeSection(doc, o) {
       const k = current();
       const out = { kind: k };
       for (const axis of PANE_AXES[k] ?? []) out[axis] = selects[axis].value || null;
-      if (k === 'xy' && dots.checked) out.mode = 'points';
+      // A compact cell has no "Draw dots": an XY pane that stays XY keeps how it draws.
+      if (k === 'xy' && (dots ? dots.checked : o.entry.kind === 'xy' && o.entry.mode === 'points')) out.mode = 'points';
       if (k === 'xyz' && o.entry.kind === 'xyz' && o.entry.range === 'all') out.range = 'all';   // the 3D toolbar's
       return out;
     },

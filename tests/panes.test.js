@@ -1,5 +1,6 @@
 import { test, assert } from './harness.js';
 import {
+  defaultXYZAxes, axisCandidates, changedPaneKinds, fillAxes,
   PANE_KINDS, SELECTABLE_PANE_KINDS, paneKindsOf, paneKindOf, isTimePane, keepPaneKinds, setPaneKind, assignAxis,
   keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate, gatherOnTimePane,
   plotArea, legendRoom, PLOT_GAP, SIDE_GAIN,
@@ -235,6 +236,118 @@ test('panes: default X and Y are the first two distinct candidates', () => {
   assert.deepEqual(defaultXYAxes([]), { x: null, y: null });
 });
 
+test('panes: axis candidates: the pane\'s own traces that are on, the traces that are on, then every trace', () => {
+  const names = ['C1', 'C2', 'C3', 'F1', 'Zc1'];
+  const visible = { C1: true, C2: false, C3: true, F1: true, Zc1: true };
+  const paneOf = { C1: 0, C2: 1, C3: 1, F1: 1, Zc1: 0 };
+  const list = axisCandidates(names, 1, visible, paneOf);
+  assert.deepEqual(list.slice(0, 2), ['C3', 'F1'], 'pane 1: its traces that are on (C2 is off)');
+  assert.deepEqual(list.slice(2, 6), ['C1', 'C3', 'F1', 'Zc1'], 'then every trace that is on');
+  assert.deepEqual(list.slice(6), names, 'then every trace');
+  // The legend and the Layout's Pane types map fill the axes from them alike.
+  assert.deepEqual(defaultXYAxes(list), { x: 'C3', y: 'F1' });
+  assert.deepEqual(defaultXYZAxes(list), { x: 'C3', y: 'F1', z: 'C1' });
+  assert.deepEqual(defaultXYAxes(axisCandidates(names, 0, visible, paneOf)), { x: 'C1', y: 'Zc1' });
+  assert.deepEqual(defaultXYAxes(axisCandidates(names, 3, visible, paneOf)), { x: 'C1', y: 'C3' }, 'an empty pane');
+  const none = { C1: false, C2: false, C3: false, F1: false, Zc1: false };
+  assert.deepEqual(axisCandidates(names, 0, none, paneOf), names, 'nothing on: every trace');
+  assert.deepEqual(defaultXYZAxes(axisCandidates(['C1', 'C2'], 0, {}, {})), { x: 't', y: 'C1', z: 'C2' });
+});
+
+test('panes: fillAxes fills the empty axes of a chosen kind without putting a trace on two axes', () => {
+  const list = ['C1', 'C2', 'C3', 'C4'];
+  const xy = defaultXYAxes(list), xyz = defaultXYZAxes(list);
+  // Nothing chosen yet: the defaults, as before.
+  assert.deepEqual(fillAxes('xy', {}, xy, list), { x: 'C1', y: 'C2' });
+  assert.deepEqual(fillAxes('xyz', { x: '', y: '', z: '' }, xyz, list), { x: 'C1', y: 'C2', z: 'C3' });
+  for (const few of [[], ['C1'], ['C1', 'C2']]) {
+    assert.deepEqual(fillAxes('xyz', {}, defaultXYZAxes(few), few), defaultXYZAxes(few), `${few.length} traces`);
+    assert.deepEqual(fillAxes('xy', {}, defaultXYAxes(few), few), defaultXYAxes(few), `${few.length} traces, XY`);
+  }
+  // An XY pane X = C3, Y = C1 made 3D: Z takes the next trace that no axis has, not C3 again.
+  assert.deepEqual(fillAxes('xyz', { x: 'C3', y: 'C1', z: '' }, xyz, list), { x: 'C3', y: 'C1', z: 'C2' });
+  // The chosen axes stay as they are, also a trace that is no candidate.
+  assert.deepEqual(fillAxes('xyz', { x: 'M1', y: null }, xyz, list), { x: 'M1', y: 'C2', z: 'C3' });
+  assert.deepEqual(fillAxes('xy', { y: 'C1' }, xy, list), { x: 'C2', y: 'C1' }, 'X takes the next one');
+  // A 3D pane back to XY lost Time on X: X takes a trace that Y does not have.
+  assert.deepEqual(fillAxes('xy', { x: '', y: 'C1' }, defaultXYAxes(['C1', 'C2']), ['C1', 'C2']), { x: 'C2', y: 'C1' });
+  // One trace: XY (C1, None) made 3D keeps X = C1; Y gets time (no axis has it), Z stays empty.
+  assert.deepEqual(fillAxes('xyz', { x: 'C1', y: '' }, defaultXYZAxes(['C1']), ['C1']), { x: 'C1', y: 't', z: null });
+  assert.deepEqual(fillAxes('xy', { x: 'C1' }, defaultXYAxes(['C1']), ['C1']), { x: 'C1', y: null });
+  // Two traces, both on: X and Y kept, Z gets time; time already on an axis is not taken twice.
+  assert.deepEqual(fillAxes('xyz', { x: 'C1', y: 'C2' }, defaultXYZAxes(['C1', 'C2']), ['C1', 'C2']), { x: 'C1', y: 'C2', z: 't' });
+  assert.deepEqual(fillAxes('xyz', { x: 't', y: 'C1' }, defaultXYZAxes(['C1']), ['C1']), { x: 't', y: 'C1', z: null });
+  // Candidates as axisCandidates gives them (repeats, the pane's own first): each trace once.
+  const many = axisCandidates(['C1', 'C2', 'C3'], 0, { C2: true, C3: true }, { C3: 0 });
+  assert.deepEqual(fillAxes('xyz', { y: 'C3' }, defaultXYZAxes(many), many), { x: 'C2', y: 'C3', z: 'C1' });
+  for (const kind of ['xy', 'xyz']) {
+    for (const chosen of [{}, { x: 'C2' }, { y: 'C2' }, { z: 'C2' }, { x: 'C1', z: 'C3' }, { x: 't' }]) {
+      const out = fillAxes(kind, chosen, kind === 'xy' ? xy : xyz, list);
+      const vals = Object.values(out).filter(Boolean);
+      assert.equal(new Set(vals).size, vals.length, `${kind} ${JSON.stringify(chosen)}: no repeats`);
+      assert.deepEqual(Object.keys(out), kind === 'xy' ? ['x', 'y'] : ['x', 'y', 'z']);
+    }
+  }
+});
+
+test('panes: fillAxes: an axis hidden under the kind before keeps its trace only when no axis on show has it', () => {
+  const list = ['C1', 'C2', 'C3', 'C4'];
+  const xyz = defaultXYZAxes(list);
+  // 3D C1/C2/C3 made XY (Z hidden, still C3), Y set to C3, then 3D: Z takes the next free trace.
+  assert.deepEqual(fillAxes('xyz', { x: 'C1', y: 'C3', z: 'C3' }, xyz, list, ['z']), { x: 'C1', y: 'C3', z: 'C2' });
+  // Without the hidden axis it would have stayed (the bug): the hidden list is what tells them apart.
+  assert.deepEqual(fillAxes('xyz', { x: 'C1', y: 'C3', z: 'C3' }, xyz, list), { x: 'C1', y: 'C3', z: 'C3' });
+  // 3D X = C2, Y = Time, Z = C1 made XY: Y lost Time and took C1; back to 3D, Z (C1) is refilled.
+  assert.deepEqual(fillAxes('xy', { x: 'C2', y: '' }, defaultXYAxes(list), list), { x: 'C2', y: 'C1' });
+  assert.deepEqual(fillAxes('xyz', { x: 'C2', y: 'C1', z: 'C1' }, xyz, list, ['z']), { x: 'C2', y: 'C1', z: 'C3' });
+  // Toggled 3D -> XY -> 3D with nothing changed: Z keeps its trace.
+  assert.deepEqual(fillAxes('xyz', { x: 'C1', y: 'C2', z: 'C3' }, xyz, list, ['z']), { x: 'C1', y: 'C2', z: 'C3' });
+  // A time pane made XY or 3D again: every axis was hidden; each keeps its trace unless an earlier
+  // one has it, the rest are filled.
+  assert.deepEqual(fillAxes('xy', { x: 'C3', y: 'C4' }, defaultXYAxes(list), list, ['x', 'y']), { x: 'C3', y: 'C4' });
+  assert.deepEqual(fillAxes('xyz', { x: 'C3', y: 'C3', z: '' }, xyz, list, ['x', 'y', 'z']), { x: 'C3', y: 'C2', z: 'C1' });
+  // A trace the user put on two axes on show stays twice; only the hidden one gives way.
+  assert.deepEqual(fillAxes('xyz', { x: 'M1', y: 'M1', z: 'M1' }, xyz, list, ['z']), { x: 'M1', y: 'M1', z: 'C3' });
+  // Time stays on one axis: a hidden Z with Time is not possible (XY has none), a shown one is kept.
+  assert.deepEqual(fillAxes('xyz', { x: 't', y: 'C1', z: 'C2' }, xyz, list, ['z']), { x: 't', y: 'C1', z: 'C2' });
+  // Few traces: a hidden Z that repeats Y gets time when no axis has it, else nothing.
+  assert.deepEqual(fillAxes('xyz', { x: 'C1', y: 'C2', z: 'C2' }, defaultXYZAxes(['C1', 'C2']), ['C1', 'C2'], ['z']),
+    { x: 'C1', y: 'C2', z: 't' });
+  assert.deepEqual(fillAxes('xyz', { x: 't', y: 'C1', z: 'C1' }, defaultXYZAxes(['C1']), ['C1'], ['z']), { x: 't', y: 'C1', z: null });
+});
+
+test('panes: changedPaneKinds lists the panes whose new entry differs, as setPaneKind stores it', () => {
+  const map = {
+    0: XY('C1', 'C2'),
+    1: { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'all' },
+    2: { kind: 'xy', x: 'C3', y: 'C4', mode: 'points', note: 'from a newer version' },
+  };
+  // Every cell as the map shows it: nothing changed (the unknown field does not count).
+  const same = [XY('C1', 'C2'), { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'all' },
+    { kind: 'xy', x: 'C3', y: 'C4', mode: 'points' }, { kind: 'yt' }];
+  assert.deepEqual(changedPaneKinds(map, same), []);
+  const next = [
+    XY('C2', 'C1'),                              // axes swapped
+    { kind: 'xyz', x: 't', y: 'C1', z: 'C2', range: 'all' },
+    { kind: 'xy', x: 'C3', y: 'C4' },             // no longer dots
+    { kind: 'xyz', x: 't', y: 'C1', z: null },    // a time pane made 3D, Z left empty
+    { kind: 'yt' },                               // pane 4 was a time pane already
+  ];
+  assert.deepEqual(changedPaneKinds(map, next), [[0, XY('C2', 'C1')], [2, { kind: 'xy', x: 'C3', y: 'C4' }],
+    [3, { kind: 'xyz', x: 't', y: 'C1', z: null }]]);
+  assert.deepEqual(changedPaneKinds(map, [{ kind: 'yt' }]), [[0, { kind: 'yt' }]], 'XY back to time');
+  assert.deepEqual(changedPaneKinds(map, [XY('C1', '')]), [[0, XY('C1', '')]], 'an axis emptied');
+  assert.deepEqual(changedPaneKinds({}, [XY(null, null)]), [[0, XY(null, null)]], 'XY without axes yet');
+  assert.deepEqual(changedPaneKinds(null, [{ kind: 'yt' }, undefined, null]), [], 'missing cells: nothing');
+  // Applied one by one, they give the map the cells show.
+  let out = map;
+  for (const [p, entry] of changedPaneKinds(map, next)) out = setPaneKind(out, p, entry);
+  assert.deepEqual(out, {
+    0: XY('C2', 'C1'), 1: map[1], 2: { kind: 'xy', x: 'C3', y: 'C4' }, 3: { kind: 'xyz', x: 't', y: 'C1', z: null },
+  });
+  assert.deepEqual(changedPaneKinds(out, next), [], 'applied: nothing left to change');
+});
+
 test('panes: axis slots sit inside the pane (X bottom centre, Y left middle) and are hit-tested', () => {
   const r = { x: 10, y: 20, w: 600, h: 400 };
   const s = xySlots(r);
@@ -360,7 +473,7 @@ test('panes: XY strings exist in English and Korean with the same placeholders',
   const keys = Object.keys(XY_I18N.en);
   assert.deepEqual(Object.keys(XY_I18N.ko).sort(), [...keys].sort());
   for (const k of ['pane.type', 'pane.kind.yt', 'pane.kind.xy', 'pane.kind.xyz', 'pane.button', 'xy.slot', 'xy.slotEmpty', 'xy.readout',
-    'xy.unassigned', 'xy.points', 'xy.decimated', 'xy.loadFailed']) {
+    'xy.unassigned', 'xy.points', 'xy.decimated', 'xy.loadFailed', 'pane.types', 'pane.typesHelp', 'pane.typesTitle']) {
     assert.ok(XY_I18N.en[k] && XY_I18N.ko[k], k);
     const ph = (s) => (s.match(/\{\w+\}/g) ?? []).sort().join();
     assert.equal(ph(XY_I18N.ko[k]), ph(XY_I18N.en[k]), k);
