@@ -57,6 +57,8 @@ import './fc-storage.test.js';
 import './fc-scope.test.js';
 import './fc-editor.test.js';
 import './fc-cache.test.js';
+import './fc-compute.test.js';
+import './eres-detail.test.js';
 import './fc-ops-more.test.js';
 import './correlate.test.js';
 import './thd-f0.test.js';

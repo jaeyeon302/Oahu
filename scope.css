@@ -271,3 +271,10 @@
 .trace-editor-function { display: flex; gap: 6px; }
 .trace-editor-function button { font: inherit; padding: 3px 8px; border: 1px solid #d5d5d5; border-radius: 0; background: #fff; cursor: pointer; }
 .trace-editor-confirm { margin: 0; font-size: 11px; }
+.scope-compute-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}

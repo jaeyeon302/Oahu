@@ -1,9 +1,10 @@
-// Arithmetic function editor. Field parsing and validation hints are independent of the DOM.
+// Function editor. Field parsing and validation hints are independent of the DOM.
 import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary } from './fc-model.js';
 import { FC_EDITOR_OPS, fcStatusText } from './fc-scope.js';
 import { resultUnit, sameUnits } from './functions.js';
 import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
 import { sameUnit } from './zoom.js';
+import { ERES_MODELS, getEresFilter } from './eres.js';
 
 export { FC_EDITOR_OPS, sameRecipe } from './fc-scope.js';
 
@@ -15,6 +16,7 @@ const labels = {
   'group.functions': ['Functions', '함수'],
   'group.scale': ['Scale and time', '배율과 시간'],
   'group.samples': ['Segments and samples', '세그먼트와 샘플'],
+  'group.filters': ['Filters', '필터'],
   source1: ['Source 1', '소스 1'],
   source2: ['Source 2', '소스 2'],
   settings: ['Settings', '설정'],
@@ -29,6 +31,19 @@ const labels = {
   'param.source1Segment': ['Source 1 segment', '소스 1 세그먼트'],
   'param.source2Segment': ['Source 2 segment', '소스 2 세그먼트'],
   'param.pairing': ['Pair segments by number', '세그먼트를 번호대로 짝짓기'],
+  'param.bits': ['Added bits', '추가 비트'],
+  'param.model': ['Filter model', '필터 모델'],
+  'eres.apply': ['Apply ERes…', 'ERes 적용…'],
+  'eres.current': ['Noise-matched approximation', '잡음 이득 근사 모델'],
+  'eres.legacy': ['Legacy Gaussian approximation', '이전 가우시안 근사 모델'],
+  'eres.gain': ['Estimated white-noise gain: +{gain} bit', '백색 잡음 기준 추정 개선량: +{gain} bit'],
+  'eres.grid': ['{taps} taps, {trim} fewer samples per segment', '탭 {taps}개, 세그먼트마다 샘플 {trim}개 감소'],
+  'eres.response': ['Cutoff: {cutoff} cycles/sample. Delay: {delay} samples.',
+    '차단 주파수: 샘플당 {cutoff} 사이클. 지연: 샘플 {delay}개.'],
+  'eres.help': ['Low-pass smoothing of saved samples. ERes already applied during acquisition cannot be removed.',
+    '저장 샘플을 저역 통과 필터로 평활합니다. 획득 시 적용된 ERes는 제거할 수 없습니다.'],
+  'eres.additional': ['Applies additional smoothing to filtered samples.', '이미 필터링된 샘플을 추가로 평활합니다.'],
+  'eres.bitsChoice': ['Choose an added-bit setting from the list.', '목록에서 추가 비트 설정을 고르세요.'],
   allSegments: ['All', '전체'],
   segmentOf: ['of {count}', '/ {count}'],
   deskewHint: ['Positive values move the trace to the right (later).', '양수면 오른쪽(나중)으로 옮깁니다.'],
@@ -85,6 +100,28 @@ function resultVUnit(unit, override) {
   catch { return override ?? unit; }
 }
 
+export function eresEditorFields(def, t, source = {}) {
+  const { bits, model } = FC_OPERATORS.eres.params;
+  const selected = Number(def.params?.bits ?? bits.default);
+  const id = def.params?.model ?? model.default;
+  const filter = getEresFilter(selected, id);
+  const notes = [
+    t('fcEditor.eres.gain', { gain: filter.noiseGainBits.toFixed(3) }),
+    t('fcEditor.eres.grid', { taps: filter.taps.length, trim: filter.trimSamples }),
+    t('fcEditor.eres.response', {
+      cutoff: String(Number(filter.cutoff.toPrecision(5))), delay: filter.delaySamples,
+    }),
+    t('fcEditor.eres.help'),
+  ];
+  if (source.channel) notes.push(t('lss.acquisitionEres.unknown'), t('eresDetail.acquisition'));
+  if (source.filtered) notes.push(t('fcEditor.eres.additional'));
+  return [
+    { key: 'bits', type: 'select', options: bits.choices.map(String), value: String(selected) },
+    { key: 'model', type: 'output', value: id, notes,
+      text: `${t(id === ERES_MODELS[0] ? 'fcEditor.eres.current' : 'fcEditor.eres.legacy')} (${id})` },
+  ];
+}
+
 export function paramFields(op, def, { segments1 = 1, segments2 = 1,
   sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = {}) {
   const params = def.params ?? {};
@@ -127,6 +164,9 @@ export function readParams(op, values, { segments1 = 1, segments2 = 1,
     } else if (key === 'pairing') {
       if (!sequence1 || !sequence2 || segmentFields.some((n) => params[n] != null)) continue;
       value = raw ? 'byIndex' : 'verified';
+    } else if (schema.type === 'choice') {
+      value = key === 'bits' ? Number(raw) : raw;
+      if (!schema.choices.includes(value)) return inputIssue(key, 'fcEditor.eres.bitsChoice');
     } else if (schema.type === 'integer') {
       const isChoice = segmentFields.includes(key);
       if (isChoice && !String(raw).trim()) continue;
@@ -144,7 +184,7 @@ export function readParams(op, values, { segments1 = 1, segments2 = 1,
       if (!Number.isFinite(value)) return inputIssue(key, 'trace.invalidNumber');
       if (value < schema.min || value > schema.max) return inputIssue(key, 'fcEditor.rescaleRange');
     }
-    if (value !== schema.default) params[key] = value;
+    if (value !== schema.default || op === 'eres') params[key] = value;
   }
   return { params };
 }
@@ -230,11 +270,12 @@ export function openFunctionEditor(o) {
   operator.value = o.def.op;
   form.append(label(t('fcEditor.operator'), operator));
 
+  const availableSources = new Set(o.sources.map(({ name }) => name));
   const source = (name, i, text) => {
     const select = el('select', { name });
     for (const { name, text } of o.sources) select.append(option(text, name));
     const initial = o.def.sources[i] ?? o.defaultSource2 ?? o.def.sources[0];
-    if (initial && !o.sources.some(({ name }) => name === initial)) {
+    if (initial && !availableSources.has(initial)) {
       select.append(el('option', { textContent: initial, value: initial, disabled: true }));
     }
     if (initial) select.value = initial;
@@ -293,7 +334,7 @@ export function openFunctionEditor(o) {
   function makeRow(field) {
     const { key, type, value } = field;
     const caption = el('span');
-    const input = el(type === 'select' ? 'select' : 'input', { name: key });
+    const input = el(type === 'select' || type === 'output' ? type : 'input', { name: key });
     const row = el('div', { className: 'fc-editor-field' });
     const fieldLabel = el('label');
     fieldLabel.append(caption, input);
@@ -301,7 +342,10 @@ export function openFunctionEditor(o) {
     const hint = el('small', { className: 'trace-editor-hint', hidden: !field.hint });
     row.append(hint);
     let read;
-    if (type === 'unit') {
+    if (type === 'output') {
+      input.textContent = field.text;
+      read = () => value;
+    } else if (type === 'unit') {
       input.type = 'checkbox';
       input.checked = value !== null;
       fieldLabel.className = 'trace-editor-check';
@@ -348,6 +392,10 @@ export function openFunctionEditor(o) {
       rows.set(field.key, entry);
       entry.caption.textContent = t(`fcEditor.param.${field.key}`, field.labelVars);
       if (field.hint) entry.hint.textContent = t(field.hint, field.vars);
+      if (field.notes) {
+        entry.hint.hidden = false;
+        entry.hint.replaceChildren(...field.notes.flatMap((note, i) => i ? [el('br'), note] : [note]));
+      }
       if (entry.row !== at) settings.insertBefore(entry.row, at);
       at = entry.row.nextElementSibling;
     }
@@ -359,9 +407,18 @@ export function openFunctionEditor(o) {
     error.hidden = true;
     const op = operator.value;
     if (op !== activeOp) {
-      draft = {};
+      draft = op === o.def.op ? o.def.params : {};
       drawFields([]);
       activeOp = op;
+    }
+    const eres = op === 'eres';
+    for (const item of first.select.options) {
+      const { hUnit, format } = eres ? o.info(item.value) ?? {} : {};
+      item.disabled = !availableSources.has(item.value) ||
+        (eres && ((hUnit != null && !sameUnit(hUnit, 's')) || (format != null && format !== 'real')));
+    }
+    if (!o.edit && first.select.selectedOptions[0]?.disabled) {
+      first.select.value = [...first.select.options].find((item) => !item.disabled)?.value ?? '';
     }
     const sources = [first.select.value, second.select.value].slice(0, FC_OPERATORS[op].arity);
     second.row.hidden = sources.length === 1;
@@ -384,7 +441,11 @@ export function openFunctionEditor(o) {
     const shown = { ...draft, source1Segment: selectedSegment('source1Segment', info.segments1),
       source2Segment: selectedSegment('source2Segment', info.segments2),
       override: unit ? (unit.enabled ? unit.text.trim() : null) : draft.override };
-    drawFields(paramFields(op, { params: shown }, info));
+    if (eres) {
+      shown.bits = rows.get('bits')?.read() ?? shown.bits;
+      drawFields(eresEditorFields({ params: shown }, t, a));
+    } else drawFields(paramFields(op, { params: shown }, info));
+    apply.textContent = t(o.edit || eres ? 'trace.apply' : 'fcEditor.create');
     const parsed = readParams(op, readFields(), info);
     const def = { op, sources, params: parsed.params ?? {} };
     const validated = o.check(def);

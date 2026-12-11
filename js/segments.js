@@ -51,25 +51,34 @@ export function segmentTable(h) {
   return { S, P, starts, sequence: S > 1, tMin, tMax, warnings };
 }
 
-/** Segment table for a computed grid. Parts are nonempty and packed in acquisition order. */
-export function computedSegmentTable(parts, count) {
+/** Inspect a packed computed grid without allocating its segment table. */
+export function computedSegmentBounds(parts, count) {
   if (!parts.length) return null;
-  const starts = new Float64Array(parts.length);
   let first = 0, tMin = Infinity, tMax = -Infinity;
   let P = parts[0].count;
-  const packed = parts.map((part, s) => {
+  for (const part of parts) {
     if (part.first !== first || !Number.isSafeInteger(part.count) || part.count < 1 || !Number.isFinite(part.t0)) {
       throw new RangeError('Float trace: invalid segment grid');
     }
     first += part.count;
-    starts[s] = part.t0;
     tMin = Math.min(tMin, part.t0);
     tMax = Math.max(tMax, part.t0);
     if (part.count !== P) P = null;
-    return { first: part.first, count: part.count, t0: part.t0 };
-  });
+  }
   if (first !== count) throw new RangeError('Float trace: segments do not cover the record');
-  return { S: parts.length, P, starts, sequence: parts.length > 1, tMin, tMax, warnings: [], parts: packed };
+  return { S: parts.length, P, sequence: parts.length > 1, tMin, tMax };
+}
+
+/** Segment table for a computed grid. Parts are nonempty and packed in acquisition order. */
+export function computedSegmentTable(parts, count) {
+  const grid = computedSegmentBounds(parts, count);
+  if (!grid) return null;
+  const starts = new Float64Array(grid.S);
+  const packed = parts.map(({ first, count, t0, triggerTime }, s) => {
+    starts[s] = t0;
+    return { first, count, t0, ...(Number.isFinite(triggerTime) && { triggerTime }) };
+  });
+  return { ...grid, starts, warnings: [], parts: packed };
 }
 
 /** Default time window of a sequence trace: from the earliest start to the end of the latest segment. */
@@ -88,28 +97,22 @@ export function overlayWindow(table, dt) {
  * over blocks of factor^base indices, so at most `maxPairs` pairs are held.
  * @param {SegmentTable} table
  * @param {number} dt
- * @param {{factor?: number, maxPairs?: number, valueBytes?: number}} [o]
- * @returns {{shifts: Float64Array, length: number, base: number, factor: number}}
+ * @param {{factor?: number, maxPairs?: number, valueBytes?: number, withShifts?: boolean}} [o]
+ * @returns {{shifts: Float64Array|null, length: number, base: number, factor: number}}
  */
 export function overlayLayout(table, dt, o = {}) {
   const factor = o.factor ?? LOD_FACTOR;
   const maxPairs = o.maxPairs ?? OVERLAY_PAIRS * 2 / (o.valueBytes ?? 2);
-  const shifts = new Float64Array(table.S);
+  const shifts = o.withShifts === false ? null : new Float64Array(table.S);
   let length = 0;
-  if (dt > 0) {
-    for (let s = 0; s < table.S; s++) shifts[s] = Math.round((table.starts[s] - table.tMin) / dt);
+  for (let s = 0; s < table.S; s++) {
+    const start = table.starts?.[s] ?? table.parts?.[s]?.t0;
+    const shift = dt > 0 ? Math.round((start - table.tMin) / dt) : 0;
+    if (shifts) shifts[s] = shift;
+    const end = shift + (table.parts?.[s]?.count ?? 0);
+    if (end > length) length = end;
   }
-  if (table.parts) {
-    for (let s = 0; s < table.S; s++) {
-      const end = shifts[s] + table.parts[s].count;
-      if (end > length) length = end;
-    }
-  } else {
-    // Code tables: P plus the largest shift. A NaN shift (a malformed start) is ignored.
-    let last = 0;
-    for (let s = 0; s < table.S; s++) if (shifts[s] > last) last = shifts[s];
-    length = table.P + last;
-  }
+  if (!table.parts) length += table.P;
   let base = 0;
   while (pairCount(length, base, factor) > maxPairs) base++;
   return { shifts, length, base, factor };

@@ -80,7 +80,7 @@ const G = {
   font: 15, line: 18,             // every text line: 15 px text on an 18 px line
   textL: 5, textR: 3,             // text inset from the left / right box edge
   headPad: 1, bodyPad: 3,         // vertical padding of headers / bodies
-  traceW: 85, selectedW: 125,     // trace box widths
+  traceW: 85, selectedW: 125, eresW: 192, // trace box widths
   gap: 3, rowGap: 3,              // between boxes, between wrapped rows (canvas only)
   padX: 4, padY: 4,               // around the strip
   clusterGap: 8,                  // least space between the trace boxes and the right cluster
@@ -278,6 +278,7 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
   visible = null, progress = {}, failed = {}, windows = {}, sources = {}, hUnits = {}, summaries = {}, status = {},
+  eres = new Set(),
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -304,7 +305,9 @@ export function buildDescriptorModel({
     const unit = unitOf(name);
     const lt = lssTrace(name);
     const userAlias = own(aliases, name);
-    const alias = typeof userAlias === 'string' && userAlias.trim() ? userAlias : lt?.alias || lt?.label || own(summaries, name) || '';
+    const summary = own(summaries, name);
+    const label = typeof userAlias === 'string' && userAlias.trim() ? userAlias : lt?.alias || lt?.label;
+    const alias = eres.has(name) && label ? `${summary} · ${label}` : label || summary || '';
     // Channels: V/div and offset as set on the scope (Setup.lss VerScale / VerOffset, which the
     // host also uses for the initial frame; the frame wins so a rescale in Oahu shows here).
     // Other traces: the frame's V/div (math zoom included) and the shown time/div.
@@ -339,6 +342,7 @@ export function buildDescriptorModel({
       header: [name, alias],
       body,
       selected: isSelected,
+      ...(eres.has(name) && { width: G.eresW }),
       off: visible !== null && typeof visible === 'object' ? !own(visible, name) : false,
       progress: loading,
       failed: loading === null && own(failed, name) === true,
@@ -442,13 +446,13 @@ export function layoutDescriptorStrip(model, width) {
   // The first row ends before the cluster; rows below it (the cluster is shorter) use the width.
   let limit = cx - G.clusterGap;
   let y = G.padY;
-  if (limit - G.padX < G.selectedW) { // no room beside the cluster: start below it
+  if (limit - G.padX < Math.max(G.selectedW, model.traces[0]?.width ?? 0)) {
     y += G.clusterH + G.rowGap;
     limit = width - G.padX;
   }
   let x = G.padX;
   const boxes = [];
-  for (const w of model.traces.map((tr) => (tr.selected ? G.selectedW : G.traceW))) {
+  for (const w of model.traces.map((tr) => tr.width ?? (tr.selected ? G.selectedW : G.traceW))) {
     if (x > G.padX && x + w > limit) {
       x = G.padX;
       y += G.traceH + G.rowGap;
@@ -816,6 +820,7 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
   }
 
   function fillItem(item, trace) {
+    item.button.style.width = trace.width ? `${trace.width}px` : '';
     item.root.classList.toggle('is-off', Boolean(trace.off));
     // The selected box (Shift+wheel scales it): the current one, not a pressed toggle.
     setAttr(item.button, 'aria-current', String(Boolean(trace.selected)));

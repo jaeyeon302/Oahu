@@ -2,10 +2,12 @@ import { assert, test } from './harness.js';
 import { createBudget } from '../js/compute-jobs.js';
 import { defaultColor, generatedColor } from '../js/colors.js';
 import { createHistory } from '../js/history.js';
-import { createFcCommands, createFcRuns, fcColor, fcRecordWindow, fcStatusText, sortFcNames } from '../js/fc-scope.js';
+import { createFcAnnouncements, createFcCommands, createFcRuns, fcColor, fcRecordWindow, fcStatusText,
+  sortFcNames } from '../js/fc-scope.js';
 import { deletePlan, I18N, validateFcDefinition } from '../js/fc-model.js';
 import { traceMeta } from '../js/fc-range.js';
 import { createAbort } from '../js/range-decode.js';
+import { FC_WORKER_ERROR } from '../js/fc-compute-client.js';
 
 const def = (op = 'absolute', sources = ['C1'], params = {}, name = 'Fc1') => ({ name, op, sources, params });
 const translate = (key, vars = {}) => (I18N.en[key] ?? key).replace(/\{(\w+)\}/g, (_, id) => vars[id]);
@@ -22,7 +24,7 @@ function source(samples, options = {}) {
 }
 
 function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source([10, 20, 30, 40]) },
-  pool = createBudget(), workBudget = createBudget(), read = (n) => inputs[n] } = {}) {
+  pool = createBudget(), workBudget = createBudget(), read = (n) => inputs[n], computeClient } = {}) {
   const log = [];
   const state = { fc: defs ? { ...defs } : { Fc1: def('sum', ['C1', 'C2']) }, zoom: { ...zooms },
     data: {}, failed: {} };
@@ -34,11 +36,12 @@ function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source
     return value;
   };
   const runs = createFcRuns({
-    defs: () => state.fc, zooms: () => state.zoom, sourceData, pool, workBudget,
+    defs: () => state.fc, zooms: () => state.zoom, sourceData, pool, workBudget, computeClient,
     onProgress: (n, progress) => log.push(['progress', n, progress]),
     onDone: (n) => log.push(['done', n]),
     onFail: (n) => log.push(['failed', n]),
     onDetach: (n) => log.push(['detach', n]),
+    onTileError: (n) => log.push(['tile error', n]),
   });
   const history = createHistory();
   const commands = createFcCommands({
@@ -147,6 +150,22 @@ test('Fc cancellation after planning releases both budgets without publishing a 
   assert.deepEqual(log.filter(([e]) => e === 'done' || e === 'failed'), []);
 });
 
+test('ERes announcements clear canceled work, retain the current notice and follow language changes', () => {
+  let lang = 'en';
+  const rendered = [];
+  const t = (key, { name }) => I18N[lang][key].replace('{name}', name);
+  const status = createFcAnnouncements(t, (text) => rendered.push(text));
+  status.show('Fc1', { key: 'fc.waiting', vars: { name: 'Fc1' } });
+  status.show('Fc1', { key: 'fc.waiting', vars: { name: 'Fc1' } });
+  status.clear('Fc1');
+  status.show('Fc1', { key: 'fc.waiting', vars: { name: 'Fc1' } });
+  status.show('Fc2', { key: 'fc.ready', vars: { name: 'Fc2' } });
+  status.clear('Fc1');
+  lang = 'ko';
+  status.refresh();
+  assert.deepEqual(rendered, ['Computing Fc1.', '', 'Computing Fc1.', 'Fc2 is ready.', 'Fc2 계산 완료.']);
+});
+
 test('Fc refusal releases reservations and reports retained and work budgets', async () => {
   for (const which of ['pool', 'workBudget']) {
     const budget = createBudget(16);
@@ -183,6 +202,57 @@ test('Fc tile replay reserves scratch space and recovers when work memory is rel
   budget.release(held);
   assert.deepEqual([...await result.trace.readRawRange(0, 4)], [11, 22, 33, 44]);
   assert.equal(budget.available, 32_768);
+  runs.dispose();
+});
+
+test('ERes view tile refusal reports once, suppresses redraw retries, and can be cleared', async () => {
+  const workBudget = createBudget(32_768);
+  let reserves = 0;
+  const reserve = workBudget.reserve;
+  workBudget.reserve = (bytes) => { reserves++; return reserve(bytes); };
+  const { runs, log } = rig({ defs: { Fc1: def('eres') }, workBudget });
+  const result = await runs.ensure('Fc1');
+  const held = workBudget.reserve(workBudget.available);
+  const trace = result.trace;
+  const wait = async (when) => {
+    for (let i = 0; i < 200 && !when(); i++) await Promise.resolve();
+    assert.ok(when());
+  };
+  const initial = reserves;
+  assert.equal(trace.rawRange(0, 2), null);
+  await wait(() => runs.error('Fc1')?.key === 'fc.read-result');
+  workBudget.release(held);
+  assert.equal(trace.rawRange(0, 2), null);
+  await Promise.resolve();
+  assert.equal(reserves, initial + 1);
+  assert.deepEqual(log.filter(([event]) => event === 'tile error'), [['tile error', 'Fc1']]);
+  assert.equal(runs.retryWorker('Fc1'), true);
+  trace.rawRange(0, 2);
+  await wait(() => trace.rawRange(0, 2, { fetch: false }) !== null);
+  assert.equal(runs.error('Fc1'), null);
+  assert.deepEqual([...trace.rawRange(0, 2, { fetch: false })], [1.5, 2.5]);
+  runs.dispose();
+});
+
+test('ERes can retry a Worker crash from a visible dependent of a hidden parent', async () => {
+  let crashed = true;
+  const computeClient = { openRange({ range }) {
+    if (crashed) throw Object.assign(new Error('Worker stopped'), { key: FC_WORKER_ERROR });
+    return range;
+  } };
+  const { runs, log } = rig({ computeClient, inputs: { C1: source([1, 2, 3, 4, 5, 6]) }, defs: {
+    Fc1: def('eres'),
+    Fc2: def('eres', ['Fc1'], {}, 'Fc2'),
+  } });
+  assert.equal(await runs.ensure('Fc2'), null);
+  assert.equal(runs.error('Fc2').key, FC_WORKER_ERROR);
+  const oldRevision = runs.revision('Fc1');
+  crashed = false;
+  assert.equal(runs.retryWorker('Fc2'), true);
+  assert.deepEqual(log.filter(([event]) => event === 'detach'), [['detach', 'Fc2'], ['detach', 'Fc1']]);
+  const result = await runs.ensure('Fc2');
+  assert.ok(runs.revision('Fc1') > oldRevision);
+  assert.deepEqual([...await result.trace.readRawRange(0, 2)], [2, 3]);
   runs.dispose();
 });
 
@@ -329,6 +399,31 @@ test('Fc create and edit keep immutable recipes and only commit accepted changes
   assert.deepEqual(await commands.edit('Fc1', def('rescale', ['C1'], { multiplier: 4 })), { ok: true });
   history.undo();
   assert.equal(state.fc.Fc1.params.multiplier, 2);
+  runs.dispose();
+});
+
+test('ERes create and edit use one history step and restore dependent grids', async () => {
+  const samples = Array.from({ length: 32 }, (_, i) => i * 4);
+  const { commands, runs, state, history } = rig({ defs: {}, inputs: { C1: source(samples) } });
+  const created = await commands.create(def('eres'));
+  assert.equal(created.name, 'Fc1');
+  const parent = await runs.ensure(created.name);
+  assert.equal(parent.trace.count, 30);
+  history.undo();
+  assert.deepEqual(Object.keys(state.fc), []);
+  history.redo();
+  const child = await commands.create(def('absolute', ['Fc1']));
+  const baseline = await runs.ensure(child.name);
+  const before = runs.revision(child.name);
+  assert.equal(baseline.trace.count, 30);
+  assert.deepEqual(await commands.edit('Fc1', def('eres', ['C1'], { bits: 1.5 })), { ok: true });
+  const edited = await runs.ensure(child.name);
+  assert.ok(edited.trace.count < 30 && runs.revision(child.name) > before);
+  history.undo();
+  assert.equal((await runs.ensure(child.name)).trace.count, 30);
+  history.redo();
+  assert.equal((await runs.ensure(child.name)).trace.count, edited.trace.count);
+  assert.deepEqual(deletePlan(state.fc, 'Fc1').deleteOrder, [child.name, 'Fc1']);
   runs.dispose();
 });
 

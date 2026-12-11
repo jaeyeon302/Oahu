@@ -525,6 +525,7 @@ export function openTraceEditor(o) {
     <div class="trace-editor-function" hidden>
       <button type="button" data-act="newFunction" hidden></button>
       <button type="button" data-act="editFunction" hidden></button>
+      <button type="button" data-act="eres.apply" hidden></button>
     </div>
     <p class="trace-editor-hint"></p>
     <p class="trace-editor-error" role="alert" hidden></p>
@@ -638,7 +639,9 @@ export function openTraceEditor(o) {
     colorSet.append(picker.element);
   }
 
-  for (const [act, openFunction] of [['newFunction', o.onNewFunction], ['editFunction', o.onEditFunction]]) {
+  for (const [act, openFunction] of [
+    ['newFunction', o.onNewFunction], ['editFunction', o.onEditFunction], ['eres.apply', o.onApplyEres],
+  ]) {
     if (!openFunction) continue;
     const button = form.querySelector(`[data-act="${act}"]`);
     button.parentElement.hidden = false;

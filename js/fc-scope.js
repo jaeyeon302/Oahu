@@ -7,14 +7,16 @@ import { createAbort, checkAborted } from './range-decode.js';
 import { defaultColor, generatedColor } from './colors.js';
 import { formatBytes } from './export-dialog.js';
 import { sameUnit } from './zoom.js';
+import { FC_WORKER_ERROR } from './fc-compute-client.js';
 
 export const FC_EDITOR_OPS = [
   { group: 'arithmetic', ops: ['sum', 'difference', 'product', 'ratio'] },
   { group: 'functions', ops: ['absolute', 'invert', 'reciprocal', 'square', 'sqrt', 'exp', 'exp10', 'ln', 'log10'] },
   { group: 'scale', ops: ['rescale', 'deskew'] },
   { group: 'samples', ops: ['segment', 'sparse'] },
+  { group: 'filters', ops: ['eres'] },
 ];
-const arithmeticOps = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
+const editorOps = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
 const issue = (key, vars = {}) => ({ key, vars });
 
 export function sortFcNames(list) {
@@ -52,6 +54,26 @@ export function fcStatusText({ key, vars }, t) {
   if (key !== 'fc.memory') return t(key, vars);
   if (!Number.isFinite(vars.need)) return t('fc.memory-size', vars);
   return t(key, { ...vars, need: formatBytes(vars.need), available: formatBytes(vars.available) });
+}
+
+export function createFcAnnouncements(t, render) {
+  let latest;
+  let text = '';
+  const refresh = () => {
+    const translated = latest ? fcStatusText(latest.status, t) : '';
+    if (translated === text) return;
+    text = translated;
+    render(text);
+  };
+  return {
+    show(name, status) { latest = { name, status }; refresh(); },
+    clear(name) {
+      if (latest?.name !== name) return;
+      latest = null;
+      refresh();
+    },
+    refresh,
+  };
 }
 
 function runError(error, name) {
@@ -108,6 +130,7 @@ export function createFcRuns(host) {
         checkAborted(ctl.signal);
         if (!value) {
           if (computed) run.blockedOn = root;
+          if (computed && runs.get(root)?.error?.key === FC_WORKER_ERROR) throw issue(FC_WORKER_ERROR, { name });
           throw issue(computed ? 'fc.source' : 'fc.source-read', { name, source });
         }
         roots.set(source, { root, computed });
@@ -115,6 +138,7 @@ export function createFcRuns(host) {
       }
       const result = await createFcTrace(def, sources, {
         budget: host.pool, workBudget: host.workBudget, signal: ctl.signal, tiled: true,
+        computeClient: host.computeClient, revision: run.revision,
         onPlanned: (plan) => {
           for (const [source, { root, computed }] of roots) {
             if (fcSource(source, host.zooms()) !== root ||
@@ -129,7 +153,16 @@ export function createFcRuns(host) {
         onProgress: (done, total) => { if (current()) host.onProgress(name, total ? done / total : 1); },
         onTileWorkReleased: host.onWorkReleased,
         onUpdate: () => { if (current()) host.onUpdate?.(); },
-        onReadError: (...args) => { if (current()) host.onReadError?.(...args); },
+        onReadError(error) {
+          if (!current()) return;
+          if (def.op === 'eres') {
+            run.tileError = error?.key === FC_WORKER_ERROR
+              ? issue(FC_WORKER_ERROR, { name }) : issue('fc.read-result', { name });
+            host.onTileError?.(name, run.tileError);
+          }
+          if (error?.key !== FC_WORKER_ERROR && error?.key !== BUDGET_KEY) host.onReadError?.(error);
+          host.onUpdate?.();
+        },
       });
       if (!current()) {
         result.dispose?.();
@@ -187,11 +220,27 @@ export function createFcRuns(host) {
     start, ensure, drop, retryMemory,
     result: (name) => runs.get(name)?.result ?? null,
     error: (name) => {
-      const error = runs.get(name)?.error;
+      const run = runs.get(name);
+      const error = run?.error ?? run?.tileError;
       return error ? issue(error.key, error.vars) : null;
     },
     busy: (name) => runs.get(name)?.busy ?? false,
     revision: (name) => runs.get(name)?.revision ?? 0,
+    retryWorker(name) {
+      let run = runs.get(name);
+      while (run?.blockedOn) {
+        name = run.blockedOn;
+        run = runs.get(name);
+      }
+      if (run?.error?.key === FC_WORKER_ERROR) {
+        for (const child of orderedFcDependents(host.defs(), name, host.zooms()).reverse()) drop(child);
+        drop(name);
+      } else if (run?.tileError) {
+        run.tileError = null;
+        run.result?.trace.retryTiles();
+      } else return false;
+      return true;
+    },
     invalidate(name) {
       const children = orderedFcDependents(host.defs(), name, host.zooms());
       for (const child of [...children].reverse()) drop(child);
@@ -218,7 +267,7 @@ function copyRequest(recipe) {
     params: params && typeof params === 'object' && !Array.isArray(params) ? { ...params } : params };
 }
 
-function freezeRecipe(def) {
+export function freezeRecipe(def) {
   const params = {};
   for (const [key, { default: value }] of Object.entries(FC_OPERATORS[def.op].params)) {
     if (Object.hasOwn(def.params ?? {}, key) && def.params[key] !== value) params[key] = def.params[key];
@@ -252,7 +301,7 @@ export function createFcCommands(host, runs) {
       issues, infos: meta?.source2Resampled ? [issue('fc.source2-resampled')] : [],
       meta, changes, loadingNames: [], loading: null,
     });
-    if (!arithmeticOps.has(def.op)) return output([issue('fc.operator', { name, op: def.op ?? '' })]);
+    if (!editorOps.has(def.op)) return output([issue('fc.operator', { name, op: def.op ?? '' })]);
     if (edit && !Object.hasOwn(defs, edit)) return output([issue('fc.source', { name, source: edit })]);
 
     const visited = new Set();

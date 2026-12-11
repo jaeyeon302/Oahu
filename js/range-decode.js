@@ -83,8 +83,18 @@ export function blockPlan(header, { first = 0, count, segment, block = BLOCK_SAM
  */
 export function createAbort() {
   if (typeof AbortController === 'function') return new AbortController();
-  const signal = { aborted: false, reason: undefined };
-  return { signal, abort(reason) { if (!signal.aborted) { signal.aborted = true; signal.reason = reason; } } };
+  const listeners = new Set();
+  const signal = { aborted: false, reason: undefined,
+    addEventListener(type, listen) { if (type === 'abort') listeners.add(listen); },
+    removeEventListener(type, listen) { if (type === 'abort') listeners.delete(listen); },
+  };
+  return { signal, abort(reason) {
+    if (signal.aborted) return;
+    signal.aborted = true;
+    signal.reason = reason;
+    for (const listen of listeners) listen({ type: 'abort', target: signal });
+    listeners.clear();
+  } };
 }
 
 export function checkAborted(signal) {

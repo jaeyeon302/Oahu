@@ -45,19 +45,31 @@ export function traceMeta(source) {
   return { count, dt, t0, hUnit, vUnit, format, segments };
 }
 
-function sourceTrace(source, codeScale) {
+export function describeFcSource(source) {
   const trace = source?.trace ?? source;
   if (!trace || typeof trace.rawRange !== 'function') return null;
-  const meta = traceMeta(source);
-  const { format } = meta;
+  return { ...traceMeta(source),
+    sampleBytes: trace.sampleBytes ?? (trace.header ? trace.header.word ? 2 : 1 : 0),
+    gain: trace.gain, offset: trace.offset,
+    calibration: source.channels && Object.fromEntries(keysFor(source.format).map((key) => {
+      const { gain, offset } = source.channels[key];
+      return [key, { gain, offset }];
+    })),
+    heldBytes: trace.resident === false ? HELD_TILES * (trace.rawTiles?.bytes ?? 0) : 0,
+    tileWorkBytes: trace.resident === false ? trace.fcTileWorkBytes ?? 0 : 0,
+  };
+}
+
+export function fcSourceReader(source, descriptor) {
+  const trace = source.trace ?? source;
   const channels = source.channels ?? { values: trace };
+  const keys = keysFor(descriptor.format);
   return {
-    ...meta,
+    ...descriptor,
     async read(first, length, { signal, hold, workPool }) {
       checkAborted(signal);
       const end = first + length;
       // Together: the channels of a tiled Fc source share one tile computation.
-      const keys = keysFor(format);
       const reads = await Promise.all(keys.map((key) => channels[key].readRawRange
         ? channels[key].readRawRange(first, end, { signal, hold, workPool })
         : channels[key].rawRange(first, end, { fetch: false })));
@@ -66,13 +78,27 @@ function sourceTrace(source, codeScale) {
       for (const [i, key] of keys.entries()) {
         const raw = reads[i];
         if (raw?.length !== length) throw new Error('Fc source samples are unavailable');
-        result[key] = raw instanceof Int8Array || raw instanceof Int16Array
-          ? (codeScale ? Float64Array.from(raw, (value) => value * codeScale) : codesToValues(raw, channels[key]))
-          : raw;
+        result[key] = raw;
       }
       return result;
     },
   };
+}
+
+function calibratedReader(source, codeScale) {
+  if (!source) return null;
+  const keys = keysFor(source.format);
+  return { ...source, async read(first, count, context) {
+    const raw = await source.read(first, count, context);
+    return Object.fromEntries(keys.map((key) => {
+      const samples = raw[key];
+      const values = samples instanceof Int8Array || samples instanceof Int16Array
+        ? (codeScale ? Float64Array.from(samples, (value) => value * codeScale)
+          : codesToValues(samples, source.calibration?.[key] ?? source))
+        : samples;
+      return [key, values];
+    }));
+  } };
 }
 
 // Retain the left and right interpolation neighbours. Bound each contiguous read even if
@@ -188,21 +214,32 @@ async function sparse(view, part, first, out, { factor, phase }, block, context)
  * firstPass(checkpoints, signal) yields packed output blocks. The same checkpoint array
  * is passed to computeTile(tileIndex, checkpoints, signal) after the full pass.
  */
-export async function prepareFcRange(definition, sources, {
+export async function prepareFcRange(definition, sources, options) {
+  checkAborted(options?.signal);
+  const readers = new Map();
+  for (const name of new Set(definition.sources)) {
+    const source = sources instanceof Map ? sources.get(name) : sources[name];
+    const descriptor = describeFcSource(source);
+    if (descriptor) readers.set(name, fcSourceReader(source, descriptor));
+  }
+  return prepareFcRangeFromReaders(definition, readers, options);
+}
+
+/** Use the same evaluator with serializable descriptors and bounded raw readers. */
+export async function prepareFcRangeFromReaders(definition, sources, {
   tileSize = TRACE_TILE_SAMPLES, block = BLOCK_SAMPLES, floatType = Float64Array, signal,
 } = {}) {
   if (!Number.isSafeInteger(tileSize) || tileSize <= 0 || !Number.isSafeInteger(block) || block <= 0 ||
       (floatType !== Float32Array && floatType !== Float64Array)) throw new RangeError('Invalid Fc range options');
   block = Math.min(block, tileSize);
   definition = { ...definition, sources: [...definition.sources], params: copySettings(definition.params) };
-  const sourceOf = (name) => sources instanceof Map ? sources.get(name) : sources[name];
+  const sourceOf = (name) => sources.get(name);
   const { op, name } = definition;
   const source = sourceOf(definition.sources[0]);
-  const trace = source?.trace ?? source;
-  const width = trace?.sampleBytes ?? (trace?.header ? trace.header.word ? 2 : 1 : 0);
+  const width = source?.sampleBytes;
   const codeScale = op === 'eres' && width === 1 ? 256 : op === 'eres' && width === 2 ? 1 : 0;
   const job = { kind: 'fc', spec: { definition } };
-  const prepared = await prepare(job, { signal, fcProvenance: true }, (name) => sourceTrace(sourceOf(name), codeScale));
+  const prepared = await prepare(job, { signal, fcProvenance: true }, (name) => calibratedReader(sourceOf(name), codeScale));
   const { views: [view, other], settings: p, format } = prepared;
   const eres = op === 'eres' ? getEresFilter(p.bits, p.model) : null;
   const sections = op === 'fir' || op === 'iir' ? (p.sections?.length ? p.sections : [p]) : [];
@@ -211,20 +248,18 @@ export async function prepareFcRange(definition, sources, {
   const parts = residentOnly ? [] : outputParts(prepared, eres);
   const meta = { ...prepared.meta, name };
   const ArrayType = codeScale ? Int16Array : floatType;
-  const gain = codeScale ? trace.gain / codeScale : 1;
-  const offset = codeScale ? trace.offset : 0;
+  const gain = codeScale ? source.gain / codeScale : 1;
+  const offset = codeScale ? source.offset : 0;
   const fields = keysFor(format);
   const tileCount = Math.ceil(meta.count / tileSize);
   // A pass keeps HELD_TILES tiles of each source that is not resident (counted as work memory).
   let heldBytes = 0;
   let sourceWorkBytes = 0;
   for (const name of new Set(definition.sources)) {
-    const input = sourceOf(name)?.trace ?? sourceOf(name);
-    if (input?.resident === false) {
-      heldBytes += HELD_TILES * (input.rawTiles?.bytes ?? 0);
-      // A binary block reads Source 1, then Source 2. Only one source replays at a time.
-      sourceWorkBytes = Math.max(sourceWorkBytes, input.fcTileWorkBytes ?? 0);
-    }
+    const input = sourceOf(name);
+    heldBytes += input?.heldBytes ?? 0;
+    // A binary block reads Source 1, then Source 2. Only one source replays at a time.
+    sourceWorkBytes = Math.max(sourceWorkBytes, input?.tileWorkBytes ?? 0);
   }
   const checkpointLength = Math.max(0, tileCount - 1) * state.width;
 
@@ -237,6 +272,23 @@ export async function prepareFcRange(definition, sources, {
   function checkpoint(checkpoints, tile) {
     const at = (tile - 1) * state.width;
     return checkpoints.subarray(at, at + state.width);
+  }
+
+  function partIndex(first) {
+    let lo = 0, hi = parts.length;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (parts[mid].first + parts[mid].count <= first) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function eresRead(first, end) {
+    const part = parts[partIndex(first)];
+    if (!part || first >= end) return null;
+    const length = Math.min(block, end - first, part.first + part.count - first);
+    return { length, first: part.part.first + first - part.first, count: length + eres.taps.length - 1 };
   }
 
   function stored(data) {
@@ -341,13 +393,7 @@ export async function prepareFcRange(definition, sources, {
     const start = tile * tileSize;
     const end = Math.min(start + tileSize, meta.count);
     const output = Object.fromEntries(fields.map((key) => [key, new ArrayType(end - start)]));
-    let lo = 0, hi = parts.length;
-    while (lo < hi) {
-      const mid = lo + Math.floor((hi - lo) / 2);
-      if (parts[mid].first + parts[mid].count <= start) lo = mid + 1;
-      else hi = mid;
-    }
-    for (let s = lo; s < parts.length && parts[s].first < end; s++) {
+    for (let s = partIndex(start); s < parts.length && parts[s].first < end; s++) {
       const part = parts[s];
       let at = Math.max(0, start - part.first);
       const stop = Math.min(part.count, end - part.first);
@@ -368,8 +414,12 @@ export async function prepareFcRange(definition, sources, {
     return format === 'real' ? output.values : output;
   }
 
-  return { meta, format, fields, ArrayType, gain, offset, tileSize, residentOnly, firstPass, computeTile,
+  // Include the expanded input, its transferred copy, the FIR ring and output hand-off.
+  const transportBytes = eres ? 24 * (Math.min(block, meta.count) + eres.taps.length)
+    + 1024 * (source.segments?.length ?? 0) : 0;
+  return { meta, format, fields, ArrayType, gain, offset, block, tileSize, residentOnly, firstPass, computeTile,
+    ...(eres && { eresRead }),
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
-    workBytes: reservation(job, prepared, block, true) + heldBytes, sourceWorkBytes,
+    workBytes: reservation(job, prepared, block, true) + heldBytes + transportBytes, sourceWorkBytes,
   };
 }

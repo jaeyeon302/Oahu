@@ -1,23 +1,44 @@
 import { assert, test } from './harness.js';
 import { FC_OPERATORS, I18N as MODEL } from '../js/fc-model.js';
-import { FC_EDITOR_OPS, I18N, defaultSources, editorSources, issueText, operatorText, paramFields, readParams, sameRecipe } from '../js/fc-editor.js';
+import { FC_EDITOR_OPS, I18N, defaultSources, editorSources, eresEditorFields, issueText, operatorText, paramFields, readParams, sameRecipe } from '../js/fc-editor.js';
+import { I18N as DETAIL } from '../js/eres-detail.js';
+import { I18N as LSS } from '../js/lss-defs.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 
-const t = (lang) => (key, vars = {}) => (I18N[lang][key] ?? MODEL[lang][key] ?? key)
+const t = (lang) => (key, vars = {}) => (I18N[lang][key] ?? MODEL[lang][key] ?? DETAIL[lang][key] ?? LSS[lang][key] ?? key)
   .replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? '');
 const recipe = (op, sources = ['C1'], params = {}) => ({ op, sources, params });
 const parse = (op, values, info) => readParams(op, values, info);
 
-test('Fc editor offers exactly the B3 operators with their catalog arity', () => {
+test('Fc editor offers the B3 operators and ERes with their catalog arity', () => {
   const ids = FC_EDITOR_OPS.flatMap(({ ops }) => ops);
   assert.deepEqual(ids, [
     'sum', 'difference', 'product', 'ratio', 'absolute', 'invert', 'reciprocal', 'square', 'sqrt',
-    'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse',
+    'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'eres',
   ]);
   assert.deepEqual(ids.map((id) => FC_OPERATORS[id].arity), ids.map((_, i) => i < 4 ? 2 : 1));
   assert.equal(operatorText('sum', t('en'), 'en'), 'Sum');
   assert.equal(operatorText('sum', t('ko'), 'ko'), '합 (Sum)');
   assert.equal(operatorText('fft', t('ko'), 'ko'), 'FFT');
+});
+
+test('ERes editor offers six choices and preserves a legacy model while changing bits', () => {
+  const [bits, model] = eresEditorFields(recipe('eres'), t('en'), { channel: true, filtered: true });
+  assert.deepEqual(bits.options, ['0.5', '1', '1.5', '2', '2.5', '3']);
+  assert.equal(bits.value, '0.5');
+  assert.equal(model.type, 'output');
+  assert.equal(model.value, 'noise-matched-v2');
+  assert.ok(model.notes.includes('Acquisition ERes unknown'));
+  assert.ok(model.notes.some((note) => note.includes('additional smoothing')));
+  assert.equal(parse('eres', { bits: '0' }).field, 'bits');
+  assert.equal(parse('eres', { bits: '1.2' }).field, 'bits');
+  const { params } = parse('eres', { bits: '3', model: 'gaussian-v1' });
+  assert.deepEqual(params, { bits: 3, model: 'gaussian-v1' });
+  const legacy = eresEditorFields(recipe('eres', ['C1'], params), t('ko'))[1];
+  assert.ok(legacy.text.includes('이전 가우시안'));
+  assert.ok(legacy.notes.some((note) => note.includes('117')));
+  const current = eresEditorFields(recipe('eres', ['C1'], { bits: 3 }), t('en'))[1];
+  assert.ok(current.notes.some((note) => note.includes('+2.956')));
 });
 
 test('Fc editor shows pairing and unit settings when relevant', () => {

@@ -73,6 +73,7 @@
 // the same schema) are kept so that loading and saving again does not lose them.
 
 import { fromFile } from './lnb.js';
+import { dependencyOrder, isFcName, MAX_FC_DEFS, parseFcs, serializeFcs } from './fc-model.js';
 import {
   parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE, DECIMATION_NOTE, decimationNoteOf,
 } from './layout.js';
@@ -143,6 +144,7 @@ const englishT = (key, vars) => fill(I18N.en[key] ?? key, vars);
 
 /** User-facing text for an issue from validate*() or readJsonFile(). */
 export function issueMessage(issue, t = englishT) {
+  if (issue.key) return t(issue.key, issue.vars);
   if (issue.code === 'wrong-kind') {
     return t('preset.issue.wrong-kind', {
       value: t(`preset.kind.${issue.value}`),
@@ -344,7 +346,7 @@ function warner() {
 // Preset
 
 const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'decimationNote',
-  'paneFont', 'gridDots'];
+  'paneFont', 'gridDots', 'fcs'];
 const PRESET_TRACE_KEYS = ['color', 'lineWidth', 'mode'];
 
 /**
@@ -523,7 +525,7 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'decimationNote', 'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units'];
+  'decimationNote', 'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units', 'fcs'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
@@ -663,8 +665,8 @@ function zoomsOf(v, { warn, optional }) {
 }
 
 /**
- * Validate and normalise a parsed session file. annotations and plot3d are passed through as-is
- * (null when missing); their owners validate them.
+ * Validate and normalise a parsed session file. The annotation and camera owners validate their
+ * sections. prepareSessionFcs validates recipes once the notebook's source metadata is available.
  * @returns {{ok:boolean, errors:Object[], warnings:Object[], value:Object|null}}
  */
 export function validateSession(obj) {
@@ -705,6 +707,7 @@ export function validateSession(obj) {
     plot3d: obj.plot3d ?? null,
     windows: optionalMap('windows', obj.windows, w, viewOf),
     zooms: optional('zooms', obj.zooms, (v) => zoomsOf(v, w)),
+    ...(Object.hasOwn(obj, 'fcs') && { fcs: obj.fcs }),
     aliases: optionalMap('aliases', obj.aliases, w, aliasOf),
     panes: optional('panes', obj.panes, (v) => paneKindsOf(v, { warn, isName: isTraceName })),
     // Only when present: sessions saved before this version have neither (applySession keeps
@@ -796,6 +799,12 @@ export function sessionFromState(state, o = {}) {
     if (mode !== null) entry.mode = mode;
     return entry;
   });
+  const fcs = Object.entries(state.fc ?? {}).map(([n, def]) => ({
+    ...def, name: n, pane: state.paneOf?.[n], chosen: chosenOf(n) ?? undefined,
+    visible: state.visible?.[n], frame: frameCopy(state.frame?.[n]) ?? undefined,
+    window: windowCopy(state.window?.[n]) ?? undefined, home: windowCopy(state.homeWindow?.[n]) ?? undefined,
+    color: state.color?.[n], alias: state.alias?.[n], lineWidth: state.lineWidth?.[n], mode: state.lineMode?.[n],
+  })).map((def) => Object.fromEntries(Object.entries(def).filter(([, value]) => value !== undefined)));
   return validateSession({
     ...(o.base ?? {}),
     schema: SESSION_SCHEMA,
@@ -820,12 +829,78 @@ export function sessionFromState(state, o = {}) {
     plot3d: o.plot3d ?? null,
     windows: isObject(state.window) ? windows : null,
     zooms: isObject(state.zoom) ? zooms : null,
+    ...(isObject(state.fc) && { fcs: serializeFcs(fcs) }),
     aliases: real(state.alias),
     panes: isObject(state.paneKind) ? state.paneKind : null,
     chosenPanes,
     panesAside: isObject(state.paneKind) && isObject(o.aside) && Object.keys(o.aside).length ? o.aside : null,
     units: Object.keys(unitsKnown).length ? unitsKnown : null,
   }).value;
+}
+
+/** Verify recorded recipes against saved-trace metadata before selecting their dependents. */
+export async function prepareSessionFcs(session, state, { match, readMeta, operators }) {
+  const isOwn = isOwnOf(state);
+  const real = new Set(Object.keys(state.color ?? {}).filter((n) => !isOwn(n)));
+  const taken = new Set([...real].map((n) => n.toLowerCase()));
+  // Keep a blocked alias in the graph so a recipe cannot bind to its notebook namesake.
+  const zooms = new Map((session.zooms ?? []).map((z) => [
+    z.name, taken.has(z.name.toLowerCase()) ? { source: null } : z,
+  ]));
+  const candidates = Array.isArray(session.fcs?.defs) ? session.fcs.defs.slice(0, MAX_FC_DEFS) : [];
+  const recorded = new Set(candidates.map((def) => def?.name).filter(isFcName));
+  const traces = new Map();
+  if (match === 'match') {
+    const roots = new Set();
+    for (const def of candidates) {
+      for (const source of Array.isArray(def?.sources) ? def.sources.slice(0, 2) : []) {
+        const root = zoomRoot(source, zooms);
+        if (real.has(root)) roots.add(root);
+      }
+    }
+    for (const n of roots) traces.set(n, await readMeta(n));
+  }
+  const parsed = parseFcs(session.fcs, { traces, zooms, takenNames: real,
+    sameNotebook: match === 'match' || !candidates.length });
+  const defs = [];
+  const restored = new Set();
+  const unavailable = new Set();
+  for (const def of parsed.defs) {
+    const source = def.sources.find((name) => unavailable.has(zoomRoot(name, zooms)));
+    if (source || (operators && !operators.has(def.op))) {
+      parsed.warnings.push(source ? { key: 'fc.source', vars: { name: def.name, source } }
+        : { key: 'fc.session-operator', vars: { name: def.name } });
+      unavailable.add(def.name);
+    } else {
+      defs.push(def);
+      restored.add(def.name);
+    }
+  }
+  const derived = new Set(restored);
+  const skipped = new Set([...recorded].filter((name) => !restored.has(name)));
+  const allowedZooms = (session.zooms ?? []).filter((z) => {
+    const root = zoomRoot(z.name, zooms);
+    if (restored.has(root)) {
+      derived.add(z.name);
+      return true;
+    }
+    if (real.has(root) && !skipped.has(root)) return true;
+    skipped.add(z.name);
+    return false;
+  });
+  const order = dependencyOrder([...defs, ...allowedZooms.map((z) => ({ name: z.name, sources: [z.source] }))])
+    .map(({ name }) => name);
+  return { defs, warnings: parsed.warnings, zooms: allowedZooms, order, skipped, derived };
+}
+
+function zoomRoot(name, zooms) {
+  const seen = new Set();
+  while (zooms.has(name)) {
+    if (seen.has(name)) return null;
+    seen.add(name);
+    name = zooms.get(name).source;
+  }
+  return name;
 }
 
 /**
@@ -867,11 +942,11 @@ export function sessionFromState(state, o = {}) {
  * meets its old values. The scope applies zooms last: after the maps and window replace the
  * state's, it removes the current zoom traces and adds these (zooms is no key of the state).
  */
-export function applySession(session, state) {
+export function applySession(session, state, { fcRestore } = {}) {
   const isZoom = isZoomOf(state);
   const isOwn = isOwnOf(state);
   const isFc = isFcOf(state);
-  const liveSources = keepFcSources(state);
+  const liveSources = fcRestore ? new Set() : keepFcSources(state);
   const realNames = Object.keys(state.color ?? {}).filter((n) => !isOwn(n));
   const real = new Set(realNames);
   const inFile = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => real.has(n)));
@@ -879,9 +954,11 @@ export function applySession(session, state) {
   const panes = (paneOf) => (grid ? reassignPanes(paneOf, grid.rows * grid.cols) : paneOf);
   // With zooms the current zoom traces are replaced, so no map of the patch keeps their entries
   // (patch.zooms alone describes the zoom traces); without zooms they are kept as they are.
-  const kept = (map) => (session.zooms
-    ? Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => !isZoom(n) || liveSources.has(n)))
-    : { ...(map ?? {}) });
+  const liveZooms = new Map(Object.entries(state.zoom ?? {}));
+  const kept = (map) => Object.fromEntries(Object.entries(map ?? {}).filter(([n]) => {
+    if (fcRestore && (isFc(n) || isFc(zoomRoot(n, liveZooms)))) return false;
+    return !session.zooms || !isZoom(n) || liveSources.has(n);
+  }));
   // Line widths and modes: the session's are authoritative for the file's traces (one not listed
   // goes back to the default 1 px line); carry over the styles of retained Zc and Fc traces.
   const keptOwn = (map) => Object.fromEntries(Object.entries(kept(map)).filter(([n]) => isOwn(n)));
@@ -895,6 +972,10 @@ export function applySession(session, state) {
     // file (scope.js spreads a frame over the trace name of its zero-level marker).
     frame: { ...kept(state.frame), ...mapValues(inFile(session.frames), frameCopy) },
   };
+  if (fcRestore) {
+    patch.fcs = fcRestore.defs;
+    patch.restoreOrder = fcRestore.order;
+  }
   if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };
   if (session.units) patch.units = inFile(session.units);
   if (session.windows) {
@@ -904,7 +985,7 @@ export function applySession(session, state) {
   }
   if (session.zooms) {
     const lower = new Set([...realNames, ...liveSources].map((n) => n.toLowerCase()));
-    const zooms = session.zooms.filter((z) => real.has(z.source) && !lower.has(z.name.toLowerCase()));
+    const zooms = fcRestore?.zooms ?? session.zooms.filter((z) => real.has(z.source) && !lower.has(z.name.toLowerCase()));
     const moved = panes(Object.fromEntries(zooms.filter((z) => Object.hasOwn(z, 'pane')).map((z) => [z.name, z.pane])));
     // Known fields only, windows as {tStart, tEnd} and frames as {center, perDiv}, as for the
     // maps above: unknown fields stay in the session file.
@@ -946,13 +1027,14 @@ export function applySession(session, state) {
   // the file's nor a zoom trace of the session (or of the state, without zooms) has none.
   if (session.panes) {
     const existing = session.zooms ? [...liveSources] : Object.keys(state.zoom ?? {});
-    const zoomNames = existing.filter((n) => !isFc(state.zoom[n].source));
+    const zoomNames = existing.filter((n) => !isFc(zoomRoot(n, liveZooms)));
     const has = new Set([...realNames, ...zoomNames, ...(patch.zooms ?? []).map((z) => z.name)]);
-    const kinds = keepPaneTraces(keepPaneKinds(session.panes, Math.min(count, MAX_PANES)), (n) => has.has(n));
+    const allowed = (n) => has.has(n) && !fcRestore?.derived.has(n) && !fcRestore?.skipped.has(n);
+    const kinds = keepPaneTraces(keepPaneKinds(session.panes, Math.min(count, MAX_PANES)), allowed);
     patch.paneKind = Object.fromEntries(Object.entries(kinds).map(([p, e]) => [p, { ...e }]));
     // The kinds a smaller layout set aside: of panes beyond the grid only.
     const beyond = Object.fromEntries(Object.entries(session.panesAside ?? {}).filter(([p]) => Number(p) >= count));
-    const aside = keepPaneTraces(beyond, (n) => has.has(n));
+    const aside = keepPaneTraces(beyond, allowed);
     if (Object.keys(aside).length) {
       patch.paneKindsAside = Object.fromEntries(Object.entries(aside).map(([p, e]) => [p, { ...e }]));
     }

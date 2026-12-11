@@ -24,10 +24,12 @@ import {
 import { readTrcHeader } from './trc.js';
 import { createAbort } from './range-decode.js';
 import { createBudget } from './compute-jobs.js';
-import { deletePlan, fcSummary } from './fc-model.js';
-import { cachedTraceMeta, createFcCommands, createFcRuns, fcColor, fcRecordWindow, fcSource,
-  fcStatusText, sortFcNames } from './fc-scope.js';
+import { deletePlan, dependencyOrder, fcSummary } from './fc-model.js';
+import { cachedTraceMeta, createFcAnnouncements, createFcCommands, createFcRuns, fcColor, fcRecordWindow, fcSource,
+  fcStatusText, freezeRecipe, sortFcNames } from './fc-scope.js';
 import { defaultSources, editorSources, openFunctionEditor } from './fc-editor.js';
+import { createFcComputeClient } from './fc-compute-client.js';
+import { isEresChannel } from './eres-detail.js';
 import { keepFcSources } from './preset.js';
 import { createHistory } from './history.js';
 import {
@@ -180,12 +182,13 @@ export function createScopeView(container, o) {
   container.classList.add('scope');
   container.innerHTML = `
     <div class="scope-stage"><canvas class="scope-gl"></canvas><canvas class="scope-overlay"></canvas><div class="scope-legends"></div></div>
-    <div class="scope-strip"></div>`;
+    <div class="scope-strip"></div><span class="scope-compute-status" role="status"></span>`;
   const stage = container.querySelector('.scope-stage');
   const glCanvas = container.querySelector('.scope-gl');
   const overlay = container.querySelector('.scope-overlay');
   const legendHost = container.querySelector('.scope-legends');
   const stripHost = container.querySelector('.scope-strip');
+  const computeStatus = container.querySelector('.scope-compute-status');
   stripHost.style.minHeight = `${stripHeight()}px`;
   const ctx = overlay.getContext('2d');
   let renderer = createPlotRenderer(glCanvas); // built again when a lost WebGL context comes back
@@ -328,10 +331,19 @@ export function createScopeView(container, o) {
   const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory, onReadError: o.onReadError });
   let disposed = false;
   const computePool = createBudget();
+  const computeClient = createFcComputeClient(() => new Worker(new URL('./compute.worker.js', import.meta.url), { type: 'module' }));
+  const announcements = createFcAnnouncements(t, (text) => { computeStatus.textContent = text; });
+  function announceFc(n, status) {
+    if (state.fc[n]?.op === 'eres') announcements.show(n, status);
+  }
   const runs = createFcRuns({
     defs: () => state.fc, zooms: () => state.zoom, sourceData,
-    pool: createBudget(), workBudget: computePool,
-    onProgress: (n, fraction) => { state.progress[n] = fraction; schedule(); },
+    pool: createBudget(), workBudget: computePool, computeClient,
+    onProgress(n, fraction) {
+      if (!fraction) announceFc(n, { key: 'fc.waiting', vars: { name: n } });
+      state.progress[n] = fraction;
+      schedule();
+    },
     onDone(n, result) {
       state.data[n] = result.trace;
       delete state.progress[n];
@@ -339,20 +351,24 @@ export function createScopeView(container, o) {
       state.frame[n] ??= copyFrameOf(overlayFrame(state.fc[n])) ?? topLevelFrame(result.trace);
       if (!fcMeta[n]) settleFc(n, cachedTraceMeta(result));
       for (const z of familyOf(n).slice(1)) state.frame[z] ??= copyFrameOf(state.frame[n]);
+      announceFc(n, { key: 'fc.ready', vars: { name: n } });
       schedule();
     },
-    onFail(n) {
+    onFail(n, error) {
       delete state.progress[n];
       state.failed[n] = true;
+      announceFc(n, error);
       schedule();
     },
     onDetach(n) {
+      announcements.clear(n);
       delete state.data[n];
       delete state.progress[n];
       delete state.failed[n];
     },
     onUpdate: schedule,
     onReadError: o.onReadError,
+    onTileError: announceFc,
     onReleased: () => retryFc(),
     onWorkReleased: () => retryFc({ workOnly: true }),
   });
@@ -416,6 +432,7 @@ export function createScopeView(container, o) {
    */
   function homeOf(n) {
     if (Object.hasOwn(state.homeWindow, n) && state.homeWindow[n]) return state.homeWindow[n];
+    if (state.fc[n]?.op === 'eres') return records[n] ?? state.homeView;
     return ownAxis(n) ? records[sourceOf(n)] ?? null : state.homeView;
   }
 
@@ -672,6 +689,7 @@ export function createScopeView(container, o) {
     paneKindsAside = keepPaneTraces(paneKindsAside, (m) => names.includes(m));
     const add = (known) => { addFc(def, shown, known); ownChanged([n]); };
     add(meta);
+    announceFc(n, { key: 'fc.waiting', vars: { name: n } });
     history.push({
       undo: () => { shown = fcSpec(n); dropFc(n); ownChanged([n]); retryFc(); },
       redo: add,
@@ -1074,16 +1092,20 @@ export function createScopeView(container, o) {
     for (const name of baseNames) {
       if (disposed) return;
       if (!canOwnWindow(name) || Object.hasOwn(hUnit, name) || state.data[name] || state.progress[name] !== undefined) continue;
-      const e = entryOf[name];
-      const available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
       try {
-        const h = await readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
-          available, { name });
+        const h = await readRecordHeader(name);
         if (!disposed) settleUnit(name, h.hUnit, recordWindow(h));
       } catch {
         // load() says what is wrong with it
       }
     }
+  }
+
+  function readRecordHeader(name) {
+    const e = entryOf[name];
+    const available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
+    return readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
+      available, { name });
   }
 
   // ---- rendering ----------------------------------------------------------------------------
@@ -1191,6 +1213,7 @@ export function createScopeView(container, o) {
   /** Name shown for a trace in its pane's legend: the signal name, else the trace name. */
   function displayName(n) {
     const alias = aliasOf(n).replace(/[\r\n\t]+/g, ' ').trim();
+    if (state.fc[n]?.op === 'eres') return `${n} · ${fcSummary(state.fc[n], t)}${alias ? ` · ${alias}` : ''}`;
     return alias || (isFc(n) ? `${n} · ${fcSummary(state.fc[n], t)}` : n);
   }
 
@@ -1800,17 +1823,24 @@ export function createScopeView(container, o) {
 
   function stripModel() {
     const traces = { ...state.data };
-    const summaries = nameMap(), status = nameMap();
+    const summaries = nameMap(), status = nameMap(), eres = new Set();
     for (const n of Object.keys(state.fc)) {
       traces[n] ??= { vUnit: fcMeta[n]?.vUnit };
       summaries[n] = fcSummary(state.fc[n], t);
       const { error, info } = statusOf(n);
       if (error) status[n] = { level: 'error', text: fcStatusText(error, t) };
       else if (info) status[n] = { level: 'info', text: info };
+      if (state.fc[n].op === 'eres') {
+        eres.add(n);
+        const source = state.fc[n].sources[0];
+        const origin = t('fc.eres-source', { source });
+        const note = status[n];
+        status[n] = { level: note?.level ?? 'info', text: note ? `${origin} ${note.text}` : origin };
+      }
     }
     return buildDescriptorModel({
       names, lss: o.lss, visible: state.visible, traces: withZooms(traces), frames: state.frame,
-      summaries, status: withZooms(status),
+      summaries, status: withZooms(status), eres,
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
       progress: withZooms(state.progress), failed: withZooms(state.failed), windows: state.window,
       sources: Object.fromEntries(Object.entries(state.zoom).map(([z, { source }]) => [z, source])),
@@ -1862,7 +1892,7 @@ export function createScopeView(container, o) {
   }
 
   let lastOp = 'sum';
-  function openFunction({ edit, source, anchor }) {
+  function openFunction({ edit, source, anchor, op = lastOp }) {
     if (editorOpen() && editor.kind === 'function' && editor.anchor === anchor) { editor.focus(); return; }
     const eligible = editorSources(names, { isZoom, defs: state.fc, zooms: state.zoom, edit });
     const def = edit ? state.fc[edit] : null;
@@ -1871,11 +1901,13 @@ export function createScopeView(container, o) {
     const token = {};
     const ctl = createAbort();
     const lang = container.ownerDocument.documentElement.lang;
-    const recipe = def ?? { op: lastOp, sources: [first, second], params: {} };
+    const recipe = def ?? { op, sources: [first, second], params: {} };
     const info = (n) => {
       const root = fcSource(n, state.zoom);
       const meta = isFc(root) ? fcMeta[root] : state.data[root] ? cachedTraceMeta(state.data[root]) : null;
-      return { ...meta, pane: state.paneOf[n] ?? state.paneOf[root] };
+      return { ...meta, hUnit: meta?.hUnit ?? unitOf(root), pane: state.paneOf[n] ?? state.paneOf[root],
+        channel: Object.hasOwn(entryOf, root) && isEresChannel(root),
+        filtered: state.fc[root]?.op === 'eres' || state.data[root]?.header?.header?.PROCESSING_DONE === 1 };
     };
     editor = openFunctionEditor({
       container, anchor: anchor.getBoundingClientRect(), anchorElement: anchor, t, lang,
@@ -1984,6 +2016,8 @@ export function createScopeView(container, o) {
       },
       onNewFunction: () => openFunction({ source: sourceOf(n), anchor: box }),
       onEditFunction: isFc(n) ? () => openFunction({ edit: n, anchor: box }) : undefined,
+      onApplyEres: Object.hasOwn(entryOf, n) && isEresChannel(n) && (unit == null || isSecondsUnit(unit))
+        ? () => openFunction({ source: n, anchor: box, op: 'eres' }) : undefined,
       onClose: () => strip.focus(n),
     });
   }
@@ -2208,8 +2242,13 @@ export function createScopeView(container, o) {
   }
 
   function setVisible(n, on) {
+    const turningOn = on && !state.visible[n];
     state.visible[n] = on;
+    const retrying = turningOn && fcFamily(n) && runs.retryWorker(sourceOf(n));
     if (on) load(n, true);
+    if (retrying) {
+      for (const m of names) if (state.visible[m] && fcFamily(m)) load(m);
+    }
     refreshStrip();
     schedule();
     o.onTraceChange?.(n);
@@ -2682,6 +2721,19 @@ export function createScopeView(container, o) {
     deleteImpact,
     /** Function trace recipes (immutable, in numeric order) and status of their current runs. */
     fcDefs: () => sortFcNames(Object.keys(state.fc)).map((n) => state.fc[n]),
+    async sessionTraceMeta(name) {
+      if (state.data[name]) return cachedTraceMeta(state.data[name]);
+      if (disposed || !Object.hasOwn(entryOf, name)) return null;
+      try {
+        const header = await readRecordHeader(name);
+        const { count, dt, t0, hUnit, vUnit, segmentCount, segments } = header;
+        const sequence = segmentCount > 1 && segments.length > 0;
+        return { count, dt, t0, hUnit, vUnit, segments: sequence
+          ? (segments.length > segmentCount ? segments.slice(0, segmentCount) : segments) : [] };
+      } catch {
+        return null;
+      }
+    },
     fcStatus: statusOf,
     createFc: fc.create,
     editFc: fc.edit,
@@ -2732,7 +2784,17 @@ export function createScopeView(container, o) {
     applyState(patch, { preset = false } = {}) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      const { alias, window: windows, zooms, units, chosenPane: chosen, paneKindsAside: aside, ...rest } = patch;
+      const { alias, window: windows, zooms, fcs, restoreOrder, units,
+        chosenPane: chosen, paneKindsAside: aside, ...rest } = patch;
+      if (fcs) {
+        const functions = dependencyOrder(state.fc, state.zoom).map(({ name }) => name).reverse();
+        const copies = Object.keys(state.zoom).filter((n) => zooms || fcFamily(n));
+        const removed = [...copies, ...functions];
+        detachRemoved(annotations.list(), removed, new Set(removed));
+        for (const n of copies) dropZoom(n);
+        for (const n of functions) dropFc(n);
+        syncNames();
+      }
       const presetGrid = preset && isObject(rest.grid) ? rest.grid : null;
       if (preset) { delete rest.grid; delete rest.paneOf; }   // changeGrid below
       const colors = state.color;
@@ -2781,9 +2843,31 @@ export function createScopeView(container, o) {
         const keep = keepFcSources(state);
         for (const n of Object.keys(state.zoom)) if (!keep.has(n)) dropZoom(n);
         const real = new Set(baseNames.map((n) => n.toLowerCase()));
-        for (const spec of zooms) {
+        for (const spec of fcs ? [] : zooms) {
           if (Object.hasOwn(entryOf, spec?.source) && isZoomName(spec.name) &&
             !real.has(spec.name.toLowerCase()) && !isZoom(spec.name)) addZoom(spec);
+        }
+        syncNames();
+      }
+      if (fcs) {
+        const functions = new Map(fcs.map((def) => [def.name, def]));
+        const copies = new Map((zooms ?? []).map((z) => [z.name, z]));
+        const panes = state.grid.rows * state.grid.cols;
+        let firstTime = Array.from({ length: panes }, (_, p) => p).find((p) => isTimePane(state.paneKind, p));
+        for (const n of restoreOrder) {
+          if (functions.has(n)) {
+            const def = functions.get(n);
+            const source = fcSource(def.sources[0], state.zoom);
+            const p = Math.max(0, Math.min(panes - 1, def.pane ?? state.paneOf[source] ?? 0));
+            if (firstTime === undefined) {
+              state.paneKind[p] = { kind: 'yt' };
+              firstTime = p;
+            }
+            addFc(freezeRecipe(def), { ...def, pane: isTimePane(state.paneKind, p) ? p : firstTime });
+          } else {
+            const spec = copies.get(n);
+            addZoom({ ...spec, source: fcSource(spec.source, state.zoom) });
+          }
         }
         syncNames();
       }
@@ -2869,6 +2953,7 @@ export function createScopeView(container, o) {
      */
     refresh() {
       closeEditor();
+      announcements.refresh();
       if (glLost) lostNote.textContent = t('scope.contextLost');
       refreshStrip();
       layer.render();
@@ -2887,6 +2972,7 @@ export function createScopeView(container, o) {
       glCanvas.removeEventListener('webglcontextrestored', contextRestored);
       fc.cancel();
       runs.dispose();
+      computeClient.dispose();
       store.dispose();
       xyz.dispose();
       if (!glLost) renderer.dispose();
