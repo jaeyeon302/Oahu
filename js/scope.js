@@ -36,8 +36,11 @@ import {
 } from './trace-editor.js';
 import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow, fontLoadWatcher } from './textbox.js';
 import {
-  buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, stripHeight,
+  buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, plainSignalName, stripHeight,
 } from './descriptors.js';
+import { measureDefs, profileForModel } from './lss-defs.js';
+import { createRunner } from './compute-jobs.js';
+import { createMeasureTable, measureSource, traceReader } from './measure-table.js';
 import {
   isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane, legendRoom,
   axisCandidates, changedPaneKinds,
@@ -163,6 +166,7 @@ export function createScopeView(container, o) {
   container.classList.add('scope');
   container.innerHTML = `
     <div class="scope-stage"><canvas class="scope-gl"></canvas><canvas class="scope-overlay"></canvas><div class="scope-legends"></div></div>
+    <div class="scope-measure" hidden></div>
     <div class="scope-strip"></div>`;
   const stage = container.querySelector('.scope-stage');
   const glCanvas = container.querySelector('.scope-gl');
@@ -906,8 +910,26 @@ export function createScopeView(container, o) {
     }
   }
 
+  // Measure table (js/measure-table.js): TRC headers of the traces it measures, read without loading
+  // their samples (#49): name -> parsed header, a promise while it is read, or null (unreadable).
+  const headers = nameMap();
+  function measureHeader(name) {
+    if (state.data[name]) return state.data[name].header;
+    if (!Object.hasOwn(entryOf, name)) return null;
+    if (!Object.hasOwn(headers, name)) {
+      const e = entryOf[name], available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
+      headers[name] = readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)), available, { name })
+        .then((h) => { headers[name] = h; if (!disposed) { settleUnit(name, h.hUnit, recordWindow(h)); schedule(); } },
+          () => { headers[name] = null; if (!disposed) schedule(); });
+    }
+    const h = headers[name];
+    return typeof h?.then === 'function' ? undefined : h;
+  }
+
   // ---- rendering ----------------------------------------------------------------------------
   let pending = false;
+  // A wheel turn or pan this frame: the measure table waits for 180 ms of quiet.
+  let measureContinuous = false;
   function schedule() {
     if (!pending) { pending = true; requestAnimationFrame(() => render()); }
   }
@@ -923,6 +945,9 @@ export function createScopeView(container, o) {
     // The strip follows view changes (wheel, pan), loading progress and rescaling: at most once
     // per frame, as every change schedules this render.
     refreshStrip();
+    // Every window, unit, Zc, undo, session, load and header change ends in a frame: the table
+    // compares its range keys here (not in the PNG pass), before the canvas takes its new size.
+    if (pixelRatio === undefined) { measures.sync({ continuous: measureContinuous }); measureContinuous = false; }
     renderer.resize(pixelRatio);
     if (overlay.width !== glCanvas.width || overlay.height !== glCanvas.height) {
       overlay.width = glCanvas.width;
@@ -2029,6 +2054,7 @@ export function createScopeView(container, o) {
    * windows); maxSpan: how wide it may be zoomed out to (timeLimit, spanLimit). Not undoable.
    */
   function changeWindows(targets, change) {
+    measureContinuous = true;
     const time = timeLimit();
     if (targets.global && state.view) state.view = change(state.view, time);
     for (const n of targets.own) if (hasOwnWindow(n)) state.window[n] = change(state.window[n], spanLimit(n, time));
@@ -2173,6 +2199,7 @@ export function createScopeView(container, o) {
       return;
     }
     const fraction = -(e.clientX - drag.x) / drag.w;
+    measureContinuous = true;
     if (drag.view) state.view = panWindow(drag.view, fraction);
     for (const [n, w] of Object.entries(drag.own)) if (hasOwnWindow(n)) state.window[n] = panWindow(w, fraction);
     schedule();
@@ -2318,6 +2345,26 @@ export function createScopeView(container, o) {
   glCanvas.addEventListener('webglcontextlost', contextLost);
   glCanvas.addEventListener('webglcontextrestored', contextRestored);
 
+  // Measure table (js/measure-table.js): the Setup.lss P slots over each source's window, laid out as
+  // on the scope. Computed only while shown, from headers and blocks read for it (never a TraceStore
+  // load), one job per range.
+  const measures = createMeasureTable(container.querySelector('.scope-measure'), {
+    t, defs: measureDefs(o.lss), profile: profileForModel(o.lss),
+    runner: createRunner({ concurrency: 1, readSource: (src, { job }) => {
+      const h = measureHeader(src);
+      return h ? measureSource(h, job.spec.window, traceReader(h, { data: state.data[src], source: o.doc.source, entry: entryOf[src] })) : null;
+    } }),
+    context: {
+      names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: () => 0,
+      failed: (src) => Boolean(state.failed[src]),
+      // The header names the source as the scope does: its signal name, else the trace name.
+      sourceName: (n) => plainSignalName(aliasOf(n)).replace(/\s+/g, ' ').trim() || n,
+      // Readout resolution follows the trace's V/div as the strip shows it (the frame, else Setup.lss).
+      perDivOf: (n) => { const p = (state.frame[n] ?? iv.channelFrame[n])?.perDiv; return p > 0 && Number.isFinite(p) ? p : null; },
+    },
+    onLayout: () => schedule(),
+  });
+
   refreshStrip();
   schedule();
   for (const n of names) if (state.visible[n]) load(n);
@@ -2412,6 +2459,8 @@ export function createScopeView(container, o) {
     history,
     /** Time window trace n is drawn with (its own, else the global view; a copy), or null. */
     windowOf: (n) => { const w = windowOf(n); return w ? { ...w } : null; },
+    /** Measure table: available (Setup.lss has P slots), shown(), toggle(on?) (not undoable, not saved). */
+    measure: { available: measures.available, shown: () => measures.shown(), toggle: (on) => measures.toggle(on) },
     /** Time window of pane p (its first visible trace's), or null. */
     paneView: (p) => { const w = paneView(p); return w ? { ...w } : null; },
     /** Setup.lss own windows by notebook trace name (lssTraceWindows), given in load(). A copy. */
@@ -2634,6 +2683,7 @@ export function createScopeView(container, o) {
       stopPixelRatio();
       glCanvas.removeEventListener('webglcontextlost', contextLost);
       glCanvas.removeEventListener('webglcontextrestored', contextRestored);
+      measures.dispose();
       store.dispose();
       xyz.dispose();
       if (!glLost) renderer.dispose();

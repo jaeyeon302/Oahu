@@ -52,6 +52,7 @@ import './float-trace.test.js';
 import './float-plot.test.js';
 import './float-render.test.js';
 import './fc-trace.test.js';
+import './measure-table.test.js';
 import './fc-storage.test.js';
 
 const inBrowser = typeof window !== 'undefined';

@@ -21,17 +21,19 @@
 .scope-layout select:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 /* Display ▾ (js/main.js): looks like the Layout list beside it; its popover is placed in .scope-display. */
 .scope-display { position: relative; }
-.scope-display-button {
+.scope-display-button, .scope-measure-button {
   display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; padding: 4px 8px;
   border: 1px solid #8a8a8a; border-radius: 0; background: #fff; color: #212121; cursor: pointer;
 }
-.scope-display-button[aria-expanded="true"] { background: #212121; border-color: #212121; color: #fff; }
-.scope-display-button:disabled { color: #a0a0a0; border-color: #d5d5d5; cursor: default; }
-.scope-display-button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+.scope-display-button[aria-expanded="true"], .scope-measure-button[aria-pressed="true"] { background: #212121; border-color: #212121; color: #fff; }
+.scope-display-button:disabled, .scope-measure-button:disabled { color: #a0a0a0; border-color: #d5d5d5; cursor: default; }
+.scope-display-button:focus-visible, .scope-measure-button:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
 /* Notebook facts at the very bottom, about 7.5 pt. */
 .nb-footer { margin: 8px 0 0; font-size: 10px; line-height: 1.4; color: #707070; font-variant-numeric: tabular-nums; }
 /* Two classes so this wins over `.scope { height: 100% }` below (the view adds .scope to the root). */
 .panel-scope .scope-root { height: max(480px, calc(100vh - 220px)); border: 1px solid #e6e6e6; }
+/* With the measure table shown, the view grows rather than cut the table below the panes' 240 px. */
+.panel-scope .scope-root:has(> .scope-measure:not([hidden])) { height: auto; min-height: max(480px, calc(100vh - 220px)); }
 .scope { display: flex; flex-direction: column; min-height: 0; height: 100%; background: #fff; }
 .scope-stage { position: relative; flex: 1 1 auto; min-height: 240px; }
 .scope-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -43,6 +45,36 @@
 .scope { position: relative; } /* the trace editor popover is positioned inside the view */
 /* Descriptor strip (js/descriptors.js styles the boxes); it scrolls sideways when they overflow. */
 .scope-strip { flex: 0 0 auto; min-width: 0; border-top: 1px solid #e6e6e6; background: #fff; }
+
+/* Measure table (js/measure-table.js), laid out as on the scope (HDO p. 53, WS p. 61): under the
+   panes, above the strip, in the strip's font (descriptors.js G, FAMILY); labels on the left, one
+   right-aligned column per P slot sharing the width. Columns never overlap: a long header ends in
+   an ellipsis (its title has it all); below the values' width the block scrolls sideways. */
+.scope-measure { position: relative; flex: 0 1 auto; min-height: 0; max-height: min(40%, 17rem); overflow: auto;
+  border-top: 1px solid #e6e6e6; background: #fff; color: #000; }
+.scope-measure:focus-visible { outline: 2px solid #ff0000; outline-offset: -2px; }
+.measure-table { --measure-label: 5.2em; --measure-col: max(4.5em, calc(var(--measure-floor, 0px) + 13px));
+  table-layout: fixed; width: max(100%, calc(var(--measure-label) + var(--measure-cols, 1) * var(--measure-col)));
+  border-collapse: collapse; font: 15px/18px "Pretendard Variable", "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums; }
+.measure-table .measure-label-col { width: var(--measure-label); }
+.measure-table th, .measure-table td { padding: 1px 6px; border: 0; font-weight: 400; text-align: right;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.measure-table thead th { position: sticky; top: 0; background: #fff; }
+.measure-table th[scope="row"], .measure-table .measure-corner { position: sticky; left: 0; z-index: 1; text-align: left; background: #fff; }
+.measure-table thead .measure-corner { z-index: 2; font-weight: 700; }
+.measure-table td.is-stale { color: var(--chrome-muted); transition: color 0s 250ms; } /* only for a wait past 250 ms */
+.measure-probe { position: absolute; top: 0; left: 0; width: max-content; height: 0; overflow: hidden; visibility: hidden;
+  font: 15px/18px "Pretendard Variable", "Helvetica Neue", Arial, sans-serif; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.measure-probe span { display: block; width: max-content; }
+.measure-icon { display: inline-block; width: 12px; height: 12px; vertical-align: -1px; }
+.measure-icon svg { display: block; width: 12px; height: 12px; }
+.measure-icon.is-busy svg { opacity: 0; animation: measure-appear 0s 250ms forwards; }
+@keyframes measure-appear { to { opacity: 1; } }
+.measure-icon:focus-visible { outline: 2px solid #ff0000; outline-offset: 1px; }
+.scope-measure-note { position: sticky; left: 0; margin: 0; padding: 0 6px 3px; font-size: 12px; line-height: 16px; }
+.scope-measure-tip { position: fixed; z-index: 30; max-width: 24em; margin: 0; padding: 2px 6px; background: #fff;
+  color: #212121; border: 1px solid #212121; font-size: 12px; line-height: 16px; pointer-events: none; }
 
 /* Trace editor popover (js/trace-editor.js). Never taller than the window (popoverPlacement keeps
    it 4 px inside): a long one scrolls, so Cancel / Apply stay reachable. */

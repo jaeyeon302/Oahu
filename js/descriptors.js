@@ -149,6 +149,24 @@ export function formatSI(value, unit = '', { digits = 3, trim = false } = {}) {
   return withUnit((value < 0 ? '-' : '') + text, prefix, unit);
 }
 
+/**
+ * A value at a fixed resolution 10^p, as the scope's measure table shows it: rounded to whole steps
+ * and written with that many decimals in the SI prefix of the rounded value.
+ * (-0.06421, 'V', -3) -> "-64 mV"; (2.46812, 'V', -3) -> "2.468 V"; (0, 'V', -4) -> "0.0 mV".
+ * @returns {string}  "—" when value is not a finite number or p not an integer.
+ */
+export function formatStep(value, unit, p) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(p)) return MISSING;
+  const n = Math.round(Math.abs(value) * 10 ** -p); // whole steps: no float artefacts in the text
+  const digits = String(n).length;
+  if (digits > 7) return formatSI(value, unit, { digits: 4 }); // far off the screen scale
+  const e = Math.min(4, Math.max(-5, n === 0 ? Math.ceil(p / 3) : Math.floor((digits - 1 + p) / 3)));
+  const decimals = Math.max(0, 3 * e - p);
+  const s = String(n * 10 ** Math.max(0, p - 3 * e)).padStart(decimals + 1, '0');
+  const text = decimals ? `${s.slice(0, -decimals)}.${s.slice(-decimals)}` : s;
+  return withUnit((value < 0 && n > 0 ? '-' : '') + text, PREFIXES[e + PREFIX_ZERO], unit);
+}
+
 function withUnit(number, prefix, unit) {
   return prefix || unit ? `${number}${UNIT_SPACE}${prefix}${unit}` : number;
 }
@@ -509,6 +527,7 @@ export function mathText(tex) {
 
 /** A signal name for accessible names and tooltips: its $..$ formulas as plain text (mathText). */
 const plain = (alias) => parseMath(String(alias)).map((s) => (s.type === 'text' ? s.value : mathText(s.value))).join('').trim();
+export { plain as plainSignalName };
 
 // ---------------------------------------------------------------------------------------------
 // Math (browser only): $..$ in names, typeset once per formula by textbox.js (shared cache)

@@ -59,7 +59,7 @@ export const MEASURE_ENGINES = Object.freeze({
   // HDO4000 operator's manual pp. 51 and 52.
   maximum: manual('max'),
   minimum: manual('min'),
-  none: manual(null),
+  none: empty,
   npoints: manual('numPoints'),
   'num points': manual('numPoints'),
   'std dev': manual('sdev'),

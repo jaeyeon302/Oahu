@@ -112,8 +112,9 @@ test('LSS definitions: HalfPeriod maps and Null stays distinguishable from unkno
     'Measure.P2.ParamEngine = "HalfPeriod" : Measure.P2.Source1 = "C8"',
     'Measure.P3.ParamEngine = "Null" : Measure.P3.View = True : Measure.P3.Source1 = "C1"',
     'Measure.P4.ParamEngine = "InventedEngine"',
+    'Measure.P5.ParamEngine = "None"',
   ]);
-  const [period, empty, unknown] = measureDefs(lss).slots;
+  const [period, empty, unknown, none] = measureDefs(lss).slots;
   assert.equal(period.param, 'halfPeriod');
   assert.equal(period.confidence, 'guess');
   assert.equal(period.engineConfidence, 'manual');
@@ -123,6 +124,9 @@ test('LSS definitions: HalfPeriod maps and Null stays distinguishable from unkno
   assert.equal(unknown.empty, undefined);
   assert.equal(unknown.param, null);
   assert.equal(unknown.confidence, 'guess');
+  // HDO "None" is a cleared slot, like Null (PLAN §4.1).
+  assert.equal(none.empty, true);
+  assert.equal(none.param, null);
 });
 
 test('LSS definitions: MathMode activates only the chosen stages and groups named settings', () => {
