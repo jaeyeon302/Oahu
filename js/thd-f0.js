@@ -756,7 +756,7 @@ export async function* f0Job(read, plan, { signal, chunk = Math.max(1, plan.leng
   }
 
   const detector = detectorSteps(plan);
-  if (!plan.blocks.length) return runSteps(detector.result(), signal, pause);
+  if (!plan.blocks.length) return await runSteps(detector.result(), signal, pause);
   for (const block of plan.blocks) yield* readRange(block, detector, 'f0-blocks');
   checkAborted(signal);
   const coarse = await runSteps(detector.result(), signal, pause);
@@ -764,7 +764,7 @@ export async function* f0Job(read, plan, { signal, chunk = Math.max(1, plan.leng
 
   const whole = wholeSteps(plan, coarse);
   yield* readRange(plan.whole, whole, 'f0-whole');
-  return runSteps(whole.result(), signal, pause);
+  return await runSteps(whole.result(), signal, pause);
 }
 
 export function detectF0(samples, dt, options) {
