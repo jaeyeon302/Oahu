@@ -101,9 +101,9 @@ test('Fc summaries and filename tags cover every operator', () => {
     fftAverage: ['FFT Average C1 · Rectangular · Power Spectrum', 'FFTAverage-Rectangular-Power'],
     fir: ['FIR C1', 'FIR'], iir: ['IIR C1', 'IIR'], eres: ['ERes +0.5 bit (approx.)', 'ERes-0p5bit'],
     zoom: ['Zoom C1', 'Zoom'], deskew: ['Deskew C1', 'Deskew'], segment: ['Segment C1', 'Segment'],
-    sparse: ['Sparse C1', 'Sparse'], interpolate: ['Interpolate C1', 'Interpolate'], sinx: ['Sin(x)/x C1', 'Sinx'],
+    sparse: ['Sparse C1', 'Sparse'], interpolate: ['Interpolate C1 · Linear ×2', 'Interpolate-Linear-x2'], sinx: ['Sin(x)/x C1', 'Sinx'],
     histogram: ['Histogram C1', 'Histogram'], trend: ['Trend C1', 'Trend'], track: ['Track C1', 'Track'],
-    correlate: ['Correlate C1, C2', 'Correlate'], phaseShift: ['Phase Shift C1, C2', 'PhaseShift'], spack: ['SPACK C1', 'SPACK'],
+    correlate: ['Correlate C1, C2', 'Correlate'], phaseShift: ['Phase Shift C1, C2 · 0°', 'PhaseShift-0deg'], spack: ['SPACK C1', 'SPACK'],
   };
   assert.deepEqual(Object.keys(examples), Object.keys(FC_OPERATORS));
   for (const [id, [summary, title]] of Object.entries(examples)) {

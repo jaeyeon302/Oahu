@@ -434,60 +434,142 @@ export function sparseChunk(trace, factor, phase = 0) {
   return { values, dt, hUnit: ax.hUnit, t0: count ? ax.time(start) : null };
 }
 
-function quadraticAt(samples, j, f) {
-  if (samples.length < 3) return linear(samples[j], samples[j + 1], f);
+function quadraticAt(samples, offset, length, j, f) {
+  if (length < 3) return linear(samples[j - offset], samples[j + 1 - offset], f);
   const center = Math.max(1, j);
   const u = j + f - center;
-  const a = samples[center - 1];
-  const b = samples[center];
-  const c = samples[center + 1];
+  const a = samples[center - 1 - offset];
+  const b = samples[center - offset];
+  const c = samples[center + 1 - offset];
   return finiteOrGap(a * (u - 1) * u / 2 + b * (1 - u * u) + c * (u + 1) * u / 2);
 }
+
+export const SINC_KAISER_BETA = 8.4;
+const SINC_RADIUS = 8;
+const SINC_TAPS = 2 * SINC_RADIUS;
+const sincWeightCache = new Map();
 
 function sinc(x) {
   return x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
 }
 
-function sincAt(samples, j, f) {
-  const lobes = 8;
+function besselI0(x) {
+  const squaredHalf = (x / 2) ** 2;
+  let sum = 1;
+  let term = 1;
+  for (let k = 1; ; k++) {
+    term *= squaredHalf / (k * k);
+    sum += term;
+    if (term < 1e-17 * sum) return sum;
+  }
+}
+
+function sincWeights(factor) {
+  const cached = sincWeightCache.get(factor);
+  if (cached) return cached;
+  const weights = new Float64Array((factor - 1) * SINC_TAPS);
+  const normalization = besselI0(SINC_KAISER_BETA);
+  for (let m = 1; m < factor; m++) {
+    const f = m / factor;
+    for (let tap = 0; tap < SINC_TAPS; tap++) {
+      const u = f - (tap - SINC_RADIUS + 1);
+      const window = besselI0(SINC_KAISER_BETA * Math.sqrt(1 - (u / SINC_RADIUS) ** 2));
+      weights[(m - 1) * SINC_TAPS + tap] = sinc(u) * window / normalization;
+    }
+  }
+  if (factor <= 100) sincWeightCache.set(factor, weights);
+  return weights;
+}
+
+function sincAt(samples, offset, length, j, m, weights) {
+  const left = j - SINC_RADIUS + 1;
+  const right = Math.min(length - 1, j + SINC_RADIUS);
+  const row = (m - 1) * SINC_TAPS;
   let sum = 0;
   let weight = 0;
-  for (let k = Math.max(0, j - lobes + 1); k <= Math.min(samples.length - 1, j + lobes); k++) {
-    const u = j + f - k;
-    const w = sinc(u) * sinc(u / lobes);
-    sum += w * samples[k];
+  for (let k = Math.max(0, left); k <= right; k++) {
+    const w = weights[row + k - left];
+    sum += w * samples[k - offset];
     weight += w;
   }
   return finiteOrGap(sum / weight);
 }
 
-/** Upsample on the source grid. Bounds index the enlarged grid relative to this input buffer.
- * For a tiled read supply the method's halo and request only the interior output indices.
- */
-export function interpolateChunk(trace, { method = 'linear', factor = method === 'sinx' ? 10 : 2,
+export function interpolationHalo(method) {
+  switch (method) {
+    case 'linear': return { before: 0, after: 1 };
+    case 'quadratic': return { before: 1, after: 2 };
+    case 'sinc':
+    case 'sinx': return { before: SINC_RADIUS - 1, after: SINC_RADIUS };
+    default: throw new RangeError('invalid interpolation settings');
+  }
+}
+
+function interpolationBounds(length, { method = 'linear', factor = method === 'sinx' ? 10 : 2,
   first = 0, end } = {}) {
-  const ax = axis(trace);
-  if (!['linear', 'quadratic', 'sinc', 'sinx'].includes(method) || !unsignedInteger(factor) || !factor ||
-      (method === 'sinx' && factor !== 10)) throw new RangeError('invalid interpolation settings');
-  const total = ax.n ? (ax.n - 1) * factor + 1 : 0;
+  const halo = interpolationHalo(method);
+  if (!unsignedInteger(factor) || !factor || (method === 'sinx' && factor !== 10)) {
+    throw new RangeError('invalid interpolation settings');
+  }
+  if (!unsignedInteger(length)) throw new RangeError('invalid interpolation range');
+  const total = length ? (length - 1) * factor + 1 : 0;
   const stop = end ?? total;
   if (!unsignedInteger(total) || !unsignedInteger(first) || !unsignedInteger(stop) ||
       stop < first || stop > total) {
     throw new RangeError('invalid interpolation range');
   }
+  return { method, factor, first, end: stop, halo };
+}
+
+function inputRange(length, { factor, first, end, halo: { before, after } }) {
+  if (first === end) return { first: 0, end: 0 };
+  return {
+    first: Math.max(0, Math.floor(first / factor) - before),
+    end: Math.min(length, Math.floor((end - 1) / factor) + after + 1),
+  };
+}
+
+/** Segment-relative source indices needed for a half-open range on the enlarged grid. */
+export function interpolationInputRange(length, options) {
+  return inputRange(length, interpolationBounds(length, options));
+}
+
+function interpolateValues(samples, offset, length, { method, factor, first, end }) {
+  const values = new Float64Array(end - first);
+  let weights;
+  for (let i = first; i < end; i++) {
+    const j = Math.floor(i / factor);
+    const m = i % factor;
+    let value;
+    if (m === 0) value = samples[j - offset];
+    else if (method === 'linear') value = linear(samples[j - offset], samples[j + 1 - offset], m / factor);
+    else if (method === 'quadratic') value = quadraticAt(samples, offset, length, j, m / factor);
+    else value = sincAt(samples, offset, length, j, m, weights ??= sincWeights(factor));
+    values[i - first] = value;
+  }
+  return values;
+}
+
+/** Upsample a segment range using a window starting at segment-relative offset. */
+export function interpolateBlock({ samples, offset, length }, options) {
+  const bounds = interpolationBounds(length, options);
+  const required = inputRange(length, bounds);
+  const windowLength = samples?.length;
+  if (!unsignedInteger(offset) || !unsignedInteger(windowLength) || offset + windowLength > length ||
+      (bounds.first !== bounds.end && (offset > required.first || offset + windowLength < required.end))) {
+    throw new RangeError('invalid interpolation input window');
+  }
+  return interpolateValues(samples, offset, length, bounds);
+}
+
+/** Upsample on the source grid. Bounds index the enlarged grid relative to this input buffer. */
+export function interpolateChunk(trace, options = {}) {
+  const ax = axis(trace);
+  const bounds = interpolationBounds(ax.n, options);
+  const { factor, first } = bounds;
   const dt = ax.dt / factor;
   checkStep(dt);
-  const values = new Float64Array(stop - first);
-  for (let i = first; i < stop; i++) {
-    const j = Math.floor(i / factor);
-    const f = (i % factor) / factor;
-    let value;
-    if (f === 0) value = ax.samples[j];
-    else if (method === 'linear') value = linear(ax.samples[j], ax.samples[j + 1], f);
-    else if (method === 'quadratic') value = quadraticAt(ax.samples, j, f);
-    else value = sincAt(ax.samples, j, f);
-    values[i - first] = finiteOrGap(value);
-  }
+  const values = interpolateValues(ax.samples, 0, ax.n, bounds);
   return { values, dt, hUnit: ax.hUnit, t0: values.length ? ax.time(0) + first * dt : null };
 }
 
@@ -510,10 +592,22 @@ function checkComplex(re, im) {
   if (re.length !== im.length) throw new RangeError('complex array lengths differ');
 }
 
+const negateOrGap = (v) => finiteOrGap(-v);
+
 export function phaseShift(re, im, degrees) {
   checkComplex(re, im);
   if (!Number.isFinite(degrees)) throw new RangeError('invalid phase');
-  const angle = (degrees % 360) * Math.PI / 180;
+  const remainder = degrees % 360;
+  switch (remainder) {
+    case 0: return { real: Float64Array.from(re, finiteOrGap), imaginary: Float64Array.from(im, finiteOrGap) };
+    case 90:
+    case -270: return { real: Float64Array.from(im, negateOrGap), imaginary: Float64Array.from(re, finiteOrGap) };
+    case 180:
+    case -180: return { real: Float64Array.from(re, negateOrGap), imaginary: Float64Array.from(im, negateOrGap) };
+    case 270:
+    case -90: return { real: Float64Array.from(im, finiteOrGap), imaginary: Float64Array.from(re, negateOrGap) };
+  }
+  const angle = remainder * Math.PI / 180;
   const c = Math.cos(angle);
   const s = Math.sin(angle);
   const real = new Float64Array(re.length);
@@ -523,6 +617,17 @@ export function phaseShift(re, im, degrees) {
     imaginary[i] = finiteOrGap(re[i] * s + im[i] * c);
   }
   return { real, imaginary };
+}
+
+/** Positive seconds put the same samples later on a seconds axis. */
+export function phaseDelaySeconds(degrees, hertz) {
+  if (!Number.isFinite(degrees) || !Number.isFinite(hertz) || !(hertz > 0)) {
+    throw new RangeError('invalid phase or frequency');
+  }
+  const denominator = 360 * hertz;
+  const seconds = Number.isFinite(denominator) ? degrees / denominator : (degrees / hertz) / 360;
+  if (!Number.isFinite(seconds)) throw new RangeError('invalid phase delay');
+  return seconds;
 }
 
 export function complexMagnitude(re, im) {
