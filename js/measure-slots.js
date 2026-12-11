@@ -191,11 +191,11 @@ export function entryOf(s) {
   if (s.kind === 'empty') return { slot: s.slot, empty: true };
   // Imported engines outside this version's parameter set round-trip by engine text.
   const out = { slot: s.slot, param: validParam(s.param) ? s.param : null };
-  if (s.kind === 'calc') return { ...out, ...(s.hidden && { hidden: true }), calc: s.calc };
+  if (s.hidden) out.hidden = true;
+  if (s.kind === 'calc') return { ...out, calc: s.calc };
   if (s.source != null) out.source = s.source;
   if (s.source2 != null) out.source2 = s.source2;
   if (s.engine != null) out.engine = s.engine;
-  if (s.hidden) out.hidden = true;
   if (s.kind === 'other' && s.sources.length) out.sources = s.sources;
   if (s.kind === 'pair') {
     if (s.levels) out.levels = s.levels;
