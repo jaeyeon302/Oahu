@@ -294,6 +294,25 @@ export function anchorWindow(pane, name) {
 }
 
 /**
+ * Whether time pane `pane` shows the window a time anchor that follows trace `name` (null: the
+ * timebase) is placed with (anchorWindow), so the wheel there moves it with the waveforms: a pane
+ * that shows no trace shows either; else trace `name`'s own window when the pane shows that trace
+ * (or follows it), or the timebase window when it shows a trace that follows the timebase (none in
+ * pane.windows; pane.follows null, as the host works it out from all the traces the pane shows).
+ * A name whose trace has no own window (any more, or no such trace) follows the timebase. A pane
+ * without windows in its PaneInfo shows the timebase.
+ * @param {PaneInfo} pane
+ * @param {string|null} name
+ */
+export function showsWindow(pane, name) {
+  const shown = Object.keys(pane?.traces ?? {});
+  const hasOwn = trace => isWindow(own(pane?.windows, trace));
+  if (!shown.length) return true;
+  if (typeof name === 'string' && hasOwn(name)) return shown.includes(name) || pane.follows === name;
+  return pane.follows === null || shown.some(trace => !hasOwn(trace));
+}
+
+/**
  * The window a point placed now in `pane` (not on a waveform) follows, as a time anchor's `window`:
  * the trace pane.follows names, when that trace has an own window in pane.windows (the host names
  * one only when every trace the pane shows has an own window), else null: the timebase.
@@ -325,8 +344,10 @@ export function anchorToPoint(anchor, pane) {
     return { x: rect.x + anchor.x * rect.w, y: rect.y + anchor.y * rect.h };
   }
   if (anchor.space === 'time') {
-    // XY and 3D panes have no time axis: not drawn there (like a data anchor's hidden trace).
-    if (!hasTimeAxis(pane)) return null;
+    // XY and 3D panes have no time axis: not drawn there (like a data anchor's hidden trace); nor
+    // in a time pane whose traces are on another window (a trace moved in from another pane: an
+    // FFT's Hz where the point was placed on the timebase), which the wheel there would not move.
+    if (!hasTimeAxis(pane) || !showsWindow(pane, anchor.window)) return null;
     const view = anchorWindow(pane, anchor.window);
     if (!isWindow(view)) return null;
     return {
@@ -573,9 +594,11 @@ export function annotationTraces(items) {
 /**
  * An item as drawn after the traces it points at moved to other panes (a layout change, a trace
  * box dragged, a session or preset): each data anchor goes to the pane that now shows its trace,
- * and the item's pane and time anchors in the pane it left go along (a time anchor keeps the window
- * it follows), so the item keeps pointing at the same place on the waveform. Anchors on a trace
- * shown in their own pane, or nowhere (off), stay.
+ * and so does each time anchor that follows a trace's window (it stays on that trace's axis, an
+ * FFT's Hz, as the wheel on that pane moves it); the item's other pane and time anchors in the pane
+ * it left go along (a time anchor keeps the window it follows), so the item keeps pointing at the
+ * same place on the waveform. Anchors on a trace shown in their own pane stay, and so do data
+ * anchors on a trace shown nowhere (off).
  * Scope labels have their own rule (the layer's placeLabel). Returns `item` itself when nothing
  * moves; the stored item is not changed.
  * @param {Object} item
@@ -584,21 +607,31 @@ export function annotationTraces(items) {
  */
 export function followTraces(item, panes) {
   const keys = ['at', 'from', 'to'].filter(key => isObject(item?.[key]));
+  // The trace an anchor stays with: a data anchor's, or the one whose window a time anchor follows.
+  const traceOf = anchor => (anchor.space === 'data' ? anchor.trace
+    : anchor.space === 'time' && isString(anchor.window) ? anchor.window : null);
   const moved = new Map(); // pane left -> pane that shows the trace now
+  const placed = new Set(); // keys whose trace places them
   const out = { ...item };
   for (const key of keys) {
     const anchor = item[key];
-    if (anchor.space !== 'data' || own(panes.get(anchor.pane)?.traces, anchor.trace)) continue;
-    const home = [...panes.values()].find(pane => own(pane.traces, anchor.trace));
-    if (!home) continue;
+    const trace = traceOf(anchor);
+    if (trace === null) continue;
+    if (own(panes.get(anchor.pane)?.traces, trace)) { placed.add(key); continue; }
+    const home = [...panes.values()].find(pane => own(pane.traces, trace));
+    if (!home) {
+      if (anchor.space === 'data') placed.add(key);
+      continue;
+    }
     const index = home.index ?? 0;
     out[key] = { ...anchor, pane: index };
+    placed.add(key);
     if (!moved.has(anchor.pane)) moved.set(anchor.pane, index);
   }
   if (!moved.size) return item;
   for (const key of keys) {
     const anchor = item[key];
-    if ((anchor.space === 'pane' || anchor.space === 'time') && moved.has(anchor.pane)) {
+    if (!placed.has(key) && (anchor.space === 'pane' || anchor.space === 'time') && moved.has(anchor.pane)) {
       out[key] = { ...anchor, pane: moved.get(anchor.pane) };
     }
   }
@@ -612,17 +645,25 @@ export function followTraces(item, panes) {
  * this notebook's scope labels of the traces in `keepFor` that the session has no label for (the
  * banner says only traces with the same names are restored). A kept label whose id the session
  * also uses gets a new one (no id: the list assigns it). A time anchor that follows the window of a
- * trace this file does not have stays: it follows the timebase (anchorWindow).
+ * trace this file does not have stays: it follows the timebase (anchorWindow). Items with a point
+ * the file would draw in another horizontal unit than it was placed in (`unitMoved`, zoom.js: on
+ * or following a trace that is in Hz here and was in seconds there, or the reverse; following the
+ * window of a trace in Hz that this file lacks) go too, for the same reason: their times would land
+ * far outside every pane.
  * @param {Object[]} current           annotations.list() of the open notebook
  * @param {Object[]} incoming          the session's items, normalised (createAnnotations().load)
  * @param {Iterable<string>} traces    the file's traces after the session is applied
  * @param {Iterable<string>} [keepFor] traces whose current labels may stay (default: traces)
+ * @param {(name:string) => boolean} [unitMoved]  points on or following trace `name` were placed in
+ *        another unit (default: none)
  * @returns {Object[]}
  */
-export function mergeSessionAnnotations(current, incoming, traces, keepFor = traces) {
+export function mergeSessionAnnotations(current, incoming, traces, keepFor = traces, unitMoved = () => false) {
   const names = new Set(traces);
   const keep = new Set(keepFor);
-  const onFile = anchor => !isObject(anchor) || anchor.space !== 'data' || names.has(anchor.trace);
+  const onFile = anchor => !isObject(anchor) ||
+    (anchor.space === 'data' ? names.has(anchor.trace) && !unitMoved(anchor.trace)
+      : anchor.space !== 'time' || !isString(anchor.window) || !unitMoved(anchor.window));
   const items = incoming.filter(item => (item.kind === 'scopelabel' ? names.has(item.trace)
     : ['at', 'from', 'to'].every(key => onFile(item[key]))));
   const covered = new Set(items.filter(item => item.kind === 'scopelabel').map(item => item.trace));

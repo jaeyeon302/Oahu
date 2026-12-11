@@ -28,7 +28,7 @@
 import { xyPairs } from './align.js';
 import { drawXY, xyCaption, firstSegmentNote, horizontalAxisName } from './xyview.js';
 import { formatPerDiv } from './view.js';
-import { horizontalUnit, sameAxis } from './zoom.js';
+import { axisNames, horizontalUnit, sameAxis } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
 import {
   fillAxes,
@@ -56,6 +56,7 @@ const MUTED = '#707070';
  * @param {(n:string) => (string|undefined)} [o.unitOf]  horizontal unit of a trace's samples
  *        (TRC HORUNIT; undefined while unknown): the legend's time/div is in it
  * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
+ * @param {(n:string) => boolean} [o.isZoom]    a zoom trace (two traces with one signal name: zoom.js axisNames)
  * @param {(n:string) => void} o.load           start loading a trace (no-op when loading/loaded)
  * @param {() => string[]} o.names              every trace name
  * @param {(key:string, vars?:Object) => string} o.t
@@ -138,9 +139,11 @@ export function createXYPanes(o) {
     const fx = state.frame[x], fy = state.frame[y];
     if (fx && fy) {
       const unit = (n) => o.traceData(n)?.vUnit || '';
+      // Two traces with one signal name each show their trace name too, as in a time legend.
+      const shown = axisNames([x, y], o.displayName, o.isZoom);
       lines.push({
-        text: xyCaption(o.t, { name: o.displayName(x), perDiv: fx.perDiv, unit: unit(x) },
-          { name: o.displayName(y), perDiv: fy.perDiv, unit: unit(y) }),
+        text: xyCaption(o.t, { name: shown.get(x), perDiv: fx.perDiv, unit: unit(x) },
+          { name: shown.get(y), perDiv: fy.perDiv, unit: unit(y) }),
         color: state.color[y] ?? '#212121',
         math: true,
       });

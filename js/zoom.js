@@ -109,6 +109,33 @@ export function sameUnit(a, b) {
   return unitKey(a) === unitKey(b);
 }
 
+/**
+ * For an LNB session opened on a notebook it may not belong to: whether annotation points on trace
+ * `name`, or following its window, were placed in another horizontal unit than this file would draw
+ * them in, so they cannot be placed (seconds put on an FFT's Hz axis, or the reverse). The session
+ * says the unit of a trace (a zoom trace: of its source, `sourceOf`) in its units; this file draws
+ * a trace it has in that trace's unit (`now`, scope.units(): unknown yet, not different), and a
+ * window of a trace it does not have on the timebase (seconds; a data anchor on such a trace is
+ * dropped anyway). A trace the session gives no unit for (a session without units, saved before
+ * them; an entry that was not a unit): not different.
+ * @param {Object<string,string|null>|undefined} said   the session's units
+ * @param {Object<string,string>} now                   the file's units of its traces
+ * @param {Object<string,string>} sourceOf              zoom trace -> source (the session's and the file's)
+ * @param {Iterable<string>} traces                     the file's traces after the session is applied
+ * @returns {(name:string) => boolean}
+ */
+export function unitMoved(said, now, sourceOf, traces) {
+  const has = (map, key) => map !== null && typeof map === 'object' && Object.hasOwn(map, key);
+  const names = new Set(traces);
+  return (name) => {
+    const base = has(sourceOf, name) ? sourceOf[name] : name;
+    const unit = has(said, base) ? said[base] : null;
+    if (typeof unit !== 'string') return false;
+    if (!names.has(name)) return !sameUnit(unit, 's');
+    return has(now, base) && !sameUnit(unit, now[base]);
+  };
+}
+
 /** Traces with these horizontal units (TRC HORUNIT, undefined: unknown) can share a range: all the same (sameUnit). */
 export function sameAxis(units) {
   const list = [...units].map(unitKey);
@@ -288,6 +315,21 @@ export function legendNames(entries) {
     const bare = all.get(label) < 2 || label === name || (!zoom && notebook.get(label) === 1);
     return { label, trace: bare ? null : name };
   });
+}
+
+/**
+ * legendNames of the traces an XY or 3D pane plots, by name ({name: shown name} as a Map; a trace
+ * on two axes counts once): two traces that share a signal name (two FFTs of one current, a zoom
+ * trace and its source) each show their trace name too, as in a time pane's legend.
+ * @param {string[]} names
+ * @param {(name:string) => string} label        a trace's signal name
+ * @param {(name:string) => boolean} [isZoom]
+ * @returns {Map<string,string>}
+ */
+export function axisNames(names, label, isZoom = () => false) {
+  const unique = [...new Set(names)];
+  const shown = legendNames(unique.map((name) => ({ name, label: label(name), zoom: isZoom(name) })));
+  return new Map(unique.map((name, i) => [name, shown[i].trace ? `${shown[i].label} (${shown[i].trace})` : shown[i].label]));
 }
 
 /**

@@ -40,7 +40,7 @@
 import { alignedSeries, overlapWindow } from './align.js';
 import { createPlot3D } from './plot3d.js';
 import { formatPerDiv } from './view.js';
-import { horizontalUnit, sameAxis } from './zoom.js';
+import { axisNames, horizontalUnit, sameAxis } from './zoom.js';
 import { firstSegmentNote, horizontalAxisName } from './xyview.js';
 import {
   PANE_AXES, TIME_AXIS, paneKindOf, setPaneKind, xyzPlan, xyzSlots, slotAt, camerasOf, createLoadGate, plotArea,
@@ -238,6 +238,7 @@ function sharedRenderer() {
  * @param {(n:string) => (string|undefined)} [o.unitOf]  horizontal unit of a trace's samples
  *        (TRC HORUNIT; undefined while unknown): the legend's time/div is in its master's
  * @param {(n:string) => string} o.displayName  signal name (may hold $..$)
+ * @param {(n:string) => boolean} [o.isZoom]    a zoom trace (two traces with one signal name: zoom.js axisNames)
  * @param {(n:string) => void} o.load
  * @param {() => string[]} o.names
  * @param {() => void} o.schedule              redraw the scope
@@ -285,8 +286,10 @@ export function createXYZPanes(o) {
   const isXYZ = (p) => kindOf(p).kind === 'xyz';
   const planOf = (p) => xyzPlan(kindOf(p), (n) => o.names().includes(n));
   const colorOf = (plan) => (HEX.test(state.color[plan.colorOf] ?? '') ? state.color[plan.colorOf] : TEXT);
-  /** Axis title in the plot (a canvas cannot typeset $..$: then the trace name). */
-  const labelOf = (n) => { const d = o.displayName(n); return d && !d.includes('$') ? d : n; };
+  /** Names of a plan's traces in its caption: signal names, with the trace name where two share one (axisNames). */
+  const namesOf = (plan) => axisNames(plan.traces, o.displayName, o.isZoom);
+  /** Axis title of trace n in the plot of `plan` (a canvas cannot typeset $..$: then the trace name). */
+  const labelOf = (plan) => (n) => { const d = namesOf(plan).get(n) ?? o.displayName(n); return d && !d.includes('$') ? d : n; };
   /** Name of the Time axis of a plan: Time, or Frequency when its master is an FFT (horizontalAxisName). */
   const timeName = (plan, symbol = false) => horizontalAxisName(o.t, o.unitOf?.(plan.master), { symbol });
   const axisText = (v, plan) => (v === TIME_AXIS ? timeName(plan) : v);
@@ -589,7 +592,7 @@ export function createXYZPanes(o) {
     const w = windowOfPane(view.pane, plan);
     const color = colorOf(plan);
     const timeLabel = timeName(plan, true);
-    const labels = PANE_AXES.xyz.map((a) => (plan.axes[a] === TIME_AXIS ? `${TIME_AXIS}:${timeLabel}` : `${plan.axes[a]}:${labelOf(plan.axes[a] ?? '')}`));
+    const labels = PANE_AXES.xyz.map((a) => (plan.axes[a] === TIME_AXIS ? `${TIME_AXIS}:${timeLabel}` : `${plan.axes[a]}:${labelOf(plan)(plan.axes[a] ?? '')}`));
     const datas = plan.traces.map((n) => o.traceData(n));
     const mixed = mixedUnits(plan);
     const hUnits = plan.traces.map((n) => horizontalUnit(o.unitOf?.(n))).join('|'); // their horizontal units
@@ -625,7 +628,7 @@ export function createXYZPanes(o) {
     let result = null;
     try {
       const timeUnit = horizontalUnit(o.unitOf?.(plan.master));
-      result = mixed ? null : xyzData(plan, (n) => o.traceData(n), w, { labelOf, color, timeUnit, timeLabel });
+      result = mixed ? null : xyzData(plan, (n) => o.traceData(n), w, { labelOf: labelOf(plan), color, timeUnit, timeLabel });
     } catch { result = null; }
     let status = mixed ? 'units' : !result ? null : !result.data ? (result.count < 2 ? 'empty' : 'approximate')
       : result.approximate ? 'approximate' : 'ok';
@@ -681,7 +684,8 @@ export function createXYZPanes(o) {
     const lines = [];
     const w = windowOfPane(p, plan);
     if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, horizontalUnit(o.unitOf?.(plan.master))), color: TEXT, math: false });
-    const name = (a) => (plan.axes[a] === TIME_AXIS ? timeName(plan) : o.displayName(plan.axes[a]));
+    const shown = namesOf(plan);
+    const name = (a) => (plan.axes[a] === TIME_AXIS ? timeName(plan) : shown.get(plan.axes[a]) ?? o.displayName(plan.axes[a]));
     lines.push({ text: o.t('xyz.caption', { x: name('x'), y: name('y'), z: name('z') }), color: colorOf(plan), math: true });
     const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     const note = failed ? o.t('xy.loadFailed', { name: failed })

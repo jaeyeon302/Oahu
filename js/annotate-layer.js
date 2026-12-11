@@ -1052,18 +1052,50 @@ export function createAnnotationLayer(container, {
    */
   function fitText(item) {
     const panes = paneMap();
-    const pane = panes.get(item.at?.pane);
-    const at = pane && anchorToPoint(item.at, pane);
-    if (!at) return item;
-    const box = { ...deserialize(item.box), fontFamily: fontFamily() };
-    const size = measureTextBox(measure, box);
-    const width = size.width;
-    // Room for stacked formulas, which typeset taller than their raw text.
-    const height = size.height + (size.formulas ? Math.ceil(0.5 * (box.fontSize ?? DEFAULT_FONT_SIZE)) : 0);
+    const bounds = textBounds(item, panes);
+    if (!bounds) return item;
+    const { pane, at, width, height } = bounds;
     const { x, y, w, h } = pane.rect;
     const dx = Math.max(x - at.x, Math.min(0, x + w - (at.x + width)));
     const dy = Math.max(y - at.y, Math.min(0, y + h - (at.y + height)));
     return dx < 0 || dy < 0 ? moveItem(item, Math.min(0, dx), Math.min(0, dy), panes) : item;
+  }
+
+  /** Where text `item` is drawn (its pane, top-left) and its size in font `family`; null when not drawn. */
+  function textBounds(item, panes, family = fontFamily()) {
+    const pane = panes.get(item.at?.pane);
+    const at = pane && anchorToPoint(item.at, pane);
+    if (!at) return null;
+    const box = { ...deserialize(item.box), fontFamily: family };
+    const size = measureTextBox(measure, box);
+    // Room for stacked formulas, which typeset taller than their raw text.
+    const height = size.height + (size.formulas ? Math.ceil(0.5 * (box.fontSize ?? DEFAULT_FONT_SIZE)) : 0);
+    return { pane, at, width: size.width, height };
+  }
+
+  /**
+   * The pane font changed from `previous` (a CSS font family) to fontFamily(): each text that fit
+   * in its pane in the old font and reaches past its right or bottom edge in the new one (a wider
+   * font) moves to fit, as fitText does when a text is typed or made bigger, all in one undo step.
+   * A text that did not fit before (put partly past the edge, or out of view) stays where it is.
+   */
+  function refitTexts(previous) {
+    if (disposed || previous === fontFamily()) return;
+    const panes = paneMap();
+    const fits = (item, family) => {
+      const bounds = textBounds(item, panes, family);
+      if (!bounds) return false;
+      const { at, width, height, pane: { rect: { x, y, w, h } } } = bounds;
+      return at.x >= x - 0.5 && at.y >= y - 0.5 && at.x + width <= x + w + 0.5 && at.y + height <= y + h + 0.5;
+    };
+    let changed = false;
+    const next = annotations.list().map((item) => {
+      if (item.kind !== 'text' || !fits(item, previous) || fits(item, fontFamily())) return item;
+      const fitted = fitText(item);
+      if (fitted !== item) changed = true;
+      return fitted;
+    });
+    if (changed) annotations.replace(next);
   }
 
   function positionOverride(panes) {
@@ -1601,6 +1633,7 @@ export function createAnnotationLayer(container, {
     },
     getTool: () => tool,
     render,
+    refitTexts,
     async drawToCanvas(ctx, scale = 1) {
       if (!(Number.isFinite(scale) && scale > 0)) throw new TypeError('annotate: invalid scale');
       const panes = paneMap();

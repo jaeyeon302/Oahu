@@ -58,7 +58,7 @@ a click outside closes it.
 
 | Option | Choices |
 |---|---|
-| Font | The font of every text drawn on the panes: legends, zero-level names, trace labels, texts and other annotations, XY and 3D axis labels and read-outs. **Sans-serif (Pretendard)** (the default); **LaTeX (New Computer Modern)**, the font of LaTeX documents, which matches the math (`$…$`) in signal names and texts; **Times New Roman** (where it is not installed: Times, Liberation Serif or Tinos). With LaTeX and Times New Roman, Korean text uses a Korean serif font of the system (AppleMyungjo, Batang or Noto Serif CJK KR). Menus, dialogs, the descriptor strip and the rest of the page keep their font. |
+| Font | The font of every text drawn on the panes: legends, zero-level names, trace labels, texts and other annotations, XY and 3D axis labels and read-outs. **Sans-serif (Pretendard)** (the default); **LaTeX (New Computer Modern)**, the font of LaTeX documents, which matches the math (`$…$`) in signal names and texts; **Times New Roman** (where it is not installed: Times, Liberation Serif or Tinos). With LaTeX and Times New Roman, Korean text uses a Korean serif font of the system (AppleMyungjo, Batang or Noto Serif CJK KR). Menus, dialogs, the descriptor strip and the rest of the page keep their font. A text annotation that fit in its pane and would cross its bottom or right edge in the new font moves up or left to fit (one undo step). |
 | Grid dots | The opacity of the dotted division lines of time and XY panes, from 0 % (hidden) to 100 % (the default) in steps of 5 %. The frame, the solid center axes and their ticks stay as they are. |
 
 Both are kept in LNB sessions and display presets (one saved before they existed gives the
@@ -93,8 +93,9 @@ as the window allows; a map that does not fit scrolls inside it.
   **No common horizontal range**. Point at the curve to read the X, Y and
   time (an FFT: frequency) of the nearest point. The curve has the Y trace's line width, and is drawn as dots when the
   Y trace is set to **Dots** or **Draw dots instead of a line** (in the same settings) is on.
-- In an XY pane the wheel, pans and double-click change the X trace's time window: its own, or
-  the timebase window when X follows it (which moves the time panes that follow it too).
+- In an XY pane the wheel, pans and double-click change the X trace's horizontal window (time; an
+  FFT's frequency), not the X axis: its own, or the timebase window when X follows it (which moves
+  the time panes that follow it too).
   `Shift`+wheel scales X and Y (with no trace selected). There is no zoom area and no zero levels.
 - **3D**: X, Y and Z are each a trace or **Time** (time on one axis at most), drawn as one line in
   the color of the Z trace (else Y's, else X's). It shows the time window of its first trace (in
@@ -106,7 +107,8 @@ as the window allows; a map that does not fit scrolls inside it.
   `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
   finger rotates, two fingers zoom and pan, a double-tap goes back). This works anywhere in the
   pane; off the plot, the wheel zooms about its middle. These move only the 3D view, not the time
-  window; with a drawing tool, the wheel and double-click still act on the 3D view.
+  window; with a drawing tool, the wheel still acts on the 3D view, and so does a double-click,
+  except with the **Text** tool (there it starts a text).
   Point at the line to read the values of the nearest point. The buttons at its top, beside the
   legend (in a narrow pane, one **View ▾** menu holds them): **XY**, **XZ**, **YZ** and **ISO**
   views, **Perspective** (off: orthographic), **Dots**, **1:1** (the same scale on all three
@@ -127,9 +129,9 @@ as the window allows; a map that does not fit scrolls inside it.
 
 ### Time and zoom
 
-These gestures work over the time panes. The wheel, pans and double-click work with every
-annotation tool; a plain drag draws a zoom area with the **Select** tool (`S` or `Esc`) and an
-annotation with the others.
+These gestures work over the time panes. The wheel and pans work with every annotation tool, and
+so does a double-click, except with the **Text** tool (there it starts a text); a plain drag draws a
+zoom area with the **Select** tool (`S` or `Esc`) and an annotation with the others.
 
 | Gesture | Action |
 |---|---|
@@ -142,7 +144,8 @@ annotation with the others.
 
 - **Timebase**: click the Timebase box in the descriptor strip to type the time/div and the center
   time (the time at the middle of the screen). Its **Reset view** puts every window (the timebase
-  window and every own window) back where it started; a double-click does this for one pane.
+  window and every own window) back where it started; a double-click does this for the windows of
+  one pane's traces (when one of them follows the timebase, that moves every pane that follows it).
 - Zooming out stops when the timebase window, or an own time window, is 100 times as wide as the
   longest record, and when an FFT's window is 100 times as wide as its own record. This holds for
   the wheel and a pinch; the Timebase box takes no larger time/div either. Zooming in works as
@@ -254,8 +257,9 @@ an FFT in Hz beside a time trace), the time/div line goes and each trace's line 
 for example `F2 500 mV/div · 5 kHz/div` and `M1 1 V/div · 20 ms/div`, so a legend never has more
 lines than before and a short pane still shows the traces' scales. When traces of a pane have the
 same signal name (a zoom trace beside its source), the trace name follows it:
-`Ia (Zc1) 600 mV/div · 2 ms/div`. When a line is too long, the signal name is cut with "…" and the
-trace name and scale stay whole. A trace whose samples could not be read
+`Ia (Zc1) 600 mV/div · 2 ms/div`; so it does in the captions of XY and 3D panes and on 3D axes.
+When a line is too long, the signal name is cut with "…" and the trace name and scale stay whole.
+A trace whose samples could not be read
 shows **read failed** instead of its scale, here and in its box in the descriptor strip (its
 message is shown once; it is read again only when the file is opened again). Click the legend to
 set:
@@ -280,7 +284,7 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 | Line | `L` | `Shift` for 45° steps. |
 | Rectangle | `R` | |
 | Circle | `C` | `Shift` for a round one. |
-| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar. |
+| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; one undo step). |
 
 - An annotation selected with the Select tool shows a properties bar: color (swatches or a custom
   color) for all; line width for arrows, lines, rectangles and circles; arrow heads (none,
@@ -294,9 +298,12 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   follows the time axis: when you zoom or pan in time, the annotation moves and stretches with the
   waveforms, and its height in the pane stays. It follows the time window of its pane when it was
   placed: the timebase when the pane showed a trace that follows the timebase (or no trace), else
-  the own time window of the pane's first trace. Points in XY and 3D panes stay where they are in
-  the pane, and so do trace labels and, in sessions saved by older versions, the points that are
-  not on a waveform. An annotation on the time axis is hidden while its pane is an XY or 3D pane.
+  the own time window of the pane's first trace. A point that follows a trace's own window goes
+  with that trace to the pane it moves to, as a point on its waveform does. A point on the time axis
+  is hidden while its pane shows only traces on other windows (traces moved in from other panes: a
+  point on the timebase where an FFT alone now is), and shows again when the pane shows its window
+  again. Points in XY and 3D panes stay where they are in the pane, and so do trace labels and, in
+  sessions saved by older versions, the points that are not on a waveform. An annotation on the time axis is hidden while its pane is an XY or 3D pane.
   While a selected annotation is out of view, its properties bar is hidden and `Delete`,
   Duplicate, `Enter` and `F2` leave it alone; it stays selected.
 - **Trace labels**: the labels the scope showed on its traces (Setup.lss `LabelsText`) arrive as
@@ -358,7 +365,7 @@ keyboard (drawing a zoom area or an annotation needs a pointer):
 
 | Save ▾ | What you get |
 |---|---|
-| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own windows (an FFT's in Hz, with the unit each trace's windows are in; a window saved in another unit than the open file's trace has is left out, a window saved without its unit, as by older versions, counts as seconds, and one whose unit cannot be read is kept in the trace's own unit, with a note that the unit was ignored), zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so. |
+| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own windows (an FFT's in Hz, with the unit each trace's windows are in; a window saved in another unit than the open file's trace has is left out, a window saved without its unit, as by older versions, counts as seconds, and one whose unit cannot be read is kept in the trace's own unit, with a note that the unit was ignored), zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so; of its annotations it leaves out those on a trace that file lacks, or that it has in another horizontal unit (seconds there, Hz here, or the reverse), and those that follow the window of such a trace (of one it lacks: when that window was in Hz). |
 | **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size, the display options (font and grid dots) and the language. Open it with **Open ▾ ▸ Display preset…**. |
 | **Data (.mat, .dat, original files)…** | The export dialog (below). |
 | **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |

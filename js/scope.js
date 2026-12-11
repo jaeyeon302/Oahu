@@ -188,6 +188,7 @@ export function createScopeView(container, o) {
   const xy = createXYPanes({
     get renderer() { return renderer; }, // the current one: a new one after a restored WebGL context
     ctx, state, t, windowOf, displayName, load, font: legendFont,
+    isZoom: (n) => isZoom(n), // captions of two traces with one signal name (zoom.js axisNames)
     unitOf: (n) => unitOf(n), // its legend's time/div in the X trace's horizontal unit
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
@@ -197,6 +198,7 @@ export function createScopeView(container, o) {
   // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
   const xyz = createXYZPanes({
     overlay, ctx, state, t, windowOf, displayName, load, schedule, font: legendFont,
+    isZoom: (n) => isZoom(n),
     fontFamily: () => paneFamily, // the 3D views' axis labels and read-out
     unitOf: (n) => unitOf(n),
     traceData: (n) => dataOf(n),
@@ -582,12 +584,14 @@ export function createScopeView(container, o) {
     history.perform({
       redo: () => {
         before = annotations.list();
-        // Items on it drawn in the pane it moved to (followTraces) are first stored there, so they
-        // stay where they are seen.
+        // Items on it, or following its window, drawn in the pane it moved to (followTraces) are
+        // first stored there, so they stay where they are seen.
         const panes = new Map(paneInfos().map((pane) => [pane.index, pane]));
         for (const item of before) {
           const placed = followTraces(item, panes);
-          if (placed !== item && ['at', 'from', 'to'].some((k) => item[k]?.trace === n)) annotations.update(item.id, placed);
+          if (placed !== item && ['at', 'from', 'to'].some((k) => item[k]?.trace === n || item[k]?.window === n)) {
+            annotations.update(item.id, placed);
+          }
         }
         // The window each pane an annotation point is in follows once n is gone (followedTrace): of
         // the traces it shows as a time pane (timePaneTraces: an XY or 3D pane keeps its time
@@ -1505,7 +1509,9 @@ export function createScopeView(container, o) {
       // Without its faces 'latex' is drawn in the 'times' list (as its own list falls back to it).
       const family = paneFontFamily(loaded ? name : 'times');
       if (family === paneFamily) return;
+      const previous = paneFamily;
       paneFamily = family;
+      layer.refitTexts(previous); // texts a wider font pushes past their pane's edge move back in
       exPx.clear();     // formulas are sized in ex of the legend font
       xyz.restyle();    // the 3D views draw their labels again
       schedule();       // legends, zero levels, XY texts, annotations (layer.render)

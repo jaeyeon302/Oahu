@@ -3,7 +3,7 @@ import {
   limitToRect, MIN_SPAN, parseLabelsPosition, pointToAnchor, scopeLabelEdit, scopeLabelRecolor, scopeLabelText, shortcutTool,
   isEditableTarget, snapAngle, TOOL_KEYS, leaderLine, stackLabels, tooSmall, becomesTooSmall, traceView,
   followTraces, mergeSessionAnnotations, labelTracesKept, anchorWindow, paneFollows, hasTimeAxis, freeAnchorAt,
-  timeAnchorAt, paneAnchorAt, followedWindow,
+  timeAnchorAt, paneAnchorAt, followedWindow, showsWindow,
 } from '../js/annotate.js';
 import {
   I18N, anchored, duplicatePlacement, moveItem, resizedAnchor, squareCorner, visibleBounds,
@@ -1237,10 +1237,15 @@ test('Shift line ends from a time anchor: on the time axis in the same window, s
   assertNear(angledAnchor(fixed, { x: 180, y: 112 }, panes), timeAt(0.8, 0.625), 'level');
   assertNear(angledAnchor(fixed, { x: 108, y: 30 }, panes), timeAt(0, 0.1875), 'upright');
   // The fixed end follows F1's own window: so does the other end in the same pane.
-  const own = new Map([...panes].map(([i, q]) => [i, { ...q, windows: { F1: { tStart: 0, tEnd: 2 } }, follows: 'F1' }]));
+  // (A time anchor is drawn only in a pane that shows its window: pane 0 shows C1 on the timebase
+  // and F1, pane 1 only F2, which pane 1 follows.)
+  const owns = { F1: { tStart: 0, tEnd: 2 }, F2: { tStart: 0, tEnd: 2 } };
+  const own = new Map([...panes].map(([i, q]) => [i, { ...q, windows: owns, follows: i === 1 ? 'F2' : null }]));
+  own.get(0).traces = { C1: own.get(0).traces.C1, F1: own.get(0).traces.C1 };
+  own.get(1).traces = { F2: own.get(0).traces.C1 };
   assertNear(angledAnchor(timeAt(1, 0.625, 0, 'F1'), { x: 180, y: 112 }, own), timeAt(1.8, 0.625, 0, 'F1'), 'F1 window');
-  // Into another time pane: that pane's window (here F1's, which pane 1 follows).
-  assertNear(angledAnchor(timeAt(0, 0.625), { x: 258, y: 100 }, own), timeAt(0.5, 0.625, 1, 'F1'), 'other pane');
+  // Into another time pane: that pane's window (here F2's, which pane 1 follows).
+  assertNear(angledAnchor(timeAt(0, 0.625), { x: 258, y: 100 }, own), timeAt(0.5, 0.625, 1, 'F2'), 'other pane');
   // Between the panes: cut back to the fixed end's pane, still on its time axis.
   assertNear(angledAnchor(fixed, { x: 204, y: 103 }, panes), timeAt(1, 0.625), 'cut back');
   // Into an XY pane: fixed in that pane.
@@ -1435,4 +1440,74 @@ test('annotationTraces and mergeSessionAnnotations: time anchors name the window
   assert.deepEqual([...annotationTraces(items)], ['Zc3']);
   // Another file's session: a time anchor on a trace this file lacks stays (it follows the timebase).
   assert.deepEqual(mergeSessionAnnotations([], items, ['C1']), items);
+});
+
+test('mergeSessionAnnotations: items placed in another horizontal unit than this file draws them in go', () => {
+  const rect = (id, from, to) => ({ id, kind: 'rect', from, to, fill: null });
+  const items = [
+    rect('hz', timeAt(7500, 0.2, 1, 'F2'), timeAt(15000, 0.4, 1, 'F2')),       // F2's Hz window
+    rect('s', timeAt(0.0025, 0.2, 2, 'F1'), timeAt(0.01, 0.4, 2, 'F1')),      // F1's seconds window
+    rect('base', timeAt(0.01, 0.2), timeAt(0.02, 0.4)),                       // the timebase
+    { id: 'peak', kind: 'arrow', from: timeAt(5000, 0.1, 1, 'F2'), to: { ...dataAt(10000, 0.5, 'F2'), pane: 1 }, heads: 'end' },
+    rect('zoom', timeAt(13500, 0.2, 3, 'Zc1'), timeAt(15500, 0.4, 3, 'Zc1')), // a zoom trace of F2
+  ];
+  // As zoom.js unitMoved says: here F2 is in seconds and F1 in Hz (same names, other traces).
+  const moved = (name) => name === 'F2' || name === 'F1' || name === 'Zc1';
+  assert.deepEqual(mergeSessionAnnotations([], items, ['C1', 'F1', 'F2'], undefined, moved).map((item) => item.id), ['base']);
+  // Only F2's unit differs: F1's window and the timebase stay.
+  assert.deepEqual(mergeSessionAnnotations([], items, ['C1', 'F1', 'F2'], undefined, (n) => n === 'F2').map((item) => item.id),
+    ['s', 'base', 'zoom']);
+  // Without the predicate (default): only traces the file lacks count, as before.
+  assert.deepEqual(mergeSessionAnnotations([], items, ['C1', 'F1', 'F2']).map((item) => item.id), ['hz', 's', 'base', 'peak', 'zoom']);
+});
+
+test('showsWindow: a time anchor is drawn only in a pane that shows the window it follows', () => {
+  const trace = { center: 0, perDiv: 1, unit: 'V', color: '#000000' };
+  const windows = { F1: { tStart: 0, tEnd: 0.01 }, F2: { tStart: 0, tEnd: 50000 } };
+  const pane = (...names) => ({ index: 0, rect: { x: 0, y: 0, w: 100, h: 80 }, view: { tStart: -1, tEnd: 1 },
+    timebase: { tStart: -1, tEnd: 1 }, windows, traces: Object.fromEntries(names.map((n) => [n, trace])) });
+  assert.equal(showsWindow(pane('C1'), null), true);
+  assert.equal(showsWindow(pane('F2'), null), false, 'an FFT alone: no timebase there');
+  assert.equal(showsWindow(pane('F2', 'C1'), null), true);
+  assert.equal(showsWindow(pane('F2'), 'F2'), true);
+  assert.equal(showsWindow(pane('C2'), 'F2'), false, 'F2 moved to another pane');
+  assert.equal(showsWindow(pane('F1', 'F2'), 'F1'), true);
+  assert.equal(showsWindow(pane(), 'F2'), true, 'a pane without traces shows any');
+  assert.equal(showsWindow(pane('C2'), 'F9'), true, 'no such window: the timebase');
+  assert.equal(showsWindow({ index: 0, traces: { C1: trace } }, 'F1'), true, 'no windows given: all follow the timebase');
+  // The host's follows (from every trace the pane shows, also one not drawn yet) has the last word.
+  assert.equal(showsWindow({ ...pane('F2'), follows: null }, null), true, 'a trace there follows the timebase');
+  assert.equal(showsWindow({ ...pane('F1'), follows: 'F2' }, 'F2'), true);
+  // anchorToPoint: hidden where not shown.
+  assert.equal(anchorToPoint(timeAt(0, 0.5), pane('F2')), null);
+  assert.equal(anchorToPoint(timeAt(10000, 0.5, 0, 'F2'), pane('C2')), null);
+  assert.deepEqual(anchorToPoint(timeAt(10000, 0.5, 0, 'F2'), pane('F2')), { x: 20, y: 40 });
+});
+
+test('followTraces: a time anchor following a trace\'s window goes with that trace to its new pane', () => {
+  const trace = { center: 0, perDiv: 1, unit: 'V', color: '#000000' };
+  const windows = { F2: { tStart: 0, tEnd: 50000 } };
+  const panes = (paneOf) => new Map([0, 1, 2, 3].map((index) => [index, {
+    index, rect: { x: 0, y: 100 * index, w: 400, h: 100 }, view: { tStart: 0, tEnd: 1 }, windows,
+    traces: Object.fromEntries(Object.entries(paneOf).filter(([, p]) => p === index).map(([n]) => [n, trace])),
+  }]));
+  // Drawn in the empty space of F2's pane (1); a rectangle in C2's pane (3), on the timebase.
+  const onF2 = { id: 'a', kind: 'rect', from: timeAt(7500, 0.2, 1, 'F2'), to: timeAt(15000, 0.4, 1, 'F2'), fill: null };
+  const onBase = { id: 'b', kind: 'rect', from: timeAt(0.01, 0.2, 3), to: timeAt(0.02, 0.4, 3), fill: null };
+  // F2 and C2 swap panes: F2's rectangle goes to pane 3 with F2; the other stays in pane 3, where
+  // it is not drawn while that pane shows only F2.
+  const swapped = panes({ C1: 0, C2: 1, F1: 2, F2: 3 });
+  const moved = followTraces(onF2, swapped);
+  assert.deepEqual([moved.from, moved.to], [timeAt(7500, 0.2, 3, 'F2'), timeAt(15000, 0.4, 3, 'F2')]);
+  assert.deepEqual(anchorToPoint(moved.from, swapped.get(3)), { x: 60, y: 320 });
+  assert.equal(followTraces(onBase, swapped), onBase);
+  assert.equal(anchorToPoint(onBase.from, swapped.get(3)), null);
+  // Not moved while F2 is in its pane, nor while it is off (shown nowhere).
+  assert.equal(followTraces(onF2, panes({ C1: 0, F2: 1, C2: 3 })), onF2);
+  assert.equal(followTraces(onF2, panes({ C1: 0, C2: 3 })), onF2);
+  // An arrow from F2's empty space to C1's waveform, both in pane 1 (1x1): the point on F2's window
+  // goes with F2, the one on C1 with C1.
+  const both = { id: 'c', kind: 'arrow', from: timeAt(5000, 0.1, 1, 'F2'), to: { ...dataAt(0.5, 0, 'C1'), pane: 1 }, heads: 'end' };
+  const split = followTraces(both, panes({ C1: 0, F2: 2 }));
+  assert.deepEqual([split.from.pane, split.to.pane], [2, 0]);
 });

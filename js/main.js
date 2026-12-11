@@ -27,6 +27,7 @@ import { PANE_FONT_NAMES, DEFAULT_PANE_FONT, GRID_DOTS_RANGE } from './display-o
 import { createAnnotations, labelTracesKept, mergeSessionAnnotations, shortcutTool } from './annotate.js';
 import { createMenus, isMenuOpen } from './menu.js';
 import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
+import { unitMoved } from './zoom.js';
 import { TraceStore } from './trace-store.js';
 import { withUnit, decimalBytes } from './format.js';
 import { APP_VERSION } from './version.js';
@@ -803,11 +804,15 @@ async function openJson(file) {
   if (v.value.annotations) {
     // A session of this very file restores its annotations as saved; one that may be another
     // file's keeps this notebook's trace labels it has none for, and drops items on traces this
-    // file lacks (mergeSessionAnnotations); labels of zoom traces stay unless it replaced them.
+    // file lacks, or has in another horizontal unit (mergeSessionAnnotations, zoom.js unitMoved);
+    // labels of zoom traces stay unless it replaced them.
     const traces = Object.keys(scope.state.color);
     const own = labelTracesKept(traces, (n) => Object.hasOwn(scope.state.zoom ?? {}, n), !!v.value.zooms);
+    const sourceOf = Object.fromEntries([...Object.entries(scope.state.zoom ?? {}).map(([n, z]) => [n, z?.source]),
+      ...(v.value.zooms ?? []).map((z) => [z.name, z.source])]);
+    const moved = unitMoved(v.value.units, scope.units(), sourceOf, traces);
     scope.annotations.load(match === 'match' ? v.value.annotations
-      : { ...incoming.serialize(), items: mergeSessionAnnotations(scope.annotations.list(), incoming.list(), traces, own) });
+      : { ...incoming.serialize(), items: mergeSessionAnnotations(scope.annotations.list(), incoming.list(), traces, own, moved) });
   }
   scope.history.clear(); // a restored session starts a new undo timeline
   loadedSession = match === 'match' ? v.value : null;

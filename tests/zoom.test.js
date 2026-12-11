@@ -7,7 +7,7 @@ import {
   isZoomName, zoomNumber, sortZoomNames, nextZoomName, canOwnWindow, isSecondsUnit, horizontalUnit, zoomWindow, panWindow,
   sameWindow, wheelDelta, scrollIntent, windowTargets, paneWindow, ownWindowAfterEdit, snapCenter, windowCenter, isZoomDrag, zoomArea,
   isZoomAreaDrag, zoomFromArea, zoomDialogDefaults, lssTraceWindows, pressAction, hasOwnAxis, axisKind, sameAxis,
-  recordWindow, maxWindowSpan, ZOOM_OUT_LIMIT, legendScales, legendNames, MIN_RELATIVE_SPAN, sameUnit,
+  recordWindow, maxWindowSpan, ZOOM_OUT_LIMIT, legendScales, legendNames, MIN_RELATIVE_SPAN, sameUnit, unitMoved, axisNames,
 } from '../js/zoom.js';
 import { buildTrc } from './fixtures.js';
 import { parseTrcHeader } from '../js/trc.js';
@@ -483,9 +483,11 @@ test('windowCenter: the middle of a window, 0 when it is only a rounding error a
 test('i18n: the zoom dialog and the toolbar hint (R15 stage 3)', async () => {
   const { dictionaries } = await import('../js/i18n.js');
   const { en, ko } = dictionaries;
-  // (r15-plan.md item 11 had "zoom time"; the wheel also zooms an FFT's frequency now.)
-  assert.equal(en['scope.hint'], 'Wheel: horizontal zoom · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace · Double-click: reset');
-  assert.equal(ko['scope.hint'], '휠: 가로 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스의 세로 배율 · 더블클릭: 처음 화면');
+  // (r15-plan.md item 11 had "zoom time"; the wheel also zooms an FFT's frequency. Not "horizontal
+  // zoom": in an XY pane the wheel changes the X trace's window, not the X axis. Shift+wheel scales
+  // the pane's traces when none is selected, in an XY pane X too: not only "vertical".)
+  assert.equal(en['scope.hint'], 'Wheel: zoom time (FFT: frequency) · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace (none: of the pane’s traces) · Double-click: reset');
+  assert.equal(ko['scope.hint'], '휠: 시간(FFT는 주파수) 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스(없으면 그 Pane의 트레이스)의 배율 · 더블클릭: 처음 화면');
   assert.deepEqual([en['zoom.title'], ko['zoom.title']], ['Zoom', '확대']);
   assert.deepEqual([en['zoom.showIn'], ko['zoom.showIn']], ['Show in', '표시할 Pane']);
   assert.deepEqual([en['zoom.pane'], ko['zoom.pane']], ['Pane {pane}', '{pane}번 Pane']);
@@ -493,4 +495,30 @@ test('i18n: the zoom dialog and the toolbar hint (R15 stage 3)', async () => {
   for (const k of ['zoom.editTitle', 'zoom.waveforms', 'zoom.ok']) {
     assert.ok(typeof en[k] === 'string' && en[k].trim() && typeof ko[k] === 'string' && ko[k].trim(), k);
   }
+});
+
+test('unitMoved: points of a session the open file would draw in another horizontal unit', () => {
+  const said = { C1: 's', F1: 's', F2: 'Hz', F3: null };
+  const traces = ['C1', 'F1', 'F2', 'F3', 'F4', 'Zc1'];
+  // Here F1 is an FFT and F2 is in seconds (same names, other traces); F4's unit is not known yet.
+  const moved = unitMoved(said, { C1: 's', F1: 'Hz', F2: ' S ', F3: 'Hz' }, { Zc1: 'F2', Zc2: 'F2', Zc3: 'C1' }, traces);
+  assert.deepEqual(['C1', 'F1', 'F2', 'F3', 'F4', 'Zc1'].map(moved), [false, true, true, false, false, true]);
+  // Not in this file: its window falls back to the timebase, in seconds.
+  assert.equal(moved('Zc2'), true, 'a zoom trace of an FFT');
+  assert.equal(moved('Zc3'), false, 'a zoom trace of a channel');
+  assert.equal(moved('M9'), false, 'no unit said');
+  // A session without units (saved before them): nothing is said to differ.
+  assert.equal(unitMoved(undefined, { F1: 'Hz' }, {}, traces)('F1'), false);
+  // Units compare as sameUnit: letter case and spaces do not count.
+  assert.equal(unitMoved({ F2: 'hz' }, { F2: 'Hz' }, {}, traces)('F2'), false);
+});
+
+test('axisNames: XY and 3D captions tell two traces with one signal name apart, as a time legend does', () => {
+  const label = (n) => ({ F2: 'FFT 전류', F4: 'FFT 전류', C1: 'Ia', Zc1: 'Ia', C2: 'Ib' })[n] ?? n;
+  const isZoom = (n) => n === 'Zc1';
+  assert.deepEqual([...axisNames(['F2', 'F4'], label, isZoom)], [['F2', 'FFT 전류 (F2)'], ['F4', 'FFT 전류 (F4)']]);
+  assert.deepEqual([...axisNames(['C1', 'Zc1'], label, isZoom)], [['C1', 'Ia'], ['Zc1', 'Ia (Zc1)']]);
+  assert.deepEqual([...axisNames(['C1', 'C2'], label, isZoom)], [['C1', 'Ia'], ['C2', 'Ib']]);
+  // One trace on two axes: its signal name alone.
+  assert.deepEqual([...axisNames(['F2', 'F2'], label)], [['F2', 'FFT 전류']]);
 });
