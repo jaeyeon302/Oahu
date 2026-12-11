@@ -1487,7 +1487,11 @@ function scopeOwnsKeys() {
   return !document.querySelector('dialog[open], .trace-editor');
 }
 
-/** Landing: "O‘ahu / LeCroy Labnote Viewer" for about 1.3 s, then fade into the app. */
+/**
+ * Landing: "O‘ahu / LeCroy Labnote Viewer" for about 1 s in all: shown from the start of the page
+ * (index.html) until 0.8 s after it, or until the app's modules have loaded if that takes longer,
+ * then a 0.25 s fade into the app.
+ */
 function dismissLanding() {
   const landing = $('landing');
   if (!landing) return;
@@ -1497,9 +1501,10 @@ function dismissLanding() {
     if (reduce) { remove(); return; }
     landing.classList.add('is-leaving');
     landing.addEventListener('transitionend', remove, { once: true });
-    setTimeout(remove, 960); // in case transitionend never fires
+    setTimeout(remove, 400); // in case transitionend never fires (style.css .landing: 250 ms fade)
   };
-  const timer = setTimeout(leave, reduce ? 0 : 1320); // 120% of the first version (1.1 s)
+  // performance.now() counts from the start of the page; the title and subtitle finish fading in at 780 ms.
+  const timer = setTimeout(leave, reduce ? 0 : Math.max(0, 800 - performance.now()));
   const skip = () => { clearTimeout(timer); leave(); };
   landing.addEventListener('pointerdown', skip, { once: true });
   addEventListener('keydown', skip, { once: true });

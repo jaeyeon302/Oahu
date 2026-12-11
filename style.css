@@ -152,7 +152,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   gap: 8px;
   background: #fff;
   color: #000;
-  transition: opacity 720ms ease, visibility 720ms;
+  transition: opacity 250ms ease, visibility 250ms;
 }
 .landing p { margin: 0; }
 .landing-title {
