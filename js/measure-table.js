@@ -8,8 +8,9 @@
 import { formatSI, formatStep } from './descriptors.js';
 import { BUDGET_KEY, EDGE_CAP_KEY, BIN_CAP_KEY } from './compute-jobs.js';
 import { CompensatedSum, relativeTo, I18N as CORE_I18N } from './measure.js';
-import { blockPlan, readBlocks, codesToValues, windowSampleBounds } from './range-decode.js';
+import { blockPlan, checkAborted, readBlocks, codesToValues, windowSampleBounds } from './range-decode.js';
 import { isFcName } from './fc-model.js';
+import { MEASURE_ENGINES } from './lss-defs.js';
 import { combineUnits } from './functions.js';
 import { horizontalUnit, sameUnit } from './zoom.js';
 import { decimalBytes, withUnit } from './format.js';
@@ -214,19 +215,32 @@ export function levelPercent(defs) {
 }
 /** Statistic rows with StatsOn, in the scope's order (HDO p. 53; MAUI p. 5-25). */
 export const STAT_ROWS = Object.freeze(['mean', 'min', 'max', 'sdev', 'num']);
-const ROW_LABELS = Object.freeze({ corner: 'Measure', value: 'value', status: 'status', histicon: 'histicon' });
+export const ROW_LABELS = Object.freeze({ corner: 'Measure', value: 'value', status: 'status', histicon: 'histicon' });
 /** Tolerance in samples on a window edge, as Save ▸ Data (export-dialog.js). */
 const NONE = '---';
 
-const svg = (body) => `<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" focusable="false">${body}</svg>`;
-/** Status icons: a shape each, so colour is never the only signal. */
-const ICONS = Object.freeze({
-  ok: svg('<path d="M2 6.4l2.6 2.6L10 3.2" fill="none" stroke="#008A00" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'),
-  warn: svg('<path d="M6 1.2L11.3 10.8H0.7Z" fill="#FFD400" stroke="#000" stroke-width="1" stroke-linejoin="round"/>' +
-    '<path d="M6 4.4v3.1" stroke="#000" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="9.2" r="0.75" fill="#000"/>'),
-  busy: svg('<circle cx="2.2" cy="6" r="1.3" fill="#666"/><circle cx="6" cy="6" r="1.3" fill="#666"/><circle cx="9.8" cy="6" r="1.3" fill="#666"/>'),
-  off: svg('<circle cx="6" cy="6" r="4.3" fill="none" stroke="#666" stroke-width="1.4"/><path d="M3 9L9 3" stroke="#666" stroke-width="1.4"/>'),
+/** Status glyphs on a 12 × 12 grid, shared by the table and the image export. */
+export const ICON_SHAPES = Object.freeze({
+  ok: [{ d: 'M2 6.4l2.6 2.6L10 3.2', fill: 'none', stroke: '#008A00', width: 2, lineCap: 'round', lineJoin: 'round' }],
+  warn: [
+    { d: 'M6 1.2L11.3 10.8H0.7Z', fill: '#FFD400', stroke: '#000', width: 1, lineJoin: 'round' },
+    { d: 'M6 4.4v3.1', stroke: '#000', width: 1.4, lineCap: 'round' },
+    { cx: 6, cy: 9.2, r: .75, fill: '#000' },
+  ],
+  busy: [2.2, 6, 9.8].map((cx) => ({ cx, cy: 6, r: 1.3, fill: '#666' })),
+  off: [
+    { cx: 6, cy: 6, r: 4.3, fill: 'none', stroke: '#666', width: 1.4 },
+    { d: 'M3 9L9 3', stroke: '#666', width: 1.4 },
+  ],
 });
+const attrOf = { width: 'stroke-width', lineCap: 'stroke-linecap', lineJoin: 'stroke-linejoin' };
+const ICONS = Object.fromEntries(Object.entries(ICON_SHAPES).map(([key, shapes]) => {
+  const body = shapes.map((shape) => {
+    const attrs = Object.entries(shape).map(([name, value]) => `${attrOf[name] ?? name}="${value}"`).join(' ');
+    return `<${shape.d ? 'path' : 'circle'} ${attrs}/>`;
+  }).join('');
+  return [key, `<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" focusable="false">${body}</svg>`];
+}));
 
 /** Status codes the model knows; any other maps to 'failed'. */
 const MEASURE_STATUS = new Set(['ok', 'last-segment-empty', 'not-computed', 'no-source', 'thd-f0', 'no-segment', 'range-unit',
@@ -753,6 +767,11 @@ function movedGate(start, stop) {
   return !((start === -5 && stop === 5) || (start === 0 && stop === 10));
 }
 
+function ignoredGate(c, defs) {
+  return movedGate(defs?.gate?.start ?? null, defs?.gate?.stop ?? null) ||
+    movedGate(c.gate?.[0] ?? null, c.gate?.[1] ?? null);
+}
+
 function statusCode(input, view, s) {
   if (input?.status) return { code: input.status, vars: input.vars };
   if (view.pending) return { code: 'computing' };
@@ -761,7 +780,7 @@ function statusCode(input, view, s) {
     if (err.key === EDGE_CAP_KEY) return { code: 'too-many-edges' };
     if (err.key === BIN_CAP_KEY) return { code: 'too-many-bins' };
     if (err.key === BUDGET_KEY) {
-      return { code: 'memory', vars: { bytes: decimalBytes(err.vars?.bytes ?? 0), available: decimalBytes(err.vars?.available ?? 0) } };
+      return { code: 'memory', vars: { bytes: err.vars?.bytes ?? 0, available: err.vars?.available ?? 0 } };
     }
     return { code: 'failed', vars: { detail: err.message ?? String(err) } };
   }
@@ -781,7 +800,9 @@ function statusOf(code, vars, tx, warnings = [], thd = false) {
     : MEASURE_STATUS.has(code) ? tx(`measure.status.${code}`, vars)
     : code === 'thd-warning' ? ''
     : code === 'failed' && vars?.detail == null ? tx('compute.status.failedGeneric')
-    : code === 'memory' ? tx('compute.memory-budget', vars) : tx(`compute.status.${code}`, vars);
+    : code === 'memory' ? tx('compute.memory-budget', {
+      bytes: decimalBytes(vars?.bytes ?? 0), available: decimalBytes(vars?.available ?? 0),
+    }) : tx(`compute.status.${code}`, vars);
   const warningText = warnings.map((w) => {
     const message = tx(`measure.thd.${w}`);
     return message === `measure.thd.${w}` ? w : message;
@@ -819,6 +840,84 @@ function resultSummary(c, input, view, profile, kind, summaryOf, pairSummaryOf, 
   return summaryOf(kind, view.result, c.param, input.segmentCount ?? 1, input.last);
 }
 
+function readColumn(c, input, view, { profile, calcs, summaryOf, pairSummaryOf, histogramSummaryOf, headerSummaryOf }) {
+  const kind = summaryKind(c, input, view, profile);
+  const calc = c.kind === 'calc' ? calcs.get(c.slot) : null;
+  const summary = c.kind === 'calc' ? (calc?.state === 'ok' ? calc : null)
+    : c.kind === 'header' ? (!input.status ? headerSummaryOf(input.header, c.param) : null)
+    : resultSummary(c, input, view, profile, kind, summaryOf, pairSummaryOf, histogramSummaryOf);
+  const pending = c.kind === 'calc' ? !calc || calc.state === 'pending' || calc.stale : view.pending;
+  const status = c.kind === 'calc' ? (pending ? { code: 'computing' } : { code: calc.status, vars: calc.vars })
+    : statusCode(input, view, summary);
+  return { kind, calc, summary, pending, ...(CODES.has(status.code) ? status
+    : { code: 'failed', vars: { detail: status.code } }) };
+}
+
+/** Unformatted current values and the settings used to obtain them. */
+export function buildMeasureSnapshot({ columns, inputs = [], views = [], defs, profile = 'hdo',
+  resolve = () => null, signalName = () => null, calcs = new Map(), summaryOf = summarizeKind,
+  pairSummaryOf = pairSummary, histogramSummaryOf = histogramSummary, headerSummaryOf = headerSummary }) {
+  const summaries = { profile, calcs, summaryOf, pairSummaryOf, histogramSummaryOf, headerSummaryOf };
+  const source = (written, known) => {
+    const name = known ?? (written ? resolve(written) : null);
+    const label = name ? signalName(name) : null;
+    return [name ?? written ?? null, label && label !== name ? label : null];
+  };
+  const rows = [];
+  columns.forEach((c, i) => {
+    if (c.kind === 'empty') return;
+    const input = inputs[i] ?? {};
+    const view = views[i] ?? { pending: false };
+    const { kind, calc, summary, pending, code, vars } = readColumn(c, input, view, summaries);
+    const s = pending || code === 'waiting' || code === 'computing' ? null : summary;
+    const pair = c.kind === 'pair', header = c.kind === 'header', math = c.kind === 'calc';
+    const [source1, source1Signal] = math ? [c.calc.a, null] : source(c.source, pair ? input.names?.[0] : input.name);
+    const [source2, source2Signal] = math ? [c.calc.b, null]
+      : pair || c.kind === 'other' ? source(c.source2, input.names?.[1]) : [null, null];
+    const window = input.spec?.window ?? input.window;
+    const hUnit = input.unit == null ? null : horizontalUnit(input.unit);
+    const range = input.key || input.jobs?.length ? {
+      mode: window ? (c.range?.mode === 'fixed' ? 'fixed' : 'window') : 'record',
+      unit: hUnit, start: window?.tStart ?? null, end: window?.tEnd ?? null,
+    } : null;
+    const index = Number.isInteger(c.segment) ? c.segment : null;
+    const segments = range ? { mode: index === null ? 'all' : 'one', index,
+      count: input.header?.segmentCount || input.segmentCount || null } : null;
+    const unit = math ? calc?.unit : header ? 's' : pair ? (c.param === 'phase' ? '°' : 's')
+      : c.kind === 'histogram' ? (HISTOGRAM_PARAMS[c.param].count ? null : hUnit)
+        : input.vUnit == null ? null : paramUnit(c.param, input.vUnit, input.unit);
+    const engine = math ? c.calc.op.toUpperCase() : c.engine ?? null;
+    const engineKey = engine?.toLowerCase();
+    const engineMapping = math || !Object.hasOwn(MEASURE_ENGINES, engineKey) ? null
+      : c.guess ? 'guess' : MEASURE_ENGINES[engineKey].confidence;
+    const notes = [];
+    if (ignoredGate(c, defs)) notes.push('gate-ignored');
+    if (profile === 'hdo' && CYCLE_PARAMS.has(c.param) && s && (kind !== 'cyclic' || s.status === 'whole-range')) {
+      notes.push('cycle-rule-not-applied');
+    }
+    if (pair && range) notes.push('source1-range');
+    if (c.param === 'dtrig') notes.push('estimated');
+    let thd = null;
+    if (c.kind === 'thd' && c.thd) {
+      const last = !pending && view.result?.segments?.at(-1);
+      const estimate = last && last.segment === input.last ? last.measurements?.thd : null;
+      thd = { f0: c.thd.frequency, window: c.thd.window, f0Mode: c.thd.f0From === 'suggested' ? 'auto' : 'manual',
+        highestHarmonic: estimate?.highestHarmonic ?? null, f0Estimate: estimate?.f0Estimate ?? null, warnings: s?.warnings ?? [] };
+    }
+    // The schema permits only nullable finite raw variables; an infinite request is not a number in CSV.
+    const statusVars = vars ? Object.fromEntries(Object.entries(vars).map(([k, v]) =>
+      [k, typeof v === 'number' && !Number.isFinite(v) ? null : v ?? null])) : null;
+    rows.push({
+      slot: c.slot, parameter: math ? 'calc' : c.kind === 'other' ? null : c.mnemonic, engine, engineMapping,
+      source1, source1Signal, source2, source2Signal, origin: math ? 'calc' : header ? 'header' : 'recomputed',
+      range, gate: null, segments, unit: unit || null, status: code, statusVars, notes, thd,
+      value: s?.value ?? null, mean: s?.mean ?? null, min: s?.min ?? null, max: s?.max ?? null,
+      sdev: s?.sdev ?? null, num: s?.count ?? null,
+    });
+  });
+  return { version: 1, profile, rows };
+}
+
 /**
  * The table's texts for one frame: {label, about, statusNote, stats, columns: [{slot, head,
  * empty, stale, cells: {value, mean, min, max, sdev, num} | null, status: {code, icon, text} | null}]}.
@@ -829,6 +928,7 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   calcs = new Map(), busy = null, flash = '' }) {
   const tx = translator(t);
   const settingsList = [];
+  const summaries = { profile, calcs, summaryOf, pairSummaryOf, histogramSummaryOf, headerSummaryOf };
   const out = columns.map((c, i) => {
     const head = headText(c, display);
     if (c.kind === 'empty') return { slot: c.slot, head, title: head, say: null, empty: true, stale: false, cells: null, status: null, histicon: null };
@@ -838,12 +938,8 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
     const input = inputs[i] ?? { status: 'waiting', vars: { name: c.source ?? '—' } };
     const view = views[i] ?? { result: null, error: null, pending: false };
     // A stale range keeps the same values and histogram it displayed before the rules change.
-    const kind = summaryKind(c, input, view, profile);
     const derived = c.kind === 'calc' || c.kind === 'header';
-    const calc = c.kind === 'calc' ? calcs.get(c.slot) : null;
-    const s = c.kind === 'calc' ? (calc?.state === 'ok' ? calc : null)
-      : c.kind === 'header' ? (!input.status ? headerSummaryOf(input.header, c.param) : null)
-      : resultSummary(c, input, view, profile, kind, summaryOf, pairSummaryOf, histogramSummaryOf);
+    const { kind, calc, summary: s, pending, code, vars } = readColumn(c, input, view, summaries);
     const fmt = !s ? null : derived ? (v) => formatSI(v, calc?.unit ?? 's', { digits: 4 })
       : formatter(c.param, input, perDivOf(input.name));
     const text = (v) => (fmt && typeof v === 'number' && Number.isFinite(v) ? fmt(v) : NONE);
@@ -851,9 +947,6 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
       value: text(s?.value), mean: text(s?.mean), min: text(s?.min), max: text(s?.max),
       sdev: s && s.count > 1 ? text(s.sdev) : NONE, num: s && (!derived || s.count) ? String(s.count) : NONE,
     };
-    const pending = c.kind === 'calc' ? !calc || calc.state === 'pending' || calc.stale : view.pending;
-    const { code, vars } = c.kind === 'calc' ? (pending ? { code: 'computing' } : { code: calc.status, vars: calc.vars })
-      : statusCode(input, view, s);
     const status = statusOf(code, vars, tx, pending ? undefined : s?.warnings, c.kind === 'thd');
     const say = status.icon === 'busy' ? null : cells.value === NONE ? status.text
       : status.icon === 'ok' ? cells.value : `${cells.value}, ${status.text}`;
@@ -871,7 +964,7 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   const shownCols = columns.filter((c) => c.kind !== 'empty');
   const settingsNote = settingsList.length ? tx('measure.settings', { list: settingsList.join('; ') }) : '';
   const notes = settingsNote ? [settingsNote] : [];
-  if (movedGate(defs?.gate?.start ?? null, defs?.gate?.stop ?? null) || shownCols.some((c) => movedGate(c.gate?.[0] ?? null, c.gate?.[1] ?? null))) {
+  if (shownCols.some((c) => ignoredGate(c, defs))) {
     notes.push(tx('measure.gateIgnored'));
   }
   const rules = { shown: shownCols.some((c) => c.kind === 'edge' || (c.kind === 'scalar' && CYCLE_PARAMS.has(c.param)) || c.param === 'skew'),
@@ -928,6 +1021,51 @@ export function createAnnouncer({ write, t }) {
   };
 }
 
+/** Wait for the live table without owning any of its compute jobs. */
+export function createMeasureWaiters({ progress, unavailable, setTimer, clearTimer }) {
+  const waiters = new Set();
+  return {
+    settled({ signal, timeout = Infinity, onProgress } = {}) {
+      return new Promise((resolve, reject) => {
+        const error = unavailable();
+        if (error) { reject(error); return; }
+        checkAborted(signal);
+        let timer = null, previous;
+        const finish = (value, failure) => {
+          if (!waiters.delete(waiter)) return;
+          if (timer !== null) clearTimer(timer);
+          signal?.removeEventListener?.('abort', abort);
+          if (failure) reject(failure);
+          else resolve(value);
+        };
+        const abort = () => {
+          try { checkAborted(signal); } catch (failure) { finish(false, failure); }
+        };
+        const waiter = {
+          fail: (failure) => finish(false, failure),
+          notify({ done, total }) {
+            if (previous?.done !== done || previous?.total !== total) {
+              previous = { done, total };
+              try { onProgress?.({ done, total }); } catch (failure) { finish(false, failure); }
+            }
+            if (done === total) finish(true);
+          },
+        };
+        waiters.add(waiter);
+        signal?.addEventListener?.('abort', abort, { once: true });
+        if (Number.isFinite(timeout)) timer = setTimer(() => finish(false), Math.max(0, timeout));
+        waiter.notify(progress());
+      });
+    },
+    notify() {
+      if (!waiters.size) return;
+      const value = progress();
+      for (const waiter of waiters) waiter.notify(value);
+    },
+    rejectAll(error) { for (const waiter of waiters) waiter.fail(error); },
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // DOM view
 
@@ -969,6 +1107,44 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   let columns = [], inputs = [], signature = null, slotsDirty = false;
   let computeRows = [], calcRows = [], inputBySlot = new Map(), calcMemo;
   let shown = false, stats = defs?.statsOn !== false, disposed = false, tipFor = null;
+  let lastFrame = null;
+
+  function count() { return columnsOf(state.slots()).filter((c) => c.kind !== 'empty').length; }
+
+  function progress() {
+    if (!shown || disposed) return { done: 0, total: 0 };
+    if (!lastFrame || slotsDirty) return { done: 0, total: count() };
+    const { bySlot, calcs } = lastFrame;
+    let done = 0, total = 0;
+    for (const { slot } of computeRows) {
+      const input = inputBySlot.get(slot);
+      if (input?.status === 'waiting') total++;
+      else if (input?.key || input?.jobs?.length) {
+        total++;
+        if (!bySlot.get(slot)?.pending) done++;
+      }
+    }
+    for (const { slot, kind } of columns) {
+      if (kind !== 'calc') continue;
+      total++;
+      const calc = calcs?.get(slot);
+      if (calc && calc.state !== 'pending' && !calc.stale) done++;
+    }
+    return { done, total };
+  }
+
+  const unavailable = () => disposed ? new Error('measure table disposed') : shown ? null : new Error('measure table hidden');
+  const waits = createMeasureWaiters({ progress, unavailable, setTimer, clearTimer });
+
+  function snapshot() {
+    const frame = shown && !disposed && !slotsDirty ? lastFrame : null;
+    const current = frame ? columns : columnsOf(state.slots());
+    return buildMeasureSnapshot({
+      columns: current, defs, profile, resolve, signalName: context.sourceName,
+      inputs: frame ? inputs : current.map(() => ({ status: 'computing' })),
+      views: frame?.views, calcs: frame?.calcs, summaryOf, pairSummaryOf, histogramSummaryOf, headerSummaryOf,
+    });
+  }
 
   const make = (tag, className, text) => {
     const node = doc.createElement(tag);
@@ -1367,7 +1543,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
         onError(error) {
           if (error?.key !== BUDGET_KEY) throw error;
           memoryLimited = true;
-          return { status: 'memory', vars: { bytes: decimalBytes(error.vars.bytes), available: decimalBytes(error.vars.available) } };
+          return { status: 'memory', vars: { bytes: error.vars.bytes, available: error.vars.available } };
         },
       });
       // A competing job can free memory without changing any operand.
@@ -1381,11 +1557,14 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   function paint() {
     if (disposed || !shown || slotsDirty) return;
     const bySlot = jobViews(), views = columns.map((c) => bySlot.get(c.slot));
+    const calcs = calcResults(bySlot);
     const model = buildMeasureModel({ columns, inputs, views, defs, profile, level, histo, stats, t, display, perDivOf,
       total: Math.max(imported.total, columns.length), summaryOf, pairSummaryOf, histogramSummaryOf, headerSummaryOf,
-      calcs: calcResults(bySlot), busy, flash: flashText });
+      calcs, busy, flash: flashText });
+    lastFrame = { bySlot, views, calcs, model };
     update(model);
     announcer.paint(model.columns);
+    waits.notify();
   }
 
   function toggle(on = !shown) {
@@ -1393,7 +1572,16 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     if (on === shown) return shown;
     shown = on;
     host.hidden = !on;
-    if (!on) { measureDrag.reset(); hideTip(); menus?.close(); jobs.pause(); announcer.reset(); clearLive(); }
+    if (!on) {
+      lastFrame = null;
+      waits.rejectAll(unavailable());
+      measureDrag.reset();
+      hideTip();
+      menus?.close();
+      jobs.pause();
+      announcer.reset();
+      clearLive();
+    }
     onLayout();
     return shown;
   }
@@ -1428,6 +1616,11 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   return {
     available: true,
     shown: () => shown,
+    count,
+    snapshot,
+    progress,
+    settled: waits.settled,
+    model: () => (slotsDirty ? null : lastFrame?.model ?? null),
     setBusy(vars) { busy = vars; paint(); },
     flash(text) {
       if (flashTimer !== null) clearTimer(flashTimer);
@@ -1472,6 +1665,8 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     sync,
     dispose() {
       disposed = true;
+      lastFrame = null;
+      waits.rejectAll(unavailable());
       measureDrag.dispose();
       menus?.dispose();
       pairsShown.clear();

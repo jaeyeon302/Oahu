@@ -53,6 +53,7 @@ import { mathDefs, measureDefs, profileForModel } from './lss-defs.js';
 import { timeSource } from './measure-pairs.js';
 import { createWorkerRunner } from './compute-worker.js';
 import { MAX_COLUMNS, createMeasureTable, measureSource, sourceInput, resolveSource, traceReader } from './measure-table.js';
+import { drawMeasureImage, imageGrid, layoutMeasureImage, prepareMeasureImage } from './measure-image.js';
 import { openMeasureEditor, openMeasureSetup } from './measure-editor.js';
 import { suggestThdF0 } from './measure-suggest.js';
 import { isFcName } from './fc-model.js';
@@ -2867,7 +2868,8 @@ export function createScopeView(container, o) {
     describeSource: (name) => sourceInput(name, measureContext),
     create: (def) => fc.create(def), table: () => measures,
   });
-  const measures = createMeasureTable(container.querySelector('.scope-measure'), {
+  const measureHost = container.querySelector('.scope-measure');
+  const measures = createMeasureTable(measureHost, {
     t, defs: measureDefs(o.lss), profile: profileForModel(o.lss), runner: measureRunner,
     context: measureContext, onMakeFc: eventActions.make,
     history, onEditSlot: editMeasure, onSetup: editMeasureSetup,
@@ -2909,9 +2911,12 @@ export function createScopeView(container, o) {
     // be fetched are tried again now), for the font chosen last: it can change while this waits.
     if (!paneFontLoaded(state.paneFont)) usePaneFont();
     await fontShown();
+    const tablePrep = measures.shown() ? await prepareMeasureImage(measures, measureHost) : null;
     await prepareLegends(scale);
     if (lostKey()) throw lost(lostKey()); // lost while the formulas were drawn
     const model = stripModel();
+    const table = tablePrep && measures.shown() ? measures.model() : null;
+    const tableGrid = table ? imageGrid(table) : null;
     const preview = [legendPreview, fontPreview];
     legendPreview = fontPreview = null; // the image shows applied settings only
     exporting = true;                   // no XY hints or read-out in the image
@@ -2921,9 +2926,11 @@ export function createScopeView(container, o) {
     const width = glCanvas.clientWidth;
     const panesHeight = glCanvas.height / scale; // CSS px of the panes, as drawn
     const stripH = layoutDescriptorStrip(model, width).height;
+    const tableLayout = tableGrid ? layoutMeasureImage(tableGrid, width, tablePrep.measure, tablePrep.style) : null;
+    const tableH = tableLayout?.height ?? 0;
     const out = document.createElement('canvas');
     out.width = glCanvas.width;
-    out.height = glCanvas.height + Math.ceil(stripH * scale);
+    out.height = glCanvas.height + Math.ceil((tableH + stripH) * scale);
     const g = out.getContext('2d');
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, out.width, out.height);
@@ -2932,7 +2939,8 @@ export function createScopeView(container, o) {
     g.drawImage(overlay, 0, 0);
     render();                       // back to the screen resolution
     await layer.drawToCanvas(g, scale);
-    await drawDescriptorStrip(g, model, { x: 0, y: panesHeight, width, scale, t });
+    if (tableLayout) drawMeasureImage(g, tableGrid, tableLayout, tablePrep.style, { y: panesHeight, scale });
+    await drawDescriptorStrip(g, model, { x: 0, y: panesHeight + tableH, width, scale, t });
     return out;
   }
 

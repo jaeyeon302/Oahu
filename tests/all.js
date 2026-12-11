@@ -19,6 +19,8 @@ import './preset.test.js';
 import './export-dialog.test.js';
 import './fc-export.test.js';
 import './export-measurements.test.js';
+import './measure-image.test.js';
+import './measure-export-controller.test.js';
 import './descriptors.test.js';
 import './format.test.js';
 import './validate-fuzz.test.js';
