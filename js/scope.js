@@ -28,6 +28,8 @@ import { deletePlan, dependencyOrder, fcSummary, isStreamFc } from './fc-model.j
 import { cachedTraceMeta, createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor,
   fcRecordWindow, fcSource, fcStatusText, freezeRecipe, sortFcNames } from './fc-scope.js';
 import { defaultSources, editorSources, openFunctionEditor } from './fc-editor.js';
+import { createEventFcActions, fcMeasurementHeader, fcMeasurementSource } from './fc-event-ui.js';
+import { eventInfoText } from './fc-events.js';
 import { createFcComputeClient } from './fc-compute-client.js';
 import { createComputeWorkerHost } from './compute-host.js';
 import { isEresChannel } from './eres-detail.js';
@@ -51,7 +53,7 @@ import {
 import { mathDefs, measureDefs, profileForModel } from './lss-defs.js';
 import { timeSource } from './measure-pairs.js';
 import { createWorkerRunner } from './compute-worker.js';
-import { MAX_COLUMNS, createMeasureTable, measureSource, traceReader } from './measure-table.js';
+import { MAX_COLUMNS, createMeasureTable, measureSource, sourceInput, traceReader } from './measure-table.js';
 import { openMeasureEditor, openMeasureSetup } from './measure-editor.js';
 import {
   isTimePane, keepPaneKinds, setPaneKind, assignAxis, keepPaneTraces, paneKindOf, PANE_AXES, gatherOnTimePane, legendRoom,
@@ -442,7 +444,7 @@ export function createScopeView(container, o) {
 
   /** Trace n's horizontal axis is not time (zoom.js hasOwnAxis: an FFT in Hz; a zoom trace: its source's). */
   function ownAxis(n) {
-    return hasOwnAxis(unitOf(n));
+    return fcMeta[sourceOf(n)]?.domain === 'other' || hasOwnAxis(unitOf(n));
   }
 
   /**
@@ -747,7 +749,7 @@ export function createScopeView(container, o) {
 
   function statusOf(n) {
     const error = runs.error(n);
-    const info = fcMeta[n]?.source2Resampled ? t('fc.source2-resampled') : null;
+    const info = fcMeta[n]?.source2Resampled ? t('fc.source2-resampled') : eventInfoText(runs.result(n)?.info, t);
     return { error, info, computing: runs.busy(n), progress: state.progress[n] ?? null,
       revision: runs.revision(n) };
   }
@@ -1094,7 +1096,7 @@ export function createScopeView(container, o) {
    * changed.
    */
   function axisWindows(name) {
-    if (!Object.hasOwn(hUnit, name) || !hasOwnAxis(hUnit[name])) return false;
+    if (!Object.hasOwn(hUnit, name) || !ownAxis(name)) return false;
     const stale = staleLssWindows(name, hUnit[name], lssWindows[name], state);
     for (const n of stale.window) delete state.window[n];
     for (const n of stale.home) delete state.homeWindow[n];
@@ -1142,6 +1144,11 @@ export function createScopeView(container, o) {
   // their samples (#49): name -> parsed header, a promise while it is read, or null (unreadable).
   const headers = nameMap();
   function measureHeader(name) {
+    if (isFc(name)) {
+      const result = runs.result(name);
+      if (result) return result.format === 'real' ? fcMeasurementHeader(result.trace) : null;
+      return state.failed[name] ? null : undefined;
+    }
     if (state.data[name]) return state.data[name].header;
     if (!Object.hasOwn(entryOf, name)) return null;
     if (!Object.hasOwn(headers, name)) {
@@ -1984,6 +1991,9 @@ export function createScopeView(container, o) {
       }),
       pane: edit ? null : timePanes(state.paneOf[first]),
       check: (def) => fc.check(def, edit),
+      eventProfile: profileForModel(o.lss), windowOf,
+      resolveEvent: (def) => eventActions.resolve(def, { signal: ctl.signal }),
+      eventError: eventActions.errorText,
       onApply: async (def, { pane }) => {
         const result = edit ? await fc.edit(edit, def, { signal: ctl.signal }) : await fc.create(def, { pane, token });
         if (!result.issue) lastOp = defaultFunctionOperator(def.op, lastOp);
@@ -2006,7 +2016,8 @@ export function createScopeView(container, o) {
     // horizontal axis is not time (an FFT in Hz) has its own window in that unit instead: a
     // Frequency or Horizontal section without Follow, with a way back to its whole record.
     const unit = unitOf(n);
-    const axis = axisKind(unit);
+    const kind = axisKind(unit);
+    const axis = kind === 'time' && ownAxis(n) ? 'horizontal' : kind;
     const shownWindow = canOwnWindow(n) ? windowOf(n) : null;
     const shownFollow = !hasOwnWindow(n);
     const whole = axis === 'time' ? null : records[sourceOf(n)] ?? null;
@@ -2106,7 +2117,7 @@ export function createScopeView(container, o) {
       vUnitOf: (n) => measureHeader(sourceOf(n))?.vUnit,
       timeSource: (n) => {
         const src = sourceOf(n), h = measureHeader(src), unit = unitOf(n);
-        return !h || typeof unit !== 'string' ? null : timeSource({ src, h, unit }, { mathOp });
+        return !h || typeof unit !== 'string' ? null : timeSource({ src, h, unit }, measureContext);
       },
       headerFailed: (n) => measureHeader(sourceOf(n)) === null,
       segmentsOf: (n) => {
@@ -2721,7 +2732,11 @@ export function createScopeView(container, o) {
   // Compute slots only while shown, reading headers and blocks without a TraceStore load.
   const measureRunner = createWorkerRunner({
     budget: computePool, concurrency: 1, createWorker: () => computeHost.connect('runner'),
-    readSource: (src, { job }) => {
+    readSource: async (src, { job }) => {
+      if (isFc(src)) {
+        const result = await runs.ensure(src);
+        return result?.format === 'real' ? fcMeasurementSource(result.trace, job.spec.window) : null;
+      }
       const header = measureHeader(src);
       if (!header) return null;
       const entry = entryOf[src];
@@ -2729,16 +2744,28 @@ export function createScopeView(container, o) {
       return { ...measureSource(header, job.spec.window, read), file: o.file, entry, header };
     },
   });
+  const measureContext = {
+    names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: (n) => isFc(n) ? runs.revision(n) : 0, mathOp,
+    fcOp: (n) => state.fc[n]?.op, fcDomain: (n) => fcMeta[n]?.domain,
+    failed: (src) => Boolean(state.failed[src]),
+    // The header names the source as the scope does: its signal name, else the trace name.
+    sourceName: measureName,
+    // Readout resolution follows the trace's V/div as the strip shows it (the frame, else Setup.lss).
+    perDivOf: (n) => { const p = (state.frame[n] ?? iv.channelFrame[n])?.perDiv; return p > 0 && Number.isFinite(p) ? p : null; },
+  };
+  const eventActions = createEventFcActions({
+    runner: measureRunner, sourceOf, t,
+    async readySource(name) {
+      if (isFc(name)) return (await runs.ensure(name))?.format === 'real';
+      if (measureHeader(name) === undefined) await headers[name];
+      return Boolean(measureHeader(name));
+    },
+    describeSource: (name) => sourceInput(name, measureContext),
+    create: (def) => fc.create(def), table: () => measures,
+  });
   const measures = createMeasureTable(container.querySelector('.scope-measure'), {
     t, defs: measureDefs(o.lss), profile: profileForModel(o.lss), runner: measureRunner,
-    context: {
-      names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: () => 0, mathOp,
-      failed: (src) => Boolean(state.failed[src]),
-      // The header names the source as the scope does: its signal name, else the trace name.
-      sourceName: measureName,
-      // Readout resolution follows the trace's V/div as the strip shows it (the frame, else Setup.lss).
-      perDivOf: (n) => { const p = (state.frame[n] ?? iv.channelFrame[n])?.perDiv; return p > 0 && Number.isFinite(p) ? p : null; },
-    },
+    context: measureContext, onMakeFc: eventActions.make,
     history, onEditSlot: editMeasure, onSetup: editMeasureSetup,
     onProfileChanged: () => o.onTraceChange?.(null),
     onSlotsChanged: (changed, reason) => {
@@ -3135,6 +3162,7 @@ export function createScopeView(container, o) {
       glCanvas.removeEventListener('webglcontextlost', contextLost);
       glCanvas.removeEventListener('webglcontextrestored', contextRestored);
       measures.dispose();
+      eventActions.dispose();
       measureRunner.dispose();
       fc.cancel();
       runs.dispose();

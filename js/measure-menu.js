@@ -1,6 +1,5 @@
 // Actions on the measurement column headers.
 import { createMenus } from './menu.js';
-import { isFcName } from './fc-model.js';
 import { EVENT_PARAMS } from './measure-params.js';
 import { timeSource } from './measure-pairs.js';
 
@@ -11,7 +10,6 @@ export function eventMenuState(col, readSource, ctx, busy) {
   if (busy) return all('fc.events.counting', busy);
   if (!Object.hasOwn(EVENT_PARAMS, col.param)) return all('measure.menu.notAvailable');
   const source = readSource();
-  if (isFcName(source.src ?? (source.name && ctx.sourceOf(source.name)))) return all('measure.menu.notAvailable');
   if (source.status) {
     const prefix = source.status === 'no-source' ? 'measure' : 'compute';
     return all(`${prefix}.status.${source.status}`, source.vars);

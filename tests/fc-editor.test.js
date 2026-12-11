@@ -12,7 +12,7 @@ const t = (lang) => (key, vars = {}) => (I18N[lang][key] ?? MODEL[lang][key] ?? 
 const recipe = (op, sources = ['C1'], params = {}) => ({ op, sources, params });
 const parse = (op, values, info) => readParams(op, values, info);
 
-test('Fc editor offers arithmetic and streaming operators with their catalog arity', () => {
+test('Fc editor offers arithmetic, streaming and measurement operators with their catalog arity', () => {
   const ids = FC_EDITOR_OPS.flatMap(({ ops }) => ops);
   assert.deepEqual(ids, [
     'sum', 'difference', 'product', 'ratio', 'absolute', 'invert', 'reciprocal', 'square', 'sqrt',

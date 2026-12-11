@@ -43,6 +43,7 @@ import './measure.test.js';
 import './measure-edges.test.js';
 import './measure-pairs.test.js';
 import './fc-events.test.js';
+import './fc-event-ui.test.js';
 import './histogram-params.test.js';
 import './histicon.test.js';
 import './measure-fixes.test.js';

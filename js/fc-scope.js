@@ -8,6 +8,7 @@ import { defaultColor, generatedColor } from './colors.js';
 import { formatBytes } from './export-dialog.js';
 import { sameUnit } from './zoom.js';
 import { FC_WORKER_ERROR } from './fc-compute-client.js';
+import { EVENT_FC_OPERATORS } from './fc-event-ui.js';
 
 export const FC_EDITOR_OPS = [
   { group: 'arithmetic', ops: ['sum', 'difference', 'product', 'ratio'] },
@@ -17,6 +18,7 @@ export const FC_EDITOR_OPS = [
   { group: 'calculus', ops: ['derivative', 'integral'] },
   { group: 'filters', ops: ['eres', 'fir', 'iir'] },
   { group: 'savedSegments', ops: ['average', 'envelope'] },
+  { group: 'measurements', ops: EVENT_FC_OPERATORS },
 ];
 const editorOps = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
 const issue = (key, vars = {}) => ({ key, vars });

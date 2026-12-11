@@ -5,6 +5,8 @@ import { resultUnit, sameUnits } from './functions.js';
 import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
 import { sameUnit } from './zoom.js';
 import { ERES_MODELS, getEresFilter } from './eres.js';
+import { EVENT_EDITOR_I18N, eventEditorFields, eventFieldsNeeded, isEventFc,
+  readEventEditorFields } from './fc-event-ui.js';
 import { defaultSavedSweepCount, readStreamParams, sectionMax, streamEditorInfo, streamLabels,
   streamParamFields } from './fc-stream-editor.js';
 
@@ -81,7 +83,8 @@ const labels = {
 };
 
 export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) =>
-  [lang, Object.fromEntries(Object.entries(labels).map(([key, label]) => ['fcEditor.' + key, label[i]]))]));
+  [lang, { ...EVENT_EDITOR_I18N[lang],
+    ...Object.fromEntries(Object.entries(labels).map(([key, label]) => ['fcEditor.' + key, label[i]])) }]));
 
 export function operatorText(id, t, lang) {
   const key = FC_OPERATORS[id].nameKey;
@@ -130,6 +133,7 @@ export function paramFields(op, def, info = {}) {
   const { segments1 = 1, segments2 = 1, sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = info;
   const params = def.params ?? {};
   if (isStreamFc(op)) return streamParamFields(op, params, info);
+  if (isEventFc(op)) return eventEditorFields(op, params, info.eventProfile);
   const fields = [];
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
     const value = params[key] ?? schema.default;
@@ -159,6 +163,7 @@ export function paramFields(op, def, info = {}) {
 export function readParams(op, values, { segments1 = 1, segments2 = 1,
   sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = {}) {
   if (isStreamFc(op)) return readStreamParams(op, values);
+  if (isEventFc(op)) return readEventEditorFields(op, values, FC_OPERATORS[op].params);
   const params = {};
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
     if (!Object.hasOwn(values, key)) continue;
@@ -326,7 +331,9 @@ export function openFunctionEditor(o) {
   cancel.dataset.act = 'cancel';
   const apply = el('button', { type: 'submit', className: 'primary',
     textContent: t(o.edit ? 'trace.apply' : 'fcEditor.create') });
-  actions.append(cancel, apply);
+  const findEvent = el('button', { type: 'button', hidden: true, textContent: t('fcEditor.eventFind') });
+  const useEventWindow = el('button', { type: 'button', hidden: true, textContent: t('fcEditor.eventUseWindow') });
+  actions.append(useEventWindow, findEvent, cancel, apply);
   form.append(error, actions);
 
   const rows = new Map();
@@ -336,7 +343,7 @@ export function openFunctionEditor(o) {
   let newSweepCount, touchedSweep = false;
   const savedFields = new Map();
   let touchedPane = false, busy = false, closed = false, loading = null, current = null;
-  let marked = null;
+  let marked = null, finding = null, eventWindow = null;
 
   function mark(field) {
     marked?.removeAttribute('aria-invalid');
@@ -410,11 +417,12 @@ export function openFunctionEditor(o) {
       read = () => input.checked;
     } else {
       if (type === 'select') {
-        input.append(...field.options.map((value) => option(field.optionLabel ? t(field.optionLabel(value))
-          : value || t('fcEditor.allSegments'), value)));
+        input.append(...field.options.map((value) => option(field.choiceText ? field.choiceText(value)
+          : isEventFc(activeOp) ? t(`fcEditor.choice.${key}.${value}`)
+          : field.optionLabel ? t(field.optionLabel(value)) : value || t('fcEditor.allSegments'), value)));
       } else {
         input.type = 'text';
-        input.inputMode = field.inputMode ?? (key === 'seconds' || key === 'multiplier' || key === 'adder' ? 'decimal' : 'numeric');
+        input.inputMode = field.inputMode ?? (field.decimal || key === 'seconds' || key === 'multiplier' || key === 'adder' ? 'decimal' : 'numeric');
         input.autocomplete = 'off';
         if (field.placeholder) input.placeholder = t(field.placeholder);
       }
@@ -476,7 +484,7 @@ export function openFunctionEditor(o) {
       newSweepCount = undefined;
       activeOp = op;
     }
-    if (isStreamFc(op)) for (const [key, row] of rows) if (row.read) savedFields.set(key, row.read());
+    if (isStreamFc(op) || isEventFc(op)) for (const [key, row] of rows) if (row.read) savedFields.set(key, row.read());
     const eres = op === 'eres';
     for (const item of first.select.options) {
       const { hUnit, format } = eres ? o.info(item.value) ?? {} : {};
@@ -493,7 +501,7 @@ export function openFunctionEditor(o) {
     const info = { segments1: a?.segments?.length || 1, segments2: b?.segments?.length || 1,
       sequence1: a?.segments?.length > 1 || Boolean(a?.sequencePart?.sequence),
       sequence2: b?.segments?.length > 1 || Boolean(b?.sequencePart?.sequence),
-      unit: a?.vUnit, secondUnit: b?.vUnit, hUnit: a?.hUnit, secondHUnit: b?.hUnit };
+      unit: a?.vUnit, secondUnit: b?.vUnit, hUnit: a?.hUnit, secondHUnit: b?.hUnit, eventProfile: o.eventProfile };
     if (!touchedSweep && newSweepCount === undefined) {
       newSweepCount = defaultSavedSweepCount(op, info.segments1, o.edit ? o.def.op : undefined);
       if (newSweepCount !== undefined) {
@@ -518,6 +526,8 @@ export function openFunctionEditor(o) {
     if (eres) {
       shown.bits = rows.get('bits')?.read() ?? shown.bits;
       drawFields(eresEditorFields({ params: shown }, t, a));
+    } else if (isEventFc(op)) {
+      drawFields(paramFields(op, { params: { ...shown, ...Object.fromEntries(savedFields) } }, info));
     } else {
       const mode = savedFields.get('mode') ?? shown.mode;
       const params = isSweepFc(op) && mode !== (draft.mode ?? 'summed') ? { ...shown, mode, sweeps: undefined } : shown;
@@ -531,9 +541,19 @@ export function openFunctionEditor(o) {
     const stream = isStreamFc(op) ? streamEditorInfo(def, sweepGridKnown ? a : { hUnit: a?.hUnit }) : null;
     help.textContent = stream?.notices.map(({ key, vars }) => t(key, vars)).join(' ') ?? '';
     help.hidden = !help.textContent;
-    const problem = validated.loading ? null : (parsed.params ? validated.issues[0] ?? stream?.fieldError : parsed);
+    const event = isEventFc(op);
+    const mayResolve = event && Boolean(o.resolveEvent) && (o.canResolveEvent?.(sources[0]) ?? true);
+    const automatic = mayResolve && validated.issues.length && validated.issues.every(({ key }) => key === 'fc.resolve');
+    const problem = validated.loading ? null : (parsed.params ? (automatic ? null : validated.issues[0] ?? stream?.fieldError) : parsed);
     const issue = problem ? issueText(problem, def, info, t) : null;
-    let message = issue?.text ?? validated.infos.map(({ key, vars }) => t(key, vars)).join(' ');
+    let message = issue?.text ?? [...validated.infos, ...(automatic ? validated.issues : [])]
+      .map(({ key, vars }) => t(key, vars)).join(' ');
+    finding = mayResolve && !problem && !validated.loading && eventFieldsNeeded(def) && parsed.params ? def : null;
+    findEvent.hidden = !event || !eventFieldsNeeded(def);
+    findEvent.disabled = !finding;
+    eventWindow = event ? o.windowOf?.(sources[0]) ?? null : null;
+    useEventWindow.hidden = !event || !o.windowOf;
+    useEventWindow.disabled = !eventWindow;
     if (validated.loading) {
       message = t('fcEditor.loading', { names: validated.loadingNames.join(', ') });
       const key = validated.loadingNames.join('\u0000');
@@ -563,6 +583,44 @@ export function openFunctionEditor(o) {
     if (e.target === pane) touchedPane = true;
     if (e.target.tagName === 'SELECT') refresh();
   });
+  function setEventField(key, value) {
+    savedFields.set(key, String(value));
+    const input = rows.get(key)?.input;
+    if (input) input.value = String(value);
+  }
+
+  useEventWindow.addEventListener('click', () => {
+    if (!eventWindow || busy) return;
+    setEventField('eventRange', 'fixed');
+    setEventField('tStart', eventWindow.tStart);
+    setEventField('tEnd', eventWindow.tEnd);
+    refresh();
+  });
+  findEvent.addEventListener('click', async () => {
+    if (!finding || busy) return;
+    const def = finding;
+    const controls = [...form.elements].filter((control) => control !== cancel && !control.disabled);
+    busy = true;
+    for (const control of controls) control.disabled = true;
+    status.hidden = false;
+    status.textContent = t('fcEditor.preparing');
+    let failure;
+    try {
+      const resolved = await o.resolveEvent(def);
+      for (const key of ['values', 'bins', 'min', 'max']) {
+        if (resolved.params[key] != null) setEventField(key, resolved.params[key]);
+      }
+    } catch (err) { failure = err; }
+    if (closed) return;
+    busy = false;
+    for (const control of controls) control.disabled = false;
+    refresh();
+    if (failure && failure.name !== 'AbortError') {
+      error.hidden = false;
+      error.textContent = o.eventError?.(failure) ?? failure.message;
+    }
+  });
+
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (busy) return;
@@ -576,7 +634,15 @@ export function openFunctionEditor(o) {
     for (const control of fields) control.disabled = true;
     status.hidden = false;
     status.textContent = t('fcEditor.preparing');
-    const result = await o.onApply(def, { pane: target });
+    let result;
+    try {
+      const resolved = isEventFc(def.op) && eventFieldsNeeded(def) && o.resolveEvent ? await o.resolveEvent(def) : def;
+      if (closed) return;
+      result = await o.onApply(resolved, { pane: target });
+    } catch (err) {
+      if (closed) return;
+      result = { issue: { key: err.key ?? 'compute.status.failed', vars: err.vars }, text: o.eventError?.(err) ?? err.message };
+    }
     if (closed) return;
     if (result.issue) {
       for (const control of fields) control.disabled = false;

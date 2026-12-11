@@ -1503,7 +1503,7 @@ test('Measurement header actions explain unavailable parameters, sources, axes a
   all(state(skew()), 'measure.menu.notAvailable');
   all(state(histogram()), 'measure.menu.notAvailable');
   all(state(period, { names: ['F1'] }), 'compute.status.missing-source');
-  all(state({ ...period, source: 'Fc1' }, { names: ['Fc1'], headers: { Fc1: null } }), 'measure.menu.notAvailable');
+  all(state({ ...period, source: 'Fc1' }, { names: ['Fc1'], headers: { Fc1: null } }), 'compute.status.read-failed');
   const mean = state(scalar(), { units: { C1: 'Hz' } });
   assert.equal(mean.trend, null);
   assert.equal(mean.histogram, null);
