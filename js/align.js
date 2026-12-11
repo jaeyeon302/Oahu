@@ -48,7 +48,14 @@ function axisOf(trace, segment) {
     if (!part) throw new RangeError(`align: segment ${segment} is out of range (0..${parts.length - 1})`);
     return { trace, first: part.first, n: part.count, start: part.t0, dt };
   }
-  const segments = trace.segments ?? trace.header?.segments ?? [];
+  const table = trace.segments;
+  if (table?.starts) {
+    if (!Number.isInteger(segment) || segment < 0 || segment >= table.S) {
+      throw new RangeError(`align: segment ${segment} is out of range (0..${table.S - 1})`);
+    }
+    return { trace, first: segment * table.P, n: table.P, start: table.starts[segment], dt };
+  }
+  const segments = trace.header?.segments ?? trace.segments ?? [];
   const segmentCount = trace.segmentCount ?? trace.header?.segmentCount ?? 1;
   if (!Number.isSafeInteger(segmentCount) || segmentCount < 1 || count % segmentCount !== 0) {
     throw new TypeError(`align: segment count ${segmentCount} does not divide count ${count}`);
@@ -141,18 +148,25 @@ function beyondTiles(tiles, start, end) {
  * float gap, including interpolation touching a gap. Returns true when raw data is unavailable
  * (then pyramid block midpoints are used; a float block of only NaN is a gap).
  */
-function valuesAt(ax, times, write) {
+function valuesAt(ax, times, span, write) {
   const m = times.length;
-  if (m === 0) return false;
+  if (m === 0) return 'exact';
   const { trace, first, n } = ax;
-  const jA = lastAtOrBefore(ax, times[0]);
-  const jB = Math.min(n - 1, lastAtOrBefore(ax, times[m - 1]) + 1);
+  const { start, end: stop, wide } = span;
+  const jA = start - first, jB = stop - first - 1;
   const floating = trace.header === null;
-  const wide = beyondTiles(trace.rawTiles, first + jA, first + jB + 1);
   const batch = floating ? 65536 : jB - jA + 1;
+  let status = 'exact';
+  const read = (base, end) => {
+    let missing = 'approximate';
+    const raw = wide ? null : trace.rawRange(first + base, first + end, {
+      onMissing: (pending) => { if (pending) missing = 'pending'; },
+    });
+    if (!raw && status !== 'pending') status = missing;
+    return raw;
+  };
   let base = jA, end = Math.min(jB + 1, base + batch);
-  let raw = wide ? null : trace.rawRange(first + base, first + end);
-  let approximate = !raw;
+  let raw = read(base, end);
   let level = -1; // finest kept pyramid level, looked up when raw samples are missing
   const { gain, offset } = trace;
   for (let k = 0; k < m; k++) {
@@ -163,8 +177,7 @@ function valuesAt(ax, times, write) {
     if (floating && !wide && j + (f === 0 ? 0 : 1) >= end) {
       base = j;
       end = Math.min(jB + 1, base + batch);
-      raw = trace.rawRange(first + base, first + end);
-      approximate ||= !raw;
+      raw = read(base, end);
     }
     let code;
     if (raw) {
@@ -174,9 +187,10 @@ function valuesAt(ax, times, write) {
       if (level < 0) level = finestLevel(trace.pyramid);
       code = level ? pyramidCode(trace.pyramid, level, first + j + f) : NaN;
     }
-    write(k, floating ? (Number.isNaN(code) ? null : code) : gain * code - offset);
+    const value = floating ? code : gain * code - offset;
+    write(k, Number.isFinite(value) ? value : NaN);
   }
-  return approximate;
+  return status;
 }
 
 /**
@@ -219,25 +233,40 @@ export function overlapWindow(traces, view = null, opts = {}) {
  *          instant. Float gaps are encoded as NaN in these typed arrays. approximate: some trace
  *          had no raw samples resident (read from pyramid block midpoints instead).
  */
-export function alignedSeries(master, others, window, maxPoints, opts = {}) {
+export function planAlignedSeries(master, others, window, maxPoints, opts = {}) {
   if (!Number.isSafeInteger(maxPoints) || maxPoints < 1) throw new RangeError('align: maxPoints must be a positive integer');
   const axes = [master, ...others].map((tr, k) => axisOf(tr, segmentOf(opts, k)));
   const w = window ? commonWindow(axes, window) : null;
   const m = axes[0];
   const i0 = w ? firstAtOrAfter(m, w.tStart) : 0;
   const i1 = w ? lastAtOrBefore(m, w.tEnd) : -1;
-  const total = Math.max(0, i1 - i0 + 1);   // 0 also when the window falls between two master samples
-  const stride = total > maxPoints ? Math.ceil(total / maxPoints) : 1;
+  const total = Math.max(0, i1 - i0 + 1);
+  const stride = Math.max(1, Math.ceil(total / maxPoints));
   const count = total ? Math.floor((total - 1) / stride) + 1 : 0;
+  const spans = axes.map((ax) => {
+    if (!count) return null;
+    const firstTime = timeOf(m, i0);
+    const finalTime = timeOf(m, i0 + (count - 1) * stride);
+    const start = ax.first + lastAtOrBefore(ax, firstTime);
+    const end = ax.first + Math.min(ax.n, lastAtOrBefore(ax, finalTime) + 2);
+    const { trace } = ax;
+    return { start, end, wide: beyondTiles(trace.rawTiles, start, end), trace };
+  });
+  return { axes, i0, stride, count, total, spans };
+}
+
+export function alignedSeries(master, others, window, maxPoints, opts = {}) {
+  const { axes, count, i0, stride, spans } = opts.plan ?? planAlignedSeries(master, others, window, maxPoints, opts);
   const t = new Float64Array(count);
-  for (let k = 0; k < count; k++) t[k] = timeOf(m, i0 + k * stride);
-  let approximate = false;
-  const values = axes.map((ax) => {
+  for (let k = 0; k < count; k++) t[k] = timeOf(axes[0], i0 + k * stride);
+  let status = 'exact';
+  const values = axes.map((ax, i) => {
     const out = new Float64Array(count);
-    if (valuesAt(ax, t, (k, value) => { out[k] = value ?? NaN; })) approximate = true;
+    const read = valuesAt(ax, t, spans[i], (k, value) => { out[k] = value; });
+    if (read === 'pending' || (read === 'approximate' && status === 'exact')) status = read;
     return out;
   });
-  return { t, values, approximate, stride };
+  return { t, values, approximate: status !== 'exact', status, stride };
 }
 
 /**
@@ -253,5 +282,5 @@ export function alignedSeries(master, others, window, maxPoints, opts = {}) {
  */
 export function xyPairs(xTrace, yTrace, window, maxPoints, opts = {}) {
   const s = alignedSeries(xTrace, [yTrace], window, maxPoints, opts);
-  return { xs: s.values[0], ys: s.values[1], t: s.t, approximate: s.approximate, stride: s.stride };
+  return { xs: s.values[0], ys: s.values[1], t: s.t, approximate: s.approximate, status: s.status, stride: s.stride };
 }

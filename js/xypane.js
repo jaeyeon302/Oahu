@@ -21,8 +21,9 @@
 // dots when the trace is drawn as dots or the pane's entry.mode is 'points'. A sequence trace on
 // an axis gives its first segment only (align.js), and the legend says so.
 
-import { xyPairs } from './align.js';
-import { drawXY, axisLegendLines, xyCaption, readoutBox, firstSegmentNote, horizontalAxisName } from './xyview.js';
+import { planAlignedSeries, xyPairs } from './align.js';
+import { drawFcXY, drawXY, axisLegendLines, xyCaption, readoutBox, firstSegmentNote, horizontalAxisName } from './xyview.js';
+import { fcAxisNotes, paneReadBytes, paneTileKey, reservePaneSamples } from './fc-pane.js';
 import { formatPerDiv } from './view.js';
 import { axisNames, horizontalUnit, sameAxis } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
@@ -86,22 +87,53 @@ export function createXYPanes(o) {
     return Boolean(x && y) && !sameAxis([o.unitOf?.(x), o.unitOf?.(y)]);
   }
 
-  /** The pane's pairs for this frame, or null (traces missing, unloaded, or unreadable). */
+  function discard(p) {
+    o.budget?.release(cache.get(p)?.token);
+    cache.delete(p);
+    if (hover?.pane === p) hover = null;
+  }
+
+  /** The pane's pairs for this frame, or null while the axes have no drawable data. */
   function pairsOf(p) {
     const { x, y } = axes(p);
-    if (!x || !y) { cache.delete(p); return null; }
-    const dx = o.traceData(x), dy = o.traceData(y);
-    gate.need(p, kindOf(p), x, Boolean(dx));
-    gate.need(p, kindOf(p), y, Boolean(dy));
-    const w = o.windowOf(x);
-    if (!dx || !dy || !w || mixedUnits(p)) { cache.delete(p); return null; }
+    const entry = kindOf(p);
+    const rx = o.axisRevision?.(x) ?? 0, ry = o.axisRevision?.(y) ?? 0;
+    const dx = x && o.traceData(x), dy = y && o.traceData(y);
+    if (x) gate.need(p, entry, x, Boolean(dx), rx);
+    if (y) gate.need(p, entry, y, Boolean(dy), ry);
+    const w = x && o.windowOf(x);
+    if (!dx || !dy || !w || mixedUnits(p)) { discard(p); return null; }
+    const isFc = Boolean(o.fcAxisStatus?.(x) || o.fcAxisStatus?.(y));
+    const key = JSON.stringify([x, y, rx, ry, o.unitOf?.(x), o.unitOf?.(y), w.tStart, w.tEnd]);
     const hit = cache.get(p);
-    if (hit && hit.dx === dx && hit.dy === dy && hit.tStart === w.tStart && hit.tEnd === w.tEnd &&
-        hit.pair && !hit.pair.approximate) return hit.pair;
-    let pair = null;
-    try { pair = xyPairs(dx, dy, w, XY_MAX_POINTS); } catch { pair = null; }
-    cache.set(p, { dx, dy, tStart: w.tStart, tEnd: w.tEnd, pair });
-    return pair;
+    if (hit?.key === key && hit.dx === dx && hit.dy === dy) {
+      if (hit.memory && hit.available === o.budget?.available) return null;
+      if (hit.pair && (!hit.pair.approximate || (isFc && hit.tiles === paneTileKey(hit.plan)))) return hit.pair;
+    }
+    discard(p);
+    let held, work;
+    try {
+      if (isFc) {
+        held = reservePaneSamples(o.budget, (cap) => planAlignedSeries(dx, [dy], w, cap), XY_MAX_POINTS,
+          (plan) => 72 * plan.count + Math.max(paneReadBytes(plan) - 48 * plan.count, 0), 1);
+        if (!held) {
+          cache.set(p, { dx, dy, key, memory: true, available: o.budget?.available });
+          return null;
+        }
+      }
+      const plan = held?.plan;
+      const pair = xyPairs(dx, dy, w, XY_MAX_POINTS, { plan });
+      if (held?.token) {
+        o.budget.release(held.token);
+        work = o.budget.reserve(24 * plan.count);
+      }
+      cache.set(p, { dx, dy, key, pair, plan, tiles: paneTileKey(plan), token: work, isFc });
+      return pair;
+    } catch {
+      o.budget?.release(held?.token);
+      o.budget?.release(work);
+      return null;
+    }
   }
 
   /** Draw the XY curve of pane p (the grid is drawn by the scope). */
@@ -114,7 +146,20 @@ export function createXYPanes(o) {
     // drawn as dots or the pane's "Draw dots" is on (the trace's dot size, 2 px at width 1).
     const style = lineStyleOf(state, y);
     const dots = kindOf(p).mode === 'points' || style.mode === 'dots' ? dotSize(style.width) : 0;
-    drawXY(o.renderer, rect, pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots, style });
+    const hit = cache.get(p);
+    const drawPair = hit.isFc ? drawFcXY : drawXY;
+    const scratch = 48 * pair.xs.length;
+    if (hit.isFc && o.budget && scratch > o.budget.available) {
+      hit.drawRefused = true;
+      return;
+    }
+    const token = hit.isFc && pair.xs.length ? o.budget?.reserve(scratch) : null;
+    try {
+      hit.drawRefused = false;
+      drawPair(o.renderer, rect, pair, fx, fy, hexToRgba(state.color[y] ?? '#212121'), { dots, style });
+    } finally {
+      o.budget?.release(token);
+    }
   }
 
   /**
@@ -143,15 +188,19 @@ export function createXYPanes(o) {
       else lines.push(...axisLegendLines(o.t, ax));
     }
     const note = (text) => lines.push({ text, color: MUTED, math: false });
-    const failed = [x, y].find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
+    for (const text of fcAxisNotes([x, y], o.fcAxisStatus, o.t, o.traceData)) note(text);
+    const failed = [x, y].find((n) => !o.fcAxisStatus?.(n) && gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     if (failed) { note(o.t('xy.loadFailed', { name: failed })); return lines; }
     if (mixedUnits(p)) { note(o.t('xy.noCommonAxis')); return lines; }
     for (const n of new Set([x, y])) {
       const seq = firstSegmentNote(o.t, n, o.traceData(n));
       if (seq) note(seq);
     }
-    const pair = cache.get(p)?.pair;
-    if (pair && pair.xs.length === 0) note(o.t('xy.noOverlap'));
+    const hit = cache.get(p);
+    const pair = hit?.pair;
+    if (hit?.memory || hit?.drawRefused) note(o.t('xy.fcMemory'));
+    else if (pair && pair.xs.length === 0) note(o.t(horizontalUnit(o.unitOf?.(x)) === 's'
+      ? 'xy.noOverlap' : 'xy.noHorizontalOverlap'));
     else if (pair?.approximate) note(o.t('xy.approximate'));
     // Every stride-th X sample only: a line joins samples far apart in time (dots do not). The
     // note can be turned off (the legend settings), e.g. for an image.
@@ -218,7 +267,7 @@ export function createXYPanes(o) {
     const pair = cache.get(p)?.pair;
     const { x, y } = axes(p);
     const fx = x && state.frame[x], fy = y && state.frame[y];
-    if (!pair || !fx || !fy || !(hover.index < pair.xs.length)) return;
+    if (!pair || cache.get(p)?.drawRefused || !fx || !fy || !(hover.index < pair.xs.length)) return;
     const i = hover.index;
     const { px, py } = xyToPane(rect, fx, fy, pair.xs[i], pair.ys[i]);
     ctx.strokeStyle = '#212121';
@@ -265,7 +314,7 @@ export function createXYPanes(o) {
       const pair = cache.get(p)?.pair;
       const { x, y } = axes(p);
       const fx = x && state.frame[x], fy = y && state.frame[y];
-      const i = pair && fx && fy ? nearestPoint(pair, rect, fx, fy, px, py) : -1;
+      const i = pair && !cache.get(p)?.drawRefused && fx && fy ? nearestPoint(pair, rect, fx, fy, px, py) : -1;
       if (i >= 0) next = { pane: p, index: i };
     }
     const changed = (hover?.pane ?? -1) !== (next?.pane ?? -1) || (hover?.index ?? -1) !== (next?.index ?? -1);
@@ -286,7 +335,7 @@ export function createXYPanes(o) {
     /** Traces whose time window an XY pane shows and its wheel/pan/double-click change: [X]. */
     windowTraces: (p) => { const { x } = axes(p); return x ? [x] : []; },
     /** Forget cached pairs and load requests (traces or panes changed). */
-    clear: () => { cache.clear(); hover = null; gate.reset(); },
+    clear: () => { for (const p of cache.keys()) discard(p); gate.reset(); },
   };
 }
 

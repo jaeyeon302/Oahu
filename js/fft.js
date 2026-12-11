@@ -134,13 +134,16 @@ function transform(real, imaginary, convolution) {
   return convolution ? bluestein(real, imaginary, convolution) : radix2(real, imaginary);
 }
 
-export function fft(real, imaginary = null) {
+export function* fftSteps(real, imaginary = null) {
   checkLength(real.length);
   if (imaginary && imaginary.length !== real.length) throw new RangeError('FFT input lengths differ');
   const re = Float64Array.from(real);
   const im = imaginary ? Float64Array.from(imaginary) : new Float64Array(re.length);
   let peak = 0;
-  for (let i = 0; i < re.length; i++) peak = Math.max(peak, Math.abs(re[i]), Math.abs(im[i]));
+  for (let i = 0; i < re.length; i++) {
+    peak = Math.max(peak, Math.abs(re[i]), Math.abs(im[i]));
+    if ((i + 1) % BATCH === 0) yield;
+  }
   if (!Number.isFinite(peak)) throw new RangeError(FFT_GAP);
   // A power-of-two scale leaves normal inputs of either sign exact. Bluestein's largest
   // intermediate grows quadratically in the input length, which is bounded by checkLength.
@@ -149,16 +152,25 @@ export function fft(real, imaginary = null) {
     for (let i = 0; i < re.length; i++) {
       re[i] /= scale;
       im[i] /= scale;
+      if ((i + 1) % BATCH === 0) yield;
     }
   }
-  for (const _ of transform(re, im, convolutionOf(re.length))) { /* synchronous caller */ }
+  yield* transform(re, im, convolutionOf(re.length));
   if (scale !== 1) {
     for (let i = 0; i < re.length; i++) {
       re[i] *= scale;
       im[i] *= scale;
+      if ((i + 1) % BATCH === 0) yield;
     }
   }
   return { real: re, imaginary: im };
+}
+
+export function fft(real, imaginary = null) {
+  const steps = fftSteps(real, imaginary);
+  let next = steps.next();
+  while (!next.done) next = steps.next();
+  return next.value;
 }
 
 // FFT Window Filter Parameters (HDO4000A Operator's Manual p. 68,

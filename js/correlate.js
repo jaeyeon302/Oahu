@@ -1,11 +1,12 @@
 // Correlation of a copied template with complete windows on an aligned sample grid.
-import { fft } from './fft.js';
+import { fftSteps } from './fft.js';
 
 export const MAX_CORRELATION_LENGTH = 2 ** 24;
 export const CORRELATE_DIRECT_MAX = 64;
 export const CORRELATE_DIRECT_WORK = 2 ** 20;
 export const CORRELATE_MIN_BLOCK = 4096;
 
+const BATCH = 65536;
 const FLAT_TOLERANCE = 64 * Number.EPSILON;
 const finiteOrGap = (value) => Number.isFinite(value) ? value : NaN;
 
@@ -48,32 +49,38 @@ export function correlatorBytes(length, lags) {
   return correlationPlan(length, lags).bytes;
 }
 
-function templateVariance(template) {
+function* templateVariance(template) {
   let sum = 0;
   let squares = 0;
-  for (const sample of template) {
+  for (let i = 0; i < template.length; i++) {
+    const sample = template[i];
     sum += sample;
     squares += sample * sample;
+    if ((i + 1) % BATCH === 0) yield;
   }
   const mean = sum / template.length;
   let sxx = 0;
   for (let i = 0; i < template.length; i++) {
     template[i] -= mean;
     sxx += template[i] * template[i];
+    if ((i + 1) % BATCH === 0) yield;
   }
   return sxx > FLAT_TOLERANCE * squares && Number.isFinite(sxx) ? sxx : NaN;
 }
 
-function conjugateTemplate(template, size) {
+function* conjugateTemplate(template, size) {
   const padded = new Float64Array(size);
   padded.set(template);
-  const spectrum = fft(padded);
-  for (let i = 0; i < size; i++) spectrum.imaginary[i] = -spectrum.imaginary[i];
+  const spectrum = yield* fftSteps(padded);
+  for (let i = 0; i < size; i++) {
+    spectrum.imaginary[i] = -spectrum.imaginary[i];
+    if ((i + 1) % BATCH === 0) yield;
+  }
   return spectrum;
 }
 
-function correlateBlock(samples, templateSpectrum) {
-  const { real, imaginary } = fft(samples);
+function* correlateBlock(samples, templateSpectrum) {
+  const { real, imaginary } = yield* fftSteps(samples);
   const { real: tr, imaginary: ti } = templateSpectrum;
   for (let i = 0; i < samples.length; i++) {
     const re = real[i] * tr[i] - imaginary[i] * ti[i];
@@ -82,15 +89,10 @@ function correlateBlock(samples, templateSpectrum) {
     if (!Number.isFinite(re) || !Number.isFinite(im)) return null;
     real[i] = re;
     imaginary[i] = -im;
+    if ((i + 1) % BATCH === 0) yield;
   }
   // Inverse by conjugation. Only the real component is needed.
-  return fft(real, imaginary).real;
-}
-
-function dot(template, samples, lag) {
-  let sum = 0;
-  for (let i = 0; i < template.length; i++) sum += template[i] * samples[lag + i];
-  return sum;
+  return (yield* fftSteps(real, imaginary)).real;
 }
 
 function coefficient(value, sum, squares, length, sxx) {
@@ -101,7 +103,18 @@ function coefficient(value, sum, squares, length, sxx) {
 }
 
 /** Push only Source 2 samples at and after the restart position. Output arrays are owned by the caller. */
-export function createCorrelator(template, { lags, normalize = 'none', from = 0 }) {
+export function createCorrelator(template, options) {
+  const engine = drain(correlatorSteps(template, options));
+  return { ...engine, push: (samples) => drain(engine.push(samples)) };
+}
+
+function drain(steps) {
+  let next = steps.next();
+  while (!next.done) next = steps.next();
+  return next.value;
+}
+
+export function* correlatorSteps(template, { lags, normalize = 'none', from = 0 }) {
   const length = template?.length;
   const plan = correlationPlan(length, lags);
   const { blockLags, fftSize } = plan;
@@ -112,25 +125,29 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
   const centered = normalize === 'coefficient';
   const x = new Float64Array(length);
   x.set(template);
-  const sxx = centered ? templateVariance(x) : 0;
-  const invalid = !x.every(Number.isFinite) || (centered && !Number.isFinite(sxx));
+  const sxx = centered ? yield* templateVariance(x) : 0;
+  let invalid = centered && !Number.isFinite(sxx);
+  for (let i = 0; !invalid && i < length; i++) {
+    invalid = !Number.isFinite(x[i]);
+    if ((i + 1) % BATCH === 0) yield;
+  }
 
   let remaining = lags - from;
   const needed = remaining ? remaining + (length - 1) : 0;
   const size = inputCapacity(length, remaining, blockLags, fftSize);
   const y = new Float64Array(size);
   const gaps = new Uint8Array(size);
-  const spectrum = fftSize && !invalid ? conjugateTemplate(x, fftSize) : null;
+  const spectrum = fftSize && !invalid ? yield* conjugateTemplate(x, fftSize) : null;
   let filled = 0;
   let finished = false;
 
-  function writeBlock(out, offset, count) {
+  function* writeBlock(out, offset, count) {
     if (invalid) {
       out.fill(NaN, offset, offset + count);
       return;
     }
     if (spectrum) y.fill(0, filled);
-    const transformed = spectrum ? correlateBlock(y, spectrum) : null;
+    const transformed = spectrum ? yield* correlateBlock(y, spectrum) : null;
     if (spectrum && !transformed) {
       out.fill(NaN, offset, offset + count);
       return;
@@ -145,7 +162,9 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
         sum += y[i];
         squares += y[i] * y[i];
       }
+      if ((i + 1) % BATCH === 0) yield;
     }
+    let work = 0;
     for (let lag = 0; lag < count; lag++) {
       if (lag) {
         const entering = lag + length - 1;
@@ -160,18 +179,26 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
       }
       let value = NaN;
       if (!missing) {
-        value = transformed ? transformed[lag] / fftSize : dot(x, y, lag);
+        if (transformed) value = transformed[lag] / fftSize;
+        else {
+          value = 0;
+          for (let i = 0; i < length; i++) {
+            value += x[i] * y[lag + i];
+            if (++work % BATCH === 0) yield;
+          }
+        }
         if (centered) value = coefficient(value, sum, squares, length, sxx);
         else if (normalize === 'mean') value /= length;
       }
       out[offset + lag] = finiteOrGap(value);
+      if ((lag + 1) % BATCH === 0) yield;
     }
   }
 
   return {
     plan,
     needed,
-    push(samples) {
+    *push(samples) {
       if (finished) throw new RangeError('finished');
       if (!(samples instanceof Float32Array || samples instanceof Float64Array)) throw new TypeError('samples');
       const available = Math.max(0, filled + samples.length - (length - 1));
@@ -190,7 +217,7 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
           gaps[filled++] = gap;
         }
         if (filled === end) {
-          writeBlock(out, written, count);
+          yield* writeBlock(out, written, count);
           written += count;
           remaining -= count;
           filled = 0;

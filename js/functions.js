@@ -545,7 +545,7 @@ function interpolateValues(samples, offset, length, { method, factor, first, end
     else if (method === 'linear') value = linear(samples[j - offset], samples[j + 1 - offset], m / factor);
     else if (method === 'quadratic') value = quadraticAt(samples, offset, length, j, m / factor);
     else value = sincAt(samples, offset, length, j, m, weights ??= sincWeights(factor));
-    values[i - first] = value;
+    values[i - first] = finiteOrGap(value);
   }
   return values;
 }

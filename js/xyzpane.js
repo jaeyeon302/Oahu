@@ -38,7 +38,8 @@
 // Cameras: plot3d.js getState() per pane; sessions keep them as `plot3d` ({pane: state}). A camera
 // follows the pane's kind entry (state.paneKind[p]) through layout changes, by object identity.
 
-import { alignedSeries, overlapWindow } from './align.js';
+import { alignedSeries, overlapWindow, planAlignedSeries } from './align.js';
+import { fcAxisNotes, paneReadBytes, paneTileKey, reservePaneSamples } from './fc-pane.js';
 import { createPlot3D } from './plot3d.js';
 import { formatPerDiv } from './view.js';
 import { axisNames, horizontalUnit, sameAxis } from './zoom.js';
@@ -99,6 +100,7 @@ export const I18N = {
     'xyz.timeTwice': 'Time can be on one axis only',
     'xyz.loading': 'Loading the 3D view…',
     'xyz.failed': '3D view unavailable: {detail}',
+    'xyz.fcGaps': 'Fewer than two finite aligned points',
     'xyz.contextLost': 'Graphics (WebGL) lost: the 3D view comes back when the browser restores it',
     'xyz.imageLost': 'the 3D views cannot be drawn right now: the browser lost their graphics (WebGL) context. Save the image again once they are back.',
     'xyz.toolbar': '3D view',
@@ -124,6 +126,7 @@ export const I18N = {
     'xyz.timeTwice': '시간은 한 축에만 둘 수 있음',
     'xyz.loading': '3D 보기를 불러오는 중…',
     'xyz.failed': '3D 보기를 쓸 수 없음: {detail}',
+    'xyz.fcGaps': '유한한 정렬점이 2개 미만입니다',
     'xyz.contextLost': '그래픽(WebGL)을 잃음: 브라우저가 되살리면 3D 보기가 다시 나타남',
     'xyz.imageLost': '브라우저가 그래픽(WebGL) 컨텍스트를 잃어 지금은 3D 보기를 그릴 수 없습니다. 3D 보기가 다시 나타나면 이미지를 다시 저장하세요.',
     'xyz.toolbar': '3D 보기',
@@ -157,16 +160,48 @@ export const I18N = {
  * @param {string} [o.color]                     '#RRGGBB'
  * @param {number} [o.maxPoints]
  */
+/** Half-open runs of points finite on every series axis. */
+export function xyzFiniteRuns(values, length) {
+  const finite = (i) => values.every((axis) => Number.isFinite(axis[i]));
+  let points = 0, edges = 0, wasFinite = false;
+  for (let i = 0; i < length; i++) {
+    const next = finite(i);
+    points += Number(next);
+    if (next !== wasFinite) edges++;
+    wasFinite = next;
+  }
+  if (points === length || points < 2) return { points, runs: null };
+  const runs = new Uint32Array(edges + Number(wasFinite));
+  let at = 0;
+  wasFinite = false;
+  for (let i = 0; i < length; i++) {
+    const next = finite(i);
+    if (next !== wasFinite) runs[at++] = i;
+    wasFinite = next;
+  }
+  if (wasFinite) runs[at] = length;
+  return { points, runs };
+}
+
 export function xyzData(plan, dataOf, window, o = {}) {
   if (plan.reason || !window || !plan.master) return null;
   const traces = plan.traces.map(dataOf);
   if (traces.some((d) => !d)) return null;
-  const s = alignedSeries(traces[0], traces.slice(1), window, o.maxPoints ?? XYZ_MAX_POINTS);
+  const s = alignedSeries(traces[0], traces.slice(1), window, o.maxPoints ?? XYZ_MAX_POINTS, { plan: o.plan });
   const out = { data: null, approximate: s.approximate, count: s.t.length };
+  let runs;
+  if (o.fc) {
+    out.tileStatus = s.status;
+    out.stride = s.stride;
+    const finite = xyzFiniteRuns(s.values, s.t.length);
+    if (finite.points < 2 && s.t.length >= 2) return { ...out, gaps: true };
+    runs = finite.runs;
+  }
   if (s.t.length < 2) return out;
   const values = {};
   for (let k = 0; k < traces.length; k++) {
     const src = s.values[k];
+    if (o.fc) { values[plan.traces[k]] = src; continue; }
     const f = new Float32Array(src.length);
     for (let i = 0; i < src.length; i++) {
       if (!Number.isFinite(src[i])) return out; // no raw samples and no pyramid yet
@@ -182,7 +217,8 @@ export function xyzData(plan, dataOf, window, o = {}) {
       unit: o.unitOf ? o.unitOf(n) : (dataOf(n).vUnit || ''), values: values[n],
     };
   };
-  out.data = { t: s.t, x: axis('x'), y: axis('y'), z: axis('z'), color: HEX.test(o.color ?? '') ? o.color : TEXT };
+  out.data = { t: s.t, x: axis('x'), y: axis('y'), z: axis('z'), color: HEX.test(o.color ?? '') ? o.color : TEXT,
+    ...(runs && { runs }) };
   return out;
 }
 
@@ -403,6 +439,7 @@ export function createXYZPanes(o) {
     const camera = view.plot ? view.plot.getState() : view.camera;
     if (camera) cameras.set(view.entry, camera);
     view.plot?.dispose();
+    o.budget?.release(view.token);
     view.host.remove();
     views.delete(view.pane);
   }
@@ -640,10 +677,23 @@ export function createXYZPanes(o) {
     return true;
   }
 
+  function clearPlot(view) {
+    view.plot?.clearData();
+    view.canvas.style.visibility = 'hidden';
+    view.host.classList.remove('scope-3d-live');
+    o.budget?.release(view.token);
+    view.token = null;
+    view.shown = null;
+  }
+
   /** Give the pane's plot its data when its inputs changed (a new window once it settles). */
   function feed(view) {
     const plan = planOf(view.pane);
-    for (const n of plan.traces) gate.need(view.pane, kindOf(view.pane), n, Boolean(o.traceData(n)));
+    const revisions = plan.traces.map((n) => o.axisRevision?.(n) ?? 0).join('|');
+    const isFc = plan.traces.some((n) => o.fcAxisStatus?.(n));
+    for (const n of plan.traces) {
+      gate.need(view.pane, kindOf(view.pane), n, Boolean(o.traceData(n)), o.axisRevision?.(n));
+    }
     if (!view.plot) return;
     const w = windowOfPane(view.pane, plan);
     const color = colorOf(plan);
@@ -652,21 +702,27 @@ export function createXYZPanes(o) {
     const datas = plan.traces.map((n) => o.traceData(n));
     const mixed = mixedUnits(plan);
     const hUnits = plan.traces.map((n) => horizontalUnit(o.unitOf?.(n))).join('|'); // their horizontal units
-    const base = { reason: plan.reason, labels: labels.join('|'), color, datas, hUnits };
+    const base = { reason: plan.reason, labels: labels.join('|'), color, datas, hUnits, revisions };
     const key = w ? `${w.tStart}|${w.tEnd}` : '';
     const shown = view.shown;
     const sameBase = shown && shown.reason === base.reason && shown.labels === base.labels && shown.hUnits === base.hUnits &&
-      shown.color === base.color && shown.datas.length === datas.length && shown.datas.every((d, i) => d === datas[i]);
+      shown.revisions === revisions && shown.color === base.color && shown.datas.length === datas.length && shown.datas.every((d, i) => d === datas[i]);
     const now = doc.defaultView.performance.now();
     if (sameBase && shown.key === key) {
-      if (!shown.approximate || view.retries >= RETRIES) return;
-      // Raw tiles arrive (trace-store onUpdate) within RETRY: look again once it has passed.
-      if (now - shown.at < RETRY) {
-        if (!view.timer) view.timer = setTimeout(() => { view.timer = 0; o.schedule(); }, RETRY - (now - shown.at));
-        return;
+      if (isFc) {
+        const canRetry = view.status === 'memory' && o.budget?.available !== shown.available;
+        const tilesChanged = shown.approximate && shown.tiles !== paneTileKey(shown.plan);
+        if (!canRetry && !tilesChanged) return;
+        if (waitTurn()) return;
+      } else {
+        if (!shown.approximate || view.retries >= RETRIES) return;
+        if (now - shown.at < RETRY) {
+          if (!view.timer) view.timer = setTimeout(() => { view.timer = 0; o.schedule(); }, RETRY - (now - shown.at));
+          return;
+        }
+        if (waitTurn()) return;
+        view.retries++;
       }
-      if (waitTurn()) return;
-      view.retries++;
     } else if (sameBase && shown.data) {
       // Only the window moved: wait until it has stopped moving.
       if (view.wait?.key !== key) view.wait = { key, at: now };
@@ -677,25 +733,52 @@ export function createXYZPanes(o) {
       if (waitTurn()) return;
       view.retries = 0;
     } else {
+      if (shown?.data) clearPlot(view);
       if (waitTurn()) return;
       view.retries = 0;
     }
     view.wait = null;
-    let result = null;
+    let result = null, admitted, token;
+    let status = mixed ? 'units' : null;
+    const retainBytes = (count) => 96 * count + 4096;
     try {
-      const timeUnit = horizontalUnit(o.unitOf?.(plan.master));
-      result = mixed ? null : xyzData(plan, (n) => o.traceData(n), w, { labelOf: labelOf(plan), color, timeUnit, timeLabel });
-    } catch { result = null; }
-    let status = mixed ? 'units' : !result ? null : !result.data ? (result.count < 2 ? 'empty' : 'approximate')
-      : result.approximate ? 'approximate' : 'ok';
-    if (result?.data) {
-      try { view.plot.setData(result.data); } catch { status = null; }
+      if (!mixed && !plan.reason && datas.every(Boolean)) {
+        if (isFc && w) {
+          admitted = reservePaneSamples(o.budget, (cap) => planAlignedSeries(datas[0], datas.slice(1), w, cap),
+            XYZ_MAX_POINTS, (plan) => retainBytes(plan.count) + Math.max(12 * plan.count, paneReadBytes(plan)), 2);
+        }
+        if (isFc && w && !admitted) status = 'memory';
+        else if (!w && kindOf(view.pane).range === 'all') status = 'empty';
+        else {
+          const timeUnit = horizontalUnit(o.unitOf?.(plan.master));
+          result = xyzData(plan, (n) => o.traceData(n), w, {
+            labelOf: labelOf(plan), color, timeUnit, timeLabel, fc: isFc, plan: admitted?.plan,
+          });
+          if (result?.data) {
+            view.plot.setData(result.data);
+            status = result.approximate ? 'approximate' : 'ok';
+            if (admitted?.token) {
+              o.budget.release(admitted.token);
+              token = o.budget.reserve(retainBytes(result.count));
+            }
+          } else if (result) status = result.gaps ? 'gaps' : result.count < 2 ? 'empty' : 'approximate';
+        }
+      }
+    } catch {
+      status = null;
+      result = null;
+    } finally {
+      o.budget?.release(admitted?.token);
+      o.budget?.release(view.token);
+      view.token = token;
     }
+    if (!result?.data) view.plot.clearData();
     const live = status === 'ok' || (status === 'approximate' && Boolean(result?.data));
     view.canvas.style.visibility = live ? '' : 'hidden';
     view.host.classList.toggle('scope-3d-live', live); // its cursor (scope.css)
     view.shown = {
       ...base, key, at: now, approximate: Boolean(result?.approximate), data: Boolean(result?.data),
+      plan: admitted?.plan, tiles: paneTileKey(admitted?.plan), available: o.budget?.available, stride: result?.stride,
       units: result?.data ? ['x', 'y', 'z'].map((a) => result.data[a].unit) : null,
     };
     if (status !== view.status) { view.status = status; o.schedule(); } // the legend's note
@@ -750,15 +833,23 @@ export function createXYZPanes(o) {
         axis: a, name: name(a), color: plan.axes[a] === TIME_AXIS ? TEXT : traceColor(plan.axes[a]),
       }))));
     }
-    const failed = plan.traces.find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
+    for (const text of fcAxisNotes(plan.traces, o.fcAxisStatus, o.t, o.traceData)) {
+      lines.push({ text, color: MUTED, math: false });
+    }
+    const failed = plan.traces.find((n) => !o.fcAxisStatus?.(n) && gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
     const note = failed ? o.t('xy.loadFailed', { name: failed })
       : view?.error ? o.t('xyz.failed', { detail: String(view.error?.message ?? view.error) })
       : contextLost() ? o.t('xyz.contextLost')
       : !view?.plot ? o.t('xyz.loading')
         : view.status === 'units' ? o.t('xy.noCommonAxis')
-          : view.status === 'empty' ? o.t('xy.noOverlap')
-            : view.status === 'approximate' ? o.t('xy.approximate') : null;
+          : view.status === 'empty' ? o.t(horizontalUnit(o.unitOf?.(plan.master)) === 's'
+            ? 'xy.noOverlap' : 'xy.noHorizontalOverlap')
+            : view.status === 'memory' ? o.t('xy.fcMemory') : view.status === 'gaps' ? o.t('xyz.fcGaps')
+              : view.status === 'approximate' ? o.t('xy.approximate') : null;
     if (note) lines.push({ text: note, color: MUTED, math: false });
+    if (view?.shown?.stride > 1 && o.decimationNote?.() !== false) {
+      lines.push({ text: o.t('xy.decimated', { n: view.shown.stride }), color: MUTED, math: false });
+    }
     if (!failed) {
       for (const n of new Set(plan.traces)) {
         const seq = firstSegmentNote(o.t, n, o.traceData(n));
@@ -907,6 +998,21 @@ export function createXYZPanes(o) {
         else if (view) view.camera = camera;
         else cameras.set(e, camera);
       }
+    },
+    /** A changed axis entry retains its camera, including when its Pane is set aside. */
+    keepCameras(before, after) {
+      for (const [p, entry] of Object.entries(after)) {
+        const previous = before[p];
+        if (entry === previous || !previous || entry.kind !== 'xyz') continue;
+        const view = views.get(Number(p));
+        const camera = view?.entry === previous && view.plot ? view.plot.getState() : cameras.get(previous);
+        if (camera) cameras.set(entry, camera);
+        if (view?.entry === previous) view.entry = entry;
+      }
+    },
+    resetData() {
+      gate.reset();
+      for (const view of views.values()) clearPlot(view);
     },
     /** True while the 3D panes cannot be drawn: the shared renderer's WebGL context is lost. */
     contextLost,

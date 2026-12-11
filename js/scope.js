@@ -24,7 +24,7 @@ import {
 import { readTrcHeader } from './trc.js';
 import { createAbort } from './range-decode.js';
 import { createBudget } from './compute-jobs.js';
-import { deletePlan, dependencyOrder, fcSummary, isFftFc, isStreamFc } from './fc-model.js';
+import { deletePlan, dependencyOrder, fcSummary, isFftFc, isIndexedFc, isStreamFc } from './fc-model.js';
 import { cachedTraceMeta, createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor,
   fcRecordWindow, fcSource, fcStatusText, freezeRecipe, planFcAxisEdit, sortFcNames } from './fc-scope.js';
 import { defaultSources, editorSources, openFunctionEditor } from './fc-editor.js';
@@ -270,7 +270,8 @@ export function createScopeView(container, o) {
     ctx, state, t, windowOf, displayName, load, font: legendFont,
     isZoom: (n) => isZoom(n), // captions of two traces with one signal name (zoom.js axisNames)
     unitOf: (n) => unitOf(n), // its legend's time/div in the X trace's horizontal unit
-    traceData: (n) => dataOf(n),
+    traceData: paneDataOf, fcAxisStatus, axisRevision,
+    get budget() { return paneBudget; },
     progressOf: (n) => progressOf(n),
     names: () => names,
     decimationNote: () => state.decimationNote !== false, // the legend setting of all panes
@@ -282,12 +283,14 @@ export function createScopeView(container, o) {
     isZoom: (n) => isZoom(n),
     fontFamily: () => paneFamily, // the 3D views' axis labels and read-out
     unitOf: (n) => unitOf(n),
-    traceData: (n) => dataOf(n),
+    traceData: paneDataOf, fcAxisStatus, axisRevision,
+    get budget() { return paneBudget; },
     progressOf: (n) => progressOf(n),
     names: () => names,
     onEdit: () => o.onTraceChange?.(null),
     legendBox: (p) => legendBounds[p] ?? null, // the toolbar and the view keep clear of it
     aside: () => paneKindsAside,
+    decimationNote: () => state.decimationNote !== false,
   });
   let xyDrop = null;        // while a box is dragged: {pane, axis} of the XY/3D axis slot under it (pane -1: none)
   let paneKindsAside = {};  // kinds of panes a smaller layout dropped, back when they return (panes.js keepPaneKinds)
@@ -337,6 +340,17 @@ export function createScopeView(container, o) {
   /** Loading progress (0..1) of trace n's samples, or undefined. */
   const progressOf = (n) => state.progress[sourceOf(n)];
   const fcFamily = (n) => isFc(sourceOf(n));
+  function paneDataOf(n) {
+    return runs.result(sourceOf(n))?.trace ?? dataOf(n);
+  }
+  function fcAxisStatus(n) {
+    const root = sourceOf(n);
+    if (!isFc(root)) return null;
+    return { busy: runs.busy(root), error: runs.error(root), format: fcMeta[root]?.format };
+  }
+  function axisRevision(n) {
+    return fcFamily(n) ? runs.revision(sourceOf(n)) : 0;
+  }
   /** Notebook traces, then Zc and Fc traces in numeric order. */
   function syncNames() {
     names = [...baseNames, ...sortZoomNames(Object.keys(state.zoom)), ...sortFcNames(Object.keys(state.fc))];
@@ -345,11 +359,12 @@ export function createScopeView(container, o) {
   const store = new TraceStore(o.file, { onUpdate: () => schedule(), onMemory: o.onMemory, onReadError: o.onReadError });
   let disposed = false;
   const computePool = createBudget();
+  const paneBudget = createBudget();
   const computeClient = createFcComputeClient(() => new Worker(new URL('./compute.worker.js', import.meta.url), { type: 'module' }));
   const announcements = createFcAnnouncements(t, (text) => { computeStatus.textContent = text; });
   function announceFc(n, status) {
     const op = state.fc[n]?.op;
-    if (op === 'eres' || isStreamFc(op) || isFftFc(op)) announcements.show(n, status);
+    if (op === 'eres' || isStreamFc(op) || isFftFc(op) || isIndexedFc(op)) announcements.show(n, status);
   }
   const runs = createFcRuns({
     defs: () => state.fc, zooms: () => state.zoom, sourceData, fftSourceData,
@@ -389,7 +404,7 @@ export function createScopeView(container, o) {
     onReleased: () => retryFc(),
     onWorkReleased() {
       retryFc({ workOnly: true });
-      if (Object.keys(state.fc).some((n) => isFftFc(state.fc[n].op) && runs.error(n)?.key === 'fc.memory')) schedule();
+      if (Object.keys(state.fc).some((n) => (isFftFc(state.fc[n].op) || isIndexedFc(state.fc[n].op)) && runs.error(n)?.key === 'fc.memory')) schedule();
     },
   });
   const fc = createFcCommands({
@@ -633,6 +648,7 @@ export function createScopeView(container, o) {
   }
 
   function removeZooms(list) {
+    clearTraceAxes(new Set(list));
     for (const n of list) dropZoom(n);
     ownChanged(list);
   }
@@ -718,7 +734,7 @@ export function createScopeView(container, o) {
     add(meta);
     announceFc(n, { key: 'fc.waiting', vars: { name: n } });
     history.push({
-      undo: () => { shown = fcSpec(n); dropFc(n); ownChanged([n]); retryFc(); },
+      undo: () => { shown = fcSpec(n); clearTraceAxes(new Set([n])); dropFc(n); ownChanged([n]); retryFc(); },
       redo: add,
     });
   }
@@ -858,8 +874,23 @@ export function createScopeView(container, o) {
     return deletePlan(state.fc, n, { zooms: state.zoom, measureSlots: [] });
   }
 
+  const axesNaming = (map, removed) => Object.entries(map).flatMap(([p, e]) =>
+    (PANE_AXES[e?.kind] ?? []).filter((a) => removed.has(e[a])).map((a) => [Number(p), a, e[a]]));
+
+  function clearTraceAxes(removed) {
+    const active = state.paneKind, aside = paneKindsAside;
+    state.paneKind = keepPaneTraces(active, (name) => !removed.has(name));
+    paneKindsAside = keepPaneTraces(aside, (name) => !removed.has(name));
+    xyz.keepCameras(active, state.paneKind);
+    xyz.keepCameras(aside, paneKindsAside);
+    if (active !== state.paneKind) xy.clear();
+  }
+
   function deleteImpact(n) {
-    return { also: traceDeletePlan(n).restoreOrder.filter((m) => m !== n) };
+    const { restoreOrder, deleteOrder } = traceDeletePlan(n);
+    const removed = new Set(deleteOrder);
+    return { also: restoreOrder.filter((m) => m !== n),
+      axes: axesNaming(state.paneKind, removed).length + axesNaming(paneKindsAside, removed).length };
   }
 
   /** Move anchors into their drawn pane before detaching from the deleted trace family. */
@@ -898,8 +929,6 @@ export function createScopeView(container, o) {
     let focus = fcSource(n, state.zoom);
     while (isFc(focus)) focus = fcSource(state.fc[focus].sources[0], state.zoom);
     let specs, before, axes;
-    const axesNaming = (map, removed) => Object.entries(map).flatMap(([p, e]) =>
-      (PANE_AXES[e?.kind] ?? []).filter((a) => removed.has(e[a])).map((a) => [Number(p), a, e[a]]));
     history.perform({
       redo: () => {
         const { restoreOrder, deleteOrder } = traceDeletePlan(n);
@@ -909,9 +938,7 @@ export function createScopeView(container, o) {
         specs = restoreOrder.map((m) => isFc(m)
           ? { def: state.fc[m], display: fcSpec(m) } : { display: zoomSpec(m) });
         axes = [...axesNaming(state.paneKind, removed), ...axesNaming(paneKindsAside, removed)];
-        state.paneKind = keepPaneTraces(state.paneKind, (m) => !removed.has(m));
-        paneKindsAside = keepPaneTraces(paneKindsAside, (m) => !removed.has(m));
-        if (axes.length) xy.clear();
+        clearTraceAxes(removed);
         for (const m of deleteOrder) (isFc(m) ? dropFc : dropZoom)(m);
         ownChanged(deleteOrder);
         retryFc();
@@ -921,8 +948,11 @@ export function createScopeView(container, o) {
           if (def) addFc(def, display);
           else addZoom(display);
         }
-        state.paneKind = restorePaneAxes(state.paneKind, axes);
-        paneKindsAside = restorePaneAxes(paneKindsAside, axes);
+        const active = state.paneKind, aside = paneKindsAside;
+        state.paneKind = restorePaneAxes(active, axes.filter(([p]) => inGrid(p)));
+        paneKindsAside = restorePaneAxes(aside, axes.filter(([p]) => !inGrid(p)));
+        xyz.keepCameras(active, state.paneKind);
+        xyz.keepCameras(aside, paneKindsAside);
         if (axes.length) xy.clear();
         annotations.replace(before);
         ownChanged(specs.map(({ display }) => display.name));
@@ -1621,12 +1651,11 @@ export function createScopeView(container, o) {
    * pane just made XY or 3D its own time traces, the traces that are on, the rest (axisCandidates).
    */
   function paneTypeOptions(p, extra = {}) {
-    const eligible = names.filter((n) => !fcFamily(n));
     return {
       t, pane: p, entry: xy.kindOf(p),
       // A <select> cannot typeset $..$: a signal name with a formula is left out of the option.
-      traces: eligible.map((n) => ({ name: n, text: displayName(n) === n || displayName(n).includes('$') ? n : `${n} · ${displayName(n)}` })),
-      candidates: axisCandidates(eligible, p, state.visible, state.paneOf),
+      traces: names.map((n) => ({ name: n, text: displayName(n) === n || displayName(n).includes('$') ? n : `${n} · ${displayName(n)}` })),
+      candidates: axisCandidates(names, p, state.visible, state.paneOf),
       ...extra,
     };
   }
@@ -1662,7 +1691,7 @@ export function createScopeView(container, o) {
   /** Pane p becomes a time pane ({kind: 'yt'}), XY ({kind: 'xy', x, y}) or 3D ({kind: 'xyz', x, y, z}). Not undoable. */
   function setPaneType(p, entry) {
     if (!(p >= 0 && p < state.grid.rows * state.grid.cols)) return;
-    state.paneKind = keepPaneTraces(setPaneKind(state.paneKind, p, entry), (n) => !fcFamily(n));
+    state.paneKind = keepPaneTraces(setPaneKind(state.paneKind, p, entry), (n) => names.includes(n));
     xy.clear();
     schedule();
   }
@@ -1912,7 +1941,11 @@ export function createScopeView(container, o) {
       const { error, info } = statusOf(n);
       if (error) status[n] = { level: 'error', text: fcStatusText(error, t) };
       else if (info) status[n] = { level: 'info', text: info };
-      if (state.fc[n].op === 'eres') {
+      const { op, params } = state.fc[n];
+      const projection = op === 'phaseShift' ? 'fc.primary-real'
+        : op === 'sinx' || (op === 'interpolate' && params.method === 'sinc') ? 'fc.sinc-approx' : null;
+      if (projection) descriptions[n] = [descriptions[n], t(projection)].filter(Boolean).join(' ');
+      if (op === 'eres') {
         eres.add(n);
         const source = state.fc[n].sources[0];
         const origin = t('fc.eres-source', { source });
@@ -1989,6 +2022,7 @@ export function createScopeView(container, o) {
       const root = fcSource(n, state.zoom);
       const meta = isFc(root) ? fcMeta[root] : fc.sourceMeta(root);
       return { ...meta, hUnit: meta?.hUnit ?? unitOf(root), pane: state.paneOf[n] ?? state.paneOf[root],
+        format: meta?.format ?? (Object.hasOwn(entryOf, root) ? 'real' : undefined),
         channel: Object.hasOwn(entryOf, root) && isEresChannel(root),
         filtered: state.fc[root]?.op === 'eres' || state.data[root]?.header?.header?.PROCESSING_DONE === 1 };
     };
@@ -2095,8 +2129,9 @@ export function createScopeView(container, o) {
       onDelete: isZoom(n) || isFc(n) ? () => deleteTrace(n) : undefined,
       deleteLabel: isFc(n) ? 'fcEditor.delete' : undefined,
       deleteConfirm: () => {
-        const { also } = deleteImpact(n);
-        return also.length ? t('fcEditor.deleteAlso', { names: also.join(', ') }) : '';
+        const { also, axes } = deleteImpact(n);
+        return [also.length && t('fcEditor.deleteAlso', { names: also.join(', ') }),
+          axes && t('fcEditor.deleteAxes', { count: axes })].filter(Boolean).join(' ');
       },
       onNewFunction: () => openFunction({ source: sourceOf(n), anchor: box }),
       onEditFunction: isFc(n) ? () => openFunction({ edit: n, anchor: box }) : undefined,
@@ -2193,6 +2228,8 @@ export function createScopeView(container, o) {
    */
   function startDrag(e, n) {
     if (e.button !== 0 || !e.isPrimary) return;
+    const binding = state.fc[n] ?? state.zoom[n] ?? entryOf[n];
+    const currentTrace = () => names.includes(n) && binding === (state.fc[n] ?? state.zoom[n] ?? entryOf[n]);
     const x0 = e.clientX, y0 = e.clientY;
     let ghost = null;
     let boxTarget = null;
@@ -2222,7 +2259,7 @@ export function createScopeView(container, o) {
       const r = stage.getBoundingClientRect();
       const px = ev.clientX - r.left, py = ev.clientY - r.top;
       const at = over ? -1 : paneAt(px, py);
-      const canAssignAxis = !fcFamily(n);
+      const canAssignAxis = currentTrace();
       // An XY or 3D pane takes a box on an axis slot (the trace goes on that axis), not as a pane.
       const axis = at >= 0 && canAssignAxis ? xy.slotAt(at, rects()[at], px, py) ?? xyz.slotAt(at, rects()[at], px, py) : null;
       const pane = at >= 0 && isTimePane(state.paneKind, at) ? at : -1;
@@ -2263,9 +2300,10 @@ export function createScopeView(container, o) {
         else if (drop?.kind === 'copy') {
           const made = copyTrace(n, drop.pane);
           if (made) strip.focus(made, { reveal: true });
-        } else if (how === 'drop' && slot?.axis) {
+        } else if (how === 'drop' && slot?.axis && currentTrace()) {
           // An XY or 3D pane's axis slot: the trace goes on that axis.
           state.paneKind = assignAxis(state.paneKind, slot.pane, slot.axis, n);
+          xy.clear();
           o.onTraceChange?.(n);
         }
       }
@@ -2875,7 +2913,9 @@ export function createScopeView(container, o) {
         const functions = dependencyOrder(state.fc, state.zoom).map(({ name }) => name).reverse();
         const copies = Object.keys(state.zoom).filter((n) => zooms || fcFamily(n));
         const removed = [...copies, ...functions];
-        detachRemoved(annotations.list(), removed, new Set(removed));
+        const removedNames = new Set(removed);
+        clearTraceAxes(removedNames);
+        detachRemoved(annotations.list(), removed, removedNames);
         for (const n of copies) dropZoom(n);
         for (const n of functions) dropFc(n);
         syncNames();
@@ -2926,7 +2966,9 @@ export function createScopeView(container, o) {
       }
       if (Array.isArray(zooms)) {
         const keep = keepFcSources(state);
-        for (const n of Object.keys(state.zoom)) if (!keep.has(n)) dropZoom(n);
+        const removed = Object.keys(state.zoom).filter((n) => !keep.has(n));
+        if (!rest.paneKind) clearTraceAxes(new Set(removed));
+        for (const n of removed) dropZoom(n);
         const real = new Set(baseNames.map((n) => n.toLowerCase()));
         for (const spec of fcs ? [] : zooms) {
           if (Object.hasOwn(entryOf, spec?.source) && isZoomName(spec.name) &&
@@ -2938,17 +2980,14 @@ export function createScopeView(container, o) {
         const functions = new Map(fcs.map((def) => [def.name, def]));
         const copies = new Map((zooms ?? []).map((z) => [z.name, z]));
         const panes = state.grid.rows * state.grid.cols;
-        let firstTime = Array.from({ length: panes }, (_, p) => p).find((p) => isTimePane(state.paneKind, p));
+        const firstTime = Array.from({ length: panes }, (_, p) => p).find((p) => isTimePane(state.paneKind, p));
         for (const n of restoreOrder) {
           if (functions.has(n)) {
             const def = functions.get(n);
             const source = fcSource(def.sources[0], state.zoom);
             const p = Math.max(0, Math.min(panes - 1, def.pane ?? state.paneOf[source] ?? 0));
-            if (firstTime === undefined) {
-              state.paneKind[p] = { kind: 'yt' };
-              firstTime = p;
-            }
-            addFc(freezeRecipe(def), { ...def, pane: isTimePane(state.paneKind, p) ? p : firstTime }, savedFcMeta?.get(n));
+            const pane = isTimePane(state.paneKind, p) ? p : firstTime ?? p;
+            addFc(freezeRecipe(def), { ...def, pane }, savedFcMeta?.get(n));
           } else {
             const spec = copies.get(n);
             addZoom({ ...spec, source: fcSource(spec.source, state.zoom) });
@@ -2967,8 +3006,8 @@ export function createScopeView(container, o) {
       if (gridDotsOf(state.gridDots) === null) state.gridDots = DEFAULT_GRID_DOTS; // (a preset's or session's is valid)
       usePaneFont();
       state.paneKind = keepPaneTraces(keepPaneKinds(state.paneKind, state.grid.rows * state.grid.cols, paneKindsAside),
-        (n) => !fcFamily(n));
-      paneKindsAside = keepPaneTraces(paneKindsAside, (n) => !fcFamily(n));
+        (n) => names.includes(n));
+      paneKindsAside = keepPaneTraces(paneKindsAside, (n) => names.includes(n));
       // A session without panes (saved before pane types) keeps the current kinds: traces it moved
       // onto a last pane that is an XY or 3D pane go to a time pane.
       if (rest.grid && rest.paneOf && !rest.paneKind) {
@@ -2978,6 +3017,7 @@ export function createScopeView(container, o) {
       }
       if (presetGrid) changeGrid(presetGrid);
       xy.clear();
+      if (!preset) xyz.resetData();
       for (const n of names) if (state.visible[n]) load(n);
       refreshStrip();
       schedule();
@@ -3059,6 +3099,7 @@ export function createScopeView(container, o) {
       runs.dispose();
       computeClient.dispose();
       store.dispose();
+      xy.clear();
       xyz.dispose();
       if (!glLost) renderer.dispose();
       container.textContent = '';

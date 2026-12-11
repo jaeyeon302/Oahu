@@ -349,11 +349,19 @@ export class TraceStore {
         limit: Math.max(4, Math.floor(store.tileBudget / (TILE * (h.word ? 2 : 1)) / 4)),
         cache: store.tiles,
         cacheBytes: store.tileBudget,
+        rangeKey(start, end) {
+          let key = '';
+          for (let i = Math.floor(start / TILE); i <= Math.floor((end - 1) / TILE); i++) {
+            const id = `${name}:${i}`;
+            key += store.tiles.has(id) ? 'r' : store.failedTiles.has(id) ? 'x' : '-';
+          }
+          return key;
+        },
       },
       // o.fetch false: only from memory (cached tiles), never a file read (a value under the pointer).
       rawRange(start, end, o) {
         if (raw) return raw.subarray(start, end);
-        return store._tileRange(name, entry, h, start, end, o?.fetch !== false);
+        return store._tileRange(name, entry, h, start, end, o?.fetch !== false, true, o?.onMissing);
       },
       // Compute jobs need awaitable reads of exact source ranges, without driving view updates.
       async readRawRange(start, end, { signal } = {}) {
@@ -374,20 +382,26 @@ export class TraceStore {
    * false: not fetched; a tile that could not be read: never again). `touch` false: hits keep
    * their LRU place.
    */
-  _tileRange(name, entry, h, start, end, fetch = true, touch = true) {
+  _tileRange(name, entry, h, start, end, fetch = true, touch = true, onMissing) {
     const t0 = Math.floor(start / TILE), t1 = Math.floor((end - 1) / TILE);
     if (t1 - t0 > 3) return null; // never assemble huge ranges; the pyramid covers that zoom level
     const parts = [];
-    let missing = false;
+    let missing = false, willFetch = false;
     for (let t = t0; t <= t1; t++) {
       const key = `${name}:${t}`;
       const tile = this.tiles.get(key);
       if (tile) {
         if (touch) { this.tiles.delete(key); this.tiles.set(key, tile); } // refresh LRU
         parts.push(tile);
-      } else { missing = true; if (fetch) this._fetchTile(name, entry, h, t); }
+      } else {
+        missing = true;
+        if (fetch) {
+          willFetch ||= !this.failedTiles.has(key);
+          this._fetchTile(name, entry, h, t);
+        }
+      }
     }
-    if (missing) return null;
+    if (missing) { onMissing?.(willFetch); return null; }
     const out = h.word ? new Int16Array(end - start) : new Int8Array(end - start);
     let pos = 0;
     for (let t = t0; t <= t1; t++) {
@@ -416,6 +430,7 @@ export class TraceStore {
         // The file cannot be read any more (moved, changed, deleted, its drive removed): the view
         // keeps drawing the pyramid there, without asking for this tile on every frame.
         this.failedTiles.add(key);
+        this.onUpdate();
         if (!this.readErrorReported) {
           this.readErrorReported = true;
           this.onReadError(e);

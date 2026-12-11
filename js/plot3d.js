@@ -60,12 +60,13 @@ export const I18N = {
 };
 
 /** Keep each bucket's first extrema without allocating or sorting per sample. */
-export function decimateXYZ(x, y, z, maxVertices) {
+export function decimateXYZ(x, y, z, maxVertices, valid = null) {
   if (!OPTION_CHECKS.maxVertices(maxVertices)) {
     throw new RangeError('maxVertices must be an integer of at least 8.');
   }
-  const count = x.length;
+  const count = valid?.length ?? x.length;
   if (count <= maxVertices) {
+    if (valid) return valid;
     const all = new Uint32Array(count);
     for (let i = 0; i < count; i++) all[i] = i;
     return all;
@@ -76,10 +77,14 @@ export function decimateXYZ(x, y, z, maxVertices) {
   const extrema = new Uint32Array(6);
   let size = 1;
   let start = 0;
+  const indexOf = valid ? (i) => valid[i] : (i) => i;
+  kept[0] = indexOf(0);
   for (let bucket = 1; bucket <= buckets; bucket++) {
     const end = Math.floor(bucket * count / buckets);
-    let xMin = start, xMax = start, yMin = start, yMax = start, zMin = start, zMax = start;
-    for (let i = start + 1; i < end; i++) {
+    const from = indexOf(start);
+    let xMin = from, xMax = from, yMin = from, yMax = from, zMin = from, zMax = from;
+    for (let at = start + 1; at < end; at++) {
+      const i = indexOf(at);
       const vx = x[i], vy = y[i], vz = z[i];
       if (vx < x[xMin]) xMin = i;
       if (vx > x[xMax]) xMax = i;
@@ -101,7 +106,7 @@ export function decimateXYZ(x, y, z, maxVertices) {
     }
     start = end;
   }
-  if (kept[size - 1] !== count - 1) kept[size++] = count - 1;
+  if (kept[size - 1] !== indexOf(count - 1)) kept[size++] = indexOf(count - 1);
   return kept.subarray(0, size);
 }
 
@@ -466,6 +471,29 @@ export function readoutFit(items, width, height, measure, { lineHeight = 15, gap
   return least;
 }
 
+/** Segment indices refer to compact GPU positions, runs refer to aligned samples. */
+export function xyzLineSegments(indices, runs, output = new Uint32Array(2 * Math.max(0, indices.length - 1))) {
+  let run = 0, size = 0;
+  for (let i = 1; i < indices.length; i++) {
+    while (run < runs.length && indices[i] >= runs[run + 1]) run += 2;
+    if (run < runs.length && indices[i - 1] >= runs[run]) {
+      output[size++] = i - 1;
+      output[size++] = i;
+    }
+  }
+  return output.subarray(0, size);
+}
+
+function runAt(runs, index) {
+  let lo = 0, hi = runs.length / 2;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (runs[2 * mid + 1] <= index) lo = mid + 1;
+    else hi = mid;
+  }
+  return 2 * lo;
+}
+
 function validateData(data) {
   if (!data || !(data.t instanceof Float64Array) || data.t.length < 2 ||
       typeof data.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(data.color) ||
@@ -482,9 +510,9 @@ function validateData(data) {
       timeAxes++;
       return { ...axis, values: data.t };
     }
-    if (axis.kind !== 'series' || !(axis.values instanceof Float32Array) ||
+    if (axis.kind !== 'series' || !(axis.values instanceof Float32Array || axis.values instanceof Float64Array) ||
         axis.values.length !== data.t.length) {
-      throw new TypeError('Series axes need aligned Float32 value arrays.');
+      throw new TypeError('Series axes need aligned float arrays.');
     }
     return { ...axis };
   });
@@ -501,16 +529,33 @@ function validateData(data) {
     }
     prior = time;
   }
+  const runs = data.runs;
+  if (runs !== undefined) {
+    if (!(runs instanceof Uint32Array) || !runs.length || runs.length % 2) throw new TypeError('Invalid finite runs.');
+    let count = 0;
+    for (let i = 0; i < runs.length; i += 2) {
+      if (runs[i] >= runs[i + 1] || runs[i + 1] > t.length || (i && runs[i] <= runs[i - 1])) {
+        throw new TypeError('Invalid finite runs.');
+      }
+      count += runs[i + 1] - runs[i];
+    }
+    if (count < 2) throw new TypeError('Expected at least two finite points.');
+  }
   for (const axis of axes) {
     let lo = Infinity;
     let hi = -Infinity;
     const values = axis.values;
-    for (let i = 0; i < values.length; i++) {
-      const value = values[i];
-      if (!Number.isFinite(value)) throw new TypeError('Series values must be finite.');
-      if (value < lo) lo = value;
-      if (value > hi) hi = value;
-    }
+    const bounds = (first, end) => {
+      for (let i = first; i < end; i++) {
+        const value = values[i];
+        if (!Number.isFinite(value)) throw new TypeError('Series values must be finite.');
+        if (value < lo) lo = value;
+        if (value > hi) hi = value;
+      }
+    };
+    if (runs) {
+      for (let i = 0; i < runs.length; i += 2) bounds(runs[i], runs[i + 1]);
+    } else bounds(0, values.length);
     axis.ticks = niceTicks(lo, hi);
     axis.range = axis.ticks.hi - axis.ticks.lo;
     axis.halfRange = axis.ticks.hi / 2 - axis.ticks.lo / 2;
@@ -849,18 +894,39 @@ export async function createPlot3D({
   function updateTrajectory(reduce, remap) {
     if (!data) return;
     if (reduce) {
-      indices = decimateXYZ(axes[0].values, axes[1].values, axes[2].values, options.maxVertices);
+      let valid = null;
+      if (data.runs) {
+        const runs = data.runs;
+        let count = 0;
+        for (let i = 0; i < runs.length; i += 2) count += runs[i + 1] - runs[i];
+        valid = new Uint32Array(count);
+        let at = 0;
+        for (let i = 0; i < runs.length; i += 2) {
+          for (let index = runs[i]; index < runs[i + 1]; index++) valid[at++] = index;
+        }
+      }
+      indices = decimateXYZ(axes[0].values, axes[1].values, axes[2].values, options.maxVertices, valid);
     }
+    const points = options.drawMode === 'points';
+    const gapped = Boolean(data.runs && !points);
     let geometry = trajectory?.geometry;
     let position = geometry?.getAttribute('position');
-    if (!position || position.count !== indices.length) {
+    const changed = !position || position.count !== indices.length || Boolean(geometry.getIndex()) !== gapped;
+    if (changed) {
       geometry?.dispose();
       geometry = new THREE.BufferGeometry();
       position = new THREE.BufferAttribute(new Float32Array(indices.length * 3), 3);
       geometry.setAttribute('position', position);
       screen = new Float32Array(indices.length * 3);
+      if (gapped) geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(2 * (indices.length - 1)), 1));
     }
-    if (reduce || remap) {
+    if (gapped && (reduce || changed)) {
+      const index = geometry.getIndex();
+      const segments = xyzLineSegments(indices, data.runs, index.array);
+      geometry.setDrawRange(0, segments.length);
+      index.needsUpdate = true;
+    }
+    if (reduce || remap || changed) {
       writePositions(position.array, axes, extents, indices.length, indices);
       position.needsUpdate = true;
       lineMaterial.color.set(data.color);
@@ -871,7 +937,7 @@ export async function createPlot3D({
       if (trajectory) scene.remove(trajectory);
       trajectory = options.drawMode === 'points'
         ? new THREE.Points(geometry, pointMaterial)
-        : new THREE.Line(geometry, lineMaterial);
+        : gapped ? new THREE.LineSegments(geometry, lineMaterial) : new THREE.Line(geometry, lineMaterial);
       trajectory.frustumCulled = false;
       trajectory.renderOrder = 2;
       scene.add(trajectory);
@@ -886,6 +952,23 @@ export async function createPlot3D({
     updateTrajectory(true, true);
     clearHover();
     reframe(); // new labels
+    render();
+  }
+
+  function clearData() {
+    if (!data) return;
+    if (trajectory) {
+      scene.remove(trajectory);
+      trajectory.geometry.dispose();
+    }
+    trajectory = indices = screen = data = axes = labelCache = null;
+    for (const guide of guides) {
+      scene.remove(guide);
+      guide.geometry.dispose();
+    }
+    guides = [];
+    screenValid = false;
+    clearHover();
     render();
   }
 
@@ -1284,7 +1367,12 @@ export async function createPlot3D({
     }
     const index = indices[hit];
     let low = indices[Math.max(0, hit - 1)];
-    const high = indices[Math.min(indices.length - 1, hit + 1)];
+    let high = indices[Math.min(indices.length - 1, hit + 1)];
+    if (data.runs) {
+      const run = runAt(data.runs, index);
+      low = Math.max(low, data.runs[run]);
+      high = Math.min(high, data.runs[run + 1] - 1);
+    }
     const count = Math.min(REFINE_LIMIT, high - low + 1);
     low = Math.max(low, Math.min(high - count + 1, index - Math.floor(count / 2)));
     writePositions(refinePositions, axes, extents, count, null, low);
@@ -1626,5 +1714,5 @@ export async function createPlot3D({
   reconnectControls([0, 0, 0]);
   applyPose(framedPose('iso'));
   render();
-  return { setData, setOptions, setView, reset, getState, setState, render, renderToCanvas, dispose };
+  return { setData, clearData, setOptions, setView, reset, getState, setState, render, renderToCanvas, dispose };
 }

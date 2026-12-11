@@ -21,7 +21,7 @@
 //   computed last is kept only in room the view leaves free.
 import { BUDGET_KEY, createBudget } from './compute-jobs.js';
 import { HELD_TILES, prepareFcRange } from './fc-range.js';
-import { isFftFc, isStreamFc } from './fc-model.js';
+import { isFftFc, isIndexedFc, isStreamFc } from './fc-model.js';
 import { LOD_FACTOR, pairCount, PyramidBuilder } from './lod.js';
 import { checkAborted, createAbort } from './range-decode.js';
 import { computedSegmentBounds, computedSegmentTable, OverlayBuilder, overlayLayout, overlayPyramid } from './segments.js';
@@ -163,6 +163,16 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
   const queue = createLoadQueue(1);
   const info = { size: tileSize, bytes: entry, cache, cacheBytes: 0, limit: 1 };
   let bytes = 0; // the view's tiles
+  let retryRevision = 0;
+  info.rangeKey = (start, end) => {
+    let key = String(retryRevision);
+    for (let i = Math.floor(start / tileSize); i <= Math.floor((end - 1) / tileSize); i++) {
+      const error = failed.get(i);
+      const canRetry = error?.key === BUDGET_KEY && error.vars.bytes <= availableWork?.();
+      key += cache.has(i) ? 'r' : canRetry ? 't' : error ? 'x' : '-';
+    }
+    return key;
+  };
   let reported = false;
   let read = null; // {index, tile, size}: the tile readRawRange computed last
   let turn = null; // the rawRange calls of this turn: {tiles, refused, calls}
@@ -251,7 +261,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
    * while it runs and aborted only when every caller's signal is. `run(signal, active)` computes
    * in the queue; active() throws once the computation is aborted.
    */
-  function share(requests, index, signal, run, view = false) {
+  function share(requests, index, signal, run, view = false, workPool) {
     let request = requests.get(index);
     if (!request || request.controller.signal.aborted) {
       const controller = createAbort();
@@ -267,14 +277,16 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
       const wantsView = () => [...consumers].some(({ view, signal, cancelled }) => view && !cancelled && !signal?.aborted);
       const promise = queue.run(() => {
         active();
-        return run(controller.signal, active, wantsView);
+        const pool = [...consumers].find((consumer) => consumer.workPool &&
+          !consumer.cancelled && !consumer.signal?.aborted)?.workPool;
+        return run(controller.signal, active, wantsView, pool);
       }).finally(() => {
         if (requests.get(index) === request) requests.delete(index);
       });
       request = { controller, consumers, cancelIfUnused, promise };
       requests.set(index, request);
     }
-    const consumer = { signal, view };
+    const consumer = { signal, view, workPool };
     request.consumers.add(consumer);
     signal?.addEventListener?.('abort', request.cancelIfUnused);
     return request.promise.finally(() => {
@@ -298,7 +310,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
 
   // A view can join a detail read even when all retained slots are occupied.
   function fftTile(index, signal, workPool, view) {
-    return share(pending, index, signal, async (aborted, active, wantsView) => {
+    return share(pending, index, signal, async (aborted, active, wantsView, pool) => {
       let published = false;
       const publish = (tile) => {
         active();
@@ -313,7 +325,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
       try {
         const ready = inMemory(index);
         const tile = ready ? publish(ready)
-          : await computeTile(index, aborted, workPool, (output) => publish(checked(index, output)));
+          : await computeTile(index, aborted, pool, (output) => publish(checked(index, output)));
         if (published && !disposed) {
           failed.delete(index);
           onTileReady?.();
@@ -325,7 +337,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
         if (wantsView() && error?.name !== 'AbortError') reportTileError(index, error);
         throw error;
       }
-    }, view);
+    }, view, workPool);
   }
 
   // A view request: the tile goes into the LRU and onUpdate fires; a failure is kept and reported once.
@@ -363,7 +375,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
     });
   }
 
-  function rawRange(key, start, end, { fetch = true, signal } = {}) {
+  function rawRange(key, start, end, { fetch = true, signal, onMissing } = {}) {
     if (start === end) return new ArrayType(0);
     if (signal?.aborted) return null;
     lastUse = ++clock;
@@ -373,17 +385,21 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
     // what the cache holds with the other drawings of this turn: the pyramid too.
     if (last - first >= info.limit || (fetch && !admit(first, last))) return null;
     const tiles = [];
-    let missing = false;
+    let missing = false, willFetch = false;
     for (let index = first; index <= last; index++) {
       const tile = cached(index);
       if (tile) tiles.push(tile[key]);
       else {
         missing = true;
-        if (fetch) void fetchTile(index, signal).catch(() => {});
+        if (fetch) {
+          const error = failed.get(index);
+          willFetch ||= !error || (error.key === BUDGET_KEY && error.vars.bytes <= availableWork?.());
+          void fetchTile(index, signal).catch(() => {});
+        }
       }
     }
     if (fetch) turn.calls += `${first}-${last}${missing ? '?' : ''} `;
-    if (missing) return null;
+    if (missing) { onMissing?.(willFetch); return null; }
     if (first === last) return tiles[0].subarray(start - first * tileSize, end - first * tileSize);
     const out = new ArrayType(end - start);
     for (let index = first; index <= last; index++) {
@@ -411,7 +427,15 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
         return tile;
       });
     });
-    const tile = inMemory(index) ?? await load();
+    let tile = inMemory(index);
+    if (!tile) {
+      try {
+        tile = await load();
+      } catch (error) {
+        if (error?.key !== BUDGET_KEY || !availableWork || !workPool || error.vars.bytes > workPool.available) throw error;
+        tile = await load();
+      }
+    }
     checkAborted(signal);
     if (hold) {
       const others = (hold.get(info) ?? []).filter((item) => item.index !== index);
@@ -456,6 +480,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
     retry() {
       cancelPending();
       failed.clear();
+      retryRevision++;
       reported = false;
     },
     get tiles() { return Math.floor(budget / entry); },
@@ -614,8 +639,9 @@ export async function createFcTrace(definition, sources, {
   computeClient, revision, replacement, ...rangeOptions
 } = {}) {
   const streaming = isStreamFc(definition.op);
+  const indexed = isIndexedFc(definition.op);
   const fft = isFftFc(definition.op);
-  const forceTiled = streaming || fft || definition.op === 'eres';
+  const forceTiled = streaming || fft || indexed || definition.op === 'eres';
   const replay = new Set();
   const shared = typeof budget !== 'number';
   let token = null;
@@ -640,7 +666,7 @@ export async function createFcTrace(definition, sources, {
     checkAborted(signal);
     const { meta, fields, format, ArrayType, tileSize, residentOnly, checkpointBytes } = range;
     const worker = (streaming || definition.op === 'eres') && Boolean(computeClient) && meta.count > 0;
-    const metadataBytes = streaming || fft ? metadata * (worker ? 2 : 1) : 0;
+    const metadataBytes = metadata * (worker ? 2 : 1);
     if (!sizeOf(checkpointBytes)) return memoryError(Infinity, shared ? budget.available : budget);
     const credit = replacement?.credit() ?? 0;
     caches = shared ? poolCaches.get(budget) ?? new Set() : null;
@@ -676,7 +702,7 @@ export async function createFcTrace(definition, sources, {
       if (disposed) throw new Error('Computed trace has been disposed');
       checkAborted(signal);
       const token = pool.reserve(tileWorkBytes);
-      const ctl = streaming || fft ? createAbort() : null;
+      const ctl = forceTiled ? createAbort() : null;
       const cancel = () => ctl?.abort();
       if (ctl) {
         replay.add(ctl);
@@ -702,7 +728,7 @@ export async function createFcTrace(definition, sources, {
     }
     // The channels share one tile cache: each tile is computed once for all of them.
     tiles = plan.keepRaw ? null : createTileStore(meta.count, ArrayType, plan.tileSize, plan.cache, fields,
-      computeTile, onUpdate ?? noop, onReadError ?? noop, forceTiled, fft ? () => workBudget.available : undefined, onTileReady);
+      computeTile, onUpdate ?? noop, onReadError ?? noop, forceTiled, fft || indexed ? () => workBudget.available : undefined, onTileReady);
     if (shared && tiles) {
       member = {
         info: tiles.info,

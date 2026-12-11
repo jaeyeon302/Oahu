@@ -1,5 +1,5 @@
 // Indexed Fc evaluation. Segment positions stay relative to the original source grids.
-import { boundary, fcBlockSize, interpolate, keysFor, overlap, pairs, prepare, pull, reservation, runFc, sweepBlock } from './compute-jobs.js';
+import { alignRight, boundary, correlateRange, correlationParts, fcBlockSize, interpolate, keysFor, overlap, pairs, prepare, pull, reservation, runFc, sweepBlock } from './compute-jobs.js';
 import { createEresStream, getEresFilter } from './eres.js';
 import { isFftFc, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
 import * as fn from './functions.js';
@@ -7,7 +7,7 @@ import { BLOCK_SAMPLES, checkAborted, codesToValues } from './range-decode.js';
 import { TRACE_TILE_SAMPLES } from './trace-store.js';
 
 const residentOps = new Set([
-  'histogram', 'trend', 'track', 'correlate',
+  'histogram', 'trend', 'track',
 ]);
 const ERES_TRIGGER = new Float64Array(1);
 /**
@@ -48,6 +48,8 @@ export function traceMeta(source) {
 
 export function describeFcSource(source) {
   const trace = source?.trace ?? source;
+  if (source?.format && source.format !== 'real' &&
+      keysFor(source.format).some((key) => typeof source.channels?.[key]?.rawRange !== 'function')) return null;
   if (!trace || typeof trace.rawRange !== 'function') return null;
   return { ...traceMeta(source),
     sampleBytes: trace.sampleBytes ?? (trace.header ? trace.header.word ? 2 : 1 : 0),
@@ -102,30 +104,14 @@ function calibratedReader(source, codeScale) {
   } };
 }
 
-// Retain the left and right interpolation neighbours. Bound each contiguous read even if
-// Source2 is much more densely sampled, and keep its unshifted grid origin for rounding.
-async function alignedRight(view, part, first, samples, other, target, block, context) {
-  const grid = part.grid;
-  const start = first + part.from;
-  const stop = start + samples.length;
-  const right = new Float64Array(samples.length);
-  const time = (index) => grid.t0 + index * view.dt;
-  const through = boundary(target, other.dt, time(stop - 1));
-  for (let at = start; at < stop;) {
-    const lo = boundary(target, other.dt, time(at), true) - 1;
-    const hi = Math.min(through + 1, lo + block + 1);
-    const end = Math.min(stop, boundary(grid, view.dt, target.t0 + (hi - 1) * other.dt, true));
-    const { values } = await pull(other, target, lo, hi - lo, context);
-    const aligned = fn.alignChunks(
-      { samples: samples.subarray(at - start, end - start), t0: grid.t0, first: at,
-        dt: view.dt, hUnit: view.hUnit },
-      { samples: values, t0: target.t0, first: lo, dt: other.dt, hUnit: other.hUnit },
-    );
-    if (end <= at || aligned.count !== end - at) throw new Error('Invalid Fc alignment');
-    right.set(aligned.right, at - start);
-    at = end;
+async function runSteps(steps, pause, signal) {
+  let next = await steps.next();
+  while (!next.done) {
+    await pause();
+    checkAborted(signal);
+    next = await steps.next();
   }
-  return right;
+  return next.value;
 }
 
 function outputParts(prepared, eres) {
@@ -251,6 +237,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
   const sections = op === 'fir' || op === 'iir' ? (p.sections?.length ? p.sections : [p]) : [];
   const state = stateLayout(op, sections);
   const fft = isFftFc(op);
+  const correlation = op === 'correlate' ? correlationParts(prepared) : null;
   const residentOnly = residentOps.has(op);
   const meta = { ...prepared.meta, name };
   const sweep = isSweepFc(op) ? prepareSweep(view.parts, view.dt, p) : null;
@@ -258,7 +245,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     throw new Error('Invalid Fc sweep grid');
   }
   const parts = sweep ? (meta.count ? [{ first: 0, count: meta.count }] : [])
-    : residentOnly || fft ? [] : outputParts(prepared, eres);
+    : correlation ?? (residentOnly || fft ? [] : outputParts(prepared, eres));
   const ArrayType = codeScale ? Int16Array : (isStreamFc(op) || fft) ? Float64Array : floatType;
   const gain = codeScale ? source.gain / codeScale : 1;
   const offset = codeScale ? source.offset : 0;
@@ -357,7 +344,8 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     }
     if (op === 'spack') return { data: { values: fn.complexMagnitude(data.real, data.imaginary) } };
     if (op === 'zoom' || op === 'deskew' || op === 'segment') return { data };
-    const right = other ? await alignedRight(view, part, first, values, other, target, block, context) : null;
+    const right = other ? await runSteps(alignRight(view, part, first, count, other, target, block, context), pause,
+      context.signal) : null;
     return { data: op === 'phaseShift' ? fn.phaseShift(values, right, p.degrees)
       : { values: fn.pointwise(op, values, right, p) } };
   }
@@ -367,6 +355,14 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     // One read session for the pass: each tile of a tiled source is computed once.
     const context = { signal, hold: new Map(), workPool };
     const pause = yieldToHost(signal);
+    if (correlation) {
+      for await (const update of correlateRange(prepared, correlation, 0, meta.count, block, context)) {
+        await pause();
+        checkAborted(signal);
+        if (update) yield { first: update.first, data: stored(update.data) };
+      }
+      return;
+    }
     if (residentOnly || fft) {
       let first = 0;
       for await (const update of runFc(prepared, block, context)) {
@@ -408,6 +404,14 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     const start = tile * tileSize;
     const end = Math.min(start + tileSize, meta.count);
     const output = Object.fromEntries(fields.map((key) => [key, new ArrayType(end - start)]));
+    if (correlation) {
+      for await (const update of correlateRange(prepared, correlation, start, end, block, context)) {
+        await pause();
+        checkAborted(signal);
+        if (update) output.values.set(update.data.values, update.first - start);
+      }
+      return output.values;
+    }
     if (fft) {
       let at = 0;
       for await (const update of runFc(prepared, block, context, { first: start, end })) {

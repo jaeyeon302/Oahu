@@ -28,6 +28,8 @@ export const isFftFc = (op) => op === 'fft' || op === 'fftAverage';
 export const isSweepFc = (op) => op === 'average' || op === 'envelope' || op === 'floor' || op === 'roof';
 export const isStreamFc = (op) => isSweepFc(op) || op === 'derivative' || op === 'integral' || op === 'fir' || op === 'iir';
 
+export const isIndexedFc = (op) => ['interpolate', 'sinx', 'correlate', 'phaseShift', 'spack'].includes(op);
+
 const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const own = (v, key) => v != null && Object.hasOwn(v, key) ? v[key] : undefined;
 const entries = (v) => v instanceof Map ? [...v] : record(v) ? Object.entries(v) : [];
@@ -155,6 +157,8 @@ const issueLabels = {
   'read-result': ['{name}: Could not read detail samples.', '{name}: 상세 샘플을 읽지 못했습니다.'],
   'waiting': ['Computing {name}.', '{name} 계산 중.'],
   ready: ['{name} is ready.', '{name} 계산 완료.'],
+  'sinc-approx': ['Uses a 16-tap windowed sinc approximation.', '16탭 창 적용 sinc 근사를 사용합니다.'],
+  'primary-real': ['Displays the real component.', '실수부를 표시합니다.'],
   'eres-source': ['Source: {source}.', '소스: {source}.'],
 };
 
@@ -268,9 +272,9 @@ export const FC_OPERATORS = Object.freeze(Object.fromEntries([
     ...measurement, eventTimes: list('numbers', [], 0, MAX_EVENT_TIMES),
     t0: number(0), dt: number(1, Number.MIN_VALUE), count: integer(1, 1),
   }),
-  operator('correlate', 2, 'whole', time, {
-    ...pairing, length: integer(null, 1, MAX_CORRELATION_LENGTH), start: integer(0),
-    templateStart: integer(0), lags: integer(null, 1), normalize: choice('none', 'none', 'mean', 'coefficient'),
+  operator('correlate', 2, 'stream', time, {
+    ...pairing, templateStart: integer(0), length: integer(null, 1, MAX_CORRELATION_LENGTH),
+    start: integer(0), lags: integer(null, 1), normalize: choice('none', 'none', 'mean', 'coefficient'),
   }),
   operator('phaseShift', 2, 'pointwise', anyAxis, { ...pairing, degrees: number(0, -1e6, 1e6) }, 'complex'),
   operator('spack', 1, 'pointwise', input(['time', 'frequency', 'other'], 'allowed', ['complex'])),
@@ -846,11 +850,18 @@ function operationGrid(def, p, a, b) {
       return singleGrid(p.dt, p.count, p.t0, 'time');
     case 'correlate': {
       const aligned = alignedSegments(a, b, p);
-      return { dt, segments: aligned.map((s) => {
-        const { count, firstLag, error } = correlationGrid(s.count, p);
-        requireParam(!error, error);
-        return { ...s, count, t0: firstLag * dt };
-      }) };
+      const correlation = [];
+      const segments = [];
+      for (const [i, part] of aligned.entries()) {
+        if (!part.count) continue;
+        const grid = correlationGrid(part.count, p);
+        if (grid.error) throw new MetadataError('parameter', grid.error,
+          aligned.length > 1 ? { pair: i + 1 } : {});
+        if (!grid.count) continue;
+        correlation.push(grid);
+        segments.push({ ...part, count: grid.count, t0: grid.firstLag * dt });
+      }
+      return { dt, segments, correlation };
     }
     default:
       return { dt, segments: b ? alignedSegments(a, b, p) : segments };
@@ -898,11 +909,12 @@ function describe(def, found) {
         domain: grid.domain ?? a.domain, format: op.format === 'source' ? a.format : op.format,
         ...(b && { source2Resampled: grid.segments.some((s) => s.resampled) }),
         ...(grid.sweep && { sweep: grid.sweep }),
-        ...(grid.fft && { fft: grid.fft }) },
+        ...(grid.fft && { fft: grid.fft }),
+        ...(grid.correlation && { correlation: grid.correlation }) },
     };
   } catch (error) {
     if (!(error instanceof MetadataError)) throw error;
-    const vars = error.param ? { name, param: error.param } : { name, ...error.vars };
+    const vars = error.param ? { name, param: error.param, ...error.vars } : { name, ...error.vars };
     return { errors: [issue(error.message, vars)] };
   }
 }
@@ -961,7 +973,7 @@ function evaluate(context, names, { requireStreamSamples = false } = {}) {
     const errors = [];
     const def = readDefinition(defs.get(name), errors);
     const result = def ? describe(def, found) : { errors };
-    results.set(name, requireStreamSamples && isStreamFc(def?.op) && result.meta?.segments.length === 0
+    results.set(name, requireStreamSamples && (isStreamFc(def?.op) || isIndexedFc(def?.op)) && result.meta?.segments.length === 0
       ? { errors: [issue('empty', { name })] } : result);
   }
   for (const name of wanted) {
@@ -1016,7 +1028,14 @@ function publicMeta(meta, provenance) {
     ...(meta.source2Resampled !== undefined && { source2Resampled: meta.source2Resampled }),
     ...(provenance && meta.sweep && { sweep: meta.sweep }),
     ...(meta.fft && { fft: meta.fft }),
+    ...(provenance && meta.correlation && { correlation: meta.correlation }),
   };
+}
+
+/** Preview lag grids from the same metadata used to validate a recipe. */
+export function correlationPreview(def, traces) {
+  const { meta, errors } = inspectFcDefinition({ name: 'Fc1', ...def }, { traces }, { provenance: true });
+  return { pairs: meta?.correlation ?? [], issue: errors[0] ?? (!meta?.count ? issue('empty', { name: def.name ?? 'Fc1' }) : null) };
 }
 
 /** Null means the definition is invalid. An empty result has count 0 and t0 null. */

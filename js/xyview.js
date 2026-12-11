@@ -25,6 +25,12 @@ export const I18N = {
     // The legend's one line for the axes where a line per axis does not fit (a short pane).
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': 'Approximate: raw samples not loaded',
+    'xy.fcWorking': 'Calculating {name}…',
+    'xy.fcFailed': 'Could not calculate {name}.',
+    'xy.fcRealAxis': '{name}: real component',
+    'xy.fcFloorAxis': '{name}: envelope floor',
+    'xy.noHorizontalOverlap': 'No overlapping horizontal samples',
+    'xy.fcMemory': 'Available memory is too low to plot these axes.',
     'xy.noOverlap': 'No common time range',
     'xy.noCommonAxis': 'No common horizontal range',
     'xy.decimated': 'Decimated: 1 in {n} samples',
@@ -52,6 +58,12 @@ export const I18N = {
     'xy.axis': '{axis} {name}',
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': '근삿값: 원시 샘플을 아직 읽지 않음',
+    'xy.fcWorking': '{name} 계산 중…',
+    'xy.fcFailed': '{name} 계산에 실패했습니다.',
+    'xy.fcRealAxis': '{name} 실수부',
+    'xy.fcFloorAxis': '{name} 포락선 하한',
+    'xy.noHorizontalOverlap': '겹치는 가로축 샘플 없음',
+    'xy.fcMemory': '메모리가 부족하여 이 축을 그릴 수 없습니다.',
     'xy.noOverlap': '겹치는 시간 구간 없음',
     'xy.noCommonAxis': '겹치는 가로축 구간 없음',
     'xy.decimated': '샘플 {n}개 중 1개만 표시',
@@ -151,10 +163,25 @@ function clip(x0, y0, x1, y1) {
  *        many CSS px wide instead of a line; style: the line's (line-style.js lineStyleOf; omitted:
  *        the 1 px hairline)
  */
+/** Fc draws own their scratch for the duration of the draw. */
+export function drawFcXY(renderer, rect, pair, frameX, frameY, color, o) {
+  const savedX = xsOut, savedCodes = codesOut;
+  const count = pair.xs.length * (o.dots > 0 ? 1 : 4);
+  try {
+    xsOut = new Float32Array(count);
+    codesOut = new Int16Array(count);
+    drawXY(renderer, rect, pair, frameX, frameY, color, { ...o, packed: true });
+  } finally {
+    xsOut = savedX;
+    codesOut = savedCodes;
+    renderer.releaseRawBuffers?.();
+  }
+}
+
 export function drawXY(renderer, rect, pair, frameX, frameY, color, o = {}) {
   const n = Math.min(pair.xs.length, pair.ys.length);
   if (n === 0 || !(frameX.perDiv > 0) || !(frameY.perDiv > 0)) return;
-  if (o.dots > 0) { drawDots(renderer, rect, pair, n, frameX, frameY, color, o.dots); return; }
+  if (o.dots > 0) { drawDots(renderer, rect, pair, n, frameX, frameY, color, o.dots, o.packed); return; }
   // Per input point at most: entry point, two bridge corners, exit or end point.
   if (xsOut.length < 4 * n) {
     xsOut = new Float32Array(4 * n);
@@ -165,7 +192,7 @@ export function drawXY(renderer, rect, pair, frameX, frameY, color, o = {}) {
   const flush = () => {
     if (len > runStart) {
       renderer.drawRaw(rect, xsOut.subarray(runStart, len), codesOut.subarray(runStart, len), len - runStart, XY_SCALE, color,
-        o.style ? { width: o.style.width, mode: 'line' } : null);
+        o.style ? { width: o.style.width, mode: 'line' } : null, o.packed);
     }
     runStart = len;
   };
@@ -194,7 +221,7 @@ export function drawXY(renderer, rect, pair, frameX, frameY, color, o = {}) {
 }
 
 /** The points of drawXY inside the clipping box, as dots (no segments, so nothing to clip). */
-function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots) {
+function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots, packed) {
   if (xsOut.length < n) {
     xsOut = new Float32Array(n);
     codesOut = new Int16Array(n);
@@ -207,7 +234,7 @@ function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots) {
   }
   // Dots of `dots` CSS px: the dot mode of a trace line (line-style.js dotSize = width + 1).
   if (len) renderer.drawRaw(rect, xsOut.subarray(0, len), codesOut.subarray(0, len), len, XY_SCALE, color,
-    { width: Math.max(0.25, dots - 1), mode: 'dots' });
+    { width: Math.max(0.25, dots - 1), mode: 'dots' }, packed);
 }
 
 /**
@@ -279,6 +306,6 @@ export function readoutBox(rect, px, py, w, h) {
  * @param {Object} [data] its TraceData (segment count: segmentCount or header.segmentCount)
  */
 export function firstSegmentNote(t, name, data) {
-  const count = data?.segmentCount ?? data?.header?.segmentCount ?? 1;
+  const count = data?.segments?.parts?.length ?? data?.segments?.S ?? data?.segmentCount ?? data?.header?.segmentCount ?? 1;
   return count > 1 ? t('xy.firstSegment', { name, count }) : null;
 }
