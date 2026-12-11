@@ -2,6 +2,7 @@
 import { mountPopover, showError, parseQuantity, fieldValue, formatSINumber } from './trace-editor.js';
 import { EDIT_PARAMS, MNEMONIC, THD_WINDOWS, WINDOW } from './measure-slots.js';
 import { resolveSource } from './measure-table.js';
+import { settingsPatch, settingsMarkup, bindMeasureSettings } from './measure-settings.js';
 import { sameUnit } from './zoom.js';
 
 export const I18N = {
@@ -74,6 +75,30 @@ export const I18N = {
     'measure.param.freqAtLevel': 'Frequency at level',
     'measure.param.dutyAtLevel': 'Duty cycle at level',
     'measure.param.widthAtLevel': 'Width at level',
+    'measure.param.skew': "Skew",
+    'measure.param.phase': "Phase difference",
+    'measure.param.dtimeAtLevel': "Time difference at level",
+    'measure.param.setup': "Setup time",
+    'measure.param.hold': "Hold time",
+    'measure.param.hmean': "Histogram mean",
+    'measure.param.hmedian': "Histogram median",
+    'measure.param.hrms': "Histogram RMS",
+    'measure.param.sigma': "Histogram standard deviation",
+    'measure.param.low': "Lowest occupied bin edge",
+    'measure.param.high': "Highest occupied bin edge",
+    'measure.param.range': "Histogram range",
+    'measure.param.totp': "Total population",
+    'measure.param.maxp': "Maximum bin population",
+    'measure.param.mode': "Histogram mode",
+    'measure.param.popatx': "Population at position",
+    'measure.param.pctl': "Percentile",
+    'measure.param.pks': "Number of peaks",
+    'measure.param.xapk': "Position of ranked peak",
+    'measure.param.fwhm': "Full width at half maximum",
+    'measure.param.fwxx': "Full width at percentage of peak",
+    'measure.param.hbase': "Histogram base level",
+    'measure.param.htop': "Histogram top level",
+    'measure.param.hampl': "Histogram amplitude",
     'measure.param.thd': 'Total harmonic distortion',
   },
   ko: {
@@ -145,6 +170,30 @@ export const I18N = {
     'measure.param.freqAtLevel': '레벨 기준 주파수',
     'measure.param.dutyAtLevel': '레벨 기준 듀티 사이클',
     'measure.param.widthAtLevel': '레벨 기준 펄스 폭',
+    'measure.param.skew': "스큐",
+    'measure.param.phase': "위상차",
+    'measure.param.dtimeAtLevel': "레벨 기준 시간차",
+    'measure.param.setup': "셋업 시간",
+    'measure.param.hold': "홀드 시간",
+    'measure.param.hmean': "히스토그램 평균",
+    'measure.param.hmedian': "히스토그램 중앙값",
+    'measure.param.hrms': "히스토그램 제곱평균제곱근",
+    'measure.param.sigma': "히스토그램 표준편차",
+    'measure.param.low': "값이 있는 최저 빈의 경계",
+    'measure.param.high': "값이 있는 최고 빈의 경계",
+    'measure.param.range': "히스토그램 범위",
+    'measure.param.totp': "전체 빈도",
+    'measure.param.maxp': "최대 빈도",
+    'measure.param.mode': "히스토그램 최빈값",
+    'measure.param.popatx': "지정 위치의 빈도",
+    'measure.param.pctl': "백분위수",
+    'measure.param.pks': "봉우리 수",
+    'measure.param.xapk': "순위로 고른 봉우리 위치",
+    'measure.param.fwhm': "반치폭",
+    'measure.param.fwxx': "최댓값 대비 퍼센트 기준 폭",
+    'measure.param.hbase': "히스토그램 Base 레벨",
+    'measure.param.htop': "히스토그램 Top 레벨",
+    'measure.param.hampl': "히스토그램 진폭",
     'measure.param.thd': '총 고조파 왜곡',
   },
 };
@@ -184,7 +233,8 @@ export function editorPatch(f, ctx) {
     if (!Number.isFinite(frequency) || frequency <= 0) return error('measure.invalidFrequency', 'f0');
     thd = { frequency, window: THD_WINDOWS.includes(f.thdWindow) ? f.thdWindow : 'hann' };
   }
-  return { patch: { param, source, range, segment, thd } };
+  const extra = settingsPatch(f, ctx);
+  return extra.error ? extra : { patch: { param, source, range, segment, thd, ...extra.patch } };
 }
 
 export function openMeasureEditor(o) {
@@ -202,6 +252,7 @@ export function openMeasureEditor(o) {
     <p class="trace-editor-title"></p>
     <label><span>${t('measure.param')}</span><select name="param"></select></label>
     <label><span>${t('measure.source')}</span><select name="source"></select></label>
+    ${settingsMarkup(t, textField)}
     <fieldset class="measure-range"><legend>${t('export.range')}</legend>
       ${radio('range', 'window', t('measure.range.window'))}
       ${radio('range', 'record', t('measure.range.full'))}
@@ -254,6 +305,8 @@ export function openMeasureEditor(o) {
   for (const { name, label } of o.sources) addOption(f.source, name, label);
   f.source.value = resolved ?? record?.source ?? (empty ? names[0] : '') ?? '';
 
+  const resolved2 = resolveSource(record?.source2, names);
+  const extra = bindMeasureSettings(form, o, resolved2, addOption);
   const fixed = form.querySelector('.measure-fixed');
   const range = form.querySelector('.measure-range'), segments = form.querySelector('.measure-segment');
   const thd = form.querySelector('.measure-thd'), of = form.querySelector('.measure-of');
@@ -295,7 +348,7 @@ export function openMeasureEditor(o) {
     }
     const sourceError = !known ? 'compute.status.missing-source'
       : unit === null && o.headerFailed(source) ? 'compute.status.read-failed' : null;
-    return { unit, segments: count, shown, exact, sourceError };
+    return { unit, segments: count, shown, exact, sourceError, ...extra.refresh(source, count) };
   }
   form.addEventListener('change', (e) => {
     if (e.target.name === 'range') prefillBounds = f.range.value === 'fixed' && !f.start.value && !f.end.value;
@@ -307,7 +360,7 @@ export function openMeasureEditor(o) {
     const ctx = refresh();
     const fields = Object.fromEntries(['param', 'source', 'range', 'start', 'end', 'segmentMode', 'segment', 'f0', 'thdWindow']
       .map((key) => [key, f[key].value]));
-    const { patch, error } = editorPatch(fields, ctx);
+    const { patch, error } = editorPatch({ ...fields, ...extra.fields() }, ctx);
     if (error) { showError(form, f[error.field], t(error.key, error.vars)); return; }
     if (patch && patch.source === resolved) {
       patch.source = record.source;
@@ -315,6 +368,7 @@ export function openMeasureEditor(o) {
         patch.range.unit = record.range.unit;
       }
     }
+    if (patch && patch.source2 === resolved2 && resolved2) patch.source2 = record.source2;
     handle.close();
     if (patch) o.onApply(patch);
   });

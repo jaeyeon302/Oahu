@@ -3,6 +3,12 @@
 export const BLOCK_SAMPLES = 262144;
 const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
+/** Sample indices for a closed measurement window, before clamping to the valid record. */
+export function windowSampleBounds(t0, dt, { tStart, tEnd }) {
+  const edge = 1e-6; // Allow for rounding at nominal sample coordinates.
+  return [Math.ceil((tStart - t0) / dt - edge), Math.floor((tEnd - t0) / dt + edge) + 1];
+}
+
 // Use reuseBytes only when the caller owns the read buffer and can keep it as a sample view.
 export function decodeCodes(bytes, { word, littleEndian, reuseBytes = false }, out) {
   if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected Uint8Array sample bytes');

@@ -41,6 +41,11 @@ import { I18N as LSS_DETAILS_I18N, savedTraceDefinitions, savedMathDefinition } 
 import { I18N as MEASURE_I18N } from './measure-table.js';
 import { I18N as MEASURE_EDITOR_I18N } from './measure-editor.js';
 import { I18N as MEASURE_CORE_I18N } from './measure.js';
+import { I18N as PAIRS_I18N } from './measure-pairs.js';
+import { I18N as HISTOGRAM_I18N } from './histogram-params.js';
+import { I18N as MEASURE_PARAMS_I18N } from './measure-params.js';
+import { I18N as MEASURE_SETTINGS_I18N } from './measure-settings.js';
+import { I18N as FC_EVENTS_I18N } from './fc-events.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -63,6 +68,8 @@ for (const table of [
   LSS_I18N, LSS_DETAILS_I18N,
   MEASURE_I18N, MEASURE_EDITOR_I18N, MEASURE_CORE_I18N,
   FC_I18N, FC_EDITOR_I18N, ERES_DETAIL_I18N,
+  PAIRS_I18N, HISTOGRAM_I18N,
+  MEASURE_PARAMS_I18N, MEASURE_SETTINGS_I18N, FC_EVENTS_I18N,
 ]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }

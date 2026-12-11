@@ -102,7 +102,7 @@ test('Fc summaries and filename tags cover every operator', () => {
     fir: ['FIR C1', 'FIR'], iir: ['IIR C1', 'IIR'], eres: ['ERes +0.5 bit (approx.)', 'ERes-0p5bit'],
     zoom: ['Zoom C1', 'Zoom'], deskew: ['Deskew C1', 'Deskew'], segment: ['Segment 1 of C1', 'Segment'],
     sparse: ['Sparse C1', 'Sparse'], interpolate: ['Interpolate C1 · Linear ×2', 'Interpolate-Linear-x2'], sinx: ['Sin(x)/x C1', 'Sinx'],
-    histogram: ['Histogram C1', 'Histogram'], trend: ['Trend C1', 'Trend'], track: ['Track C1', 'Track'],
+    histogram: ['Histogram C1', 'Histogram'], trend: ['Trend period(C1)', 'Trend-period'], track: ['Track period(C1)', 'Track-period'],
     correlate: ['Correlate C1, C2', 'Correlate'], phaseShift: ['Phase Shift C1, C2 · 0°', 'PhaseShift-0deg'], spack: ['SPACK C1', 'SPACK'],
   };
   assert.deepEqual(Object.keys(examples), Object.keys(FC_OPERATORS));
@@ -313,10 +313,11 @@ test('Fc histograms, Trend, Track, Correlate and complex operators describe thei
   const traces = { ...trace, Seq, Later: grid(5, 0.5, -0.5), TimeValues: grid(4, 1, 0, 's') };
   const base = { traces };
   assert.deepEqual(resultMeta(unary('histogram', 'Seq', { min: -2, max: 2, bins: 4, mode: 'measurement' }), base),
-    grid(4, 1, -1.5, 'count', 'V'));
-  assert.deepEqual(resultMeta(unary('trend', 'Seq'), base), grid(2, 1, 1, 'V', 'measurement'));
-  assert.deepEqual(resultMeta(unary('track', 'Seq', { eventTimes: [0, 2], dt: 0.5, count: 5 }), base), grid(5, 0.5));
-  assert.equal(resultMeta(unary('track', 'Seq', { eventTimes: [2, 0] }), base), null);
+    { ...grid(4, 1, -1.5, 'count', 's'), domain: 'other' });
+  assert.deepEqual(resultMeta(unary('trend', 'Seq', { values: 3 }), base),
+    { ...grid(3, 1, 1, 's', 'measurement'), domain: 'other' });
+  assert.deepEqual(resultMeta(unary('track', 'Seq'), base), sweep(Seq.segments, 0.5, 's'));
+  assert.equal(resultMeta(unary('track', 'Seq', { param: 'mean' }), base), null);
   assert.deepEqual(resultMeta(def('correlate', ['A', 'Later'], { length: 2, start: 1 }), base),
     binaryGrid(false, 2, 0.5, 0.5, 'V^2'));
   const complex = def('phaseShift', ['A', 'Later'], { degrees: 90 });
@@ -324,8 +325,21 @@ test('Fc histograms, Trend, Track, Correlate and complex operators describe thei
   assert.deepEqual(resultMeta(complex, base), { ...span, source2Resampled: false });
   assert.deepEqual(resultMeta(unary('spack', 'Fc1', {}, 'Fc2'), { ...base, defs: [complex] }), span);
   assert.equal(resultMeta(unary('absolute', 'Fc1', {}, 'Fc2'), { ...base, defs: [complex] }), null);
-  const histogram = unary('histogram', 'TimeValues');
+  const histogram = unary('histogram', 'TimeValues', { min: 0, max: 1 });
   assert.equal(resultMeta(unary('integral', 'Fc1', {}, 'Fc2'), { ...base, defs: [histogram] }), null);
+});
+
+test('Resolved measurement Fc recipes round-trip with their explicit grids and settings', () => {
+  const settings = { param: 'periodAtLevel', level: 40, levelUnit: 'percent', slope: 'falling',
+    hysteresis: 5, profile: 'wavesurfer', tStart: -0.5, tEnd: 1 };
+  const defs = [unary('trend', 'A', { ...settings, values: 3 }, 'Fc1'),
+    unary('track', 'A', settings, 'Fc2'),
+    unary('histogram', 'A', { ...settings, mode: 'measurement', min: 0.5, max: 1.5, bins: 64 }, 'Fc3')];
+  const session = serializeFcs(defs);
+  const restored = parseFcs(JSON.parse(JSON.stringify(session)), ctx);
+  assert.deepEqual(restored.warnings, []);
+  assert.deepEqual(serializeFcs(restored.defs), session);
+  assert.deepEqual(restored.defs.map((definition) => resultMeta(definition, ctx).count), [3, 5, 64]);
 });
 
 test('Fc dependencies are stable and follow zoom names in both directions', () => {
@@ -556,4 +570,23 @@ test('Fc fuzz: 6000 seeded JSON values, prototype safety, and canonical session 
     }
   });
   assert.ok(accepted > 1000 && warned > 3000 && branches > 1000);
+});
+
+test('Event Fc metadata validates ranges and domains before requiring resolved settings', () => {
+  const traces = { ...trace, Big: grid(2 ** 20 + 1), Frequency: sweep([part(0, 3, 0), part(3, 3, 1)], 1, 'V', 'Hz') };
+  const check = (op, source, params, key, param) => {
+    const { errors } = validateFcDefinition(unary(op, source, params), { traces });
+    assert.equal(errors[0].key, key);
+    assert.equal(errors[0].vars.param, param);
+  };
+  check('trend', 'A', {}, 'fc.resolve', 'values');
+  check('histogram', 'A', { max: 1 }, 'fc.resolve', 'max');
+  check('trend', 'A', { values: 3, level: 120 }, 'fc.parameter', 'level');
+  check('trend', 'A', { values: 3, tStart: 0 }, 'fc.parameter', 'tEnd');
+  check('track', 'A', { param: 'mean' }, 'fc.parameter', 'param');
+  check('trend', 'Frequency', { values: 2 }, 'fc.domain');
+  assert.deepEqual(resultMeta(unary('trend', 'Frequency', { param: 'max', values: 2 }), { traces }),
+    { ...grid(2, 1, 1, 'V', 'measurement'), domain: 'other' });
+  assert.deepEqual(resultMeta(unary('track', 'Big'), { traces }), grid(2 ** 19 + 1, 2, 0, 's'));
+  assert.equal(fcExportTitle(unary('histogram', 'A', { mode: 'measurement', param: 'periodAtLevel' })), 'Histogram-perlv');
 });

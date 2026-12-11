@@ -48,7 +48,8 @@ import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImage
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, plainSignalName, stripHeight,
 } from './descriptors.js';
-import { measureDefs, profileForModel } from './lss-defs.js';
+import { mathDefs, measureDefs, profileForModel } from './lss-defs.js';
+import { timeSource } from './measure-pairs.js';
 import { createWorkerRunner } from './compute-worker.js';
 import { MAX_COLUMNS, createMeasureTable, measureSource, traceReader } from './measure-table.js';
 import { openMeasureEditor, openMeasureSetup } from './measure-editor.js';
@@ -2102,6 +2103,11 @@ export function createScopeView(container, o) {
         return typeof u === 'string' ? horizontalUnit(u) : null;
       },
       windowOf,
+      vUnitOf: (n) => measureHeader(sourceOf(n))?.vUnit,
+      timeSource: (n) => {
+        const src = sourceOf(n), h = measureHeader(src), unit = unitOf(n);
+        return !h || typeof unit !== 'string' ? null : timeSource({ src, h, unit }, { mathOp });
+      },
       headerFailed: (n) => measureHeader(sourceOf(n)) === null,
       segmentsOf: (n) => {
         const h = measureHeader(sourceOf(n));
@@ -2110,9 +2116,9 @@ export function createScopeView(container, o) {
       onApply: (patch) => measures.edit(slot, patch),
       onRemove: record && record.kind !== 'empty' ? () => measures.remove(slot) : undefined,
       onClose: () => measures.focusSlot(slot),
-      onClosed: () => button.setAttribute('aria-expanded', 'false'),
+      onClosed: () => { if (button.getAttribute('aria-haspopup') === 'dialog') button.setAttribute('aria-expanded', 'false'); },
     });
-    button.setAttribute('aria-expanded', 'true');
+    if (button.getAttribute('aria-haspopup') === 'dialog') button.setAttribute('aria-expanded', 'true');
   }
 
   function editMeasureSetup(button) {
@@ -2710,6 +2716,8 @@ export function createScopeView(container, o) {
   glCanvas.addEventListener('webglcontextrestored', contextRestored);
 
   const measureName = (n) => plainSignalName(aliasOf(n)).replace(/\s+/g, ' ').trim() || n;
+  const mathOps = new Map(mathDefs(o.lss).map(({ name, op }) => [name.toLowerCase(), op]));
+  const mathOp = (n) => mathOps.get(n.toLowerCase());
   // Compute slots only while shown, reading headers and blocks without a TraceStore load.
   const measureRunner = createWorkerRunner({
     budget: computePool, concurrency: 1, createWorker: () => computeHost.connect('runner'),
@@ -2724,7 +2732,7 @@ export function createScopeView(container, o) {
   const measures = createMeasureTable(container.querySelector('.scope-measure'), {
     t, defs: measureDefs(o.lss), profile: profileForModel(o.lss), runner: measureRunner,
     context: {
-      names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: () => 0,
+      names: () => names, sourceOf, unitOf, windowOf, header: measureHeader, revision: () => 0, mathOp,
       failed: (src) => Boolean(state.failed[src]),
       // The header names the source as the scope does: its signal name, else the trace name.
       sourceName: measureName,

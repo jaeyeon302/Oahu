@@ -1,3 +1,4 @@
+import { HISTOGRAM_PARAMS } from '../js/histogram-params.js';
 import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
@@ -171,7 +172,7 @@ test('LSS definitions: every mapped engine id is a measure.js or measure-edges.j
   const single = edges.result();
   const kernels = new Set([
     ...Object.keys(scalar.result().values), 'thd',
-    ...Object.keys(single.parameters), ...Object.keys(measureEdgePair(single, single)),
+    ...Object.keys(single.parameters), ...Object.keys(measureEdgePair(single, single)), ...Object.keys(HISTOGRAM_PARAMS),
   ]);
   const mapped = new Set();
   for (const [key, { id, confidence }] of Object.entries(MEASURE_ENGINES)) {
@@ -429,4 +430,11 @@ test('measure level percentages accept both Setup.lss spellings', () => {
   assert.deepEqual(levels('Measure.StdPercentLevel = 30', 'Measure.StdPercentLevel2 = 70'), { pct: 30, pct2: 70 });
   assert.deepEqual(levels('Measure.StdPercentLevel = 30', 'Measure.StdLevelPercent = 40',
     'Measure.StdLevelPercent2 = 60'), { pct: 40, pct2: 60 });
+});
+
+test('LSS identifies two-source and histogram mnemonics', () => {
+  for (const [key, id] of Object.entries({ dtlev: 'dtimeAtLevel', holdlev: 'hold', setup: 'setup',
+    avg: 'hmean', hmedi: 'hmedian', fwxx: 'fwxx' })) {
+    assert.deepEqual(MEASURE_ENGINES[key], { id, confidence: 'manual' });
+  }
 });

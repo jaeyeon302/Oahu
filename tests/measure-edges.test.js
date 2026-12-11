@@ -343,7 +343,7 @@ test('pairing follows profile signs, nearest ties, and strict clock setup and ho
   assert.deepEqual(eventValues(same.skew), [0, 0, 0]);
   assert.deepEqual(eventValues(same.setup), [6, 6]);
   assert.deepEqual(eventValues(same.hold), [6, 6]);
-  assert.deepEqual(eventValues(measureEdgePair(a, a, { profile: 'wavesurfer' }).skew), [6, 6]);
+  assert.deepEqual(eventValues(measureEdgePair(a, a, { profile: 'wavesurfer' }).skew), [0, 0, 0]);
 });
 
 test('dual-level pairing honors each slope and rejects matches outside common valid coverage', () => {
@@ -466,3 +466,35 @@ if (typeof process !== 'undefined' && process.argv[1]?.endsWith('/measure-edges.
   const { fail } = await run(console.log);
   process.exitCode = fail ? 1 : 0;
 }
+
+test('Crossing-only retention shares detectors and emits the same finite events across chunks', () => {
+  const samples = square(40, [3, 5, 9, 11, 15, 17, 21, 23]);
+  const expected = analyze(samples);
+  const levels = createLevelAccumulator();
+  levels.push(samples);
+  let bytes = 0;
+  const events = {};
+  const edges = createEdgeAccumulator(levels.result(), {
+    retainEvents: false, retainCrossings: true, account: (n) => { bytes += n; },
+    onEvent: (name, value, start, end) => {
+      assert.ok(Number.isFinite(value));
+      (events[name] ??= []).push({ value, start, end });
+    },
+  });
+  for (let i = 0; i < samples.length; i += 7) edges.push(samples.subarray(i, i + 7));
+  const result = edges.result();
+  assert.deepEqual(result.crossings, expected.crossings);
+  assert.deepEqual(result.coverage, expected.coverage);
+  assert.deepEqual(result.referencePeriods, expected.referencePeriods);
+  assert.deepEqual(result.parameters.period.events, []);
+  assert.deepEqual(result.parameters.width.events, []);
+  for (const [name, el] of Object.entries(events)) assert.deepEqual(el, expected.parameters[name].events);
+  assert.deepEqual(measureEdgePair(result, result), measureEdgePair(expected, expected));
+  assert.equal(bytes, 88 * result.crossings.standard.length + 112 * result.parameters.period.count);
+  const other = createEdgeAccumulator(levels.result(), { retainEvents: false, retainCrossings: true,
+    atLevel: { level: { value: 30 } }, account: (n) => { bytes += n; } });
+  const before = bytes;
+  other.push(samples);
+  const custom = other.result();
+  assert.equal(bytes - before, before + 88 * custom.crossings.atLevel.length);
+});

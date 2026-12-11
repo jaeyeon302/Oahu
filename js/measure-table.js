@@ -6,14 +6,20 @@
 // reaches the document only through its host element. Read-only: nothing here edits Setup.lss.
 
 import { formatSI, formatStep } from './descriptors.js';
-import { BUDGET_KEY } from './compute-jobs.js';
+import { BUDGET_KEY, EDGE_CAP_KEY, BIN_CAP_KEY } from './compute-jobs.js';
 import { CompensatedSum, relativeTo, I18N as CORE_I18N } from './measure.js';
-import { blockPlan, readBlocks, codesToValues } from './range-decode.js';
+import { blockPlan, readBlocks, codesToValues, windowSampleBounds } from './range-decode.js';
 import { segmentTable } from './segments.js';
 import { combineUnits } from './functions.js';
 import { horizontalUnit, sameUnit } from './zoom.js';
 import { decimalBytes, withUnit } from './format.js';
-import { MEASURE_ENGINES } from './lss-defs.js';
+import { PAIR_PARAMS, PAIR_SLOT, PAIR_CODES, pairInput, pairSummary, pairSummaryCache, formatDegrees, timeSource,
+  I18N as PAIRS_I18N } from './measure-pairs.js';
+import { HISTOGRAM_PARAMS, HISTOGRAM_CODES, isHistogramSource, histogramSummary as summarizeHistogram, histogramSummaryCache,
+  I18N as HISTOGRAM_I18N } from './histogram-params.js';
+import { AT_LEVEL, I18N as PARAMS_I18N } from './measure-params.js';
+import { I18N as EVENTS_I18N } from './fc-events.js';
+import { createMeasureMenus, eventMenuState } from './measure-menu.js';
 import { histiconPath } from './histicon.js';
 import { MNEMONIC, EDGE_PARAMS, MEASURE_PROFILES, MAX_COLUMNS, WINDOW, kindOf, emptySlot, createSlotState, columnsOf, nextFree, slotsUsing,
   writtenSources, serializeMeasure, slotFromEntry } from './measure-slots.js';
@@ -160,7 +166,8 @@ function fill(template, vars) {
 function translator(t) {
   return (key, vars) => {
     const s = typeof t === 'function' ? t(key, vars) : undefined;
-    return typeof s === 'string' && s !== key ? s : fill(I18N.en[key] ?? CORE_I18N.en[key] ?? key, vars);
+    return typeof s === 'string' && s !== key ? s : fill(I18N.en[key] ?? CORE_I18N.en[key] ?? PAIRS_I18N.en[key] ?? HISTOGRAM_I18N.en[key]
+      ?? PARAMS_I18N.en[key] ?? EVENTS_I18N.en[key] ?? key, vars);
   };
 }
 
@@ -169,19 +176,16 @@ function translator(t) {
 
 /** In the source's vertical unit: shown at the readout resolution of its V/div. */
 const VERTICAL = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'first', 'last']);
-const AT_LEVEL = new Set(['timeAtLevel', 'edgeAtLevel', 'periodAtLevel', 'freqAtLevel', 'dutyAtLevel', 'widthAtLevel', 'halfPeriod']);
 const CYCLE_PARAMS = new Set(['rms', 'sdev']);
 export const CYCLE_LIMIT = 100; // HDO p. 52, RMS and Std Dev.
 export function levelPercent(defs) {
   const p = defs?.levels?.pct;
   return Number.isFinite(p) && p >= 0 && p <= 100 ? p : 50;
 }
-const TWO_SOURCE = new Set(['skew', 'phase', 'dtimeAtLevel', 'setup', 'hold']);
 /** Statistic rows with StatsOn, in the scope's order (HDO p. 53; MAUI p. 5-25). */
 export const STAT_ROWS = Object.freeze(['mean', 'min', 'max', 'sdev', 'num']);
 const ROW_LABELS = Object.freeze({ corner: 'Measure', value: 'value', status: 'status', histicon: 'histicon' });
 /** Tolerance in samples on a window edge, as Save ▸ Data (export-dialog.js). */
-const EDGE = 1e-6;
 const NONE = '---';
 
 const svg = (body) => `<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" focusable="false">${body}</svg>`;
@@ -198,7 +202,7 @@ const ICONS = Object.freeze({
 const MEASURE_STATUS = new Set(['ok', 'last-segment-empty', 'not-computed', 'no-source', 'thd-f0', 'no-segment', 'range-unit',
   'flat', 'no-edges', 'one-edge', 'too-few-cycles', 'no-pulses', 'incomplete-transition', 'whole-range']);
 const THD_STATUS = new Set(['no-harmonics', 'too-few-cycles', 'no-fundamental', 'non-coherent']);
-const CODES = new Set([...MEASURE_STATUS, ...THD_STATUS, 'thd-warning', 'computing', 'waiting', 'missing-source',
+const CODES = new Set([...MEASURE_STATUS, ...THD_STATUS, ...PAIR_CODES, ...HISTOGRAM_CODES, 'thd-warning', 'computing', 'waiting', 'missing-source',
   'read-failed', 'no-range', 'no-data', 'insufficient-data', 'partial-data', 'clipped', 'numeric-overflow', 'unit', 'memory', 'failed']);
 
 // ---------------------------------------------------------------------------------------------
@@ -217,12 +221,14 @@ function column(slot, s) {
   // Off (MAUI pp. 2-17, 4-22), cleared (Null, None), or no slot of this index.
   if (!s || s.empty === true || /^none$/i.test(engine) || s.view === false || !engine) return emptySlot(slot);
   const param = s.param ?? null, kind = kindOf(param), source = rawText(s, 'source1');
+  const written2 = kind === 'edge' || kind === 'histogram' ? null : rawText(s, 'source2');
   return {
     slot, kind, param, engine,
     mnemonic: Object.hasOwn(MNEMONIC, param) ? MNEMONIC[param] : engine.toLowerCase(),
-    guess: (kind === 'scalar' || kind === 'edge') && s.engineConfidence === 'guess',
-    source,
-    sources: (kind === 'edge' ? [source] : [source, rawText(s, 'source2')]).filter(Boolean),
+    guess: ['scalar', 'edge', 'pair', 'histogram'].includes(kind) && s.engineConfidence === 'guess',
+    source, source2: kind === 'pair' || kind === 'other' ? written2 : null,
+    sources: [source, written2].filter(Boolean),
+    ...(kind === 'pair' && { levels: null, skewAtLevel: false, pairing: 'verified' }),
     gate: [rawNumber(s, 'gatestart'), rawNumber(s, 'gatestop')],
     range: WINDOW, segment: 'all', thd: null,
   };
@@ -255,10 +261,9 @@ export function initialShown(defs, columns) {
 /** "P1:mean(Ia)", "P5:skew(Ia,C2)", "P9:- - -". display(written) gives a written source's shown name. */
 export function headText(col, display = (w) => w) {
   if (col.kind === 'empty') return `${col.slot}:- - -`;
-  const engine = col.engine?.toLowerCase();
-  const param = col.param ?? (Object.hasOwn(MEASURE_ENGINES, engine) ? MEASURE_ENGINES[engine].id : null);
-  const sources = col.kind === 'other' && TWO_SOURCE.has(param) ? col.sources : col.source ? [col.source] : [];
-  return sources.length ? `${col.slot}:${col.mnemonic}(${sources.map(display).join(',')})` : `${col.slot}:${col.mnemonic}`;
+  const label = `${col.slot}:${col.mnemonic}`;
+  if (col.kind === 'pair') return `${label}(${[col.source, col.source2].map((w) => w ? display(w) : '—').join(',')})`;
+  return col.source ? `${label}(${display(col.source)})` : label;
 }
 
 /** The trace a written source names: exact, else one case-insensitive match; never a prefix. */
@@ -280,44 +285,78 @@ export function rangeKey({ source, unit, window, segment = 'all', gate = null, r
 }
 
 /**
- * One column's input for this frame: a status when it cannot be computed, else its range key and
- * job spec. ctx: {names(), sourceOf(n), header(src), failed(src), unitOf(n), windowOf(n),
+ * Resolve a source without depending on a plot window. ctx: {names(), sourceOf(n), header(src), failed(src), unitOf(n),
  * revision(src)}; header(src) is the parsed TRC header, undefined while read, null if unreadable.
  */
+export function sourceInput(written, ctx) {
+  if (written == null) return { status: 'no-source' };
+  const name = resolveSource(written, ctx.names());
+  if (!name) return { status: 'missing-source', vars: { name: written } };
+  const src = ctx.sourceOf(name);
+  const h = ctx.failed?.(src) ? null : ctx.header(src);
+  if (h === null) return { name, status: 'read-failed', vars: { name } };
+  const unit = ctx.unitOf(name);
+  if (!h || typeof unit !== 'string') return { name, status: 'waiting', vars: { name } };
+  const vUnit = typeof h.vUnit === 'string' ? h.vUnit.trim() : '';
+  return { name, src, h, unit, vUnit, segmentCount: Math.max(1, h.segmentCount | 0),
+    revision: ctx.revision?.(src), fcOp: ctx.fcOp?.(src) };
+}
+
+function sourceRange(source, ctx, range, segment = 'all', useRecord = false) {
+  const { name, segmentCount, unit } = source;
+  if (segment !== 'all' && segment >= segmentCount) return { name, status: 'no-segment', vars: { name, segment: segment + 1 } };
+  let window = null;
+  if (range.mode === 'window' && !useRecord) {
+    const w = ctx.windowOf(name);
+    if (!w || !Number.isFinite(w.tStart) || !Number.isFinite(w.tEnd) || !(w.tEnd > w.tStart)) return { name, status: 'no-range' };
+    window = { tStart: w.tStart, tEnd: w.tEnd };
+  } else if (range.mode === 'fixed') {
+    if (!sameUnit(range.unit, unit)) return { name, status: 'range-unit', vars: { unit: range.unit } };
+    window = { tStart: range.tStart, tEnd: range.tEnd };
+  }
+  return { ...source, window };
+}
+
+export const menuState = (col, ctx, busy = null) => eventMenuState(col,
+  () => sourceInput(col.source, ctx), ctx, busy);
+
 export function columnInput(col, ctx) {
   if (col.kind === 'empty') return { status: null };
   if (col.kind === 'other') return { status: 'not-computed' };
   if (col.source == null) return { status: 'no-source' };
   const thd = col.kind === 'thd' ? col.thd : null;
   if (col.kind === 'thd' && !thd) return { status: 'thd-f0' };
-  const name = resolveSource(col.source, ctx.names());
-  if (!name) return { status: 'missing-source', vars: { name: col.source } };
-  const src = ctx.sourceOf(name);
-  const h = ctx.failed(src) ? null : ctx.header(src); // starts reading the header once
-  if (h === null) return { name, status: 'read-failed', vars: { name } };
-  const unit = ctx.unitOf(name); // settled in the same task as the header
-  if (!h || typeof unit !== 'string') return { name, status: 'waiting', vars: { name } };
-  const vUnit = typeof h.vUnit === 'string' ? h.vUnit.trim() : '';
-  if (col.param === 'area' && /^dB/i.test(vUnit)) return { name, status: 'unit', vars: { unit: vUnit } };
-  const hu = horizontalUnit(unit);
-  if (thd && hu !== 's') return { name, status: 'unit', vars: { unit: hu } };
-  const segmentCount = Math.max(1, h.segmentCount | 0), segment = col.segment ?? 'all';
-  if (segment !== 'all' && segment >= segmentCount) return { name, status: 'no-segment', vars: { name, segment: segment + 1 } };
-  const range = col.range ?? WINDOW;
-  let window = null;
-  if (range.mode === 'window') {
-    const w = ctx.windowOf(name);
-    if (!w || !Number.isFinite(w.tStart) || !Number.isFinite(w.tEnd) || !(w.tEnd > w.tStart)) return { name, status: 'no-range' };
-    window = { tStart: w.tStart, tEnd: w.tEnd };
-  } else if (range.mode === 'fixed') {
-    if (!sameUnit(range.unit, hu)) return { name, status: 'range-unit', vars: { unit: range.unit } };
-    window = { tStart: range.tStart, tEnd: range.tEnd };
+  const segment = col.segment ?? 'all', range = col.range ?? WINDOW;
+  const one = sourceInput(col.source, ctx);
+  if (one.status) return one;
+  const { name, src, h, unit, vUnit, segmentCount, revision, fcOp } = one;
+  if (col.kind === 'pair') {
+    const two = sourceInput(col.source2, ctx);
+    if (two.status) return two;
+    if (!timeSource(one, ctx) || !timeSource(two, ctx)) return { status: 'needs-time' };
+    const a = sourceRange(one, ctx, range), b = sourceRange(two, ctx, range);
+    if (a.status || b.status) return a.status ? a : b;
+    const input = pairInput(col, a, b, ctx.profile ?? 'hdo');
+    for (const job of input.jobs ?? []) job.key = rangeKey(job.range) + '|' + job.tag;
+    return input;
   }
-  return {
-    name, unit, vUnit, segmentCount, segment, last: segment === 'all' ? segmentCount - 1 : segment,
-    key: rangeKey({ source: src, unit, window, segment, revision: ctx.revision(src), thd }),
-    spec: { source: src, edges: false, window, ...(segment !== 'all' && { range: { segment } }), ...(thd && { thd }) },
-  };
+  const hu = horizontalUnit(unit);
+  if (col.param === 'area' && /^dB/i.test(vUnit)) return { name, status: 'unit', vars: { unit: vUnit } };
+  if (thd && hu !== 's') return { name, status: 'unit', vars: { unit: hu } };
+  const histogram = col.kind === 'histogram';
+  if (histogram) {
+    if (!isHistogramSource({ header: h, mathOp: ctx.mathOp?.(src), fcOp })) return { name, status: 'not-histogram' };
+    if (col.param === 'popatx' && !Number.isFinite(col.args?.x)) return { name, status: 'needs-setting' };
+  }
+  const ranged = sourceRange(one, ctx, range, segment, histogram && ((!fcOp && hu === 's') || h.count === 0));
+  if (ranged.status) return ranged;
+  const { window } = ranged;
+  const key = rangeKey({ source: src, unit, window, segment, revision, thd });
+  const spec = { source: src, edges: false, window, ...(segment !== 'all' && { range: { segment } }), ...(thd && { thd }) };
+  const input = { name, unit, vUnit, segmentCount, segment, last: segment === 'all' ? segmentCount - 1 : segment, key, spec };
+  if (!histogram) return input;
+  return { ...input, key: key + '|hist', stable: window === null || range.mode === 'fixed', savedHistogram: !fcOp,
+    spec: { ...spec, histogram: true } };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -337,8 +376,9 @@ export function measureSource(h, window, read) {
   const v1 = Math.max(v0, Math.min(n, (desc.LAST_VALID_PNT ?? n - 1) + 1));
   for (let s = 0; s < table.S; s++) {
     const t0 = table.starts[s], base = s * n; // t0: time of stored index `base`
-    const lo = Math.min(v1, Math.max(v0, window ? Math.ceil((window.tStart - t0) / h.dt - EDGE) : 0));
-    const hi = Math.max(lo, Math.min(v1, window ? Math.floor((window.tEnd - t0) / h.dt + EDGE) + 1 : n));
+    const [start, end] = window ? windowSampleBounds(t0, h.dt, window) : [0, n];
+    const lo = Math.min(v1, Math.max(v0, start));
+    const hi = Math.max(lo, Math.min(v1, end));
     segments.push({ first: base + lo, base, count: hi - lo, t0 });
   }
   return { count: h.count, dt: h.dt, t0: h.t0, hUnit: h.hUnit, vUnit: h.vUnit, segments, read };
@@ -447,6 +487,9 @@ export function cyclicSummary(result, param, segmentCount = 1, valueSegment = se
     ? { ...summary, status: 'whole-range' } : summary;
 }
 
+export const histogramSummary = (result, param, args, segmentCount = 1, last = segmentCount - 1) =>
+  summarizeHistogram(result, param, args, segmentCount, last, summarize);
+
 const SUMMARIES = { scalar: summarize, cyclic: cyclicSummary, edge: edgeSummary };
 const summarizeKind = (kind, ...args) => SUMMARIES[kind](...args);
 
@@ -501,6 +544,11 @@ export function percentText(v) {
 
 /** (v) => text of a column's numbers: vertical and area at display resolution, others to 4 digits. */
 export function formatter(param, input, perDiv) {
+  if (param === 'phase') return formatDegrees;
+  if (Object.hasOwn(PAIR_PARAMS, param)) return (v) => formatSI(v, 's', { digits: 4 });
+  if (Object.hasOwn(HISTOGRAM_PARAMS, param)) return HISTOGRAM_PARAMS[param].count
+    ? (v) => Number.isInteger(v) ? String(v) : formatSI(v, '', { digits: 4 })
+    : (v) => formatSI(v, horizontalUnit(input.unit), { digits: 4 });
   if (param === 'thd') return (v) => withUnit(percentText(v), '%');
   if (param === 'numPoints' || param === 'edgeAtLevel' || param === 'cycles') {
     return (v) => Number.isInteger(v) ? String(v) : formatSI(v, '', { digits: 4 });
@@ -537,16 +585,20 @@ export function jobPlan(columns, inputs, { profile, level, histo }) {
     if (cyclic) cyclicKeys.add(key);
     if (c.kind === 'edge' || cyclic) edgeKeys.add(key);
   });
-  return columns.map((c, i) => {
-    const { key, spec } = inputs[i] ?? {};
-    if (!key) return { slot: c.slot, key: null };
+  return columns.flatMap((c, i) => {
+    const input = inputs[i] ?? {}, { key, spec } = input;
+    if (input.jobs) return input.jobs.map((j, k) => ({
+      slot: k ? c.slot + PAIR_SLOT : c.slot, key: j.key, spec: j.spec, stable: input.stable,
+    }));
+    if (!key) return [{ slot: c.slot, key: null }];
+    if (c.kind === 'histogram') return [{ slot: c.slot, key, spec, stable: input.stable }];
     const edges = edgeKeys.has(key), cyclic = cyclicKeys.has(key) ? CYCLE_LIMIT : 0;
     const mode = edges ? ['edges', profile, level, cyclic] : ['scalar'];
     const histicons = Boolean(histo && c.kind !== 'thd'); // THD uses its own job and has no Histicon values.
-    return { slot: c.slot, key: JSON.stringify([key, mode, histicons]), stable: (c.range ?? WINDOW).mode !== 'window',
+    return [{ slot: c.slot, key: JSON.stringify([key, mode, histicons]), stable: (c.range ?? WINDOW).mode !== 'window',
       spec: { ...spec, edges: edges && { profile, aggregation: 'last', retainEvents: false,
         atLevel: { level: { value: level, unit: 'percent' } } },
-        ...(cyclic > 0 && { cyclic }), ...(histicons && { histicons }) } };
+        ...(cyclic > 0 && { cyclic }), ...(histicons && { histicons }) } }];
   });
 }
 
@@ -647,6 +699,8 @@ function statusCode(input, view, s) {
   if (view.pending) return { code: 'computing' };
   if (view.error) {
     const err = view.error;
+    if (err.key === EDGE_CAP_KEY) return { code: 'too-many-edges' };
+    if (err.key === BIN_CAP_KEY) return { code: 'too-many-bins' };
     if (err.key === BUDGET_KEY) {
       return { code: 'memory', vars: { bytes: decimalBytes(err.vars?.bytes ?? 0), available: decimalBytes(err.vars?.available ?? 0) } };
     }
@@ -693,7 +747,8 @@ export function settingsText(c, tx = translator()) {
  * empty, stale, cells: {value, mean, min, max, sdev, num} | null, status: {code, icon, text} | null}]}.
  */
 export function buildMeasureModel({ columns, inputs = [], views = [], defs = null, profile = 'hdo', t, display = (w) => w,
-  stats = true, level = 50, histo = false, perDivOf = () => null, total = columns.length, summaryOf = summarizeKind }) {
+  stats = true, level = 50, histo = false, perDivOf = () => null, total = columns.length, summaryOf = summarizeKind,
+  pairSummaryOf = pairSummary, histogramSummaryOf = histogramSummary, busy = null, flash = '' }) {
   const tx = translator(t);
   const settingsList = [];
   const out = columns.map((c, i) => {
@@ -708,8 +763,12 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
     const cyclic = view.pending && view.result ? Boolean(view.result.segments?.[0] && 'cyclic' in view.result.segments[0])
       : cycleRule(c, input, profile);
     const kind = c.kind === 'edge' ? 'edge' : cyclic && CYCLE_PARAMS.has(c.param) ? 'cyclic' : 'scalar';
-    const s = c.kind !== 'other' && view.result && !input.status
-      ? summaryOf(kind, view.result, c.param, input.segmentCount ?? 1, input.last) : null;
+    let s = null;
+    if (view.result && !input.status && c.kind !== 'other') {
+      if (c.kind === 'pair') s = pairSummaryOf(c, view.input ?? input, ...view.result, view.profile ?? profile);
+      else if (c.kind === 'histogram') s = histogramSummaryOf(view.result, c.param, c.args, input.segmentCount, input.last);
+      else s = summaryOf(kind, view.result, c.param, input.segmentCount ?? 1, input.last);
+    }
     const fmt = s ? formatter(c.param, input, perDivOf(input.name)) : null;
     const text = (v) => (fmt && typeof v === 'number' && Number.isFinite(v) ? fmt(v) : NONE);
     const cells = {
@@ -721,7 +780,7 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
     const say = status.icon === 'busy' ? null : cells.value === NONE ? status.text
       : status.icon === 'ok' ? cells.value : `${cells.value}, ${status.text}`;
     let histicon = null;
-    if (histo) {
+    if (histo && c.kind !== 'pair' && c.kind !== 'histogram') {
       const name = kind === 'cyclic' ? (c.param === 'rms' ? 'cyclicRms' : 'cyclicSdev') : c.param;
       const h = view.result?.histicons?.[name];
       histicon = h && fmt ? { d: histiconPath(h.counts),
@@ -734,12 +793,19 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   const shownCols = columns.filter((c) => c.kind !== 'empty');
   const settingsNote = settingsList.length ? tx('measure.settings', { list: settingsList.join('; ') }) : '';
   const notes = settingsNote ? [settingsNote] : [];
-  if (movedGate(defs?.gate?.start ?? null, defs?.gate?.stop ?? null) || shownCols.some((c) => movedGate(c.gate[0], c.gate[1]))) {
+  if (movedGate(defs?.gate?.start ?? null, defs?.gate?.stop ?? null) || shownCols.some((c) => movedGate(c.gate?.[0] ?? null, c.gate?.[1] ?? null))) {
     notes.push(tx('measure.gateIgnored'));
   }
-  const rules = { shown: shownCols.some((c) => c.kind === 'edge' || (c.kind === 'scalar' && CYCLE_PARAMS.has(c.param))),
+  const rules = { shown: shownCols.some((c) => c.kind === 'edge' || (c.kind === 'scalar' && CYCLE_PARAMS.has(c.param)) || c.param === 'skew'),
     value: profile };
-  if (rules.shown) notes.push(tx(`measure.rules.${profile}`));
+  if (shownCols.some((c) => c.kind === 'edge' || CYCLE_PARAMS.has(c.param))) notes.push(tx(`measure.rules.${profile}`));
+  const pairs = shownCols.filter((c) => c.kind === 'pair');
+  if (pairs.length) notes.push(tx('measure.pairs'));
+  if (pairs.some((c) => c.param === 'skew')) notes.push(tx(`measure.skew.${profile}`));
+  if (pairs.some((c) => c.param === 'phase')) notes.push(tx('measure.phase'));
+  if (pairs.some((c) => !c.levels && (PAIR_PARAMS[c.param].atLevel || c.skewAtLevel))) notes.push(tx('measure.pairLevels'));
+  if (inputs.some((input) => input?.savedHistogram)) notes.push(tx('measure.histogramBins'));
+  if (shownCols.some((c) => ['pctl', 'fwxx', 'xapk'].includes(c.param) && !c.args)) notes.push(tx('measure.histogramArgs'));
   if (level !== 50 && shownCols.some((c) => c.kind === 'edge' && AT_LEVEL.has(c.param))) {
     notes.push(tx('measure.levelPct', { pct: String(level) }));
   }
@@ -749,6 +815,8 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   const guessed = shownCols.filter((c) => c.guess).map((c) => c.slot);
   if (guessed.length) notes.push(tx('measure.guess', { slots: guessed.join(', ') }));
   if (total > MAX_COLUMNS) notes.push(tx('measure.capped', { shown: columns.length, total }));
+  if (busy) notes.push(tx('fc.events.counting', busy));
+  if (flash) notes.push(flash);
   const about = tx(defs?.slots?.length ? 'measure.about' : 'measure.aboutOwn');
   return { label: tx('measure.table'), about, settingsNote, statusNote: notes.join(' '), stats, histo, rules, columns: out };
 }
@@ -796,7 +864,7 @@ function setAttr(el, name, value) {
  * shown or hidden. Returns {available, shown(), toggle(on?), sync({continuous}), dispose()}.
  */
 export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, context, history, onLayout = () => {},
-  onEditSlot = () => {}, onSetup = () => {}, onSlotsChanged = () => {}, onProfileChanged = () => {},
+  onEditSlot = () => {}, onMakeFc, onSetup = () => {}, onSlotsChanged = () => {}, onProfileChanged = () => {},
   setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const doc = host.ownerDocument;
   const win = doc.defaultView;
@@ -804,7 +872,10 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   const imported = tableColumns(defs);
   const state = createSlotState({ slots: imported.columns, history, onChange: slotsChanged });
   const tx = translator(t);
-  const summaryOf = summaryCache();
+  const summaryOf = summaryCache(), pairSummaryOf = pairSummaryCache();
+  const histogramSummaryOf = histogramSummaryCache(histogramSummary);
+  const pairsShown = new Map();
+  let menus = null, busy = null, flashText = '', flashTimer = null;
   const display = (w) => { const n = resolveSource(w, context.names()); return n ? context.sourceName(n) : w; };
   const perDivOf = (n) => (n ? context.perDivOf?.(n) ?? null : null);
   const jobs = createMeasureJobs({ runner, setTimer, clearTimer, onChange: () => paint() });
@@ -865,7 +936,10 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   }
   function build(cols) {
     hideTip();
-    const active = doc.activeElement, focused = active?.closest?.('[data-slot]')?.dataset.slot;
+    const active = doc.activeElement;
+    const focused = active?.closest?.('[data-slot]')?.dataset.slot
+      ?? doc.getElementById?.(active?.closest?.('.measure-head-menu')?.getAttribute('aria-labelledby'))?.dataset.slot;
+    menus?.dispose();
     host.style.setProperty('--measure-cols', String(cols.length));
     slotCol.span = cols.length;
     // Slot indices are contiguous. Keep each surviving button as the popover's anchor.
@@ -878,6 +952,19 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       heads.push(th);
       headRow.append(th);
     }
+    const menuHeaders = [];
+    for (const [i, c] of cols.entries()) {
+      const b = heads[i].firstElementChild;
+      b.className = c.kind === 'empty' ? '' : 'measure-head';
+      b.id = `measure-head-${c.slot}`;
+      b.setAttribute('aria-haspopup', c.kind === 'empty' ? 'dialog' : 'menu');
+      if (c.kind !== 'empty') menuHeaders.push({ button: b, slot: c.slot });
+    }
+    const colOf = (slot) => columns.find((c) => c.slot === slot);
+    menus = createMeasureMenus(host, menuHeaders, {
+      t: tx, state: (slot) => menuState(colOf(slot), context, busy), onEdit: onEditSlot,
+      onMakeFc: onMakeFc && ((op, slot) => onMakeFc({ op, col: colOf(slot), profile, level })),
+    });
     for (const [r, tr] of Object.entries(rows)) {
       cells[r] = cols.map(() => make('td'));
       tr.replaceChildren(tr.firstElementChild, ...cells[r]);
@@ -891,7 +978,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       return icon;
     });
     histicons = histo ? cols.map((c, i) => {
-      if (c.kind === 'empty') return null;
+      if (['empty', 'pair', 'histogram'].includes(c.kind)) return null;
       const ns = 'http://www.w3.org/2000/svg';
       const svg = doc.createElementNS(ns, 'svg'), path = doc.createElementNS(ns, 'path');
       svg.setAttribute('class', 'measure-histicon');
@@ -902,12 +989,12 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       cells.histicon[i].append(svg);
       return { svg, path };
     }) : [];
-    if (focused && !active.isConnected) (headerOf(focused) ?? setup).focus();
+    if (focused && (!active.isConnected || active.closest('.measure-head-menu'))) (headerOf(focused) ?? setup).focus();
   }
   const clickHead = (e) => {
     const b = e.target.closest('button');
     if (b === setup) onSetup(b);
-    else if (b?.dataset.slot) onEditSlot(b.dataset.slot, b);
+    else if (b?.dataset.slot && b.getAttribute('aria-haspopup') === 'dialog') onEditSlot(b.dataset.slot, b);
   };
   thead.addEventListener('click', clickHead);
   table.append(caption, colgroup, thead, tbody);
@@ -944,9 +1031,12 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   const tip = make('div', 'scope-measure-tip');
   tip.setAttribute('aria-hidden', 'true');
   tip.hidden = true;
+  const eventNote = make('p', 'measure-event-note');
+  eventNote.setAttribute('role', 'status');
+  eventNote.hidden = true;
   const probe = make('div', 'measure-probe');
   probe.setAttribute('aria-hidden', 'true');
-  host.replaceChildren(about, table, bar, settings, note, tip, probe);
+  host.replaceChildren(about, table, bar, settings, note, tip, probe, eventNote);
   const live = make('p', 'visually-hidden');
   live.setAttribute('aria-live', 'polite');
   live.setAttribute('aria-atomic', 'true');
@@ -964,7 +1054,11 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
 
   function slotsChanged(changed, reason) {
     slotsDirty = true;
-    for (const slot of changed) jobs.forget(slot);
+    for (const slot of changed) {
+      jobs.forget(slot);
+      jobs.forget(slot + PAIR_SLOT);
+      pairsShown.delete(slot);
+    }
     clearLive();
     if (shown && (reason === 'edit' || reason === 'undo' || reason === 'redo')) announcer.expect(changed);
     else announcer.forget(changed);
@@ -1061,6 +1155,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     model.columns.forEach((m, i) => {
       const b = heads[i].firstElementChild;
       setText(b, m.head);
+      setAttr(heads[i], 'title', m.title);
       setAttr(b, 'title', m.title);
       setAttr(b, 'aria-label', m.empty ? tx('measure.emptyName', { slot: m.slot }) : null);
       for (const r of ['value', ...STAT_ROWS]) {
@@ -1075,6 +1170,10 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
         setAttr(svg, 'aria-label', m.histicon.label);
       }
     });
+    const message = [busy && tx('fc.events.counting', busy), flashText].filter(Boolean).join(' ');
+    setText(eventNote, message);
+    eventNote.hidden = !message;
+    menus?.refresh();
     if (tipFor) {
       if (!targetOf(tipFor)) hideTip();
       else if (tip.textContent !== tipText(tipFor)) showTip(tipFor);
@@ -1083,9 +1182,19 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
 
   function paint() {
     if (disposed || !shown || slotsDirty) return;
-    const views = columns.map((c) => jobs.view(c.slot));
+    const views = columns.map((c, i) => {
+      const first = jobs.view(c.slot);
+      if (c.kind !== 'pair') return first;
+      const second = jobs.view(c.slot + PAIR_SLOT);
+      const pending = first.pending || second.pending;
+      const error = first.error ?? second.error;
+      if (!pending && first.result && second.result) {
+        pairsShown.set(c.slot, { result: [first.result, second.result], input: inputs[i], profile });
+      } else if (!pending) pairsShown.delete(c.slot);
+      return { pending, error, ...pairsShown.get(c.slot) };
+    });
     const model = buildMeasureModel({ columns, inputs, views, defs, profile, level, histo, stats, t, display, perDivOf,
-      total: Math.max(imported.total, columns.length), summaryOf });
+      total: Math.max(imported.total, columns.length), summaryOf, pairSummaryOf, histogramSummaryOf, busy, flash: flashText });
     update(model);
     announcer.paint(model.columns);
   }
@@ -1095,7 +1204,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     if (on === shown) return shown;
     shown = on;
     host.hidden = !on;
-    if (!on) { hideTip(); jobs.pause(); announcer.reset(); clearLive(); }
+    if (!on) { hideTip(); menus?.close(); jobs.pause(); announcer.reset(); clearLive(); }
     onLayout();
     return shown;
   }
@@ -1112,7 +1221,8 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     columns = columnsOf(state.slots());
     const sig = columns.map((c) => c.slot + c.kind).join();
     if (sig !== signature) { signature = sig; build(columns); }
-    inputs = columns.map((c) => columnInput(c, context));
+    const frameContext = { ...context, profile };
+    inputs = columns.map((c) => columnInput(c, frameContext));
     jobs.sync(jobPlan(columns, inputs, { profile, level, histo }), { continuous: continuous && !slotsDirty });
     slotsDirty = false;
     paint();
@@ -1124,6 +1234,13 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   return {
     available: true,
     shown: () => shown,
+    setBusy(vars) { busy = vars; paint(); },
+    flash(text) {
+      if (flashTimer !== null) clearTimer(flashTimer);
+      flashText = text;
+      flashTimer = setTimer(() => { flashTimer = null; flashText = ''; paint(); }, 10000);
+      paint();
+    },
     toggle,
     slot: (name) => state.slots().find((s) => s.slot === name) ?? null,
     slots: state.slots,
@@ -1157,6 +1274,9 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     sync,
     dispose() {
       disposed = true;
+      menus?.dispose();
+      pairsShown.clear();
+      if (flashTimer !== null) clearTimer(flashTimer);
       jobs.dispose();
       clearLive();
       live.remove();

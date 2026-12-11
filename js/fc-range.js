@@ -43,7 +43,8 @@ export function traceMeta(source) {
     origin: table.parts?.[i]?.origin ?? trace.name,
     triggerTime: table.parts?.[i]?.triggerTime ?? trace.header?.segments?.[i]?.triggerTime,
   })) : trace.fcSequencePart ? [trace.fcSequencePart] : [];
-  return { count, dt, t0, hUnit, vUnit, format, segments };
+  return { count, dt, t0, hUnit, vUnit, format, segments,
+    ...(trace.domain === 'other' && { domain: 'other' }) };
 }
 
 export function describeFcSource(source) {
@@ -66,7 +67,7 @@ export function fcSourceReader(source, descriptor) {
   const channels = source.channels ?? { values: trace };
   const keys = keysFor(descriptor.format);
   return {
-    ...descriptor,
+    ...descriptor, header: trace.header,
     async read(first, length, { signal, hold, workPool }) {
       checkAborted(signal);
       const end = first + length;
@@ -374,7 +375,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
           const data = stored(update.data);
           yield { first, data };
           first += data[fields[0]].length;
-        }
+        } else if (update?.info) range.info = update.info;
       }
       return;
     }
@@ -429,9 +430,10 @@ export async function prepareFcRangeFromReaders(definition, sources, {
   const transportBytes = eres ? 24 * (Math.min(block, meta.count) + eres.taps.length)
     + 1024 * (source.segments?.length ?? 0)
     : isStreamFc(op) && meta.count ? 32 * (Math.min(block, view.meta.count) + 1) : 0;
-  return { definition, meta, format, fields, ArrayType, gain, offset, block, tileSize, residentOnly, firstPass, computeTile,
+  const range = { definition, meta, format, fields, ArrayType, gain, offset, block, tileSize, residentOnly, firstPass, computeTile,
     ...(eres && { eresRead }),
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
     workBytes: reservation(job, prepared, block, true) + heldBytes + transportBytes, sourceWorkBytes,
   };
+  return range;
 }

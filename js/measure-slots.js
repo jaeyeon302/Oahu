@@ -2,6 +2,8 @@
 // js/measure-table.js shows and computes the slots.
 
 import { MEASURE_ENGINES } from './lss-defs.js';
+import { PAIR_PARAMS } from './measure-pairs.js';
+import { HISTOGRAM_PARAMS, histogramArgs } from './histogram-params.js';
 
 export const SCALAR = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'area', 'numPoints', 'first', 'last', 'xMax', 'xMin']);
 // Scope mnemonics and units for the single-source edge parameters.
@@ -21,10 +23,11 @@ export const EDGE_PARAMS = Object.freeze({
 export const MNEMONIC = Object.freeze({
   max: 'max', min: 'min', peakToPeak: 'pkpk', mean: 'mean', rms: 'rms', sdev: 'sdev', area: 'area',
   numPoints: 'npoints', first: 'frst', last: 'last', xMax: 'xmax', xMin: 'xmin', thd: 'thd',
+  ...Object.fromEntries(Object.entries({ ...PAIR_PARAMS, ...HISTOGRAM_PARAMS }).map(([p, { label }]) => [p, label])),
   ...Object.fromEntries(Object.entries(EDGE_PARAMS).map(([p, { text }]) => [p, text])),
 });
 export const MAX_COLUMNS = 64;
-export const EDIT_PARAMS = Object.freeze([...SCALAR, ...Object.keys(EDGE_PARAMS), 'thd']);
+export const EDIT_PARAMS = Object.freeze([...SCALAR, ...Object.keys(EDGE_PARAMS), ...Object.keys(PAIR_PARAMS), ...Object.keys(HISTOGRAM_PARAMS), 'thd']);
 export const MEASURE_PROFILES = Object.freeze(['hdo', 'wavesurfer']);
 export const THD_WINDOWS = Object.freeze(['hann', 'rectangular']);
 export const MEASURE_VERSION = 1;
@@ -40,6 +43,8 @@ export function slotNumber(name) {
 
 export function kindOf(param, { empty } = {}) {
   if (empty) return 'empty';
+  if (Object.hasOwn(PAIR_PARAMS, param)) return 'pair';
+  if (Object.hasOwn(HISTOGRAM_PARAMS, param)) return 'histogram';
   if (SCALAR.has(param)) return 'scalar';
   if (Object.hasOwn(EDGE_PARAMS, param)) return 'edge';
   return param === 'thd' ? 'thd' : 'other';
@@ -47,15 +52,27 @@ export function kindOf(param, { empty } = {}) {
 
 export function emptySlot(slot) {
   return { slot, kind: 'empty', param: null, engine: null, mnemonic: null, guess: false, source: null,
-    sources: [], gate: [null, null], range: WINDOW, segment: 'all', thd: null };
+    source2: null, sources: [], gate: [null, null], range: WINDOW, segment: 'all', thd: null };
 }
 
-const editable = (s) => JSON.stringify([s.param, s.source, s.range, s.segment, s.thd]);
+function pairSettings(record) {
+  return {
+    source2: record.source2 ?? null, levels: record.levels ?? null,
+    skewAtLevel: record.param === 'skew' && record.skewAtLevel === true,
+    pairing: record.pairing === 'byIndex' ? 'byIndex' : 'verified',
+  };
+}
+
+const editable = (s) => JSON.stringify([s.param, s.source, s.source2, s.range, s.segment, s.thd,
+  s.levels ?? null, s.skewAtLevel ?? false, s.pairing ?? 'verified', s.args ?? null]);
 
 export function editSlot(slots, name, patch) {
   const i = slots.findIndex((s) => s.slot === name);
-  const next = { ...emptySlot(name), kind: kindOf(patch.param), param: patch.param, mnemonic: MNEMONIC[patch.param],
-    source: patch.source, sources: [patch.source], range: patch.range ?? WINDOW, segment: patch.segment ?? 'all',
+  const kind = kindOf(patch.param);
+  const next = { ...emptySlot(name), kind, param: patch.param, mnemonic: MNEMONIC[patch.param],
+    source: patch.source, sources: [patch.source, ...(kind === 'pair' ? [patch.source2] : [])].filter(Boolean),
+    ...(kind === 'pair' && pairSettings(patch)), ...(kind === 'histogram' && { args: histogramArgs(patch.param, patch.args) }),
+    range: patch.range ?? WINDOW, segment: patch.segment ?? 'all',
     thd: patch.param === 'thd' && patch.thd ? { ...patch.thd } : null };
   if (i >= 0 && editable(slots[i]) === editable(next)) return slots;
   const out = slots.slice();
@@ -90,7 +107,7 @@ export const nextFree = (slots, max = MAX_COLUMNS) => columnsOf(slots, max).find
 
 export function writtenSources(s) {
   if (s.kind === 'empty') return [];
-  return [...new Set([s.source, ...s.sources].filter((w) => typeof w === 'string' && w !== ''))];
+  return [...new Set([s.source, s.source2, ...s.sources].filter((w) => typeof w === 'string' && w !== ''))];
 }
 
 export function slotsUsing(slots, traceNames, resolve) {
@@ -98,7 +115,7 @@ export function slotsUsing(slots, traceNames, resolve) {
 }
 
 export function clearSources(slots, slotNames) {
-  return slots.map((s) => slotNames.includes(s.slot) ? { ...s, source: null, sources: [] } : s);
+  return slots.map((s) => slotNames.includes(s.slot) ? { ...s, source: null, source2: null, sources: [] } : s);
 }
 
 export function changedSlots(a, b) {
@@ -117,6 +134,13 @@ export function entryOf(s) {
   if (s.source != null) out.source = s.source;
   if (s.engine != null) out.engine = s.engine;
   if (s.kind === 'other' && s.sources.length) out.sources = s.sources;
+  if (s.kind === 'pair') {
+    if (s.source2 != null) out.source2 = s.source2;
+    if (s.levels) out.levels = s.levels;
+    if (s.skewAtLevel) out.skewAtLevel = true;
+    if (s.pairing === 'byIndex') out.pairing = s.pairing;
+  }
+  if (s.kind === 'histogram' && s.args) out.args = s.args;
   if (s.guess) out.guess = true;
   if (s.gate.some((v) => v !== null)) out.gate = s.gate;
   if (s.range.mode !== 'window') out.range = s.range;
@@ -127,15 +151,22 @@ export function entryOf(s) {
 
 export function slotFromEntry(e) {
   if (e.empty || (e.param == null && !e.engine)) return emptySlot(e.slot);
-  const engine = e.engine ?? null, source = e.source ?? null;
+  const engine = e.engine ?? null;
   const key = engine?.toLowerCase();
-  // B2 sessions saved most edge slots by engine text alone.
   const imported = Object.hasOwn(MEASURE_ENGINES, key) ? MEASURE_ENGINES[key] : null;
-  const legacyEdge = e.param == null && Object.hasOwn(EDGE_PARAMS, imported?.id);
-  const param = legacyEdge ? imported.id : (e.param ?? null);
+  // Older sessions stored uncomputed imports by engine text and a list of sources.
+  const importedKind = kindOf(imported?.id);
+  const legacy = e.param == null && ['edge', 'pair', 'histogram'].includes(importedKind);
+  const param = legacy ? imported.id : (e.param ?? null);
   const kind = kindOf(param);
+  const legacySources = legacy && kind === 'pair' ? e.sources ?? [] : [];
+  const source = e.source ?? (legacySources.length > 1 ? legacySources[0] : null);
+  const pair = kind === 'pair' ? pairSettings({ ...e, param, source2: e.source2 ??
+    legacySources[source && legacySources[0] === source ? 1 : 0] }) : null;
   return { ...emptySlot(e.slot), kind, param, engine, mnemonic: MNEMONIC[param] ?? engine?.toLowerCase() ?? null,
-    guess: e.guess === true || (legacyEdge && imported.confidence === 'guess'), source, sources: kind === 'other' ? e.sources ?? [] : source ? [source] : [],
+    guess: e.guess === true || (legacy && imported.confidence === 'guess'), source,
+    sources: kind === 'other' ? e.sources ?? [] : [source, pair?.source2].filter(Boolean), ...pair,
+    ...(kind === 'histogram' && { args: e.args ?? null }),
     gate: e.gate ?? [null, null], range: e.range ?? WINDOW, segment: e.segment ?? 'all', thd: e.thd ?? null };
 }
 
@@ -153,6 +184,15 @@ function savedRange(v) {
   return v.mode === 'fixed' && Number.isFinite(tStart) && Number.isFinite(tEnd) && tEnd > tStart &&
     unit !== null && unit.length <= MAX_UNIT_LENGTH && (unit !== '' || v.unit === '')
     ? { mode: 'fixed', tStart, tEnd, unit } : null;
+}
+
+function savedLevel(level) {
+  if (!isObject(level)) return null;
+  const { value, unit, slope, hysteresis = 0 } = level;
+  if (!Number.isFinite(value) || !['percent', 'absolute'].includes(unit) ||
+      (unit === 'percent' && (value < 0 || value > 100)) || !['rising', 'falling'].includes(slope) ||
+      !Number.isFinite(hysteresis) || hysteresis < 0 || hysteresis > 100) return null;
+  return { value, unit, slope, hysteresis };
 }
 
 function savedSlot(e, path, warn, isName, seen) {
@@ -179,6 +219,24 @@ function savedSlot(e, path, warn, isName, seen) {
       }
       if (invalid > 8) warn(`${path}.sources`, invalid);
     } else warn(`${path}.sources`, e.sources);
+  }
+  if (kindOf(param) === 'pair') {
+    if (isName(e.source2)) out.source2 = e.source2;
+    else if (e.source2 != null) warn(`${path}.source2`, e.source2);
+    if (e.levels != null) {
+      const levels = Array.isArray(e.levels) && e.levels.length === 2 ? Array.from(e.levels, savedLevel) : null;
+      if (levels?.every(Boolean)) out.levels = levels;
+      else warn(`${path}.levels`, e.levels);
+    }
+    if (typeof e.skewAtLevel === 'boolean') out.skewAtLevel = e.skewAtLevel;
+    else if (e.skewAtLevel !== undefined) warn(`${path}.skewAtLevel`, e.skewAtLevel);
+    if (e.pairing === 'byIndex' || e.pairing === 'verified') out.pairing = e.pairing;
+    else if (e.pairing !== undefined) warn(`${path}.pairing`, e.pairing);
+  }
+  if (kindOf(param) === 'histogram' && e.args != null) {
+    const args = histogramArgs(param, e.args);
+    if (args) out.args = args;
+    else warn(`${path}.args`, e.args);
   }
   if (e.guess === true) out.guess = true;
   if (e.gate !== undefined) {

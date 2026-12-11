@@ -1,7 +1,7 @@
 import { assert, test } from './harness.js';
 import { createBudget, createRunner } from '../js/compute-jobs.js';
 import { ERES_MODELS, createEresStream, getEresFilter } from '../js/eres.js';
-import { isStreamFc, resultMeta } from '../js/fc-model.js';
+import { isStreamFc, resultMeta, validateFcDefinition } from '../js/fc-model.js';
 import { prepareFcRange } from '../js/fc-range.js';
 import { createComputedTraceBuilder, createFcTrace, planFcMemory } from '../js/fc-trace.js';
 import { createAbort } from '../js/range-decode.js';
@@ -35,6 +35,16 @@ function synthetic(raw, { sizes = [raw.length], times = [0], dt = 0.29, vUnit = 
 function bytesOf(array) {
   return new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
 }
+
+test('Fc validation and computation agree that saved seconds-bin histograms are not time traces', async () => {
+  const trace = synthetic(Float64Array.of(0, 2, 3, 0));
+  trace.header = { header: { RECORD_TYPE_NAME: 'histogram' } };
+  const def = definition('track', {}, ['F1']);
+  const validation = validateFcDefinition(def, { traces: { F1: trace } });
+  assert.equal(validation.errors[0]?.key, 'fc.domain');
+  const error = await createFcTrace(def, { F1: trace }).then(() => null, (err) => err);
+  assert.equal(error?.key, 'fc.domain');
+});
 
 function sameBits(actual, expected) {
   assert.equal(actual.constructor, expected.constructor);
@@ -265,7 +275,7 @@ test('Fc non-local outputs stay resident and use the existing kernels', async ()
   const C1 = synthetic(raw, { sizes: [32, 32, 32], times: [0, 0, 0] });
   const cases = [
     ['fft', {}], ['fftAverage', {}],
-    ['track', { count: 34, eventTimes: [0, 1, 2], dt: 0.1 }], ['trend', {}],
+    ['track', { param: 'period' }], ['trend', { param: 'max', values: 2 }],
   ];
   const runner = createRunner({ block: 7, readSource: () => ({ ...C1,
     read: (first, count) => C1.rawRange(first, first + count) }) });
@@ -274,6 +284,7 @@ test('Fc non-local outputs stay resident and use the existing kernels', async ()
     const result = await createFcTrace(def, { C1 }, { tileSize: 9, block: 5 });
     assert.equal(result.computeTile, null);
     assert.equal(result.plan.cache, 0);
+    if (op === 'trend') assert.deepEqual(result.info, { kind: 'truncated', total: 3, shown: 2 });
     const reference = await runner.submit({ id: def.name, generation: 1, kind: 'fc', spec: { definition: def } });
     for (const [key, trace] of Object.entries(result.channels)) {
       assert.equal(trace.resident, true);

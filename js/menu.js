@@ -74,29 +74,34 @@ export function createMenus(entries, o = {}) {
 
   const handle = { close };
 
+  const listeners = [];
+  const listen = (node, event, listener) => {
+    node.addEventListener(event, listener);
+    listeners.push(() => node.removeEventListener(event, listener));
+  };
   entries.forEach(({ button, menu }, i) => {
-    button.addEventListener('click', () => {
+    listen(button, 'click', () => {
       if (openIndex === i) close({ restoreFocus: true });
       else open(i);
     });
-    button.addEventListener('keydown', (e) => {
+    listen(button, 'keydown', (e) => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         open(i, e.key === 'ArrowUp' ? 'last' : 'first');
       }
     });
     // Menu-bar behaviour: with a menu open, pointing at another menu button switches to it.
-    button.addEventListener('pointerenter', (e) => {
+    listen(button, 'pointerenter', (e) => {
       if (e.pointerType !== 'touch' && openIndex >= 0 && openIndex !== i) open(i);
     });
-    menu.addEventListener('click', (e) => {
+    listen(menu, 'click', (e) => {
       const item = e.target.closest(ITEM);
       if (!item || !menu.contains(item)) return;
       if (disabled(item)) { item.focus({ preventScroll: true }); return; }
       close({ restoreFocus: true });
       o.onSelect?.(item);
     });
-    menu.addEventListener('keydown', (e) => {
+    listen(menu, 'keydown', (e) => {
       // Tab leaves the menu: from its button, to the next (or previous) control of the page.
       if (e.key === 'Tab') { close({ restoreFocus: true }); return; }
       e.stopPropagation(); // keep tool shortcuts, annotation keys... out of the menu
@@ -137,10 +142,11 @@ export function createMenus(entries, o = {}) {
   doc.addEventListener('keydown', keyDown);
 
   return {
-    close: () => close(),
+    close,
     isOpen: () => openIndex >= 0,
     dispose() {
       close();
+      for (const remove of listeners) remove();
       doc.removeEventListener('pointerdown', pointerDown, true);
       doc.removeEventListener('focusin', focusIn);
       doc.removeEventListener('keydown', keyDown);

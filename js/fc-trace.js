@@ -475,6 +475,7 @@ function channelBuilder(meta, plan, ArrayType, gain, offset, tiles, key) {
       trace = {
         name, count, dt, t0, hUnit, vUnit, gain, offset, header, segments,
         ...(meta.sequencePart && { fcSequencePart: meta.sequencePart }),
+        ...(meta.domain === 'other' && { domain: 'other' }),
         sampleBytes: ArrayType.BYTES_PER_ELEMENT, resident: !tiles, rawTiles: tiles?.info ?? null,
         pyramid: pyramid.finish().result(),
         overlay: overlay ? overlayPyramid(overlay.finish(), { topPairs: TOP_PAIRS }) : null,
@@ -659,7 +660,7 @@ export async function createFcTrace(definition, sources, {
         };
       }
     }
-    return { trace: channels[fields[0]], channels, format, meta: { ...meta, format }, plan, computeTile,
+    return { trace: channels[fields[0]], channels, format, meta: { ...meta, format }, plan, computeTile, info: range.info ?? null,
       needsRebuild: backend.needsRebuild,
       dispose() {
         if (disposed) return;

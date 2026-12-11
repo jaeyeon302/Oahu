@@ -6,8 +6,9 @@ import { decodeText, fromBytes, parseLss } from '../js/lnb.js';
 import { measureDefs } from '../js/lss-defs.js';
 import { entryOf, slotFromEntry } from '../js/measure-slots.js';
 import { parseTrcHeader } from '../js/trc.js';
-import { BUDGET_KEY, boundary, createBudget, createRunner } from '../js/compute-jobs.js';
+import { BIN_CAP_KEY, BUDGET_KEY, EDGE_CAP_KEY, boundary, createBudget, createRunner } from '../js/compute-jobs.js';
 import { createHistory } from '../js/history.js';
+import { resolveEventParams } from '../js/fc-events.js';
 import { createMeasurementAccumulator, I18N as CORE_I18N } from '../js/measure.js';
 import { formatSI, formatStep } from '../js/descriptors.js';
 import { UNIT_SPACE, withUnit } from '../js/format.js';
@@ -15,7 +16,7 @@ import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 import {
   I18N, MAX_COLUMNS, buildMeasureModel, columnInput, createAnnouncer, createMeasureJobs, createMeasureTable, headText,
   cyclicSummary, edgeSummary, formatter, initialShown, jobPlan, levelPercent, measureSource, paramUnit, percentText, rangeKey, resolveSource, settingsText, stepPower, summarize, summaryCache,
-  tableColumns, traceReader,
+  histogramSummary, menuState, tableColumns, traceReader,
 } from '../js/measure-table.js';
 
 const setup = (extra) => parseLss(decodeText(buildLss({ extra })));
@@ -75,7 +76,7 @@ test('tableColumns: one column per slot index, gaps and off slots empty, mnemoni
   assert.equal(total, 12);
   assert.deepEqual(columns.map((c) => c.slot), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12']);
   const kinds = Object.fromEntries(columns.map((c) => [c.slot, c.kind]));
-  assert.deepEqual(kinds, { P1: 'scalar', P2: 'scalar', P3: 'scalar', P4: 'empty', P5: 'empty', P6: 'other', P7: 'empty',
+  assert.deepEqual(kinds, { P1: 'scalar', P2: 'scalar', P3: 'scalar', P4: 'empty', P5: 'empty', P6: 'pair', P7: 'empty',
     P8: 'edge', P9: 'thd', P10: 'empty', P11: 'other', P12: 'scalar' });
   assert.ok(columns.every((c) => c.range.mode === 'window' && c.segment === 'all' && c.thd === null));
   assert.deepEqual(columns.filter((c) => c.kind !== 'empty').map((c) => c.mnemonic),
@@ -86,7 +87,7 @@ test('tableColumns: one column per slot index, gaps and off slots empty, mnemoni
   assert.equal(columns[11].source, null);
   assert.equal(columns[0].source, 'C1');
   assert.deepEqual(columns[5].sources, ['C1', 'C2']);
-  assert.equal(entryOf(columns[5]).param, null);
+  assert.equal(entryOf(columns[5]).param, 'skew');
   assert.equal(headText(slotFromEntry(entryOf(columns[5]))), 'P6:skew(C1,C2)');
   assert.equal(columns[3].mnemonic, null);
 });
@@ -141,9 +142,9 @@ test('headers use Source2 only for recognized two-source engines', () => {
   const { columns } = tableColumns(measureDefs(setup(lines)));
   const display = (w) => (w === 'C1' ? 'Ia' : w);
   assert.deepEqual(columns.map((c) => headText(c, display)), [
-    'P1:hper(Ia)', 'P2:futureengine(Ia)', 'P3:skew(Ia,C2)', 'P4:phase(Ia,C2)', 'P5:phase difference(Ia,C2)',
-    'P6:dtlev(Ia,C2)', 'P7:delta time @ level(Ia,C2)', 'P8:dtime@level(Ia,C2)', 'P9:dt@lv(Ia,C2)',
-    'P10:setup(Ia,C2)', 'P11:holdlev(Ia,C2)', 'P12:skew(Ia)',
+    'P1:hper(Ia)', 'P2:futureengine(Ia)', 'P3:skew(Ia,C2)', 'P4:phase(Ia,C2)', 'P5:phase(Ia,C2)',
+    'P6:dt@lv(Ia,C2)', 'P7:dt@lv(Ia,C2)', 'P8:dt@lv(Ia,C2)', 'P9:dt@lv(Ia,C2)',
+    'P10:setup(Ia,C2)', 'P11:holdlev(Ia,C2)', 'P12:skew(Ia,—)',
   ]);
 });
 
@@ -720,11 +721,11 @@ function measureHost() {
       emit: (type, event) => handlers.get(type)?.(event),
     };
   };
-  const doc = { defaultView: events(), documentElement: { clientWidth: 300, clientHeight: 200 } };
+  const doc = { ...events(), defaultView: events(), documentElement: { clientWidth: 300, clientHeight: 200 } };
   doc.createElement = (tag) => {
     const attrs = new Map();
     const node = {
-      ...events(), tag, ownerDocument: doc, children: [], style: { setProperty() {} }, className: '',
+      ...events(), tag, ownerDocument: doc, children: [], textContent: '', style: { setProperty() {} }, className: '',
       setAttribute: (name, value) => attrs.set(name, value), getAttribute: (name) => attrs.get(name) ?? null,
       removeAttribute: (name) => attrs.delete(name), hasAttribute: (name) => attrs.has(name),
       get firstElementChild() { return this.children[0]; },
@@ -734,10 +735,16 @@ function measureHost() {
       getBoundingClientRect: () => ({ right: 298, top: 100, bottom: 112 }),
       append(...children) { for (const child of children) child.parent = this; this.children.push(...children); },
       after(node) { this.afterNode = node; },
+      contains(node) { return descendants(this).includes(node); },
+      focus() { doc.activeElement = this; },
+      querySelectorAll(selector) {
+        return selector.includes('role=') ? descendants(this).filter((child) => child.getAttribute('role') === 'menuitem') : [];
+      },
       remove() { this.removed = true; if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); },
       replaceChildren(...children) { this.children = []; this.append(...children); },
       closest(selector) {
         if (selector === 'button') return tag === 'button' ? this : null;
+        if (selector.includes('[role="menuitem"]')) return attrs.get('role') === 'menuitem' ? this : null;
         return selector === '.measure-icon[tabindex="0"]' && this.className.startsWith('measure-icon') && attrs.get('tabindex') === '0'
           ? this : null;
       },
@@ -1333,5 +1340,204 @@ test('another notebook’s session applies only measurement visibility and stati
   assert.equal(table.slot('P1').param, 'period');
   assert.equal(table.serialize().profile, 'wavesurfer');
   assert.equal(runner.log.filter(([op]) => op === 'submit').length, 1);
+  table.dispose();
+});
+
+const skew = (extra) => ({ slot: 'P1', kind: 'pair', param: 'skew', mnemonic: 'skew', source: 'C1', source2: 'c2', ...extra });
+const histogram = (extra) => ({ slot: 'P1', kind: 'histogram', param: 'totp', mnemonic: 'totp', source: 'F1', ...extra });
+
+test('Two-source columns plan two jobs, reuse matching settings and keep their individual windows', () => {
+  const col = skew(), phase = skew({ slot: 'P2', param: 'phase' });
+  assert.equal(columnInput(col, fakeCtx({ headers: { C2: undefined } }).ctx).status, 'waiting');
+  assert.equal(columnInput(col, fakeCtx({ units: { C2: 'Hz' } }).ctx).status, 'needs-time');
+  assert.equal(columnInput(skew({ source2: null }), fakeCtx().ctx).status, 'no-source');
+  const windows = { C1: { tStart: -1, tEnd: 1 }, C2: { tStart: 0, tEnd: 2 } };
+  const { ctx } = fakeCtx({ windows });
+  const pair = columnInput(col, ctx), next = columnInput(phase, ctx);
+  assert.deepEqual(pair.jobs.map((j) => j.spec.window), [windows.C1, windows.C2]);
+  assert.deepEqual(next.jobs, pair.jobs);
+  assert.ok(pair.jobs[0].key !== pair.jobs[1].key);
+  const plan = jobPlan([col, phase], [pair, next], { profile: 'hdo', level: 50, histo: true });
+  assert.deepEqual(plan.map((j) => j.slot), ['P1', 'P1\u0000b', 'P2', 'P2\u0000b']);
+  assert.deepEqual(plan.slice(0, 2).map((j) => j.key), plan.slice(2).map((j) => j.key));
+});
+
+test('Source type and scalar unit errors are reported even when the plot has no visible range', () => {
+  const ctx = fakeCtx({ units: { C1: 'Hz' }, headers: { C1: { vUnit: 'dBm' } }, windows: { C1: null, C2: null } }).ctx;
+  assert.equal(columnInput(skew(), ctx).status, 'needs-time');
+  assert.equal(columnInput(histogram({ source: 'C1' }), ctx).status, 'not-histogram');
+  assert.equal(columnInput(scalar({ param: 'area' }), ctx).status, 'unit');
+  assert.equal(columnInput(scalar({ kind: 'thd', param: 'thd', thd: { frequency: 10 } }), ctx).status, 'unit');
+});
+
+test('Imported scalar slots still track an auxiliary source for trace deletion', () => {
+  const { host } = measureHost(), { ctx } = fakeCtx();
+  const defs = measureDefs(setup(slotLines(1, { ParamEngine: '"Mean"', Source1: '"C1"', Source2: '"Zc1"' })));
+  const table = createMeasureTable(host, { defs, runner: fakeRunner(), context: { ...ctx, sourceName: (n) => n }, ...fakeTimers() });
+  assert.deepEqual(table.slotSources(), [{ slot: 'P1', sources: ['C1', 'Zc1'] }]);
+  const saved = table.clearSources(['Zc1']);
+  assert.equal(table.slot('P1').source, null);
+  table.restoreSlots(saved);
+  assert.equal(table.slot('P1').source, 'C1');
+  table.dispose();
+});
+
+test('Two-source columns stream two synthetic TRCs and show an acquisition warning with the value', async () => {
+  const raw = Array.from({ length: 160 }, (_, i) => i % 16 >= 4 && i % 16 < 12 ? 80 : -80);
+  const trcs = {
+    C1: buildTrc({ raw, dt: 0.0000625 }),
+    C2: buildTrc({ raw, dt: 0.0000625, t0: 0.00025, triggerSeconds: 7 }),
+  };
+  const headers = Object.fromEntries(Object.entries(trcs).map(([n, bytes]) => [n, parseTrcHeader(bytes, bytes.length)]));
+  const { ctx } = fakeCtx({ headers, windows: { C1: { tStart: 0, tEnd: 0.012 }, C2: { tStart: 0, tEnd: 0.012 } } });
+  const runner = createRunner({ block: 7, readSource: (src, { job }) =>
+    measureSource(headers[src], job.spec.window, traceReader(headers[src], { source: fromBytes(trcs[src]), entry: { offset: 0 } })) });
+  const col = skew(), input = columnInput(col, ctx);
+  const pair = await Promise.all(input.jobs.map(({ spec }, id) => runner.submit({ id, kind: 'measure', generation: 0, spec })));
+  const m = model([col], [input], [done(pair)]).columns[0];
+  assert.equal(m.cells.value, formatSI(-0.00025, 's', { digits: 4 }));
+  assert.equal(m.cells.num, '9');
+  assert.equal(m.status.code, 'trigger-differs');
+  assert.equal(m.status.icon, 'warn');
+  assert.ok(m.status.text.startsWith('Trigger times differ'));
+  assert.ok(model([col], [input], [{ ...done(pair), pending: true }]).columns[0].stale);
+  const withError = (key, vars) => model([col], [input], [{ error: { key, vars } }]).columns[0].status.code;
+  assert.equal(withError(EDGE_CAP_KEY), 'too-many-edges');
+  assert.equal(withError(BUDGET_KEY, { bytes: 2 ** 27, available: 2 ** 26 }), 'memory');
+});
+
+test('A pair keeps the last complete result until both sources settle after a superseded pan', async () => {
+  const { host, descendants } = measureHost(), runner = fakeRunner({ abortOnCancel: false }), timers = fakeTimers();
+  const windows = { C1: { tStart: 0, tEnd: 20 }, C2: { tStart: 0, tEnd: 20 } };
+  const { ctx } = fakeCtx({ windows });
+  const defs = measureDefs(setup(['Set Measure = XStreamDSO.Measure',
+    ...slotLines(1, { ParamEngine: '"Skew"', Source1: '"C1"', Source2: '"C2"' })]));
+  const table = createMeasureTable(host, { defs, runner, ...timers, context: { ...ctx, sourceName: (n) => n } });
+  const reply = (time) => ({ segments: [{ segment: 0, edges: {
+    levels: { finite: 2, flags: [] }, coverage: [{ start: 0, end: 20 }],
+    crossings: { standard: [{ time, slope: 'rising' }] },
+  } }] });
+  table.sync();
+  runner.resolve('m1', reply(4));
+  runner.resolve('m2', reply(5));
+  await tick();
+  const value = descendants(host).find((el) => el.dataset.row === 'value').children[1];
+  const old = formatSI(-1, 's', { digits: 4 });
+  assert.equal(value.textContent, old);
+
+  windows.C1 = windows.C2 = { tStart: 1, tEnd: 20 };
+  table.sync({ continuous: true });
+  timers.advance(180);
+  windows.C1 = windows.C2 = { tStart: 2, tEnd: 20 };
+  table.sync({ continuous: true });
+  timers.advance(180);
+  assert.ok(runner.log.some(([op, id]) => op === 'cancel' && id === 'm3'));
+  assert.ok(runner.log.some(([op, id]) => op === 'cancel' && id === 'm4'));
+  runner.resolve('m3', reply(8));
+  runner.resolve('m4', reply(9));
+  runner.resolve('m5', reply(12));
+  await tick();
+  assert.equal(value.textContent, old);
+  runner.resolve('m6', reply(14));
+  await tick();
+  assert.equal(value.textContent, formatSI(-2, 's', { digits: 4 }));
+  table.dispose();
+});
+
+test('Histogram columns accept descriptor and saved math types, and ignore the timebase for seconds bins', () => {
+  const h = { segmentCount: 1, header: { RECORD_TYPE_NAME: 'histogram' } };
+  const { ctx } = fakeCtx({ headers: { F1: h }, windows: { F1: null } });
+  const col = histogram(), input = columnInput(col, ctx);
+  assert.equal(input.spec.window, null);
+  assert.ok(input.key.includes('"record"'));
+  assert.equal(input.spec.histogram, true);
+  assert.equal(columnInput(col, fakeCtx().ctx).status, 'not-histogram');
+  assert.equal(columnInput(col, { ...fakeCtx({ units: { F1: 'V' } }).ctx, mathOp: () => 'histogram' }).spec.window.tEnd, 1);
+  assert.equal(columnInput(histogram({ param: 'popatx' }), ctx).status, 'needs-setting');
+  assert.equal(model([col], [input], [{ error: { key: BIN_CAP_KEY } }]).columns[0].status.code, 'too-many-bins');
+});
+
+test('An empty saved histogram with no drawable window reports no data', async () => {
+  const h = { count: 0, hUnit: 'V', vUnit: 'count', segmentCount: 1, header: { RECORD_TYPE_NAME: 'histogram' } };
+  const { ctx } = fakeCtx({ headers: { F1: h }, units: { F1: 'V' }, windows: { F1: null } });
+  const col = histogram(), input = columnInput(col, ctx);
+  assert.equal(input.spec.window, null);
+  const runner = createRunner({ readSource: () => measureSource(h, input.spec.window, () => { throw new Error('unexpected read'); }) });
+  const result = await runner.submit({ id: 'm1', generation: 0, kind: 'measure', spec: input.spec });
+  assert.equal(model([col], [input], [done(result)]).columns[0].status.code, 'no-data');
+});
+
+test('Histogram auto-range and Fc evaluation include the same rounded fixed-range endpoints', async () => {
+  const samples = Float64Array.of(1, 2, 3, 5);
+  const h = { count: 4, segmentCount: 1, pointsPerSegment: 4, dt: 0.1, t0: 0, hUnit: 's', vUnit: 'V' };
+  const runner = createRunner({ block: 2, readSource: (name, { job }) =>
+    measureSource(h, job.spec.window, (first, count) => samples.subarray(first, first + count)) });
+  const def = await resolveEventParams({ name: 'Fc1', op: 'histogram', sources: ['C1'], params: { bins: 4, tStart: 0, tEnd: 0.3 } },
+    (spec) => runner.submit({ id: 'e1', generation: 0, kind: 'measure', spec }));
+  assert.equal(def.params.max, 5);
+  const result = await runner.submit({ id: 'fc1', generation: 0, kind: 'fc', spec: { definition: def } });
+  assert.deepEqual(result.blocks.flatMap(({ values }) => [...values]), [1, 1, 1, 1]);
+});
+
+test('Histogram summaries use the last segment status and preserve valid quality warnings', () => {
+  const bins = (segment, counts, flags = []) => ({ ...seg(segment, {}, flags), histogram: { counts, x0: 0, width: 1 } });
+  const r = { segments: [bins(0, [2, 0, 1]), bins(1, [1, 2, 1])] };
+  const peak = histogramSummary(r, 'xapk', { rank: 2 }, 2);
+  assert.equal(peak.value, null);
+  assert.equal(peak.count, 1);
+  assert.equal(peak.status, 'no-peak');
+  const levels = histogramSummary(r, 'hbase', {}, 2);
+  assert.equal(levels.value, 0);
+  assert.equal(levels.status, 'levels-estimated');
+  r.segments[1].measurements.flags.push('partial-data');
+  const total = histogramSummary(r, 'totp', {}, 2);
+  assert.equal(total.value, 4);
+  assert.equal(total.mean, 3.5);
+  assert.equal(total.status, 'partial-data');
+});
+
+test('Measurement header actions explain unavailable parameters, sources, axes and busy state', () => {
+  const state = (col, options, busy) => menuState(col, fakeCtx(options).ctx, busy);
+  const all = (o, key) => assert.ok(Object.values(o).every((reason) => reason?.key === key));
+  const period = scalar({ kind: 'edge', param: 'period' });
+  all(state(skew()), 'measure.menu.notAvailable');
+  all(state(histogram()), 'measure.menu.notAvailable');
+  all(state(period, { names: ['F1'] }), 'compute.status.missing-source');
+  all(state({ ...period, source: 'Fc1' }, { names: ['Fc1'], headers: { Fc1: null } }), 'measure.menu.notAvailable');
+  const mean = state(scalar(), { units: { C1: 'Hz' } });
+  assert.equal(mean.trend, null);
+  assert.equal(mean.histogram, null);
+  assert.equal(mean.track.key, 'measure.menu.needsEvents');
+  all(state(period, { units: { C1: 'Hz' } }), 'measure.menu.needsTime');
+  all(state(period, {}, { param: 'period', source: 'C1' }), 'fc.events.counting');
+  all(state(period, { headers: { C1: undefined } }), 'compute.status.waiting');
+  assert.equal(state(period, { windows: { C1: null } }).track, null);
+  assert.equal(state(period).track, null);
+});
+
+test('Measurement header menu dispatches only enabled actions and keeps Edit available', () => {
+  const { host, descendants } = measureHost(), runner = fakeRunner(), { ctx } = fakeCtx();
+  const invoked = [];
+  const defs = measureDefs(setup(['Set Measure = XStreamDSO.Measure', ...slotLines(1, { ParamEngine: '"Period"', Source1: '"C1"' })]));
+  const table = createMeasureTable(host, { defs, runner, ...fakeTimers(), context: { ...ctx, sourceName: (n) => n },
+    onMakeFc: ({ op, col, profile, level }) => invoked.push([op, col.slot, profile, level]),
+    onEditSlot: (slot) => invoked.push(slot) });
+  table.sync();
+  const header = table.headerOf('P1');
+  const menu = descendants(host).find((n) => n.getAttribute('role') === 'menu');
+  header.emit('click', {});
+  assert.equal(header.getAttribute('aria-expanded'), 'true');
+  assert.equal(menu.children[0].getAttribute('aria-disabled'), null);
+  menu.emit('click', { target: menu.children[0] });
+  assert.deepEqual(invoked, [['trend', 'P1', 'hdo', 50]]);
+  assert.equal(menu.hidden, true);
+  table.setBusy({ param: 'period', source: 'C1' });
+  header.emit('click', {});
+  assert.equal(menu.children[0].getAttribute('aria-disabled'), 'true');
+  assert.equal(menu.children[0].children[1].textContent, 'Counting period values in C1…');
+  menu.emit('click', { target: menu.children[0] });
+  assert.equal(invoked.length, 1);
+  menu.emit('click', { target: menu.children[3] });
+  assert.equal(invoked[1], 'P1');
   table.dispose();
 });

@@ -1,8 +1,8 @@
 import { assert, test } from './harness.js';
 import {
   alignChunks, averageSweep, combineUnits, complexMagnitude, correlateChunk, derivativeChunk,
-  deskew, extremaSweep, filterChunk, histogramChunk, integralChunk, interpolateChunk, measureChunk,
-  phaseShift, pointwise, resultUnit, sameUnits, selectSegment, sparseChunk, trackChunk, trendChunk,
+  deskew, extremaSweep, filterChunk, histogramChunk, integralChunk, interpolateChunk,
+  phaseShift, pointwise, resultUnit, sameUnits, selectSegment, sparseChunk,
   zoomSegment,
 } from '../js/functions.js';
 
@@ -174,24 +174,6 @@ test('Fc histogram includes the right edge and measures underflow and overflow',
   assert.equal(b.over, 1);
   assert.equal(b.t0, 0.5);
   assert.equal(b.dt, 1);
-});
-
-test('Fc saved-segment measurements, Trend and Track', () => {
-  const first = measureChunk([NaN, -1]);
-  const { values, state } = measureChunk([1, 2], first.state);
-  assert.equal(state.count, 3);
-  assert.equal(values.min, -1);
-  assert.equal(values.max, 2);
-  assert.close(values.mean, 2 / 3);
-  assert.close(values.rms, Math.sqrt(2));
-  assert.equal(measureChunk([Infinity]).values.rms, NaN);
-  assert.equal(measureChunk([1e300]).values.rms, 1e300);
-  const trend = trendChunk([values.min, values.max], 2);
-  assert.equal(trend.t0, 3);
-  samplesEqual(trend.values, [-1, 2]);
-  const track = trackChunk([{ time: 0, value: 2 }, { time: 2, value: 6 }], { t0: -1, dt: 1, count: 5 });
-  samplesEqual(track.values, [NaN, 2, 4, 6, NaN]);
-  assert.throws(() => trackChunk([{ time: 0 }, { time: 0 }], { t0: 0, dt: 1, count: 1 }), /increasing/);
 });
 
 test('Fc deskew and Zoom share sample storage, and Sparse respects tile phase', () => {

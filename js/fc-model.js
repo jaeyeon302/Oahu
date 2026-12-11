@@ -12,6 +12,9 @@ import { sameUnit } from './zoom.js';
 import { MAX_ALIAS_LENGTH, MAX_GRID, normalizeColor } from './preset.js';
 import { lineModeOf, lineWidthOf } from './line-style.js';
 import { detachTraceEdits } from './annotate.js';
+import { EVENT_PARAMS, eventParamUnit } from './measure-params.js';
+import { MAX_TREND, MAX_TRACK } from './fc-events.js';
+import { isHistogramSource } from './histogram-params.js';
 import { PANE_AXES } from './panes.js';
 
 const VERSION = 1;
@@ -19,7 +22,6 @@ export const MAX_FC_DEFS = 1000;
 const MAX_TEXT = 255;
 const MAX_COEFFICIENTS = 1024;
 const MAX_BINS = 1_000_000;
-const MAX_EVENT_TIMES = 16_384;
 const MAX_SWEEPS = 1_000_000;
 const MAX_INDEX = Number.MAX_SAFE_INTEGER;
 const MAX_NUMBER = Number.MAX_VALUE;
@@ -62,11 +64,16 @@ const coefficients = (value) => list('numbers', value, 1, MAX_COEFFICIENTS);
 
 const affine = { multiplier: number(1, -1e15, 1e15), adder: number(0, -1e15, 1e15) };
 const sweeps = { sweeps: integer(1, 1, MAX_SWEEPS) };
-const measurement = { measurement: choice('mean', 'min', 'max', 'mean', 'rms') };
 const pairing = {
   source1Segment: integer(null),
   source2Segment: integer(null),
   pairing: choice('verified', 'verified', 'byIndex'),
+};
+const eventParams = {
+  param: choice('period', ...Object.keys(EVENT_PARAMS)), profile: choice('hdo', 'hdo', 'wavesurfer'),
+  level: number(50), levelUnit: choice('percent', 'percent', 'absolute'),
+  slope: choice('auto', 'auto', 'rising', 'falling'), hysteresis: number(0, 0, 100),
+  tStart: number(null), tEnd: number(null),
 };
 const powerOutputs = ['powerSpectrum', 'powerDensity'];
 
@@ -105,6 +112,7 @@ const summaryLabels = {
   savedSweeps: ['{operator} {source1} · first {sweeps} segments', '{operator} {source1} · 처음 {sweeps}개 세그먼트'],
   continuous: ['{operator} {source1} · continuous', '{operator} {source1} · 연속'],
   segment: ['{operator} {index} of {source1}', '{source1} {operator} {index}'],
+  event: ['{operator} {param}({source1})', '{operator} {param}({source1})'],
   unary: ['{operator} {source1}', '{operator} {source1}'],
   binary: ['{operator} {source1}, {source2}', '{operator} {source1}, {source2}'],
   infix: ['{source1} {symbol} {source2}', '{source1} {symbol} {source2}'],
@@ -161,6 +169,9 @@ export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) => [lang, {
   ...Object.fromEntries(Object.entries(issueLabels).map(([id, label]) => ['fc.' + id, label[i]])),
   'fc.session-notebook': ['Function traces were skipped because the session could not be matched to the open notebook.',
     '세션이 열린 노트북과 일치하는지 확인할 수 없어 함수 트레이스를 복원하지 않았습니다.'][i],
+  'fc.resolve': ['Set when the trace is made: {param}.', '트레이스를 만들 때 정합니다: {param}.'][i],
+  'fc.resolveManual': ['Enter {param}. It cannot be found from an Fc source yet.',
+    '{param} 값을 입력하세요. Fc 소스에서는 아직 데이터에서 찾을 수 없습니다.'][i],
   'fc.source2-resampled': ['Source 2 was linearly interpolated.', '소스 2를 선형 보간했습니다.'][i],
 }]));
 
@@ -208,9 +219,10 @@ function operator(id, arity, kind, accepts, params = {}, format = 'real') {
       if (id === 'fft' || id === 'fftAverage') {
         return { hUnit: 'Hz', vUnit: fftUnit(settings.output ?? params.output.default, first) };
       }
-      if (id === 'histogram') return { hUnit: resultUnit('rescale', first), vUnit: 'count' };
-      if (id === 'trend') return { hUnit: 'measurement', vUnit: resultUnit(id, first) };
-      if (id === 'track') return { hUnit: 's', vUnit: resultUnit(id, first) };
+      const eventUnit = () => eventParamUnit(settings.param ?? 'period', first, hUnit);
+      if (id === 'histogram') return { hUnit: settings.mode === 'measurement' ? eventUnit() : resultUnit('rescale', first), vUnit: 'count' };
+      if (id === 'trend') return { hUnit: 'measurement', vUnit: eventUnit() };
+      if (id === 'track') return { hUnit: 's', vUnit: eventUnit() };
       if (id === 'correlate' && settings.normalize === 'coefficient') return { hUnit, vUnit: '' };
       const verticalOp = id === 'phaseShift' ? 'sum' : id;
       return { hUnit, vUnit: resultUnit(verticalOp, first, second,
@@ -256,14 +268,11 @@ export const FC_OPERATORS = Object.freeze(Object.fromEntries([
   }),
   operator('sinx', 1, 'pointwise', anyAxis),
   operator('histogram', 1, 'stream', anyAxis, {
-    min: number(0), max: number(1), bins: integer(100, 1, MAX_BINS), maxEvents: integer(null, 1),
-    mode: choice('samples', 'samples', 'measurement'), ...measurement,
+    min: number(null), max: number(null), bins: integer(100, 1, MAX_BINS), maxEvents: integer(null, 1),
+    mode: choice('samples', 'samples', 'measurement'), ...eventParams,
   }),
-  operator('trend', 1, 'stream', sequence, measurement),
-  operator('track', 1, 'whole', sequence, {
-    ...measurement, eventTimes: list('numbers', [], 0, MAX_EVENT_TIMES),
-    t0: number(0), dt: number(1, Number.MIN_VALUE), count: integer(1, 1),
-  }),
+  operator('trend', 1, 'whole', anyAxis, { ...eventParams, values: integer(null, 1, MAX_TREND) }),
+  operator('track', 1, 'whole', time, eventParams),
   operator('correlate', 2, 'whole', time, {
     ...pairing, length: integer(null, 1, MAX_CORRELATION_LENGTH), start: integer(0),
     templateStart: integer(0), lags: integer(null, 1), normalize: choice('none', 'none', 'mean', 'coefficient'),
@@ -274,6 +283,8 @@ export const FC_OPERATORS = Object.freeze(Object.fromEntries([
 
 const infix = { sum: '+', difference: '−', product: '×', ratio: '÷' };
 const paramOf = (def, op, param) => own(def.params, param) ?? op.params[param].default;
+const isEvent = (def) => def.op === 'trend' || def.op === 'track' ||
+  (def.op === 'histogram' && def.params?.mode === 'measurement');
 const isSpectrum = (op) => op.id === 'fft' || op.id === 'fftAverage';
 
 function english(key, vars = {}) {
@@ -308,6 +319,9 @@ export function fcSummary(def, t = english) {
   if (op.id === 'phaseShift') return t('fc.summary.phaseShift', {
     operator, source1, source2, degrees: String(paramOf(def, op, 'degrees')).replace(/^-/, '−'),
   });
+  if (isEvent(def)) return t('fc.summary.event', {
+    operator, source1, param: EVENT_PARAMS[paramOf(def, op, 'param')].label,
+  });
   if (op.id === 'correlate') {
     const normalize = paramOf(def, op, 'normalize');
     if (normalize !== 'none') return t('fc.summary.correlate', {
@@ -324,6 +338,7 @@ const fileTag = ([label, , tag]) => tag ?? label;
 export function fcExportTitle(def) {
   const op = FC_OPERATORS[def.op];
   const tag = fileTag(operatorLabels[op.id]);
+  if (isEvent(def)) return `${tag}-${EVENT_PARAMS[paramOf(def, op, 'param')].label.replace(/[^A-Za-z0-9]+/g, '')}`;
   if (op.id === 'eres') return `${tag}-${String(paramOf(def, op, 'bits')).replace('.', 'p')}bit`;
   if (isSpectrum(op)) return [tag, fileTag(windowLabels[paramOf(def, op, 'window')]),
     fileTag(outputLabels[paramOf(def, op, 'output')])].join('-');
@@ -610,7 +625,7 @@ function sourceMeta(raw, name) {
       (i === 0 || s.triggerTime > segments[i - 1].triggerTime))) {
     for (const segment of segments) segment.triggerTime = undefined;
   }
-  const domain = raw.domain === 'other' ? 'other' : axisOf(hUnit);
+  const domain = raw.domain === 'other' || isHistogramSource({ header: raw }) ? 'other' : axisOf(hUnit);
   return { hUnit, vUnit: raw.vUnit, dt: raw.dt, segments, domain, format: raw.format ?? 'real' };
 }
 
@@ -761,6 +776,17 @@ function validateIir(p, rawParams) {
   }
 }
 
+function checkEventRange(p) {
+  requireParam((p.tStart === null) === (p.tEnd === null) &&
+    (p.tStart === null || (p.tEnd > p.tStart && Number.isFinite(p.tEnd - p.tStart))), 'tEnd');
+}
+
+function eventChecks(p, source) {
+  if (EVENT_PARAMS[p.param].kind !== 'scalar' && source.domain !== 'time') throw new MetadataError('domain');
+  requireParam(p.levelUnit !== 'percent' || (p.level >= 0 && p.level <= 100), 'level');
+  checkEventRange(p);
+}
+
 const singleGrid = (dt, count, t0, domain) => ({ dt, segments: [{ count, t0 }], domain });
 
 function operationGrid(def, p, a, b) {
@@ -825,17 +851,24 @@ function operationGrid(def, p, a, b) {
       })) };
     }
     case 'histogram': {
+      if (p.mode === 'measurement') eventChecks(p, a);
+      else checkEventRange(p);
+      if (p.min === null || p.max === null) throw new MetadataError('resolve', 'max');
       const span = p.max - p.min;
       requireParam(Number.isFinite(span) && span > 0, 'max');
       const step = span / p.bins;
       return singleGrid(step, p.bins, p.min + step / 2, 'other');
     }
     case 'trend':
-      return singleGrid(1, segments.length, 1, 'other');
-    case 'track':
-      requireParam(p.eventTimes.length === segments.length &&
-        p.eventTimes.every((t, i) => i === 0 || p.eventTimes[i - 1] < t), 'eventTimes');
-      return singleGrid(p.dt, p.count, p.t0, 'time');
+      eventChecks(p, a);
+      if (p.values === null) throw new MetadataError('resolve', 'values');
+      return singleGrid(1, p.values, 1, 'other');
+    case 'track': {
+      eventChecks(p, a);
+      requireParam(EVENT_PARAMS[p.param].kind === 'event', 'param');
+      const k = Math.max(1, Math.ceil(segments.reduce((n, s) => n + s.count, 0) / MAX_TRACK));
+      return { dt: dt * k, segments: segments.map((s) => ({ ...s, count: Math.ceil(s.count / k) })), domain: 'time' };
+    }
     case 'correlate': {
       const aligned = alignedSegments(a, b, p);
       return { dt, segments: aligned.map((s) => {
@@ -998,6 +1031,7 @@ export function inspectFcDefinition(def, ctx, { provenance = false } = {}) {
     hUnit: meta.hUnit, vUnit: meta.vUnit, dt: meta.dt, t0: segments[0]?.t0 ?? null,
     count, segments: segments.length > 1 ? segments : [],
     ...(provenance && segments.length === 1 && segments[0].origin !== undefined && { sequencePart: segments[0] }),
+    ...(meta.domain === 'other' && { domain: 'other' }),
     ...(meta.source2Resampled !== undefined && { source2Resampled: meta.source2Resampled }),
     ...(provenance && meta.sweep && { sweep: meta.sweep }),
     ...(meta.fft && { fft: meta.fft }),

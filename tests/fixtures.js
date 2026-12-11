@@ -54,6 +54,7 @@ function putStr(u8, off, len, s) {
  * @param {number} [o.recordType=0]
  * @param {number} [o.timebase=31]
  * @returns {Uint8Array}
+ * triggerSeconds: seconds field of the trigger timestamp (default 0).
  */
 export function buildTrc(o = {}) {
   const word = o.word !== false;
@@ -99,7 +100,7 @@ export function buildTrc(o = {}) {
   dv.setFloat64(180, o.t0 ?? 0, le);             // HORIZ_OFFSET
   putStr(desc, 196, 48, o.vUnit ?? 'V');         // VERTUNIT
   putStr(desc, 244, 48, o.hUnit ?? 'S');         // HORUNIT
-  dv.setFloat64(296, 0, le);                     // TRIGGER_TIME: seconds
+  dv.setFloat64(296, o.triggerSeconds ?? 0, le);                     // TRIGGER_TIME: seconds
   dv.setUint8(306, 1);                           //   days
   dv.setUint8(307, 1);                           //   months
   dv.setInt16(308, 2026, le);                    //   year
