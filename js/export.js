@@ -369,13 +369,18 @@ function* writeDat(rows, settings, read, trace, signal) {
 }
 
 // End a read on a tile edge. The shared hold keeps adjacent segments in the same tile.
-async function* sampleBlocks(trace, index, count, signal, hold) {
+async function* sampleBlocks(trace, index, count, signal, cache) {
   const tiled = trace.resident === false;
   const step = tiled ? trace.rawTiles?.size ?? DAT_BLOCK : DAT_BLOCK;
   for (let at = index, end = index + count; at < end;) {
     checkAborted(signal);
-    const stop = Math.min(end, (Math.floor(at / step) + 1) * step);
-    const samples = tiled ? await trace.readRawRange(at, stop, { signal, hold }) : trace.rawRange(at, stop);
+    const tile = Math.floor(at / step);
+    if (tile !== cache.tile) {
+      cache.hold.clear();
+      cache.tile = tile;
+    }
+    const stop = Math.min(end, (tile + 1) * step);
+    const samples = tiled ? await trace.readRawRange(at, stop, { signal, hold: cache.hold }) : trace.rawRange(at, stop);
     checkAborted(signal);
     if (samples?.length !== stop - at) throw new Error('export: short computed trace read');
     yield samples;
@@ -386,14 +391,20 @@ async function* sampleBlocks(trace, index, count, signal, hold) {
 async function* writeDatAsync(rows, settings, trace, signal) {
   checkAborted(signal);
   const sink = chunker(settings.linesPerChunk);
-  const hold = new Map();
-  for (const row of rows) {
-    for await (const samples of sampleBlocks(trace, row.index, row.count, signal, hold)) {
-      yield* datLines(samples, row, settings, trace, sink);
+  const cache = { hold: new Map(), tile: -1 };
+  const release = rows.some((row) => row.count) ? trace.reserveRawRead?.() : null;
+  try {
+    for (const row of rows) {
+      for await (const samples of sampleBlocks(trace, row.index, row.count, signal, cache)) {
+        yield* datLines(samples, row, settings, trace, sink);
+      }
     }
+    const rest = sink.rest();
+    if (rest) yield rest;
+  } finally {
+    cache.hold.clear();
+    release?.();
   }
-  const rest = sink.rest();
-  if (rest) yield rest;
 }
 
 const unsafeFileChars = /[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/g;
@@ -710,22 +721,28 @@ async function* dataMatrix(layout, withTime, signal) {
   const size = 8 * rows * parts.length;
   yield matrixPrefix(MX_DOUBLE, rows, parts.length, '', elementLength(size));
   yield tag(MI_DOUBLE, size);
-  const hold = new Map();
-  for (const part of parts) {
-    if (withTime) {
-      let time = accumulate(part.origin, dt, part.steps);
-      yield* doubleParts(part.count, () => {
-        const value = time;
-        time += dt;
-        return value;
-      }, signal);
-    } else {
-      for await (const samples of sampleBlocks(trace, part.index, part.count, signal, hold)) {
-        const valueAt = trace.header === null ? (i) => samples[i] : (i) => trace.gain * samples[i] - trace.offset;
-        yield* doubleParts(samples.length, valueAt, signal);
+  const cache = { hold: new Map(), tile: -1 };
+  const release = !withTime && parts.some((part) => part.count) ? trace.reserveRawRead?.() : null;
+  try {
+    for (const part of parts) {
+      if (withTime) {
+        let time = accumulate(part.origin, dt, part.steps);
+        yield* doubleParts(part.count, () => {
+          const value = time;
+          time += dt;
+          return value;
+        }, signal);
+      } else {
+        for await (const samples of sampleBlocks(trace, part.index, part.count, signal, cache)) {
+          const valueAt = trace.header === null ? (i) => samples[i] : (i) => trace.gain * samples[i] - trace.offset;
+          yield* doubleParts(samples.length, valueAt, signal);
+        }
       }
+      yield* doubleParts(rows - part.count, () => NaN, signal);
     }
-    yield* doubleParts(rows - part.count, () => NaN, signal);
+  } finally {
+    cache.hold.clear();
+    release?.();
   }
 }
 
