@@ -1490,8 +1490,8 @@ function scopeOwnsKeys() {
 /**
  * Landing: "O‘ahu / LeCroy Labnote Viewer" and its credit lines, long enough to read them all
  * (about 30 English words or 90 Korean characters): shown from the start of the page (index.html)
- * until 4.5 s after it, or until the app's modules have loaded if that takes longer, then a 0.4 s
- * fade into the app. A click or any key skips it.
+ * until 3.1 s after it, or until the app's modules have loaded if that takes longer, then a 0.4 s
+ * fade into the app (gone at 3.5 s). A click or any key skips it.
  */
 function dismissLanding() {
   const landing = $('landing');
@@ -1505,7 +1505,7 @@ function dismissLanding() {
     setTimeout(remove, 600); // in case transitionend never fires (style.css .landing: 400 ms fade)
   };
   // performance.now() counts from the start of the page.
-  const timer = setTimeout(leave, reduce ? 0 : Math.max(0, 4500 - performance.now()));
+  const timer = setTimeout(leave, reduce ? 0 : Math.max(0, 3100 - performance.now()));
   const skip = () => { clearTimeout(timer); leave(); };
   landing.addEventListener('pointerdown', skip, { once: true });
   addEventListener('keydown', skip, { once: true });
