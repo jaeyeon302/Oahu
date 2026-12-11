@@ -196,9 +196,14 @@ export function segmentValues(result, param, length, valueOf = (s) => s.measurem
   return {
     length,
     *[Symbol.iterator]() {
-      const parts = result?.segments ?? [];
-      let next = 0;
-      for (let i = 0; i < length; i++) yield parts[next]?.segment === i ? valueOf(parts[next++]) : NaN;
+      const parts = (result?.segments ?? [])[Symbol.iterator]();
+      let next = parts.next().value;
+      for (let i = 0; i < length; i++) {
+        while (next?.segment < i) next = parts.next().value;
+        if (next?.segment !== i) { yield NaN; continue; }
+        yield valueOf(next);
+        next = parts.next().value;
+      }
     },
   };
 }

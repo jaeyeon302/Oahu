@@ -135,6 +135,17 @@ test('CALC skips non-finite segment values and treats a non-finite final operand
   }
 });
 
+test('A stale CALC failure stays busy and its dependent waits for the new result', () => {
+  const p3 = formula('P3', 'P1', 'P2', 'div'), p4 = formula('P4', 'P3', 'P1');
+  const rows = [p3, p4], columns = rows.map((c) => ({ ...c, param: 'calc' }));
+  const evalWith = (stale) => evaluateCalcs(rows, (s) => s === 'P1' ? operand(2) : operand(0, { stale }));
+  const stale = evalWith(true), settled = evalWith(false);
+  assert.equal(stale.get('P4').state, 'pending');
+  const status = (calcs) => buildMeasureModel({ columns, calcs }).columns.map((c) => c.status.code);
+  assert.deepEqual(status(stale), ['computing', 'computing']);
+  assert.deepEqual(status(settled), ['calc-div-zero', 'calc-input']);
+});
+
 test('CALC resolves a chain independent of column order and handles deep graphs', () => {
   const rows = [formula('P31', 'P33', 'P32', 'div'), formula('P32', 'P1', 'P2', 'sub'),
     formula('P33', 'P20', 'P1'), formula('P20', 'P1', 'P2')];

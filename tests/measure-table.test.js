@@ -1550,6 +1550,7 @@ test('Header values skip jobs and CALC starts hidden and capped operand jobs onl
     segments: [0, 1e-3, 2e-3].map((triggerTime) => ({ triggerTime })), header: { ACQ_DURATION: Math.fround(1e-3) } };
   const { ctx } = fakeCtx({ names: ['C1', 'C2', 'C3'], headers: { C1: acq, C2: acq, C3: { ...acq } } });
   const defs = measureDefs(setup([
+    'Measure.HistoOn = True',
     ...slotLines(1, { ParamEngine: '"dur"', Source1: '"C1"' }),
     ...slotLines(2, { ParamEngine: '"max"', Source1: '"C2"', View: 'False' }),
     ...slotLines(70, { ParamEngine: '"max"', Source1: '"C3"' }),
@@ -1572,6 +1573,9 @@ test('Header values skip jobs and CALC starts hidden and capped operand jobs onl
   assert.equal(table.headerOf('P2').textContent, 'P2:- - -');
   assert.equal(table.headerOf('P70'), null);
   assert.equal(cell('value', 3), '---');
+  const histicons = descendants(host).find((n) => n.dataset.row === 'histicon').children;
+  assert.equal(histicons[1].children.length, 0);
+  assert.equal(histicons[3].children.length, 0);
   const settle = (source, step) => runner.resolve(submitted.get(source), { segments: [1, 2, 3].map((i) => ({
     segment: i - 1, measurements: { values: { max: step * i } },
   })) });
@@ -1593,5 +1597,55 @@ test('Header values skip jobs and CALC starts hidden and capped operand jobs onl
   settle('C3', 10);
   await tick();
   assert.equal(cell('value', 3), u('33.00 V'));
+  table.dispose();
+});
+
+test('CALC retries a temporary reservation failure with unchanged inputs', async () => {
+  const { host, descendants } = measureHost(), runner = fakeRunner(), budget = createBudget(16);
+  Object.assign(runner, { reserve: budget.reserve, release: budget.release });
+  const { ctx } = fakeCtx({ headers: { C1: { segmentCount: 2, vUnit: 'V' } } });
+  const table = createMeasureTable(host, { history: createHistory(), runner, ...fakeTimers(),
+    context: { ...ctx, sourceName: (n) => n } });
+  table.load({ show: true, slots: [
+    { slot: 'P1', param: 'max', source: 'C1' },
+    { slot: 'P2', param: 'calc', calc: { op: 'add', a: 'P1', b: 'P1' } },
+    { slot: 'P3', param: 'calc', calc: { op: 'add', a: 'P2', b: 'P1' } },
+  ] });
+  const held = budget.reserve(1);
+  table.sync();
+  runner.resolve('m1', { segments: [seg(0, { max: 2 }), seg(1, { max: 3 })] });
+  await tick();
+  const row = (name) => descendants(host).find((n) => n.dataset.row === name);
+  assert.ok(row('status').children[2].firstElementChild.getAttribute('aria-label').startsWith('Not enough memory'));
+  budget.release(held);
+  table.sync();
+  assert.equal(row('value').children[3].textContent, u('9.000 V'));
+  assert.equal(row('num').children[3].textContent, '2');
+  assert.equal(budget.available, 16);
+  table.dispose();
+});
+
+test('A hidden two-source measurement streams its sparse segment values to CALC', async () => {
+  const { host, descendants } = measureHost(), runner = fakeRunner();
+  const h = { count: 30, segmentCount: 3, hUnit: 's', vUnit: 'V', header: { ACQ_DURATION: 1 },
+    segments: [0, 1, 2].map((triggerTime) => ({ triggerTime })) };
+  const { ctx } = fakeCtx({ headers: { C1: h, C2: { ...h } } });
+  const table = createMeasureTable(host, { runner, history: createHistory(), ...fakeTimers(),
+    context: { ...ctx, sourceName: (n) => n } });
+  table.load({ show: true, slots: [
+    { slot: 'P1', param: 'skew', source: 'C1', source2: 'C2', hidden: true },
+    { slot: 'P2', param: 'dur', source: 'C1' },
+    { slot: 'P3', param: 'calc', calc: { op: 'add', a: 'P1', b: 'P2' } },
+  ] });
+  const reply = (times) => ({ segments: times.flatMap((time, segment) => time == null ? [] : [{ segment, edges: {
+    levels: { finite: 2, flags: [] }, coverage: [{ start: 0, end: 20 }],
+    crossings: { standard: [{ time, slope: 'rising' }] },
+  } }]) });
+  table.sync();
+  runner.resolve('m1', reply([2, 2, 2]));
+  runner.resolve('m2', reply([3, null, 5]));
+  await tick();
+  const cell = (name) => descendants(host).find((n) => n.dataset.row === name).children[3].textContent;
+  assert.deepEqual([cell('value'), cell('mean'), cell('num')], [u('-2.000 s'), u('-1.000 s'), '2']);
   table.dispose();
 });
