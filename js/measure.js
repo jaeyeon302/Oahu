@@ -3,7 +3,7 @@
 
 import { fft, spectrumPlan, windowWeights } from './fft.js';
 
-class CompensatedSum {
+export class CompensatedSum {
   sum = 0;
   correction = 0;
 
@@ -27,7 +27,7 @@ class CompensatedSum {
 
 // A subtraction in physical units preserves small differences around a large common offset.
 // Subtract the scaled values if the physical difference overflows.
-function relativeTo(value, reference, scale) {
+export function relativeTo(value, reference, scale) {
   const difference = value - reference;
   return Number.isFinite(difference) ? difference / scale : value / scale - reference / scale;
 }
@@ -779,9 +779,11 @@ export function createMeasurementAccumulator({ step = 1, origin = 0, thd = null 
       const flags = [];
       if (finite !== points) flags.push('partial-data');
       if (clipped) flags.push('clipped');
-      const valueOrNull = (value) => {
+      let overflow = null;
+      const valueOrNull = (param, value) => {
         if (Number.isFinite(value)) return value;
-        if (!flags.includes('numeric-overflow')) flags.push('numeric-overflow');
+        if (!overflow) { overflow = []; flags.push('numeric-overflow'); }
+        overflow.push(param);
         return null;
       };
       const normalizedMean = finite ? sum.value() / finite : 0;
@@ -792,20 +794,21 @@ export function createMeasurementAccumulator({ step = 1, origin = 0, thd = null 
         numPoints: points,
         min: finite ? min : null,
         max: finite ? max : null,
-        peakToPeak: finite ? valueOrNull(max - min) : null,
+        peakToPeak: finite ? valueOrNull('peakToPeak', max - min) : null,
         mean: finite ? scale * normalizedMean : null,
         rms: finite ? scale * absRms : null,
         sdev: finite ? scale * Math.min(1, normalizedSdev) : null,
-        area: pairs ? valueOrNull(integralValue(area.value(), scale, step)) : null,
+        area: pairs ? valueOrNull('area', integralValue(area.value(), scale, step)) : null,
         first,
         last,
-        xMin: finite ? valueOrNull(origin + minIndex * step) : null,
-        xMax: finite ? valueOrNull(origin + maxIndex * step) : null,
+        xMin: finite ? valueOrNull('xMin', origin + minIndex * step) : null,
+        xMax: finite ? valueOrNull('xMax', origin + maxIndex * step) : null,
       };
       return {
         values,
         finite,
         flags,
+        ...(overflow && { overflow }),
         status: finite ? (flags[0] ?? 'ok') : 'no-data',
         thd: harmonicFit?.result(points, finite, clipped, { first, scale, span }) ?? null,
       };

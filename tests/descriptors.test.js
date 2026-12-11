@@ -117,6 +117,27 @@ test('descriptors: formatSI uses 3 significant digits and SI prefixes like MAUI'
   for (const [[v, u], want] of compact) assert.equal(formatSI(v, u, { trim: true }), want, `${v} ${u}`);
 });
 
+test('descriptors: dB and percent scales have no prefix in the strip', () => {
+  const model = buildDescriptorModel({
+    names: ['C1', 'F1'],
+    traces: { C1: { vUnit: '%' }, F1: { vUnit: 'dBm' } },
+    frames: { C1: { perDiv: 0.4, center: 0.35 }, F1: { perDiv: 0.05 } },
+    selected: 'F1',
+  });
+  assert.equal(model.traces[0].body[0], '0.400\u202f%');
+  assert.equal(model.traces[0].body[1], '-0.35\u202f%');
+  assert.equal(model.traces[1].body[0], '0.0500\u202fdBm/div');
+  assert.equal(formatSI(1e-8, 'dB', { digits: 4, trim: true }), '1e-8\u202fdB');
+});
+
+test('descriptors: finite nonzero scales stay nonzero outside the SI prefix range', () => {
+  const model = buildDescriptorModel({ names: ['C1'], traces: { C1: { vUnit: 'V' } },
+    frames: { C1: { perDiv: 1e-20 } }, selected: 'C1' });
+  assert.equal(model.traces[0].body[0], '1.00e-20\u202fV/div');
+  assert.equal(formatSI(-1e-20, 's', { digits: 4 }), '-1.000e-20\u202fs');
+  assert.equal(formatSI(Number.MAX_VALUE, 'V', { digits: 4 }), '1.798e+308\u202fV');
+});
+
 test('descriptors: trace boxes of a Quad notebook read like the scope screen', () => {
   const m = quadModel();
   assert.deepEqual(m.traces.map((t) => t.name), ['C3', 'F1', 'F2', 'F3', 'F4', 'F5']);

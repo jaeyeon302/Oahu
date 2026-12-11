@@ -6,11 +6,12 @@ import { decodeText, fromBytes, parseLss } from '../js/lnb.js';
 import { measureDefs } from '../js/lss-defs.js';
 import { parseTrcHeader } from '../js/trc.js';
 import { boundary, createRunner } from '../js/compute-jobs.js';
+import { createMeasurementAccumulator } from '../js/measure.js';
 import { formatStep } from '../js/descriptors.js';
 import { UNIT_SPACE } from '../js/format.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 import {
-  I18N, MAX_COLUMNS, buildMeasureModel, columnInput, createMeasureJobs, headText, initialShown, measureSource,
+  I18N, MAX_COLUMNS, buildMeasureModel, columnInput, createMeasureJobs, createMeasureTable, headText, initialShown, measureSource,
   rangeKey, resolveSource, stepPower, summarize, summaryCache, tableColumns, traceReader,
 } from '../js/measure-table.js';
 
@@ -33,7 +34,7 @@ const TABLE = [
   ...slotLines(5, { ParamEngine: '"None"', Source1: '"C1"' }),
   ...slotLines(6, { ParamEngine: '"Skew"', Source1: '"C1"', Source2: '"C2"', View: 'True' }),
   ...slotLines(7, { ParamEngine: '"rms"', Source1: '"C1"', View: 'False' }),
-  ...slotLines(8, { ParamEngine: '"HalfPeriod"', Source1: '"C1"', View: 'True' }),
+  ...slotLines(8, { ParamEngine: '"HalfPeriod"', Source1: '"C1"', Source2: '"C2"', View: 'True' }),
   ...slotLines(9, { ParamEngine: '"thd"', Source1: '"C1"' }),
   ...slotLines(11, { ParamEngine: '"FutureEngine"', Source1: '"C3"' }),
   ...slotLines(12, { ParamEngine: '"rms"', Source2: '"TP01"' }),
@@ -45,13 +46,13 @@ test('measure table I18N: same keys and placeholders in EN and KO, every status 
   const { en, ko } = I18N;
   const holders = (s) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(',');
   assert.deepEqual(Object.keys(ko).sort(), Object.keys(en).sort());
-  assert.equal(Object.keys(en).length, 26);
+  assert.equal(Object.keys(en).length, 27);
   for (const key of Object.keys(en)) {
     assert.ok(en[key].trim() && ko[key].trim(), key);
     assert.equal(holders(ko[key]), holders(en[key]), key);
     for (const term of Object.keys(FORBIDDEN_KO_TERMS)) assert.ok(!ko[key].includes(term), `${key}: ${term}`);
   }
-  for (const code of ['computing', 'waiting', 'missing-source', 'read-failed', 'no-range', 'no-data', 'partial-data',
+  for (const code of ['computing', 'waiting', 'missing-source', 'read-failed', 'no-range', 'no-data', 'insufficient-data', 'partial-data',
     'clipped', 'numeric-overflow', 'unit', 'failed']) assert.ok(en[`compute.status.${code}`], code);
   for (const code of ['ok', 'not-computed', 'last-segment-empty']) assert.ok(en[`measure.status.${code}`], code);
   assert.ok(en['compute.memory-budget']);
@@ -112,13 +113,28 @@ test('headText: slot, colon, mnemonic, sources in parentheses; empty slot "- - -
   const col = (slot, kind, o = {}) => ({ slot, kind, mnemonic: null, source: null, sources: [], ...o });
   assert.equal(headText(col('P1', 'scalar', { mnemonic: 'mean', source: 'C1' }), display), 'P1:mean(Ia)');
   assert.equal(headText(col('P3', 'scalar', { mnemonic: 'mean', source: 'C2' }), display), 'P3:mean(C2)');
-  assert.equal(headText(col('P6', 'other', { mnemonic: 'skew', sources: ['C1', 'C2'] }), display), 'P6:skew(Ia,C2)');
   assert.equal(headText(col('P6', 'scalar', { mnemonic: 'rms', source: 'C9' }), display), 'P6:rms(C9)');
   assert.equal(headText(col('P12', 'scalar', { mnemonic: 'rms', sources: ['TP01'] }), display), 'P12:rms');
   assert.equal(headText(col('P7', 'empty'), display), 'P7:- - -');
   const { columns } = tableColumns(measureDefs(setup(TABLE)));
   assert.deepEqual(columns.map((c) => headText(c, display)), ['P1:mean(Ia)', 'P2:pkpk(Ia)', 'P3:npoints(Ia)', 'P4:- - -',
     'P5:- - -', 'P6:skew(Ia,C2)', 'P7:- - -', 'P8:hper(Ia)', 'P9:thd(Ia)', 'P10:- - -', 'P11:futureengine(C3)', 'P12:rms']);
+});
+
+test('headers use Source2 only for recognized two-source engines', () => {
+  const engines = ['HalfPeriod', 'FutureEngine', 'Skew', 'Phase', 'Phase Difference', 'DTLEV',
+    'Delta Time @ Level', 'DTime@Level', 'DT@LV', 'Setup', 'HoldLev'];
+  const lines = ['Set Measure = XStreamDSO.Measure', ...engines.flatMap((engine, i) => slotLines(i + 1, {
+    ParamEngine: `"${engine}"`, Source1: '"C1"', Source2: '"C2"', Source3: '"C3"',
+  }))];
+  lines.push(...slotLines(12, { ParamEngine: '"Skew"', Source1: '"C1"', Source3: '"C3"' }));
+  const { columns } = tableColumns(measureDefs(setup(lines)));
+  const display = (w) => (w === 'C1' ? 'Ia' : w);
+  assert.deepEqual(columns.map((c) => headText(c, display)), [
+    'P1:hper(Ia)', 'P2:futureengine(Ia)', 'P3:skew(Ia,C2)', 'P4:phase(Ia,C2)', 'P5:phase difference(Ia,C2)',
+    'P6:dtlev(Ia,C2)', 'P7:delta time @ level(Ia,C2)', 'P8:dtime@level(Ia,C2)', 'P9:dt@lv(Ia,C2)',
+    'P10:setup(Ia,C2)', 'P11:holdlev(Ia,C2)', 'P12:skew(Ia)',
+  ]);
 });
 
 test('resolveSource: exact, else one case-insensitive match; never a prefix', () => {
@@ -267,6 +283,24 @@ test('end to end with the real runner: the PLAN §4 row and a two-segment window
   assert.deepEqual([s.value, s.mean, s.min, s.max, s.count, s.sdev, s.status], [6, 4.5, 3, 6, 2, 1.5, 'ok']);
 });
 
+test('empty TRCs and empty validity ranges return no data without reading samples', async () => {
+  const window = { tStart: -1, tEnd: 4 };
+  const empty = buildTrc({ raw: [], dt: 0, blockHeader: false });
+  new DataView(empty.buffer).setInt32(144, 4000, true);
+  const invalidBounds = buildTrc({ raw: [1, 2, 3], dt: 1, blockHeader: false });
+  new DataView(invalidBounds.buffer).setInt32(128, -2, true);
+  for (const bytes of [empty, invalidBounds]) {
+    const h = parseTrcHeader(bytes, bytes.length);
+    let reads = 0;
+    const runner = createRunner({ readSource: () => measureSource(h, window, () => { reads++; }) });
+    const r = await runner.submit({ id: 'empty', generation: 0, kind: 'measure', spec: { source: 'C1', edges: false } });
+    assert.deepEqual(r.segments, []);
+    assert.equal(summarize(r, 'area', h.segmentCount).status, 'no-data');
+    assert.equal(reads, 0);
+  }
+  assert.deepEqual(measureSource(parseTrcHeader(empty, empty.length), window, null).segments, []);
+});
+
 // ---- 10. Summaries -----------------------------------------------------------------------------
 
 const seg = (segment, values, flags = []) => ({ segment, first: 0, measurements: { values, flags } });
@@ -291,6 +325,37 @@ test('summarize: last segment value, Welford statistics, population sdev, per-pa
   assert.equal(summarize({ segments: [seg(0, { area: null })] }, 'area', 1).status, 'no-data');
   // A flag of an earlier segment is a warning too.
   assert.equal(summarize({ segments: [seg(0, { mean: 1 }, ['clipped']), seg(1, { mean: 2 })] }, 'mean', 2).status, 'clipped');
+});
+
+test('area distinguishes insufficient samples from other parameters overflowing', () => {
+  const segment = (index, samples, step = 1) => {
+    const acc = createMeasurementAccumulator({ step });
+    acc.push(Float64Array.from(samples));
+    return { segment: index, measurements: acc.result() };
+  };
+  const isolated = segment(0, [-1e308, NaN, 1e308, Infinity, -Infinity]);
+  const noData = segment(0, [NaN, Infinity, -Infinity]);
+  const valid = segment(1, [2, 3]);
+  assert.equal(summarize({ segments: [isolated] }, 'area').status, 'insufficient-data');
+  assert.equal(summarize({ segments: [isolated] }, 'peakToPeak').status, 'numeric-overflow');
+  assert.equal(summarize({ segments: [noData] }, 'area').status, 'no-data');
+  const area = summarize({ segments: [segment(0, [1]), valid] }, 'area', 2);
+  assert.deepEqual([area.value, area.count, area.status], [2.5, 1, 'ok']);
+  assert.equal(summarize({ segments: [isolated, valid] }, 'area', 2).status, 'partial-data');
+  const overflow = segment(0, [2, 2], 1e308);
+  assert.equal(summarize({ segments: [overflow] }, 'area').status, 'numeric-overflow');
+  assert.equal(summarize({ segments: [overflow, valid] }, 'area', 2).status, 'numeric-overflow');
+});
+
+test('sequence statistics retain finite means and deviations at very large or small scales', () => {
+  const mean = (values) => summarize({ segments: values.map((v, i) => seg(i, { mean: v })) }, 'mean', values.length);
+  const high = mean([1e308, 3, -1e308]);
+  assert.close(high.mean, 1);
+  assert.close(high.sdev / 1e308, Math.sqrt(2 / 3));
+  assert.equal(mean([1e-200, -1e-200]).sdev, 1e-200);
+  assert.close(mean([1e12 - 1, 1e12 + 1]).sdev, 1);
+  const invalid = mean([1, NaN, Infinity, -Infinity]);
+  assert.deepEqual([invalid.value, invalid.mean, invalid.sdev, invalid.count], [null, 1, null, 1]);
 });
 
 test('summaryCache: one call per result and parameter', () => {
@@ -445,6 +510,33 @@ test('createMeasureJobs: stale views, settled keys, armed waits, errors, pause, 
   }
 });
 
+test('a discrete range change starts while another column still waits for the wheel debounce', async () => {
+  const { runner, timers, jobs } = jobsWith({ abortOnCancel: false });
+  jobs.sync([col('P1', 'before'), col('P2', 'other')]);
+  jobs.sync([col('P1', 'wheel'), col('P2', 'other')], { continuous: true });
+  jobs.sync([col('P1', 'edited'), col('P2', 'other')]);
+  assert.deepEqual(submits(runner), ['before', 'other', 'edited']);
+  runner.resolve('m1', { late: true });
+  await tick();
+  assert.deepEqual(jobs.view('P1'), { result: null, error: null, pending: true });
+  timers.advance(180);
+  assert.deepEqual(submits(runner), ['before', 'other', 'edited', 'other']);
+});
+
+test('settling a new range drops the last result once no other column needs it', async () => {
+  const { runner, jobs } = jobsWith();
+  jobs.sync([col('P1', 'old')]);
+  runner.resolve('m1', { r: 1 });
+  await tick();
+  jobs.sync([col('P1', 'new')]);
+  assert.equal(jobs.view('P1').result.r, 1);
+  runner.resolve('m2', { r: 2 });
+  await tick();
+  jobs.sync([col('P1', 'old')]);
+  assert.deepEqual(submits(runner), ['old', 'new', 'old']);
+  assert.equal(jobs.view('P1').result.r, 2);
+});
+
 // ---- 12. Value text ----------------------------------------------------------------------------
 
 test('formatStep and stepPower: the readout resolution of a V/div', () => {
@@ -452,7 +544,9 @@ test('formatStep and stepPower: the readout resolution of a V/div', () => {
     [-0.0004, 'V', -3, '0 mV'], [0.9996, 'V', -3, '1.000 V'], [10, 'V', -3, '10.000 V'], [-0.0005, 'V', -4, '-500 µV'],
     [12345.6, 'V', -1, '12.3456 kV'], [250, 'V', 1, '250 V'], [0.1 + 0.2, 'A', -3, '300 mA'], [12345678, 'V', 0, '12.35 MV']];
   for (const [v, unit, p, text] of cases) assert.equal(formatStep(v, unit, p), u(text), `${v} ${p}`);
-  assert.equal(formatStep(NaN, 'V', -3), '—');
+  for (const invalid of [NaN, Infinity, -Infinity]) assert.equal(formatStep(invalid, 'V', -3), '—');
+  assert.equal(formatStep(0, '%', 309), u('0 %'));
+  assert.equal(formatStep(Number.MAX_VALUE, '%', 308), u('1.798e+308 %'));
   assert.equal(formatStep(1, 'V', 0.5), '—');
   const powers = [[1, -3], [0.5, -4], [2, -3], [5, -3], [0.05, -5], [10, -2], [0.001, -6], [0.2, -4]];
   for (const [perDiv, p] of powers) assert.equal(stepPower(perDiv), p, String(perDiv));
@@ -469,6 +563,50 @@ function model(columns, inputs, views, o = {}) {
     profile: o.profile ?? 'hdo', t: fillEn, display: (w) => (w === 'C1' ? 'Ia' : w), perDivOf: o.perDivOf ?? (() => 1),
     total: o.total ?? columns.length });
 }
+
+test('dB and percent measurements use unprefixed fixed steps or four significant digits', () => {
+  const value = (v, vUnit, perDiv) => model([scalar()], [ready({ vUnit })], [done(result({ mean: v }))],
+    { perDivOf: () => perDiv }).columns[0].cells.value;
+  assert.equal(value(-0.35, 'dBm', 10), u('-0.35 dBm'));
+  assert.equal(value(0.5, 'dB', 1), u('0.500 dB'));
+  assert.equal(value(0.4, '%', 10), u('0.40 %'));
+  assert.equal(value(-0.35, 'dBm', null), u('-0.3500 dBm'));
+  assert.equal(value(0.4, '%', null), u('0.4000 %'));
+  assert.equal(formatStep(-0.0004, 'dBm', -3), u('0.000 dBm'));
+  assert.equal(formatStep(127, '%', 1), u('130 %'));
+});
+
+test('area resolution follows both scales and rounds either sign of integration residue to zero', () => {
+  const area = scalar({ param: 'area', mnemonic: 'area' });
+  const value = (v, tEnd, perDiv = 1) => {
+    const { ctx } = fakeCtx({ headers: { C1: { vUnit: 'A' } }, windows: { C1: { tStart: 0, tEnd } } });
+    const input = columnInput(area, ctx);
+    return model([area], [input], [done(result({ area: v }))], { perDivOf: () => perDiv }).columns[0].cells.value;
+  };
+  assert.equal(value(4e-17, 10), u('0 mA·s'));
+  assert.equal(value(-5e-22, 10), u('0 mA·s'));
+  assert.equal(value(-0.0046, 10), u('-5 mA·s'));
+  assert.equal(value(-0.0046, 0.1), u('-4.60 mA·s'));
+  assert.equal(value(-0.0046, 10, 0.1), u('-4.6 mA·s'));
+  assert.equal(value(0.0015, 10, null), u('1.500 mA·s'));
+});
+
+test('area with one finite sample has an insufficient-data warning and no statistic', async () => {
+  const runner = fileRunner(buildTrc({ raw: [1, 2, 3], gain: 1, dt: 1 }));
+  const measure = (tStart, tEnd) => runner.submit({
+    id: 'one', generation: 0, kind: 'measure', spec: { source: 'C1', edges: false, window: { tStart, tEnd } },
+  });
+  const one = await measure(0.75, 1.25);
+  assert.equal(summarize(one, 'numPoints').value, 1);
+  assert.equal(summarize(one, 'numPoints').status, 'ok');
+  const area = scalar({ param: 'area', mnemonic: 'area' });
+  const [column] = model([area], [ready()], [done(one)]).columns;
+  assert.deepEqual([column.cells.value, column.cells.mean, column.cells.num], ['---', '---', '0']);
+  assert.deepEqual(column.status, { code: 'insufficient-data', icon: 'warn', text: 'Not enough samples in range' });
+  assert.equal(I18N.ko['compute.status.insufficient-data'], '범위 안 샘플이 부족함');
+  const empty = await measure(5, 6);
+  assert.equal(summarize(empty, 'area').status, 'no-data');
+});
 
 test('buildMeasureModel: headers, values at the resolution, statistics, other units and ---', () => {
   const cols = [
@@ -533,10 +671,10 @@ test('buildMeasureModel: status icons and texts, stale values, errors and the la
   assert.deepEqual([waiting.status.icon, waiting.status.text], ['busy', 'Reading C1…']);
 });
 
-test('buildMeasureModel: notes for gates, whole-range RMS, segments, guessed names and the cap', () => {
+test('buildMeasureModel: status tip notes for gates, whole-range RMS, segments, guessed names and the cap', () => {
   const rms = scalar({ slot: 'P1', param: 'rms', mnemonic: 'rms' });
   const plain = scalar({ slot: 'P1' });
-  const note = (cols, o = {}) => model(cols, o.inputs ?? cols.map(() => ready()), cols.map(() => done(null)), o).note;
+  const note = (cols, o = {}) => model(cols, o.inputs ?? cols.map(() => ready()), cols.map(() => done(null)), o).statusNote;
   const has = (text, key, vars) => text.includes(fillEn(key, vars));
   const gate = (start, stop) => ({ defs: { gate: { start, stop } } });
   assert.ok(has(note([plain], gate(-4.25, 3.5)), 'measure.gateIgnored'));
@@ -551,6 +689,67 @@ test('buildMeasureModel: notes for gates, whole-range RMS, segments, guessed nam
   assert.ok(has(note([plain], { inputs: [ready({ segmentCount: 3 })], defs: { statsOn: false } }), 'measure.segmentsValue'));
   assert.ok(note([scalar({ slot: 'P3', guess: true })]).includes('Unconfirmed measurement names: P3.'));
   assert.ok(note([plain], { total: 65 }).includes('Showing 1 of 65 slots.'));
+  assert.ok(note([{ slot: 'P1', kind: 'empty' }], { total: 65 }).includes('Showing 1 of 65 slots.'));
   assert.equal(note([plain]), '');
   assert.equal(model([plain], [ready()], [done(null)]).about, I18N.en['measure.about']);
+});
+
+test('status tips follow changed text, dismiss on Escape and scroll, and release listeners', async () => {
+  const events = () => {
+    const handlers = new Map();
+    return {
+      handlers,
+      addEventListener: (type, fn) => handlers.set(type, fn),
+      removeEventListener: (type) => handlers.delete(type),
+      emit: (type, event) => handlers.get(type)?.(event),
+    };
+  };
+  const doc = { defaultView: events(), documentElement: { clientWidth: 300, clientHeight: 200 } };
+  doc.createElement = () => {
+    const attrs = new Map();
+    const node = {
+      ...events(), ownerDocument: doc, children: [], style: { setProperty() {} }, className: '',
+      setAttribute: (name, value) => attrs.set(name, value), getAttribute: (name) => attrs.get(name) ?? null,
+      removeAttribute: (name) => attrs.delete(name), hasAttribute: (name) => attrs.has(name),
+      get firstElementChild() { return this.children[0]; },
+      get offsetWidth() { return Math.min(240, this.textContent.length * 6); },
+      offsetHeight: 20,
+      getClientRects: () => [],
+      getBoundingClientRect: () => ({ right: 298, top: 100, bottom: 112 }),
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      closest(selector) {
+        return selector === '.measure-icon[tabindex="0"]' && this.className.startsWith('measure-icon') && attrs.get('tabindex') === '0'
+          ? this : null;
+      },
+      classList: { add() {}, toggle() {}, contains: () => false }, dataset: {},
+    };
+    return node;
+  };
+  const descendants = (node) => [node, ...node.children.flatMap(descendants)];
+  const host = doc.createElement('div');
+  const runner = fakeRunner();
+  const { setTimer, clearTimer } = fakeTimers();
+  const { ctx } = fakeCtx();
+  const defs = measureDefs(setup(['Set Measure = XStreamDSO.Measure', ...slotLines(1, { ParamEngine: '"Area"', Source1: '"C1"' })]));
+  const table = createMeasureTable(host, { defs, runner, setTimer, clearTimer, context: { ...ctx, sourceName: (n) => n } });
+  table.sync();
+  const tip = descendants(host).find((n) => n.className === 'scope-measure-tip');
+  const icon = descendants(host).find((n) => n.className === 'measure-icon is-busy');
+  host.emit('pointerover', { target: icon });
+  assert.equal(tip.textContent, 'Computing…');
+  const busyLeft = parseInt(tip.style.left, 10);
+  const measured = { ...seg(0, { area: null }), measurements: { values: { area: null }, finite: 1, flags: [] } };
+  runner.resolve('m1', { segments: [measured] });
+  await tick();
+  assert.equal(tip.textContent, 'Not enough samples in range');
+  assert.ok(parseInt(tip.style.left, 10) < busyLeft);
+  doc.defaultView.emit('keydown', { key: 'Escape' });
+  assert.equal(tip.hidden, true);
+  host.emit('pointerover', { target: icon });
+  doc.defaultView.emit('scroll', {});
+  assert.equal(tip.hidden, true);
+  table.dispose();
+  assert.equal(host.handlers.size, 0);
+  assert.equal(doc.defaultView.handlers.size, 0);
 });

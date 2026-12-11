@@ -7,6 +7,7 @@
 
 import { formatSI, formatStep } from './descriptors.js';
 import { BUDGET_KEY } from './compute-jobs.js';
+import { CompensatedSum, relativeTo } from './measure.js';
 import { blockPlan, readBlocks, codesToValues } from './range-decode.js';
 import { segmentTable } from './segments.js';
 import { combineUnits } from './functions.js';
@@ -36,6 +37,7 @@ export const I18N = {
     'compute.status.read-failed': 'Could not read {name}',
     'compute.status.no-range': 'No range to measure',
     'compute.status.no-data': 'No samples in range',
+    'compute.status.insufficient-data': 'Not enough samples in range',
     'compute.status.partial-data': 'Some samples are not valid',
     'compute.status.clipped': 'Includes clipped samples',
     'compute.status.numeric-overflow': 'Result out of range',
@@ -64,6 +66,7 @@ export const I18N = {
     'compute.status.read-failed': '{name} 읽기 실패',
     'compute.status.no-range': '측정할 범위 없음',
     'compute.status.no-data': '범위 안에 샘플 없음',
+    'compute.status.insufficient-data': '범위 안 샘플이 부족함',
     'compute.status.partial-data': '일부 샘플이 유효하지 않음',
     'compute.status.clipped': '클리핑된 샘플 포함',
     'compute.status.numeric-overflow': '결과가 표현 범위를 넘음',
@@ -92,6 +95,7 @@ function translator(t) {
 const SCALAR = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'area', 'numPoints', 'first', 'last', 'xMax', 'xMin']);
 /** In the source's vertical unit: shown at the readout resolution of its V/div. */
 const VERTICAL = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'first', 'last']);
+const TWO_SOURCE = new Set(['skew', 'phase', 'dtimeAtLevel', 'setup', 'hold']);
 // Header text: the HDO manual's screen abbreviation where it gives one (pp. 51-52), else the MAUI
 // remote mnemonic in lower case (pp. 7-60 to 7-63). Screen texts: not translated.
 const MNEMONIC = Object.freeze({
@@ -117,8 +121,8 @@ const ICONS = Object.freeze({
 });
 
 /** Status codes the model knows; any other maps to 'failed'. */
-const CODES = new Set(['ok', 'computing', 'waiting', 'missing-source', 'read-failed', 'no-range', 'no-data', 'partial-data',
-  'clipped', 'numeric-overflow', 'unit', 'memory', 'failed', 'last-segment-empty', 'not-computed']);
+const CODES = new Set(['ok', 'computing', 'waiting', 'missing-source', 'read-failed', 'no-range', 'no-data',
+  'insufficient-data', 'partial-data', 'clipped', 'numeric-overflow', 'unit', 'memory', 'failed', 'last-segment-empty', 'not-computed']);
 
 // ---------------------------------------------------------------------------------------------
 // Columns
@@ -136,12 +140,13 @@ function column(slot, s) {
   // Off (MAUI pp. 2-17, 4-22), cleared (Null, None), or no slot of this index.
   const off = !s || s.empty === true || /^none$/i.test(engine) || s.view === false || !engine;
   const kind = off ? 'empty' : SCALAR.has(s.param) ? 'scalar' : 'other';
+  const source = rawText(s, 'source1');
   return {
     slot, kind, param: off ? null : s.param ?? null, engine: engine || null,
     mnemonic: off ? null : Object.hasOwn(MNEMONIC, s.param ?? '') ? MNEMONIC[s.param] : engine.toLowerCase(),
     guess: kind === 'scalar' && s.engineConfidence === 'guess',
-    source: rawText(s, 'source1'),
-    sources: Array.isArray(s?.sources) ? s.sources.filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()) : [],
+    source,
+    sources: [source, rawText(s, 'source2')].filter(Boolean),
     gate: [rawNumber(s, 'gatestart'), rawNumber(s, 'gatestop')],
   };
 }
@@ -173,7 +178,7 @@ export function initialShown(defs, columns) {
 /** "P1:mean(Ia)", "P5:skew(Ia,C2)", "P9:- - -". display(written) gives a written source's shown name. */
 export function headText(col, display = (w) => w) {
   if (col.kind === 'empty') return `${col.slot}:- - -`;
-  const sources = col.kind === 'scalar' ? (col.source ? [col.source] : []) : col.sources;
+  const sources = TWO_SOURCE.has(col.param) ? col.sources : col.source ? [col.source] : [];
   return sources.length ? `${col.slot}:${col.mnemonic}(${sources.map(display).join(',')})` : `${col.slot}:${col.mnemonic}`;
 }
 
@@ -230,9 +235,11 @@ export function columnInput(col, ctx) {
  */
 export function measureSource(h, window, read) {
   if (!h) return null;
+  // An empty TRC need not declare a sample interval or a usable segment grid.
+  if (h.count === 0) return { count: 0, dt: 1, t0: 0, hUnit: h.hUnit, vUnit: h.vUnit, segments: [], read };
   const table = segmentTable(h), desc = h.header ?? {}, n = table.P, segments = [];
   const v0 = Math.min(n, Math.max(0, desc.FIRST_VALID_PNT ?? 0)); // per segment, as blockPlan
-  const v1 = Math.min(n, (desc.LAST_VALID_PNT ?? n - 1) + 1);
+  const v1 = Math.max(v0, Math.min(n, (desc.LAST_VALID_PNT ?? n - 1) + 1));
   for (let s = 0; s < table.S; s++) {
     const t0 = table.starts[s], base = s * n; // t0: time of stored index `base`
     const lo = Math.min(v1, Math.max(v0, window ? Math.ceil((window.tStart - t0) / h.dt - EDGE) : 0));
@@ -262,7 +269,8 @@ function paramStatus(m, param) {
   const v = m.values?.[param];
   const flags = Array.isArray(m.flags) ? m.flags : [];
   if (Number.isFinite(v)) return flags.includes('partial-data') ? 'partial-data' : flags.includes('clipped') ? 'clipped' : 'ok';
-  return flags.includes('numeric-overflow') ? 'numeric-overflow' : 'no-data';
+  if (m.overflow?.includes(param) ?? flags.includes('numeric-overflow')) return 'numeric-overflow';
+  return m.finite > 0 ? 'insufficient-data' : 'no-data';
 }
 
 /**
@@ -273,24 +281,44 @@ export function summarize(result, param, segmentCount = 1) {
   const segs = result?.segments ?? [];
   const last = segs.at(-1);
   const lastIn = last?.segment === segmentCount - 1;
-  const value = lastIn ? last.measurements.values[param] ?? null : null;
-  let n = 0, mean = 0, m2 = 0, min = Infinity, max = -Infinity; // Welford
+  const lastValue = lastIn ? last.measurements.values[param] : null;
+  const value = Number.isFinite(lastValue) ? lastValue : null;
+  const sum = new CompensatedSum();
+  let n = 0, scale = 0, reference = 0, mean = 0, m2 = 0, min = Infinity, max = -Infinity;
+  let warning = 'ok';
   for (const s of segs) {
-    const v = s.measurements.values[param];
+    const m = s.measurements, v = m.values[param];
+    if (warning === 'ok') {
+      const code = paramStatus(m, param);
+      if (code !== 'no-data' && code !== 'insufficient-data') warning = code;
+      else if (m.flags?.includes('partial-data')) warning = 'partial-data';
+      else if (m.flags?.includes('clipped')) warning = 'clipped';
+    }
     if (!Number.isFinite(v)) continue;
+    // Center and scale Welford's moments to preserve small and large deviations.
+    if (n === 0) reference = v;
+    const magnitude = Math.abs(v);
+    if (magnitude > scale) {
+      const ratio = scale / magnitude;
+      sum.scale(ratio);
+      mean *= ratio;
+      m2 *= ratio * ratio;
+      scale = magnitude;
+    }
+    sum.add(scale ? v / scale : 0);
+    const x = scale ? relativeTo(v, reference, scale) : 0;
     n++;
-    const d = v - mean;
+    const d = x - mean;
     mean += d / n;
-    m2 += d * (v - mean);
+    m2 += d * (x - mean);
     if (v < min) min = v;
     if (v > max) max = v;
   }
   const lastStatus = lastIn ? paramStatus(last.measurements, param) : null;
   const status = !segs.length ? 'no-data' : !lastIn ? 'last-segment-empty'
-    : lastStatus !== 'ok' ? lastStatus
-    : segs.map((s) => paramStatus(s.measurements, param)).find((c) => c !== 'ok' && c !== 'no-data') ?? 'ok';
-  return { value, mean: n ? mean : null, min: n ? min : null, max: n ? max : null,
-    sdev: n > 1 ? Math.sqrt(m2 / n) : null, count: n, status };
+    : lastStatus !== 'ok' ? lastStatus : warning;
+  return { value, mean: n ? Math.max(-1, Math.min(1, sum.value() / n)) * scale : null, min: n ? min : null, max: n ? max : null,
+    sdev: n > 1 ? Math.min(1, Math.sqrt(Math.max(0, m2 / n))) * scale : null, count: n, status };
 }
 
 /** summarize, kept per result and parameter (the model asks every frame). */
@@ -325,12 +353,14 @@ export function paramUnit(param, vUnit = '', hUnit) {
   return vUnit;
 }
 
-/** (v) => text of a column's numbers: vertical values at the V/div resolution, others to 4 digits. */
+/** (v) => text of a column's numbers: vertical and area at display resolution, others to 4 digits. */
 export function formatter(param, input, perDiv) {
   if (param === 'numPoints') return (v) => (Number.isInteger(v) ? String(v) : formatSI(v, '', { digits: 4 }));
-  const p = VERTICAL.has(param) ? stepPower(perDiv) : null;
-  if (p !== null) return (v) => formatStep(v, input.vUnit ?? '', p);
   const unit = paramUnit(param, input.vUnit ?? '', input.unit) ?? '';
+  const window = input.spec?.window;
+  const hPerDiv = window ? (window.tEnd - window.tStart) / 10 : NaN;
+  const p = VERTICAL.has(param) ? stepPower(perDiv) : param === 'area' ? stepPower(perDiv * hPerDiv) : null;
+  if (p !== null) return (v) => formatStep(v, unit, p);
   return (v) => formatSI(v, unit, { digits: 4 });
 }
 
@@ -362,6 +392,7 @@ export function createMeasureJobs({ runner, generation = 0, delay = 180, setTime
     if (error?.name === 'AbortError') return; // started again while still wanted
     Object.assign(e, { done: true, result, error });
     for (const [slot, key] of want) if (entries.get(key) === e) shown.set(slot, key);
+    prune();
     onChange();
   }
   function flush() { timer = null; for (const e of entries.values()) if (!e.done && !e.id) start(e); }
@@ -376,6 +407,7 @@ export function createMeasureJobs({ runner, generation = 0, delay = 180, setTime
   }
   return {
     sync(columns, { continuous = false } = {}) {
+      const previous = want;
       want = new Map(columns.filter((c) => c.key).map((c) => [c.slot, c.key]));
       for (const c of columns) {
         if (!c.key) shown.delete(c.slot);
@@ -389,6 +421,11 @@ export function createMeasureJobs({ runner, generation = 0, delay = 180, setTime
         if (timer !== null) clearTimer(timer);
         timer = setTimer(flush, delay);
       } else if (timer === null) flush();
+      else for (const [slot, key] of want) {
+        // A discrete change starts immediately, even while another column is debounced.
+        const e = entries.get(key);
+        if (key !== previous.get(slot) && !e.done && !e.id) start(e);
+      }
     },
     view(slot) {
       const e = entries.get(want.get(slot));
@@ -433,7 +470,7 @@ function statusOf(code, vars, tx) {
 }
 
 /**
- * The table's texts for one frame: {label, about, note, stats, columns: [{slot, head,
+ * The table's texts for one frame: {label, about, statusNote, stats, columns: [{slot, head,
  * empty, stale, cells: {value, mean, min, max, sdev, num} | null, status: {code, icon, text} | null}]}.
  */
 export function buildMeasureModel({ columns, inputs = [], views = [], defs = null, profile = 'hdo', t, display = (w) => w,
@@ -470,7 +507,7 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   const guessed = shownCols.filter((c) => c.guess).map((c) => c.slot);
   if (guessed.length) notes.push(tx('measure.guess', { slots: guessed.join(', ') }));
   if (total > MAX_COLUMNS) notes.push(tx('measure.capped', { shown: columns.length, total }));
-  return { label: tx('measure.table'), about: tx('measure.about'), note: notes.join(' '), stats, columns: out };
+  return { label: tx('measure.table'), about: tx('measure.about'), statusNote: notes.join(' '), stats, columns: out };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -490,6 +527,7 @@ function setAttr(el, name, value) {
  */
 export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, context, onLayout = () => {}, setTimer, clearTimer } = {}) {
   const doc = host.ownerDocument;
+  const win = doc.defaultView;
   const { columns, total } = tableColumns(defs);
   const available = columns.length > 0;
   const summaryOf = summaryCache();
@@ -512,7 +550,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   const about = make('p', 'visually-hidden');
   about.id = 'scope-measure-about';
   const table = make('table', 'measure-table');
-  table.setAttribute('aria-describedby', 'scope-measure-about scope-measure-note');
+  table.setAttribute('aria-describedby', 'scope-measure-about');
   const caption = make('caption', 'visually-hidden');
   const colgroup = make('colgroup');
   colgroup.append(make('col', 'measure-label-col'));
@@ -537,6 +575,8 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     rows[r] = tr;
     tbody.append(tr);
   }
+  const statusLabel = rows.status.firstElementChild;
+  statusLabel.classList.add('measure-status-label');
   // One icon per non-empty column, updated in place (a focused icon keeps its node).
   const icons = columns.map((c, i) => {
     if (c.kind === 'empty') return null;
@@ -546,8 +586,8 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     return icon;
   });
   table.append(caption, colgroup, thead, tbody);
-  const note = make('p', 'scope-measure-note muted');
-  note.id = 'scope-measure-note';
+  const note = make('span');
+  note.id = 'scope-measure-status-note';
   note.hidden = true;
   const tip = make('div', 'scope-measure-tip');
   tip.setAttribute('aria-hidden', 'true');
@@ -581,12 +621,14 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     }
   }
 
-  // The scope's message bar: an icon's explanation on hover or focus (WS p. 61).
-  function showTip(icon) {
-    tipFor = icon;
-    tip.textContent = icon.getAttribute('aria-label') ?? '';
+  // The scope's message bar: explanations on hover or focus (WS p. 61).
+  const tipText = (target) => target === statusLabel ? note.textContent : target.getAttribute('aria-label') ?? '';
+  function showTip(target) {
+    tipFor = target;
+    tip.textContent = tipText(target);
     tip.hidden = false;
-    const r = icon.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = '4px'; // Measure the full tip before anchoring it near the right edge.
+    const r = target.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
     const vw = doc.documentElement.clientWidth, vh = doc.documentElement.clientHeight;
     const x = Math.max(4, Math.min(r.right - w, vw - w - 4));
     let y = r.top - 4 - h;
@@ -598,16 +640,20 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     tipFor = null;
     tip.hidden = true;
   }
-  const iconOf = (target) => (typeof target?.closest === 'function' ? target.closest('.measure-icon[tabindex]') : null);
+  const iconOf = (target) => target?.closest?.('.measure-icon[tabindex="0"]') ?? null;
+  const targetOf = (target) => (target === statusLabel && statusLabel.tabIndex === 0 ? statusLabel : iconOf(target));
+  const escapeTip = (e) => { if (e.key === 'Escape' && tipFor) hideTip(); };
   const listeners = {
-    pointerover: (e) => { const icon = iconOf(e.target); if (icon && icon !== tipFor) showTip(icon); },
-    pointerout: (e) => { if (tipFor && iconOf(e.target) === tipFor && !tipFor.contains(e.relatedTarget)) hideTip(); },
-    focusin: (e) => { const icon = iconOf(e.target); if (icon) showTip(icon); else hideTip(); },
+    pointerover: (e) => { const target = targetOf(e.target); if (target && target !== tipFor) showTip(target); },
+    pointerout: (e) => { if (tipFor && targetOf(e.target) === tipFor && !tipFor.contains(e.relatedTarget)) hideTip(); },
+    focusin: (e) => { const target = targetOf(e.target); if (target) showTip(target); else hideTip(); },
     focusout: () => hideTip(),
     keydown: (e) => { if (e.key === 'Escape' && tipFor) { e.preventDefault(); hideTip(); } },
-    scroll: () => hideTip(),
   };
   for (const [type, fn] of Object.entries(listeners)) host.addEventListener(type, fn);
+  win?.addEventListener('scroll', hideTip, { capture: true, passive: true });
+  win?.addEventListener('resize', hideTip);
+  win?.addEventListener('keydown', escapeTip);
 
   function setIcon(icon, status) {
     const cls = `measure-icon is-${status.icon}`;
@@ -616,19 +662,16 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       icon.innerHTML = ICONS[status.icon];
     }
     setAttr(icon, 'aria-label', status.text);
-    setAttr(icon, 'tabindex', status.icon === 'ok' ? null : '0');
-    if (tipFor === icon) {
-      if (status.icon === 'ok') hideTip();
-      else setText(tip, status.text);
-    }
+    setAttr(icon, 'tabindex', status.icon === 'ok' ? '-1' : '0');
   }
 
   function update(model) {
     setAttr(host, 'aria-label', model.label);
     setText(caption, model.label);
     setText(about, model.about);
-    setText(note, model.note);
-    note.hidden = !model.note;
+    setText(note, model.statusNote);
+    setAttr(statusLabel, 'tabindex', model.statusNote ? '0' : doc.activeElement === statusLabel ? '-1' : null);
+    setAttr(statusLabel, 'aria-describedby', model.statusNote ? note.id : null);
     const shownRows = model.stats ? ['value', ...STAT_ROWS] : ['value'];
     measure(model.columns.flatMap((m) => (m.cells ? shownRows.map((r) => m.cells[r]) : [])));
     for (const r of STAT_ROWS) rows[r].hidden = !model.stats;
@@ -642,6 +685,10 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       }
       if (icons[i] && m.status) setIcon(icons[i], m.status);
     });
+    if (tipFor) {
+      if (!targetOf(tipFor)) hideTip();
+      else if (tip.textContent !== tipText(tipFor)) showTip(tipFor);
+    }
   }
 
   function paint() {
@@ -677,6 +724,9 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       disposed = true;
       jobs.dispose();
       for (const [type, fn] of Object.entries(listeners)) host.removeEventListener(type, fn);
+      win?.removeEventListener('scroll', hideTip, true);
+      win?.removeEventListener('resize', hideTip);
+      win?.removeEventListener('keydown', escapeTip);
       hideTip();
     },
   };

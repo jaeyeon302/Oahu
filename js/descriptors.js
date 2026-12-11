@@ -129,6 +129,7 @@ function engineering(a, digits) {
 }
 
 const intDigits = (m) => (m >= 99.9999999 ? 3 : m >= 9.9999999 ? 2 : 1);
+const unprefixed = (unit) => /^(?:dB|%)/i.test(unit);
 
 /**
  * A value with an SI prefix, like MAUI: formatSI(0.0025, 'V') -> "2.50 mV" (number and unit
@@ -143,10 +144,13 @@ const intDigits = (m) => (m >= 99.9999999 ? 3 : m >= 9.9999999 ? 2 : 1);
 export function formatSI(value, unit = '', { digits = 3, trim = false } = {}) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return MISSING;
   if (value === 0) return withUnit('0', '', unit);
-  const { m, prefix } = engineering(Math.abs(value), digits);
-  let text = m.toFixed(Math.max(0, digits - intDigits(m)));
-  if (trim && text.includes('.')) text = text.replace(/\.?0+$/, '');
-  return withUnit((value < 0 ? '-' : '') + text, prefix, unit);
+  const a = Math.abs(value);
+  const { m, prefix } = unprefixed(unit) ? { m: 0, prefix: '' } : engineering(a, digits);
+  // Keep significant digits below the smallest prefix or when engineering rounding overflows.
+  const usePrefix = Number.isFinite(m) && m >= 1;
+  let text = usePrefix ? m.toFixed(Math.max(0, digits - intDigits(m))) : a.toPrecision(digits);
+  if (trim) text = text.replace(/(\.\d*?)0+(?=e|$)/, '$1').replace(/\.(?=e|$)/, '');
+  return withUnit((value < 0 ? '-' : '') + text, usePrefix ? prefix : '', unit);
 }
 
 /**
@@ -157,12 +161,15 @@ export function formatSI(value, unit = '', { digits = 3, trim = false } = {}) {
  */
 export function formatStep(value, unit, p) {
   if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(p)) return MISSING;
-  const n = Math.round(Math.abs(value) * 10 ** -p); // whole steps: no float artefacts in the text
+  const n = value === 0 ? 0 : Math.round(Math.abs(value) * 10 ** -p);
   const digits = String(n).length;
-  if (digits > 7) return formatSI(value, unit, { digits: 4 }); // far off the screen scale
-  const e = Math.min(4, Math.max(-5, n === 0 ? Math.ceil(p / 3) : Math.floor((digits - 1 + p) / 3)));
+  const usePrefix = !unprefixed(unit);
+  if (!Number.isSafeInteger(n) || (usePrefix && digits > 7)) return formatSI(value, unit, { digits: 4 }); // far off the screen scale
+  const e = usePrefix ? Math.min(4, Math.max(-5, n === 0 ? Math.ceil(p / 3) : Math.floor((digits - 1 + p) / 3))) : 0;
   const decimals = Math.max(0, 3 * e - p);
-  const s = String(n * 10 ** Math.max(0, p - 3 * e)).padStart(decimals + 1, '0');
+  const mantissa = n === 0 ? 0 : n * 10 ** Math.max(0, p - 3 * e);
+  if (!Number.isFinite(mantissa)) return formatSI(value, unit, { digits: 4 });
+  const s = String(mantissa).padStart(decimals + 1, '0');
   const text = decimals ? `${s.slice(0, -decimals)}.${s.slice(-decimals)}` : s;
   return withUnit((value < 0 && n > 0 ? '-' : '') + text, PREFIXES[e + PREFIX_ZERO], unit);
 }
@@ -175,7 +182,9 @@ function withUnit(number, prefix, unit) {
 function formatOffset(value, unit) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return MISSING;
   if (value === 0) return withUnit('0', '', unit);
-  return formatSI(value, unit, { digits: engineering(Math.abs(value), 3).m >= 99.9999999 ? 3 : 2 });
+  const magnitude = Math.abs(value);
+  const m = unprefixed(unit) ? magnitude : engineering(magnitude, 3).m;
+  return formatSI(value, unit, { digits: m >= 99.9999999 ? 3 : 2 });
 }
 
 /** Horizontal delay: "-30.0 ms"; zero is shown as "0.0" in the prefix of the time/div ("0.0 ms"). */
