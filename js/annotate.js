@@ -503,7 +503,9 @@ const STACK_GAP = 3;    // px between stacked labels (and between columns)
  * Positions of the scope labels placed by default (stacked: true): in each pane, from the top-left
  * corner downwards in list order, each below the previous one by its drawn height, in a further
  * column when the pane is full, and around whatever is in the way: labels placed by hand and the
- * pane's legend (pane.legend, wherever its corner is). Labels placed by hand keep their position.
+ * pane's legend (pane.legend, wherever its corner is); where a further column does not fit, over
+ * the legend at the pane's right edge (or in a narrow pane, in the last column), clear of the
+ * stacked labels. Labels placed by hand keep their position.
  * Returns the items with the stacked labels' `at` resolved (pane fractions).
  * @param {Object[]} items  annotations as drawn (scope labels already in the pane of their trace)
  * @param {Map<number, {rect:{x:number,y:number,w:number,h:number},
@@ -544,16 +546,23 @@ export function stackLabels(items, panes, size) {
       for (let guard = 0; guard < 64; guard++) {
         if (y > top && y + h > rect.y + rect.h) {
           // No room below: a further column, right of this one's labels (or, while it has none,
-          // right of what was in the way), when the label fits there. Else (a narrow pane: it
-          // would be drawn back over this column) this column again from the top, over the legend
-          // and the labels placed by hand but clear of the stacked ones; when it is full, below
-          // them (moved up into the pane as far as it needs).
+          // right of what was in the way), when the label fits there. Else from the top again,
+          // over the legend and the labels placed by hand but clear of the stacked ones: at the
+          // pane's right edge, where a legend's lines (left-aligned) are shortest, when that is
+          // right of this column's labels; else (a narrow pane: it would be drawn back over them)
+          // in this column. When that is full, below them (moved up into the pane as far as it
+          // needs).
           const next = column ? x + column + STACK_GAP : Math.max(x + STACK_GAP, blocker ? blocker.x + blocker.w + STACK_GAP : -Infinity);
+          const edge = rect.x + rect.w - w;
           if (next + w <= rect.x + rect.w) {
             x = next;
             column = 0;
           } else if (avoid !== stacked) {
             avoid = stacked;
+            if (edge >= x + column + STACK_GAP) {
+              x = edge;
+              column = 0;
+            }
           } else break;
           y = top;
           blocker = null;

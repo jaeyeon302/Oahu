@@ -390,7 +390,7 @@ export const SIDE_GAIN = 1.25;
  * corner of this rect): the pane, so that the legend keeps all its lines (its axes and notes;
  * the plot area leaves it out, plotArea), without `reserve` px at the top on the side opposite the
  * legend's corner when the legend is at the top, or (`high`) in a bottom corner but reaching up
- * to the top of a short pane (a 3D pane's view menu, xyzpane.js).
+ * to the top of a short pane (a 3D pane's view menu goes there, xyzpane.js).
  * @param {{x:number, y:number, w:number, h:number}} rect   the pane
  * @param {string} corner   'tl' | 'tr' | 'bl' | 'br'
  * @param {{reserve?:number, high?:boolean}} [o]
@@ -398,7 +398,7 @@ export const SIDE_GAIN = 1.25;
 export function legendRoom(rect, corner, { reserve = 0, high = false } = {}) {
   const top = high || (corner !== 'bl' && corner !== 'br');
   const cut = top ? Math.max(0, Math.min(reserve, rect.w - 1)) : 0;
-  return { x: corner === 'tl' ? rect.x : rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h };
+  return { x: corner[1] === 'l' ? rect.x : rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h };
 }
 
 /**

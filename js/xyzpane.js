@@ -16,9 +16,9 @@
 //   view menu    the same, gathered in one menu button ("View ▾"), when the toolbar's row does
 //                not fit (toolbarPlace).
 // The host is white: the 2D grid the scope draws under it never shows.
-// Nothing covers the plot: the toolbar (or the view menu) is at the top of the pane, beside the
-// legend when the legend reaches up there (at the top, or at the bottom of a short pane: the legend
-// leaves room for the menu there, menuRoom), and
+// Nothing covers the plot: the toolbar (or the view menu) is at the top of the pane, on the side
+// away from the legend when the legend reaches up there (at the top, or at the bottom of a short
+// pane: the legend leaves room for the menu there, menuRoom), and
 // the plot canvas is laid out in the pane's plot area (panes.js plotArea), below them and above a
 // legend at the bottom, or beside them in a wide, low pane. Around the plot, the host passes the
 // pointer's presses, wheel turns and double-clicks on to it. The PNG has the plot at the same
@@ -76,6 +76,14 @@ const PLOT_SIZE = (q) => Math.min(q.w / PLOT_ASPECT, q.h);
  * height is 0.76 of the box's), so there the axes stay on one line.
  */
 const LEGEND_KEEP = 0.9;
+/**
+ * Width (CSS px) under which a plot has no room for its axis titles and the read-out's lines
+ * ("t = -12.34 ms"): a legend with a line per axis that leaves the plot narrower than this gives
+ * way to the one with its axes on one line when that leaves it wider, with a 3D box at least
+ * WIDER_KEEP as large (legendFits).
+ */
+const PLOT_MIN_WIDTH = 100;
+const WIDER_KEEP = 0.5;
 const HEX = /^#[0-9a-f]{6}$/i;
 
 export const I18N = {
@@ -299,9 +307,15 @@ export function createXYZPanes(o) {
 
   const kindOf = (p) => paneKindOf(state.paneKind, p);
   const isXYZ = (p) => kindOf(p).kind === 'xyz';
-  // The toolbar's corner: top left, or top right when the legend is in that corner (at the bottom
-  // it would cover the plot's axis titles and the X/Y/Z drop slots).
-  const barCorner = (p) => (state.legendCorners?.[p] === 'tl' ? 'tr' : 'tl');
+  // The toolbar's corner (CSS px; pane p in rect r, its legend `box`): top left, or top right when
+  // the legend is on the left and reaches up into the toolbar's row (in the top-left corner, or in
+  // the bottom-left one of a short pane), so that the row has the room beside it (at the bottom it
+  // would cover the plot's axis titles and the X/Y/Z drop slots).
+  const barCorner = (p, r, box) => {
+    const corner = state.legendCorners?.[p];
+    const high = corner === 'bl' && Boolean(box) && box.y < r.y + BAR_INSET + rowHeight + BAR_INSET;
+    return corner === 'tl' || high ? 'tr' : 'tl';
+  };
   const planOf = (p) => xyzPlan(kindOf(p), (n) => o.names().includes(n));
   const traceColor = (n) => (HEX.test(state.color[n] ?? '') ? state.color[n] : TEXT);
   const colorOf = (plan) => traceColor(plan.colorOf);
@@ -483,7 +497,7 @@ export function createXYZPanes(o) {
     list.style.top = `${top}px`;
   }
 
-  /** Toolbar and menu texts (language), corner, pressed and enabled states. */
+  /** Toolbar and menu texts (language), pressed and enabled states (its corner: layout). */
   function syncBar(view) {
     const set = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
     const { bar, more } = view;
@@ -494,9 +508,6 @@ export function createXYZPanes(o) {
     set(button, 'title', o.t('xyz.toolbar'));
     if (button.firstChild.textContent !== o.t('xyz.more')) button.firstChild.textContent = o.t('xyz.more');
     set(view.canvas, 'aria-label', o.t('xyz.canvas'));
-    const corner = barCorner(view.pane);
-    set(bar, 'data-corner', corner);
-    set(more, 'data-corner', corner);
     const s = view.plot?.getState();
     const units = view.shown?.units;
     const sameUnits = Boolean(units && units.every((u) => u === units[0]));
@@ -542,22 +553,26 @@ export function createXYZPanes(o) {
     return sizes;
   }
 
-  /** Measure (plotArea) of the plot area of 3D pane p (rect r) beside legend box `box`. */
-  function plotSize(view, r, box) {
-    const at = toolbarPlace(r, box, measure(view), barCorner(view.pane));
-    return PLOT_SIZE(plotArea(r, [box, at], { measure: PLOT_SIZE }));
+  /** The plot area (panes.js plotArea) of 3D pane p (rect r) beside legend box `box`. */
+  function plotRoom(view, r, box) {
+    const at = toolbarPlace(r, box, measure(view), barCorner(view.pane, r, box));
+    return plotArea(r, [box, at], { measure: PLOT_SIZE });
   }
 
   /**
    * Whether 3D pane p (rect r) keeps legend box `box`, its axes a line each, rather than `other`,
    * the same legend with its axes on one line (scope.js): unless that leaves the plot (beside the
    * legend and the toolbar, plotArea) less than LEGEND_KEEP of the size `other` leaves it (a short
-   * pane, whose 3D box follows its height). null while the toolbar has not been measured.
+   * pane, whose 3D box follows its height), or narrower than PLOT_MIN_WIDTH px where `other`
+   * leaves it wider, its box not much smaller (a small pane). null while the toolbar has not been
+   * measured.
    */
   function legendFits(p, r, box, other) {
     const view = views.get(p);
     if (!view || !measure(view).bar.w) return null;
-    return plotSize(view, r, box) >= LEGEND_KEEP * plotSize(view, r, other);
+    const mine = plotRoom(view, r, box), theirs = plotRoom(view, r, other);
+    if (mine.w < PLOT_MIN_WIDTH && theirs.w > mine.w && PLOT_SIZE(theirs) >= WIDER_KEEP * PLOT_SIZE(mine)) return false;
+    return PLOT_SIZE(mine) >= LEGEND_KEEP * PLOT_SIZE(theirs);
   }
 
   /**
@@ -567,7 +582,9 @@ export function createXYZPanes(o) {
    */
   function layout(view, r) {
     const box = o.legendBox?.(view.pane) ?? null;
-    const at = toolbarPlace(r, box, measure(view), barCorner(view.pane));
+    const corner = barCorner(view.pane, r, box);
+    for (const el of [view.bar, view.more]) if (el.dataset.corner !== corner) el.dataset.corner = corner;
+    const at = toolbarPlace(r, box, measure(view), corner);
     if (view.bar.hidden !== at.compact) view.bar.hidden = at.compact;
     if (view.more.hidden !== !at.compact) {
       view.more.hidden = !at.compact;
@@ -841,7 +858,8 @@ export function createXYZPanes(o) {
     menuRoom: () => menuWidth + BAR_INSET + BAR_GAP,
     /**
      * Height (CSS px) of the toolbar's row at the top of a 3D pane, with its insets: a legend in a
-     * bottom corner that reaches up into it leaves the view menu its room too (scope.js).
+     * bottom corner that reaches up into it leaves the view menu its room too (scope.js), on the
+     * other side (barCorner: the top right for a legend at the bottom left).
      */
     menuBand: () => BAR_INSET + rowHeight + BAR_INSET,
     legendFits,

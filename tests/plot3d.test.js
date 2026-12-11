@@ -199,26 +199,42 @@ test('plot3d: the read-out goes into columns when its lines do not fit the view 
 
 test('plot3d: the read-out of a small view keeps every value whole and inside it', () => {
   const measure = (text) => 6 * Array.from(text).length;
-  const series = (label, value) => ({ label, make: (l) => `${l} = ${value}` });
-  const items = ['#12345', 't = -2.481 ms', series('Motor phase U', '-2.109 V'), series('Motor phase V', '438 mV')];
+  const series = (axis, label, value) => ({ label, axis, make: (l) => `${l} = ${value}` });
+  const fits = (r, width, height) => r.layout.w <= width - 2 - 2 * r.side && r.layout.h + 2 * r.pad <= height - 2;
+  const items = ['#12345', 't = -2.481 ms', series('X', 'Motor phase U', '-2.109 V'), series('Y', 'Motor phase V', '438 mV')];
   // Tall and wide: one column, whole.
   const roomy = readoutFit(items, 300, 120, measure);
-  assert.deepEqual([roomy.layout.cols, roomy.pad], [1, 5]);
+  assert.deepEqual([roomy.layout.cols, roomy.pad, roomy.side, roomy.lineHeight], [1, 5, 6, 15]);
   assert.equal(roomy.lines[2], 'Motor phase U = -2.109 V');
   // 222 x 41 (4 x 4 at 150 %): one row of four would be 426 px; with less padding two rows fit,
-  // and the names are cut so that two columns fit the 208 px inside the box.
+  // and the names are cut so that two columns fit the 208 px inside the box. Cut, both names
+  // would read "Motor p…": their axis letters instead (as in the legend).
   const small = readoutFit(items, 222, 41, measure);
   assert.equal(small.pad, 2);
   assert.equal(small.layout.rows, 2);
-  assert.ok(small.layout.w <= 222 - 14, JSON.stringify(small));
-  assert.ok(small.layout.h + 2 * small.pad <= 41 - 2);
-  assert.deepEqual(small.lines.slice(0, 2), ['#12345', 't = -2.481 ms']);
-  for (const [i, value] of [[2, '-2.109 V'], [3, '438 mV']]) {
-    assert.ok(small.lines[i].endsWith(`… = ${value}`), small.lines[i]);
-  }
-  // Narrower still: without the point's number, every value still whole.
-  const narrow = readoutFit(items, 118, 61, measure);
-  assert.ok(narrow.layout.w <= 118 - 14, JSON.stringify(narrow));
-  assert.equal(narrow.lines.length, 3);
-  assert.ok(narrow.lines[0] === 't = -2.481 ms' && narrow.lines[1].endsWith('= -2.109 V') && narrow.lines[2].endsWith('= 438 mV'), JSON.stringify(narrow.lines));
+  assert.ok(fits(small, 222, 41), JSON.stringify(small));
+  assert.deepEqual(small.lines, ['#12345', 't = -2.481 ms', 'X = -2.109 V', 'Y = 438 mV']);
+  // Names that differ in their first characters are cut with "…".
+  const other = readoutFit(['#12345', 't = -2.481 ms', series('X', 'Inverter current', '-2.109 V'), series('Y', 'DC link voltage', '438 mV')], 222, 41, measure);
+  assert.ok(fits(other, 222, 41), JSON.stringify(other));
+  assert.deepEqual(other.lines.slice(2), ['Inverte… = -2.109 V', 'DC link v… = 438 mV']);
+  // 118 x 61 with three signal axes (4 x 4 at 150 %): no two columns fit, with the point's number
+  // or without it; with the lines closer together and less padding, one column of four.
+  const three = [...items.slice(0, 2), series('X', 'Motor phase U', '297 mV'), series('Y', 'Motor phase V', '1.782 V'), series('Z', 'C3', '841 mV')];
+  const narrow = readoutFit(three, 118, 61, measure);
+  assert.ok(fits(narrow, 118, 61), JSON.stringify(narrow));
+  assert.deepEqual(narrow.lines, ['t = -2.481 ms', 'X = 297 mV', 'Y = 1.782 V', 'C3 = 841 mV']);
+  assert.deepEqual([narrow.layout.cols, narrow.lineHeight, narrow.pad, narrow.side], [1, 12, 1, 3]);
+  // 78 x 61 (4 x 4 on an 800 x 600 screen), its time line 65 px: 1 px too wide for the usual padding.
+  const tight = readoutFit(items, 78, 61, (text) => 5 * Array.from(text).length);
+  assert.ok(fits(tight, 78, 61), JSON.stringify(tight));
+  assert.deepEqual(tight.lines, ['t = -2.481 ms', 'X = -2.109 V', 'Y = 438 mV']);
+  // 128 x 41: three lines fit only with the lines closer together.
+  const low = readoutFit(items, 128, 41, (text) => 5 * Array.from(text).length);
+  assert.ok(fits(low, 128, 41), JSON.stringify(low));
+  assert.deepEqual([low.layout.rows, low.layout.cols], [3, 1]);
+  // No room for its widest line at all: the least too wide layout (drawn squeezed).
+  const none = readoutFit(items, 40, 41, measure);
+  assert.ok(none.layout.w > 40 - 2 - 2 * none.side);
+  assert.equal(none.lines.length, 3);
 });

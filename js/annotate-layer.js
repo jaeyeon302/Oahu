@@ -1120,7 +1120,7 @@ export function createAnnotationLayer(container, {
             const pending = draft;
             draft = null;
             if (text.trim()) {
-              selectedId = annotations.add(fitText({ ...pending, box: { ...pending.box, text } }));
+              selectedId = annotations.add(fitText({ ...pending, box: { ...pending.box, text } }, { fresh: true }));
             }
             return;
           }
@@ -1172,12 +1172,14 @@ export function createAnnotationLayer(container, {
    * A text box moved up and left as far as it needs to fit in its pane (moveItem: not past the
    * pane's top or left edge): the pane clips it, on screen and in the PNG, so a text typed near the
    * bottom or right edge would lose its last lines or characters. Left as far as its lines need
-   * when the pane is wide enough for them; one wider than its pane stays where it is and wraps at
-   * the pane's right edge (showText), moving left only as far as its longest word needs (so an
-   * edit or a new colour does not move a text that wraps to fit). Its wrapped height is what has
-   * to fit below. The item itself when it fits.
+   * when the pane is wide enough for them. One wider than its pane wraps at the pane's right edge
+   * (showText): a new one (`fresh`, just typed) moves to the pane's left edge, so that it wraps at
+   * the pane's width rather than into a narrow column where it was typed; another stays where it
+   * is, moving left only as far as its longest word needs (so an edit or a new colour does not
+   * move a text that wraps to fit). Its wrapped height is what has to fit below. The item itself
+   * when it fits.
    */
-  function fitText(item) {
+  function fitText(item, { fresh = false } = {}) {
     const panes = paneMap();
     const shift = textShift(item, panes);
     if (!shift) return item;
@@ -1196,7 +1198,7 @@ export function createAnnotationLayer(container, {
     const box = { ...deserialize(item.box), fontFamily: family };
     const { x, y, w, h } = pane.rect;
     const whole = measureTextBox(measure, box).width;
-    const need = whole <= w ? whole : measureTextBox(measure, { ...box, maxWidth: 1 }).width; // its longest word
+    const need = whole <= w ? whole : fresh ? w : measureTextBox(measure, { ...box, maxWidth: 1 }).width; // its longest word
     const dx = Math.max(x - at.x, Math.min(0, x + w - (at.x + need)));
     const size = measureTextBox(measure, { ...box, maxWidth: Math.max(1, x + w - (at.x + dx)) });
     // Room for stacked formulas, which typeset taller than their raw text.

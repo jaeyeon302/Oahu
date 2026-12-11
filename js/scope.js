@@ -2101,10 +2101,10 @@ export function createScopeView(container, o) {
   let drag = null; // {kind: 'pan', id, x, w, view, own} | {kind: 'zoom', id, pane, start, area}
   let zoomShown = null; // the zoom area drawn ({pane, fx0, fx1, fy0, fy1, ...}): dragged or in its dialog
   // A middle press must not start the browser's autoscroll (Windows) or paste (Linux), on a 3D
-  // view's canvas either (its middle drag dollies the camera), nor around it in its pane (the host,
-  // which passes the press on to the canvas: xyzpane.js).
+  // view's canvas either (its middle drag dollies the camera), nor around it in its pane (the host
+  // and the gaps of its toolbar or view menu, which pass the press on to the canvas: xyzpane.js).
   const stageMiddlePress = (e) => e.button === 1 &&
-    (onPanes(e) || ['scope-3d-plot', 'scope-3d'].some((c) => e.target.classList?.contains(c)));
+    (onPanes(e) || ['scope-3d-plot', 'scope-3d', 'scope-3d-bar', 'scope-3d-more'].some((c) => e.target.classList?.contains(c)));
   stage.addEventListener('mousedown', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
   stage.addEventListener('auxclick', (e) => { if (stageMiddlePress(e)) e.preventDefault(); });
   // (The drag's moves and release come to the overlay, which captures the pointer.)

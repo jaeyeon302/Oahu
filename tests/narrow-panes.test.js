@@ -129,12 +129,33 @@ test('narrow: stacked labels as wide as a short pane stay in it and clear of eac
   });
   const size = (item) => ({ bounds: { w: sizes[item.trace][0], h: sizes[item.trace][1] } });
   // A legend across the pane: no room below it, and a further column would be past the right edge
-  // (drawn back over the first one): the first column again from the top, over the legend.
+  // (drawn back over the first one): from the top again, over the legend, at the right edge for
+  // the first label, then in its column.
   const panes = new Map([[0, { rect, legend: { x: 10, y: 4, w: 226, h: 86 } }]]);
   const out = stackLabels(['C1', 'C2', 'C3'].map(label), panes, size);
   const boxes = out.map((item) => [item.at.x * rect.w, item.at.y * rect.h, ...sizes[item.trace]]);
-  assert.deepEqual(boxes.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 100) / 100]), [[4.8, 4.16], [4.8, 42.16], [4.8, 67.16]]);
+  assert.deepEqual(boxes.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 100) / 100]), [[18, 4.16], [18, 42.16], [18, 67.16]]);
   for (const [x, y, w, h] of boxes) assert.ok(x + w <= rect.w && y + h <= rect.h, 'inside the pane');
+});
+
+test('narrow: short labels with no room below a legend across the pane go to its right edge', () => {
+  // A 4 x 4 pane (1366 x 768): the legend's lines cut with "…" span the pane, and it is too short
+  // for anything below them. The labels go over the legend at the right edge (its first line,
+  // the time/div, is short), not at its top-left corner, where every line of it starts.
+  const rect = { x: 8, y: 8, w: 319, h: 104.25 };
+  const sizes = { C1: [19, 22], C3: [32, 22] };
+  const label = (trace) => ({
+    id: `scope-label-${trace}`, kind: 'scopelabel', pane: 0, trace, t: 0, text: trace,
+    at: { space: 'pane', pane: 0, x: 0.02, y: 0.04 }, stacked: true,
+  });
+  const size = (item) => ({ bounds: { w: sizes[item.trace][0], h: sizes[item.trace][1] } });
+  const panes = new Map([[0, { rect, legend: { x: 12, y: 12, w: 311, h: 86 } }]]);
+  const out = stackLabels(['C1', 'C3'].map(label), panes, size);
+  const boxes = out.map((item) => [rect.x + item.at.x * rect.w, rect.y + item.at.y * rect.h, ...sizes[item.trace]]);
+  // Drawn inside the pane (describeIn keeps a label in it): flush with its right edge, one below
+  // the other.
+  const drawn = boxes.map(([x, y, w, h]) => [Math.min(x, rect.x + rect.w - w), y, w, h]);
+  assert.deepEqual(drawn.map(([x, y]) => [Math.round(x), Math.round(y)]), [[308, 12], [295, 37]]);
 });
 
 test('narrow: a 3D axis title slides along its axis to a free spot in a small view', () => {
