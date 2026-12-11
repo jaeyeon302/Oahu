@@ -19,7 +19,7 @@
 //   never evicts view tiles or fires onUpdate. A caller reading in order passes `hold`, a Map of
 //   its own (one per export or pass) that keeps the last two tiles it used; without one, the tile
 //   computed last is kept only in room the view leaves free.
-import { createBudget } from './compute-jobs.js';
+import { BUDGET_KEY, createBudget } from './compute-jobs.js';
 import { HELD_TILES, prepareFcRange } from './fc-range.js';
 import { LOD_FACTOR, pairCount, PyramidBuilder } from './lod.js';
 import { checkAborted, createAbort } from './range-decode.js';
@@ -268,7 +268,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
           active();
         } catch (error) {
           active();
-          if (error?.name !== 'AbortError') {
+          if (error?.name !== 'AbortError' && error?.key !== BUDGET_KEY) {
             failed.set(index, error);
             if (!reported) {
               reported = true;
@@ -322,8 +322,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
   // a tile computed for a read without one is kept only where the budget has room.
   async function readTile(index, signal, hold) {
     const kept = hold?.get(info)?.find((item) => item.index === index);
-    if (kept) return kept.tile;
-    const tile = inMemory(index) ?? await share(reading, index, signal, async (aborted, active) => {
+    const tile = kept?.tile ?? inMemory(index) ?? await share(reading, index, signal, async (aborted, active) => {
       const ready = inMemory(index); // computed while this read waited
       if (ready) return ready;
       const computed = checked(index, await computeTile(index, aborted));
@@ -488,7 +487,7 @@ function takeBack(caches, bytes) {
  * Build an Fc from TraceData. Returns {trace, channels, format, plan, computeTile, dispose}
  * or {code: 'fc.memory', need, available}. A shared createBudget pool is held until dispose;
  * the tile caches of the Fcs of one pool give tiles back to later Fcs (takeBack).
- * Work buffers for the first pass use the separate compute budget.
+ * Work buffers for the first pass and recomputations use the separate compute budget.
  */
 export async function createFcTrace(definition, sources, {
   budget = DEFAULT_BUDGET, used = 0, workBudget = defaultWorkBudget, cacheBudget,
@@ -503,18 +502,23 @@ export async function createFcTrace(definition, sources, {
   const plan = planFcMemory(meta, { budget: shared ? budget.available : budget, used, ArrayType,
     tileSize, cacheBudget, checkpointBytes, residentOnly, channels: fields.length, reclaimable });
   if (plan.code) return plan;
-  if (shared) takeBack(caches, plan.bytes + used - budget.available);
-  let token = shared ? budget.reserve(plan.bytes) : null;
+  let token = null;
   let reserved = plan.bytes;
   let member = null; // this Fc's tile cache in `caches`
   let checkpoints, work;
   const { signal } = rangeOptions;
   let disposed = false;
+  const tileWorkBytes = range.workBytes + Math.min(tileSize, meta.count) * ArrayType.BYTES_PER_ELEMENT * fields.length;
   const computeTile = residentOnly ? null : async (index, signal) => {
     if (disposed) throw new Error('Computed trace has been disposed');
-    const output = await range.computeTile(index, checkpoints, signal);
-    if (disposed) throw new Error('Computed trace has been disposed');
-    return output;
+    const reservation = workBudget.reserve(tileWorkBytes);
+    try {
+      const output = await range.computeTile(index, checkpoints, signal);
+      if (disposed) throw new Error('Computed trace has been disposed');
+      return output;
+    } finally {
+      workBudget.release(reservation);
+    }
   };
   const release = () => {
     caches?.delete(member);
@@ -523,6 +527,10 @@ export async function createFcTrace(definition, sources, {
   try {
     checkAborted(signal);
     work = workBudget.reserve(range.workBytes);
+    if (shared) {
+      takeBack(caches, plan.bytes + used - budget.available);
+      token = budget.reserve(plan.bytes);
+    }
     checkpoints = new Float64Array(checkpointBytes / Float64Array.BYTES_PER_ELEMENT);
     checkGrid(meta, ArrayType);
     // The channels share one tile cache: each tile is computed once for all of them.
@@ -556,6 +564,14 @@ export async function createFcTrace(definition, sources, {
     }
     checkAborted(signal);
     const channels = Object.fromEntries(fields.map((key, i) => [key, builders[i].finish()]));
+    if (tiles) {
+      for (const trace of Object.values(channels)) {
+        trace.reserveRawRead = () => {
+          const token = workBudget.reserve(tiles.info.bytes);
+          return () => workBudget.release(token);
+        };
+      }
+    }
     return { trace: channels[fields[0]], channels, format, plan, computeTile,
       dispose() {
         if (disposed) return;

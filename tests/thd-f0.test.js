@@ -325,6 +325,34 @@ test('THD f0 guards Nyquist and refines high in-band frequencies', () => {
   errorBins(result, high, N, 1e-5);
 });
 
+test('THD f0 keeps an exact upper guard bin in band and a huge finite dt usable', () => {
+  const n = 64;
+  const upper = (n / 2 - 4) / n;
+  const result = detectF0(wave(n, upper, (t) => Math.sin(t + 0.3)), 1, { blockLength: n });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.f0, upper);
+  const dt = Number.MAX_VALUE;
+  const plan = planF0(n, dt, { blockLength: n });
+  assert.ok(plan.df > 0);
+  for (const count of [n, 2 * n]) {
+    const slow = detectF0(wave(count, 8 / n), dt, { blockLength: n });
+    assert.equal(slow.status, 'ok');
+    assert.close(slow.f0 * dt, 8 / n, 1e-12);
+  }
+});
+
+test('THD f0 keeps its coarse value when isolated blocks cannot resolve phase wraps', () => {
+  const blockLength = 128;
+  const count = 101 * blockLength;
+  const f = 20.27 / blockLength;
+  const samples = wave(count, f, (t, i) => i >= blockLength && i < count - blockLength ? NaN : Math.sin(t));
+  const result = detectF0(samples, 1, { blockLength });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.stage, 'blocks');
+  assert.equal(result.f0, result.coarseF0);
+  assert.deepEqual(result.warnings, ['partial-data', 'refine-failed']);
+});
+
 test('THD f0 normalization tolerates extreme amplitude and offset scales', () => {
   const f = 0.0123;
   const results = [1e-150, 1, 1e150, 1e299].map((a) =>

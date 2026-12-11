@@ -318,15 +318,25 @@ async function* writeDatAsync(rows, settings, trace) {
   // is computed once, also when it holds many segments.
   const step = trace.rawTiles?.size ?? DAT_BLOCK;
   const hold = new Map();
-  for (const row of rows) {
-    for (let at = row.index, end = row.index + row.count; at < end;) {
-      const stop = Math.min(end, (Math.floor(at / step) + 1) * step);
-      yield* datLines(await trace.readRawRange(at, stop, { hold }), row, settings, trace, sink);
-      at = stop;
+  let previous = -1;
+  const release = rows.some((row) => row.count) ? trace.reserveRawRead?.() : null;
+  try {
+    for (const row of rows) {
+      for (let at = row.index, end = row.index + row.count; at < end;) {
+        const tile = Math.floor(at / step);
+        if (tile !== previous) hold.clear();
+        previous = tile;
+        const stop = Math.min(end, (tile + 1) * step);
+        yield* datLines(await trace.readRawRange(at, stop, { hold }), row, settings, trace, sink);
+        at = stop;
+      }
     }
+    const rest = sink.rest();
+    if (rest) yield rest;
+  } finally {
+    hold.clear();
+    release?.();
   }
-  const rest = sink.rest();
-  if (rest) yield rest;
 }
 
 const unsafeFileChars = /[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/g;

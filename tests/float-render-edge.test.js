@@ -17,6 +17,16 @@ function floatTrace(samples, chunk = samples.length || 1) {
   return b.finish();
 }
 
+test('float frames keep subnormal variation visible', () => {
+  const min = Number.MIN_VALUE;
+  const trace = floatTrace(Float64Array.of(-min, min));
+  const frame = topLevelFrame(trace);
+  assert.equal(frame.perDiv, min);
+  const clip = floatClip({ ...frame, gain: 1, offset: 0 });
+  assert.equal(clip(-min), -0.25);
+  assert.equal(clip(min), 0.25);
+});
+
 /** Uniforms and uploaded values of one dots drawing through the recording renderer. */
 function dotsDrawing(plot, calls, samples, scale, height) {
   calls.length = 0;

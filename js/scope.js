@@ -11,7 +11,7 @@ import { withinOneSegment } from './segments.js';
 import { lineStyleOf } from './line-style.js';
 import { TraceStore } from './trace-store.js';
 import {
-  initialView, paneRects, headerVerticalFrame as acquisitionFrame, autoVerticalFrame, reassignPanes, wantedPanes, choosePanes, copyFrame,
+  initialView, paneRects, headerVerticalFrame as acquisitionFrame, autoVerticalFrame, niceStep, reassignPanes, wantedPanes, choosePanes, copyFrame,
   timebaseView, zeroLevelMarkers, legendLayout, legendLineRoom, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
   LEGEND_FONT_RANGE, LEGEND_FONT_SIZE, DECIMATION_NOTE, decimationNoteOf, timePaneTraces,
 } from './layout.js';
@@ -94,10 +94,14 @@ export function topLevelFrame(d) {
     }
     if (!(mn <= mx)) return autoVerticalFrame(1, 0, 0, 0);
     const frame = autoVerticalFrame(d.gain, d.offset, mn, mx);
-    // Float64 extremes whose sum or span passes Number.MAX_VALUE: the centre from halves; every
-    // span that wide (over MAX_VALUE / 1.1) has niceStep's step 5e307.
-    if (!Number.isFinite(frame.center)) frame.center = (d.gain * mn - d.offset) / 2 + (d.gain * mx - d.offset) / 2;
+    const lo = d.gain * mn - d.offset;
+    const hi = d.gain * mx - d.offset;
+    if (!Number.isFinite(frame.center)) frame.center = lo / 2 + hi / 2;
+    const span = Math.abs(hi - lo) || Math.abs(hi);
     if (frame.perDiv === Infinity) frame.perDiv = 5e307;
+    else if (span > 0 && span < 2 ** -1020) {
+      frame.perDiv = Math.max(Number.MIN_VALUE, niceStep(Math.max(Number.MIN_VALUE, span * (1.1 / 8))));
+    }
     return frame;
   }
   let mn = 32767, mx = -32768;

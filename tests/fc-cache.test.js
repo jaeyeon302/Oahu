@@ -3,7 +3,7 @@
 // Fcs of a shared pool. Also: a ±Infinity HORIZ_OFFSET reserves no overlay. Synthetic data only.
 import { assert, test } from './harness.js';
 import { xyPairs } from '../js/align.js';
-import { createBudget } from '../js/compute-jobs.js';
+import { BUDGET_KEY, createBudget } from '../js/compute-jobs.js';
 import { datChunks } from '../js/export.js';
 import { createComputedTraceBuilder, createFcTrace, planFcMemory } from '../js/fc-trace.js';
 import { prepareFcRange } from '../js/fc-range.js';
@@ -65,6 +65,67 @@ const counter = () => ({ raw: 0, envelope: 0, paneColumns: (r) => r.w,
   drawRaw() { this.raw++; }, drawEnvelope() { this.envelope++; } });
 const rect = { x: 0, y: 0, w: 1000, h: 100 };
 const vertical = { center: 0, perDiv: 1 };
+
+test('Fc read sessions keep the two most recently used tiles', async () => {
+  const tileSize = 8;
+  const samples = Float64Array.from({ length: 64 }, (_, i) => i);
+  const calls = [];
+  const trace = tiledTrace(samples, { tileSize, tiles: 1, calls });
+  trace.rawRange(7 * tileSize, 7 * tileSize + 1);
+  await idle();
+  calls.length = 0;
+  const hold = new Map();
+  for (const i of [0, 1, 0, 2, 0]) {
+    const first = i * tileSize;
+    sameValues(await trace.readRawRange(first, first + 1, { hold }), samples.subarray(first, first + 1));
+  }
+  assert.deepEqual(calls, [0, 1, 2]);
+});
+
+test('Fc tile recomputation reserves its work and retries after budget pressure', async () => {
+  const tileSize = 8;
+  const raw = Float64Array.from({ length: 64 }, (_, i) => i + 1);
+  const C1 = source(raw);
+  const def = { name: 'Fc1', op: 'invert', sources: ['C1'], params: {} };
+  const sizing = { block: 4, tileSize };
+  const range = await prepareFcRange(def, { C1 }, sizing);
+  const workBytes = range.workBytes + tileSize * raw.BYTES_PER_ELEMENT;
+  const workBudget = createBudget(workBytes);
+  const fc = await smallestFc(def, { C1 }, { ...sizing, workBudget });
+  const occupied = workBudget.reserve(workBytes);
+  let failed;
+  try {
+    await fc.computeTile(0);
+  } catch (error) {
+    failed = error.key;
+  }
+  assert.equal(failed, BUDGET_KEY);
+  assert.equal(fc.trace.rawRange(0, 1), null);
+  await idle();
+  workBudget.release(occupied);
+  fc.trace.rawRange(0, 1);
+  await idle();
+  assert.equal(fc.trace.rawRange(0, 1, { fetch: false })[0], -1);
+  assert.equal(workBudget.available, workBytes);
+});
+
+test('DAT export reserves the tile held across text chunks and releases it on close', async () => {
+  const raw = new Float64Array(64).fill(1);
+  const C1 = source(raw);
+  const def = { name: 'Fc1', op: 'invert', sources: ['C1'], params: {} };
+  const limit = 1 << 20;
+  const workBudget = createBudget(limit);
+  const { trace } = await smallestFc(def, { C1 }, { block: 4, tileSize: 8, workBudget });
+  trace.rawRange(56, 57);
+  await idle();
+  const exporting = datChunks(trace, { linesPerChunk: 1 });
+  assert.equal((await exporting.next()).value, '0 -1\r\n');
+  assert.equal(workBudget.available, limit - trace.rawTiles.bytes);
+  assert.equal(trace.rawRange(0, 1, { fetch: false }), null);
+  assert.equal(trace.rawRange(56, 57, { fetch: false })[0], -1);
+  await exporting.return();
+  assert.equal(workBudget.available, limit);
+});
 
 test('Fc cache: chained Fcs and DAT export compute each tile once while a one-tile cache holds a view tile', async () => {
   // Many short segments per tile: each segment is a read of its own.

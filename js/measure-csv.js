@@ -169,7 +169,7 @@ export function validateMeasureSnapshot(snapshot) {
     if (!Number.isFinite(f0) || f0 <= 0) add('thd', `${path}.f0`);
     if (window !== 'hann' && window !== 'rectangular') add('thd', `${path}.window`);
     if (f0Mode !== 'manual' && f0Mode !== 'auto') add('thd', `${path}.f0Mode`);
-    if (highestHarmonic != null && (!Number.isInteger(highestHarmonic) || highestHarmonic < 0)) {
+    if (highestHarmonic != null && !isIndex(highestHarmonic)) {
       add('thd', `${path}.highestHarmonic`);
     }
     validateResult(thd.f0Estimate, `${path}.f0Estimate`);

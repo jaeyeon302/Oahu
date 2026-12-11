@@ -5,6 +5,8 @@ import {
   I18N, deletePlan, dependents, fcExportTitle, fcSummary, parseFcs, resultMeta, serializeFcs, validateFcDefinition,
 } from '../js/fc-model.js';
 import { BLOCK_SAMPLES } from '../js/range-decode.js';
+import { createRunner } from '../js/compute-jobs.js';
+import { createFcTrace } from '../js/fc-trace.js';
 
 function noise(length, seed) {
   const samples = new Float64Array(length);
@@ -182,15 +184,99 @@ test('Correlation grid defaults, caps, and diagnoses fields in order', () => {
 
 test('Correlation plans have stable block sizes and byte bounds', () => {
   for (const [length, lags, method, fftSize, blockLags, bytes] of [
-    [64, 10 ** 6, 'direct', 0, 4096, 37943],
-    [65, 10, 'direct', 0, 4096, 1186],
-    [5000, 3, 'direct', 0, 4096, 85018],
-    [65, 2 ** 20, 'fft', 8192, 8128, 467464],
-    [300000, 300001, 'fft', 1048576, 748577, 62168832],
+    [64, 10 ** 6, 'direct', 0, 4096, 71215],
+    [65, 10, 'direct', 0, 4096, 1778],
+    [5000, 3, 'direct', 0, 4096, 125034],
+    [65, 2 ** 20, 'fft', 8192, 8128, 533000],
+    [300000, 300001, 'fft', 1048576, 748577, 70557440],
   ]) {
     assert.deepEqual(correlationPlan(length, lags), { method, fftSize, blockLags, bytes });
     assert.equal(correlatorBytes(length, lags), bytes);
   }
+});
+
+test('Correlate validates public grid offsets and lag limits', () => {
+  assert.deepEqual(correlationGrid(4, { start: -1 }), { error: 'start' });
+  assert.deepEqual(correlationGrid(4, { templateStart: 0.5 }), { error: 'templateStart' });
+  assert.deepEqual(correlationGrid(4, { lags: NaN }), { error: 'lags' });
+});
+
+test('Correlate coefficients handle extreme scales, large DC and changing block scale', () => {
+  for (const [length, lags] of [[3, 6], [2000, 600]]) {
+    for (const [scale, dc] of [[1e200, 0], [1e-200, 0], [1, 1e12]]) {
+      const x = Float64Array.from({ length }, (_, i) => dc + scale * (i % 2 ? 1 : -1));
+      const y = Float64Array.from({ length: length + lags - 1 }, (_, i) => -2 * x[i % 2]);
+      const values = collect(x, y, { lags, normalize: 'coefficient' }, 23);
+      values.forEach((value, i) => assert.close(value, i % 2 ? 1 : -1, 1e-10));
+    }
+  }
+  const max = Number.MAX_VALUE;
+  assert.close(collect([max, -max], Float64Array.of(max, -max), { lags: 1, normalize: 'coefficient' })[0], 1, 1e-12);
+  const x = Float64Array.from({ length: 2000 }, (_, i) => i % 2 ? 1 : -1);
+  const y = Float64Array.from({ length: 2599 }, (_, i) => i === 0 ? 1e200 : x[i % 2] * 1e-200);
+  assert.close(collect(x, y, { lags: 600, normalize: 'coefficient' }, 13)[1], -1, 1e-12);
+});
+
+test('Correlate sums and means avoid intermediate overflows', () => {
+  const max = Number.MAX_VALUE;
+  assert.equal(collect([max, max], Float64Array.of(1, 1), { lags: 1, normalize: 'mean' })[0], max);
+  assert.equal(collect([max, max], Float64Array.of(2, -2), { lags: 1 })[0], 0);
+  const x = new Float64Array(2000).fill(1e307);
+  const y = new Float64Array(2599).fill(1);
+  for (const mean of collect(x, y, { lags: 600, normalize: 'mean' }, 23)) {
+    assert.close(mean / 1e307, 1, 1e-12);
+  }
+});
+
+test('Correlate Fc reads bounded ranges and runs the grid, lag and normalization settings', async () => {
+  const signals = { C1: [0, 2, 4, 100], C2: [1, 2, 3, 4] };
+  for (const block of [1, 3, 10]) {
+    const runner = createRunner({ block, readSource: (name) => ({
+      ...trace(4), read: (first, count) => Float64Array.from(signals[name].slice(first, first + count)),
+    }) });
+    for (const [params, expected, t0] of [
+      [{}, [4, 6, 8], 0],
+      [{ length: 2, templateStart: 2, start: 1, lags: 1, normalize: 'mean' }, [154], -1],
+      [{ length: 2, normalize: 'coefficient' }, [1, 1, 1], 0],
+      [{ length: 2, start: 4 }, [], null],
+    ]) {
+      const out = await runner.submit({ id: 'Fc1', generation: 1, kind: 'fc', spec: { definition: recipe(params) } });
+      assert.equal(out.count, expected.length);
+      assert.equal(out.t0, t0);
+      const values = out.blocks.flatMap((entry) => [...entry.values]);
+      expected.forEach((v, i) => assert.close(values[i], v, 1e-12));
+    }
+  }
+  const reads = { C1: [], C2: [] };
+  const runner = createRunner({ block: 2, budget: 16_384, readSource: (name) => ({
+    ...trace(1_000_000), read(first, count) {
+      reads[name].push([first, count]);
+      return Float64Array.from({ length: count }, (_, i) => (first + i) % 11);
+    },
+  }) });
+  const definition = recipe({ length: 3, templateStart: 19, start: 400_000, lags: 4 });
+  const out = await runner.submit({ id: 'Fc1', generation: 1, kind: 'fc', spec: { definition } });
+  assert.deepEqual(reads.C1, [[19, 2], [21, 1]]);
+  assert.ok(reads.C2.every(([first, count]) => first >= 400_000 && first + count <= 400_007 && count <= 3));
+  const expected = Array.from({ length: 4 }, (_, i) => [8, 9, 10].reduce((sum, x, j) =>
+    sum + x * ((400_000 + i + j) % 11), 0));
+  assert.deepEqual(out.blocks.flatMap((entry) => [...entry.values]), expected);
+});
+
+test('Correlate stores unequal segments with their own lag axes and gaps', async () => {
+  const segments = [{ count: 5, first: 0, t0: 8, triggerTime: 1 },
+    { count: 4, first: 5, t0: 12, triggerTime: 2 }];
+  function input(samples) {
+    return { ...trace(samples.length, 0.5, 8, segments), header: null, gain: 1, offset: 0,
+      rawRange: (first, end) => samples.subarray(first, end) };
+  }
+  const C1 = input(Float64Array.of(1, 4, 9, 16, 25, 4, 3, 2, 1));
+  const C2 = input(Float64Array.of(1, 2, 3, 4, 5, 1, -Infinity, 1, 2));
+  const def = recipe({ length: 2, templateStart: 1, normalize: 'mean' });
+  const { trace: stored } = await createFcTrace(def, { C1, C2 }, { block: 2, tileSize: 3 });
+  assert.equal(stored.t0, -0.5);
+  assert.equal(stored.segments.parts[1].t0, -0.5);
+  sameSamples(stored.rawRange(0, 7), Float64Array.of(11, 17.5, 24, 30.5, NaN, NaN, 3.5));
 });
 
 function throwsType(action, kind) {

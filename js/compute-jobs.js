@@ -7,6 +7,7 @@ import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from 
 import * as fn from './functions.js';
 import { spectrum } from './fft.js';
 import { createEresStream } from './eres.js';
+import { correlationGrid, correlationPlan, createCorrelator } from './correlate.js';
 
 const MiB = 2 ** 20;
 const DEFAULT_BUDGET = 512 * MiB;
@@ -320,16 +321,10 @@ function streamOperator(op, settings, dt) {
 }
 
 export async function interpolate(view, part, method, factor, first, count, context) {
-  const halo = method === 'linear' ? 1 : method === 'quadratic' ? 2 : 8;
-  const start = Math.max(0, Math.floor(first / factor) - halo);
-  const end = Math.min(part.count, Math.floor((first + count - 1) / factor) + halo + 1);
-  const { values } = await pull(view, part, start, end - start, context);
-  // Retain absolute indices for the prototype's fractional arithmetic at every block size.
-  const samples = new Proxy({ length: part.count }, {
-    get(target, key) { return key === 'length' ? target.length : values[Number(key) - start]; },
-  });
-  return fn.interpolateChunk({ samples, t0: part.t0, dt: view.dt, hUnit: view.hUnit },
-    { method, factor, first, end: first + count }).values;
+  const options = { method, factor, first, end: first + count };
+  const range = fn.interpolationInputRange(part.count, options);
+  const { values } = await pull(view, part, range.first, range.end - range.first, context);
+  return fn.interpolateBlock({ samples: values, offset: range.first, length: part.count }, options);
 }
 
 async function* segmentFc(prepared, block, context) {
@@ -464,19 +459,23 @@ async function* correlate({ views, settings: p }, block, context) {
   const [view, other] = views;
   for (const [input, target] of pairs(views, p)) {
     const part = overlap(view, input, [[other, target]]);
-    const length = p.length ?? part.count;
-    const total = part.count - length + 1;
-    if (!length || p.start >= total) continue;
-    const left = new Float64Array(length);
-    const right = new Float64Array(part.count);
-    for (let first = 0; first < part.count; first += block) {
-      const { values } = await pull(view, part, first, Math.min(block, part.count - first), context);
-      if (first < length) left.set(values.subarray(0, length - first), first);
-      right.set(yield* align(view, part, first, values, other, target, block, context), first);
+    const { length, count, start, templateStart } = correlationGrid(part.count, p);
+    if (!count) continue;
+    const template = new Float64Array(length);
+    for (let at = 0; at < length; at += block) {
+      const { values } = await pull(view, part, templateStart + at, Math.min(block, length - at), context);
+      template.set(values, at);
+      yield;
     }
-    for (let start = p.start; start < total; start += block) {
-      yield { data: fn.correlateChunk(left, right, { length, start, end: Math.min(start + block, total) }) };
+    const correlator = createCorrelator(template, { lags: count, normalize: p.normalize });
+    // align uses the left samples only for their grid. Read Source 1 only for the template.
+    const gridChunk = new Float64Array(Math.min(block, correlator.needed));
+    for (let at = 0; at < correlator.needed; at += block) {
+      const grid = gridChunk.subarray(0, Math.min(block, correlator.needed - at));
+      const right = yield* align(view, part, start + at, grid, other, target, block, context);
+      yield* emitTiles({ values: correlator.push(right) }, block);
     }
+    correlator.finish();
   }
 }
 
@@ -512,9 +511,14 @@ export function reservation(job, prepared, block, stream) {
   if (op === 'correlate') {
     let max = 0;
     for (const [left, right] of pairs(prepared.views, p)) {
-      max = Math.max(max, overlap(view, left, [[prepared.views[1], right]]).count);
+      const part = overlap(view, left, [[prepared.views[1], right]]);
+      const { length, count } = correlationGrid(part.count, p);
+      if (!count) continue;
+      const plan = correlationPlan(length, count);
+      const output = Math.min(count, plan.blockLags + block - 1);
+      max = Math.max(max, plan.bytes + 8 * (length + output));
     }
-    bytes += 16 * max;
+    bytes += max;
   }
   if (op === 'histogram') bytes += 16 * p.bins;
   // Track has one retained scalar event per supplied time.

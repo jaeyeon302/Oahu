@@ -182,7 +182,13 @@ function boundary(ax, t, afterEqual = false) {
 }
 
 function linear(a, b, f) {
-  return Number.isFinite(a) && Number.isFinite(b) ? finiteOrGap((1 - f) * a + f * b) : NaN;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return NaN;
+  if (a === b) return a;
+  const peak = Math.max(Math.abs(a), Math.abs(b));
+  if (peak < 2 ** -970 || peak > 2 ** 1021) {
+    return ((1 - f) * (a / peak) + f * (b / peak)) * peak;
+  }
+  return (1 - f) * a + f * b;
 }
 
 function linearAt(ax, j, t) {
@@ -437,11 +443,18 @@ export function sparseChunk(trace, factor, phase = 0) {
 function quadraticAt(samples, offset, length, j, f) {
   if (length < 3) return linear(samples[j - offset], samples[j + 1 - offset], f);
   const center = Math.max(1, j);
-  const u = j + f - center;
+  const u = j - center + f;
   const a = samples[center - 1 - offset];
   const b = samples[center - offset];
   const c = samples[center + 1 - offset];
-  return finiteOrGap(a * (u - 1) * u / 2 + b * (1 - u * u) + c * (u + 1) * u / 2);
+  const peak = Math.max(Math.abs(a), Math.abs(b), Math.abs(c));
+  if (!Number.isFinite(peak)) return NaN;
+  if (!peak) return b;
+  const scale = peak < 2 ** -970 || peak > 2 ** 1021 ? peak : 1;
+  const middle = b / scale;
+  const lower = (u - 1) * u / 2;
+  const upper = (u + 1) * u / 2;
+  return finiteOrGap((middle + lower * (a / scale - middle) + upper * (c / scale - middle)) * scale);
 }
 
 export const SINC_KAISER_BETA = 8.4;
@@ -468,29 +481,45 @@ function sincWeights(factor) {
   const cached = sincWeightCache.get(factor);
   if (cached) return cached;
   const weights = new Float64Array((factor - 1) * SINC_TAPS);
-  const normalization = besselI0(SINC_KAISER_BETA);
   for (let m = 1; m < factor; m++) {
-    const f = m / factor;
-    for (let tap = 0; tap < SINC_TAPS; tap++) {
-      const u = f - (tap - SINC_RADIUS + 1);
-      const window = besselI0(SINC_KAISER_BETA * Math.sqrt(1 - (u / SINC_RADIUS) ** 2));
-      weights[(m - 1) * SINC_TAPS + tap] = sinc(u) * window / normalization;
-    }
+    sincRow(weights, (m - 1) * SINC_TAPS, m / factor);
   }
-  if (factor <= 100) sincWeightCache.set(factor, weights);
+  sincWeightCache.set(factor, weights);
   return weights;
 }
 
-function sincAt(samples, offset, length, j, m, weights) {
+const SINC_NORMALIZATION = besselI0(SINC_KAISER_BETA);
+
+function sincRow(weights, start, fraction) {
+  for (let tap = 0; tap < SINC_TAPS; tap++) {
+    const u = fraction - (tap - SINC_RADIUS + 1);
+    const window = besselI0(SINC_KAISER_BETA * Math.sqrt(1 - (u / SINC_RADIUS) ** 2));
+    weights[start + tap] = sinc(u) * window / SINC_NORMALIZATION;
+  }
+}
+
+function sincAt(samples, offset, length, j, weights, row) {
   const left = j - SINC_RADIUS + 1;
   const right = Math.min(length - 1, j + SINC_RADIUS);
-  const row = (m - 1) * SINC_TAPS;
   let sum = 0;
   let weight = 0;
-  for (let k = Math.max(0, left); k <= right; k++) {
+  let peak = 0;
+  const first = Math.max(0, left);
+  for (let k = first; k <= right; k++) {
     const w = weights[row + k - left];
-    sum += w * samples[k - offset];
+    const sample = samples[k - offset];
+    sum += w * sample;
     weight += w;
+    peak = Math.max(peak, Math.abs(sample));
+  }
+  if (!Number.isFinite(peak)) return NaN;
+  if (peak && (peak < 2 ** -970 || peak > 2 ** 1019)) {
+    const reference = samples[j - offset] / peak;
+    sum = 0;
+    for (let k = first; k <= right; k++) {
+      sum += weights[row + k - left] * (samples[k - offset] / peak - reference);
+    }
+    return finiteOrGap((reference + sum / weight) * peak);
   }
   return finiteOrGap(sum / weight);
 }
@@ -544,7 +573,14 @@ function interpolateValues(samples, offset, length, { method, factor, first, end
     if (m === 0) value = samples[j - offset];
     else if (method === 'linear') value = linear(samples[j - offset], samples[j + 1 - offset], m / factor);
     else if (method === 'quadratic') value = quadraticAt(samples, offset, length, j, m / factor);
-    else value = sincAt(samples, offset, length, j, m, weights ??= sincWeights(factor));
+    else if (factor <= 100) {
+      value = sincAt(samples, offset, length, j, weights ??= sincWeights(factor), (m - 1) * SINC_TAPS);
+    } else {
+      // The block API accepts larger factors. Keep one phase even for a very large grid.
+      weights ??= new Float64Array(SINC_TAPS);
+      sincRow(weights, 0, m / factor);
+      value = sincAt(samples, offset, length, j, weights, 0);
+    }
     values[i - first] = value;
   }
   return values;

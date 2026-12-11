@@ -77,8 +77,9 @@ export function planF0(count, dt, {
     return { count, dt, length, blocks: [], whole: null, df: null, limits: null,
       bins: 0, bytes: 65536, total: 0 };
   }
-  const df = 1 / (length * dt);
-  if (!Number.isFinite(df)) throw new RangeError('f0 bin spacing is out of range');
+  const df = (1 / length) / dt;
+  const limits = frequencyLimits(length, df);
+  if (!(df > 0) || !Number.isFinite(limits.maxF0)) throw new RangeError('f0 bin spacing is out of range');
 
   const half = Math.floor(length / 2);
   const factor = Math.floor(count / length);
@@ -96,7 +97,7 @@ export function planF0(count, dt, {
     while (conv < 2 * length - 1) conv *= 2;
   }
   const bytes = 8 * (4 * length + half + 1 + 4 * conv) + 12 * length + 65536;
-  return { count, dt, length, blocks, whole, df, limits: frequencyLimits(length, df),
+  return { count, dt, length, blocks, whole, df, limits,
     bins: half - nyquistGuard - minCycles + 1, bytes, total: blockCount * length + (whole?.count ?? 0) };
 }
 
@@ -251,7 +252,10 @@ function peakAnalysis(power, scale, unit, rawPeak) {
     const c = Math.log(power[k + 1]);
     const curvature = a - 2 * b + c;
     if (!Number.isFinite(curvature) || curvature >= 0) return k;
-    return k + Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / curvature));
+    const offset = 0.5 * (a - c) / curvature;
+    // Exact bin tones can differ by a few ulps after log interpolation.
+    if (Math.abs(offset) <= 4 * Number.EPSILON * k) return k;
+    return k + Math.max(-0.5, Math.min(0.5, offset));
   }
   function snr(k, pp) {
     if (k < 1 || k > half || power[k] <= power[k - 1]
@@ -425,6 +429,14 @@ function phaseFit(capacity) {
   let tailHigh = -Infinity;
 
   return {
+    get count() { return count; },
+    reset() {
+      count = weightSum = meanIndex = meanPhase = indexVariance = covariance = 0;
+      previousPhase = phase = 0;
+      tailFirst = undefined;
+      tailLow = Infinity;
+      tailHigh = -Infinity;
+    },
     add(index, angle, weight) {
       let change = angle - previousPhase;
       if (change > Math.PI) change -= TAU;
@@ -499,6 +511,20 @@ function createRefiner(plan, coarse, { weights, sum }) {
   let imaginaryWindow = 0;
   let invalid = !validAmplitude;
   let gap = false;
+  let lastBlock = -1;
+  let bestCount = 0;
+  let bestOffset = null;
+
+  function closeRun() {
+    if (fit.count > bestCount) {
+      const offset = fit.offsetBins();
+      if (offset !== null) {
+        bestCount = fit.count;
+        bestOffset = offset;
+      }
+    }
+    fit.reset();
+  }
 
   return {
     push(value, reference, n, i) {
@@ -532,15 +558,21 @@ function createRefiner(plan, coarse, { weights, sum }) {
           const im = mean * imaginaryWindow - imaginary;
           const magnitude = Math.hypot(re, im);
           if (!Number.isFinite(magnitude)) invalid = true;
-          else if (magnitude >= minimum) fit.add(Math.floor(n / length), Math.atan2(im, re), magnitude ** 2);
+          else if (magnitude >= minimum) {
+            const block = Math.floor(n / length);
+            // Across skipped blocks, the number of phase wraps is unknown.
+            if (block !== lastBlock + 1) closeRun();
+            fit.add(block, Math.atan2(im, re), magnitude ** 2);
+            lastBlock = block;
+          }
         }
         gap = false;
         dc = real = imaginary = realWindow = imaginaryWindow = 0;
       }
     },
     result() {
-      const offset = invalid ? null : fit.offsetBins();
-      const refined = offset === null ? NaN : coarse.f0 + offset * df;
+      closeRun();
+      const refined = invalid || bestOffset === null ? NaN : coarse.f0 + bestOffset * df;
       return Number.isFinite(refined) ? refined : null;
     },
   };
@@ -612,7 +644,7 @@ export function createF0WholePass(plan, coarse) {
       }
 
       if (decimated) {
-        const df = 1 / (length * (factor * plan.dt));
+        const df = (1 / count) / plan.dt;
         // Keep the original dt and count for calculating cycles over the full gate.
         const widePlan = { ...plan, df, limits: frequencyLimits(length, df) };
         const spectra = blockSpectra(length, window);

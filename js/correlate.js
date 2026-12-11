@@ -8,13 +8,16 @@ export const CORRELATE_MIN_BLOCK = 4096;
 
 const FLAT_TOLERANCE = 64 * Number.EPSILON;
 const finiteOrGap = (value) => Number.isFinite(value) ? value : NaN;
+const index = (value) => Number.isSafeInteger(value) && value >= 0;
 
 export function correlationGrid(count, { length = null, start = 0, templateStart = 0, lags = null } = {}) {
+  if (!index(count)) return { error: 'length' };
   const size = length ?? (count === 0 ? 0 : Math.max(1, Math.floor(count / 2)));
   if ((length !== null && (!Number.isInteger(length) || length < 1)) ||
       size > count || size > MAX_CORRELATION_LENGTH) return { error: 'length' };
-  if (templateStart + size > count) return { error: 'templateStart' };
-  if (start > count) return { error: 'start' };
+  if (!index(templateStart) || templateStart > count - size) return { error: 'templateStart' };
+  if (!index(start) || start > count) return { error: 'start' };
+  if (lags !== null && (!index(lags) || lags === 0)) return { error: 'lags' };
   const windows = size ? Math.max(0, Math.min(lags ?? Infinity, count - size + 1 - start)) : 0;
   return { length: size, start, templateStart, count: windows, firstLag: start - templateStart };
 }
@@ -32,11 +35,11 @@ export function correlationPlan(length, lags) {
   }
   const blockLags = direct ? CORRELATE_MIN_BLOCK : fftSize - length + 1;
   const capacity = inputCapacity(length, lags, blockLags, fftSize);
-  // 8L for the template copy, 9 bytes per buffered sample (Float64 + gap flag),
+  // 8L for the template copy, 17 bytes per buffered sample (two Float64s + gap flag),
   // and 48M for the template spectrum, forward/product spectrum and inverse FFT
   // copies (three complex pairs). Power-of-two FFTs need no Bluestein workspace.
   // Input arrays and returned output samples belong to the caller.
-  const bytes = 8 * length + 9 * capacity + 48 * fftSize;
+  const bytes = 8 * length + 17 * capacity + 48 * fftSize;
   return { method: direct ? 'direct' : 'fft', fftSize, blockLags, bytes };
 }
 
@@ -48,12 +51,25 @@ export function correlatorBytes(length, lags) {
   return correlationPlan(length, lags).bytes;
 }
 
+function differenceScale(a, b) {
+  const difference = Math.abs(a - b);
+  return Number.isFinite(difference) ? difference : Math.max(Math.abs(a), Math.abs(b));
+}
+
+function relative(a, b, scale) {
+  const difference = a - b;
+  return Number.isFinite(difference) ? difference / scale : a / scale - b / scale;
+}
+
 function templateVariance(template) {
+  const reference = template[0];
+  let scale = 0;
+  for (const sample of template) scale = Math.max(scale, differenceScale(sample, reference));
+  if (!scale) return NaN;
   let sum = 0;
-  let squares = 0;
-  for (const sample of template) {
-    sum += sample;
-    squares += sample * sample;
+  for (let i = 0; i < template.length; i++) {
+    template[i] = relative(template[i], reference, scale);
+    sum += template[i];
   }
   const mean = sum / template.length;
   let sxx = 0;
@@ -61,12 +77,32 @@ function templateVariance(template) {
     template[i] -= mean;
     sxx += template[i] * template[i];
   }
-  return sxx > FLAT_TOLERANCE * squares && Number.isFinite(sxx) ? sxx : NaN;
+  return sxx;
 }
 
-function conjugateTemplate(template, size) {
+function exponent(samples, length) {
+  let peak = 0;
+  for (let i = 0; i < length; i++) peak = Math.max(peak, Math.abs(samples[i]));
+  return peak && (peak < 2 ** -400 || peak > 2 ** 400)
+    ? Math.min(1023, Math.floor(Math.log2(peak))) : 0;
+}
+
+function restoreScale(value, power) {
+  while (power > 1023) {
+    value *= 2 ** 1023;
+    power -= 1023;
+  }
+  while (power < -1022) {
+    value *= 2 ** -1022;
+    power += 1022;
+  }
+  return value * 2 ** power;
+}
+
+function conjugateTemplate(template, size, power) {
   const padded = new Float64Array(size);
-  padded.set(template);
+  const scale = 2 ** power;
+  for (let i = 0; i < template.length; i++) padded[i] = template[i] / scale;
   const spectrum = fft(padded);
   for (let i = 0; i < size; i++) spectrum.imaginary[i] = -spectrum.imaginary[i];
   return spectrum;
@@ -87,17 +123,33 @@ function correlateBlock(samples, templateSpectrum) {
   return fft(real, imaginary).real;
 }
 
-function dot(template, samples, lag) {
+function dot(template, samples, lag, scale = 1) {
   let sum = 0;
-  for (let i = 0; i < template.length; i++) sum += template[i] * samples[lag + i];
+  for (let i = 0; i < template.length; i++) sum += (template[i] / scale) * samples[lag + i];
   return sum;
 }
 
-function coefficient(value, sum, squares, length, sxx) {
-  const syy = squares - sum * sum / length;
-  if (!(syy > FLAT_TOLERANCE * squares) || !Number.isFinite(syy)) return NaN;
+function coefficient(value, syy, sxx) {
   const rho = value / (Math.sqrt(sxx) * Math.sqrt(syy));
   return Number.isFinite(rho) ? Math.max(-1, Math.min(1, rho)) : NaN;
+}
+
+function windowCoefficient(x, y, lag, sxx) {
+  const reference = y[lag];
+  let scale = 0;
+  for (let i = 1; i < x.length; i++) scale = Math.max(scale, differenceScale(y[lag + i], reference));
+  if (!scale) return NaN;
+  let sum = 0;
+  for (let i = 1; i < x.length; i++) sum += relative(y[lag + i], reference, scale);
+  const mean = sum / x.length;
+  let syy = 0;
+  let cross = 0;
+  for (let i = 0; i < x.length; i++) {
+    const value = relative(y[lag + i], reference, scale) - mean;
+    syy += value * value;
+    cross += x[i] * value;
+  }
+  return coefficient(cross, syy, sxx);
 }
 
 /** Push only Source 2 samples at and after the restart position. Output arrays are owned by the caller. */
@@ -112,15 +164,20 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
   const centered = normalize === 'coefficient';
   const x = new Float64Array(length);
   x.set(template);
-  const sxx = centered ? templateVariance(x) : 0;
-  const invalid = !x.every(Number.isFinite) || (centered && !Number.isFinite(sxx));
+  const validTemplate = x.every(Number.isFinite);
+  const sxx = centered && validTemplate ? templateVariance(x) : NaN;
+  const invalid = !validTemplate || (centered && !(sxx > 0));
+  const xPower = !centered && !invalid ? exponent(x, length) : 0;
+  const xScale = 2 ** xPower;
+  const xSum = centered && fftSize && !invalid ? x.reduce((sum, sample) => sum + sample, 0) : 0;
 
   let remaining = lags - from;
   const needed = remaining ? remaining + (length - 1) : 0;
   const size = inputCapacity(length, remaining, blockLags, fftSize);
   const y = new Float64Array(size);
+  const work = new Float64Array(size);
   const gaps = new Uint8Array(size);
-  const spectrum = fftSize && !invalid ? conjugateTemplate(x, fftSize) : null;
+  const spectrum = fftSize && !invalid ? conjugateTemplate(x, fftSize, xPower) : null;
   let filled = 0;
   let finished = false;
 
@@ -129,8 +186,21 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
       out.fill(NaN, offset, offset + count);
       return;
     }
-    if (spectrum) y.fill(0, filled);
-    const transformed = spectrum ? correlateBlock(y, spectrum) : null;
+    const yPower = centered ? 0 : exponent(y, filled);
+    let samples = y;
+    if (centered && spectrum) {
+      const reference = y[0];
+      let scale = 0;
+      for (let i = 0; i < filled; i++) scale = Math.max(scale, differenceScale(y[i], reference));
+      for (let i = 0; i < filled; i++) work[i] = scale ? relative(y[i], reference, scale) : 0;
+      samples = work;
+    } else if (yPower) {
+      const scale = 2 ** yPower;
+      for (let i = 0; i < filled; i++) work[i] = y[i] / scale;
+      samples = work;
+    }
+    if (spectrum) samples.fill(0, filled);
+    const transformed = spectrum ? correlateBlock(samples, spectrum) : null;
     if (spectrum && !transformed) {
       out.fill(NaN, offset, offset + count);
       return;
@@ -139,11 +209,14 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
     let missing = 0;
     let sum = 0;
     let squares = 0;
+    let changes = 0;
+    const rolling = centered && transformed !== null;
     for (let i = 0; i < length; i++) {
       missing += gaps[i];
-      if (centered) {
-        sum += y[i];
-        squares += y[i] * y[i];
+      if (rolling) {
+        sum += samples[i];
+        squares += samples[i] * samples[i];
+        if (i && y[i] !== y[i - 1]) changes++;
       }
     }
     for (let lag = 0; lag < count; lag++) {
@@ -151,18 +224,33 @@ export function createCorrelator(template, { lags, normalize = 'none', from = 0 
         const entering = lag + length - 1;
         const leaving = lag - 1;
         missing += gaps[entering] - gaps[leaving];
-        if (centered) {
-          sum += y[entering];
-          sum -= y[leaving];
-          squares += y[entering] * y[entering];
-          squares -= y[leaving] * y[leaving];
+        if (rolling) {
+          sum += samples[entering] - samples[leaving];
+          squares += samples[entering] ** 2 - samples[leaving] ** 2;
+          changes += Number(y[entering] !== y[entering - 1]) - Number(y[leaving] !== y[leaving + 1]);
         }
       }
       let value = NaN;
       if (!missing) {
-        value = transformed ? transformed[lag] / fftSize : dot(x, y, lag);
-        if (centered) value = coefficient(value, sum, squares, length, sxx);
-        else if (normalize === 'mean') value /= length;
+        if (centered) {
+          if (!rolling) value = windowCoefficient(x, y, lag, sxx);
+          else if (changes) {
+            const syy = squares - sum * sum / length;
+            value = syy > FLAT_TOLERANCE * Math.max(length, squares)
+              ? coefficient(transformed[lag] / fftSize - xSum * (sum / length), syy, sxx)
+              : windowCoefficient(x, y, lag, sxx);
+          }
+        } else {
+          const divisor = normalize === 'mean' ? length : 1;
+          if (transformed) value = restoreScale(transformed[lag] / fftSize / divisor, xPower + yPower);
+          else {
+            const raw = dot(x, y, lag);
+            value = raw / divisor;
+            if ((xPower || yPower) && (!raw || !Number.isFinite(raw))) {
+              value = restoreScale(dot(x, samples, lag, xScale) / divisor, xPower + yPower);
+            }
+          }
+        }
       }
       out[offset + lag] = finiteOrGap(value);
     }

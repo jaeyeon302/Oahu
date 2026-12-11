@@ -341,6 +341,8 @@ test('measure CSV blanks non-finite results and rejects non-finite context', () 
   assert.deepEqual(cells(num, ['num', 'status']), ['', 'non-finite']);
   assertErrors(snapshot({ ...A, range: { ...A.range, start: -Infinity } }), [{ code: 'range', path: 'rows[0].range' }]);
   assertErrors(snapshot({ ...E, thd: { ...E.thd, f0: NaN } }), [{ code: 'thd', path: 'rows[0].thd.f0' }]);
+  assertErrors(snapshot({ ...E, thd: { ...E.thd, highestHarmonic: 2 ** 53 } }),
+    [{ code: 'thd', path: 'rows[0].thd.highestHarmonic' }]);
 });
 
 test('measure CSV retains very small, subnormal, and very large results', () => {

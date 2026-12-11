@@ -78,6 +78,28 @@ test('Linear and quadratic interpolation reproduce their polynomials', () => {
   }
 });
 
+test('Interpolation preserves extreme finite constants on the enlarged grid', () => {
+  for (const method of methods) {
+    for (const level of [Number.MIN_VALUE, -Number.MIN_VALUE, Number.MAX_VALUE, -Number.MAX_VALUE]) {
+      const samples = new Float64Array(20).fill(level);
+      const options = { method, factor: method === 'sinx' ? 10 : 4 };
+      const { values } = interpolateChunk(trace(samples), options);
+      assert.ok(values.every((value) => value === level), `${method} at ${level}`);
+    }
+  }
+});
+
+test('Interpolation keeps long logical grids local to the requested block', () => {
+  const factor = 2 ** 48;
+  const result = interpolateBlock({ samples: Float64Array.of(2, 2), offset: 0, length: 2 },
+    { method: 'sinc', factor, first: 1, end: 2 });
+  assert.equal(result[0], 2);
+  const j = 10 ** 15;
+  const quadratic = interpolateBlock({ samples: Float64Array.of(0, 1, 2, 3), offset: j - 1, length: j + 4 },
+    { method: 'quadratic', factor: 7, first: 7 * j + 1, end: 7 * j + 2 });
+  assert.close(quadratic[0], 1 + 1 / 7, 1e-12);
+});
+
 test('Interpolation gaps follow the taps and leave other input positions intact', () => {
   const samples = new Float64Array(100).fill(4);
   const p = 50;
