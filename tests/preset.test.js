@@ -1260,7 +1260,7 @@ test('preset: a stored preset whose fields all fail validation applies nothing',
 
 test('session validates and saves the optional measurement field, including a base round trip', () => {
   const schema = 'oahu.session/1';
-  const measure = { version: 1, show: true, stats: false, slots: [
+  const measure = { version: 1, show: true, stats: false, profile: 'wavesurfer', slots: [
     { slot: 'P4', param: 'thd', source: 'C4', range: { mode: 'record' }, thd: { frequency: 50 } },
     { slot: 'P2', param: 'peakToPeak', source: 'Zc1', range: { mode: 'fixed', tStart: -0.001, tEnd: 0.001, unit: ' s ' } },
     { slot: 'P3', param: 'mean', engine: 'Mean', source: 'c2', segment: 1, guess: true },
@@ -1271,6 +1271,10 @@ test('session validates and saves the optional measurement field, including a ba
   assert.deepEqual(saved.slots.map((s) => s.slot), ['P2', 'P3', 'P4']);
   assert.equal(saved.slots[0].range.unit, 's');
   assert.equal(saved.slots[2].thd.window, 'hann');
+  assert.equal(saved.profile, 'wavesurfer');
+  const invalid = validateSession({ schema, measure: { ...measure, profile: 'unknown' } });
+  assert.ok(!Object.hasOwn(invalid.value.measure, 'profile'));
+  assert.deepEqual(paths(invalid.warnings), ['measure.profile']);
   assert.ok(!Object.hasOwn(validateSession({ schema }).value, 'measure'));
   const bad = validateSession({ schema, measure: 5 });
   assert.deepEqual(paths(bad.warnings), ['measure']);
@@ -1283,7 +1287,7 @@ test('session validates and saves the optional measurement field, including a ba
 test('preset measures only visibility and statistics, and applies them only when opened explicitly', () => {
   const state = scopeState();
   const measureTable = { show: false, stats: true };
-  const p = validatePreset({ schema: 'oahu.preset/1', measureTable: { ...measureTable, slots: [] } }).value;
+  const p = validatePreset({ schema: 'oahu.preset/1', measureTable: { ...measureTable, slots: [], profile: 'hdo' } }).value;
   assert.deepEqual(p.measureTable, measureTable);
   assert.equal(presetApplies(p, state), false);
   assert.ok(!Object.hasOwn(applyPreset(p, state), 'measureTable'));

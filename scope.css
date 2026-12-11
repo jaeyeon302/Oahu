@@ -83,6 +83,12 @@
 .measure-table th > button:hover { text-decoration: underline; }
 .measure-table th > button:focus-visible { outline: 2px solid #ff0000; outline-offset: -2px; }
 .measure-table th > button[aria-expanded="true"] { background: #212121; color: #fff; }
+.scope-measure-bar:not([hidden]) { display: flex; align-items: center; padding: 2px 8px 0; font-size: 11px; }
+.scope-measure-bar label { display: flex; align-items: center; gap: 6px; }
+.scope-measure-bar select { font: inherit; }
+.measure-histicon { display: block; margin-left: auto; width: 100%; max-width: 64px; height: 16px; color: var(--chrome-muted); }
+.measure-histicon path { fill: currentColor; }
+.measure-table tr[data-row="histicon"] td { padding-top: 2px; padding-bottom: 2px; }
 .measure-settings { margin: 0; padding: 2px 6px; font-size: 12px; overflow-wrap: anywhere; }
 
 /* Trace editor popover (js/trace-editor.js). Never taller than the window (popoverPlacement keeps

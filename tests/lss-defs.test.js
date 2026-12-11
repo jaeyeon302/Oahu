@@ -423,3 +423,10 @@ test('LSS definitions: large input with sparse and very long numeric indices', (
   assert.deepEqual(mathDefs(lss).map(({ name, op }) => [name, op]),
     [['F1', 'deskew'], [`F${firstLarge}`, 'square'], [`F${secondLarge}`, 'absolute']]);
 });
+
+test('measure level percentages accept both Setup.lss spellings', () => {
+  const levels = (...lines) => measureDefs(setup(lines)).levels;
+  assert.deepEqual(levels('Measure.StdPercentLevel = 30', 'Measure.StdPercentLevel2 = 70'), { pct: 30, pct2: 70 });
+  assert.deepEqual(levels('Measure.StdPercentLevel = 30', 'Measure.StdLevelPercent = 40',
+    'Measure.StdLevelPercent2 = 60'), { pct: 40, pct2: 60 });
+});

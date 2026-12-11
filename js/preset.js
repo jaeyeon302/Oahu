@@ -34,7 +34,7 @@
 //   the preset. Corners and arrangements are not in presets. decimationNote, paneFont and gridDots:
 //   as in the preset (missing or invalid: the default).
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
-//   measure?: {version: 1, show, stats, slots}, restored after annotations. A different notebook
+//   measure?: {version: 1, show, stats, slots, profile?}, restored after annotations. A different notebook
 //   keeps its slots and applies the visibility and statistics settings.
 //   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
 //   not listed follows the global view ({} = all follow), except one whose horizontal axis is not

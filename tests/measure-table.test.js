@@ -14,7 +14,7 @@ import { UNIT_SPACE, withUnit } from '../js/format.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 import {
   I18N, MAX_COLUMNS, buildMeasureModel, columnInput, createAnnouncer, createMeasureJobs, createMeasureTable, headText,
-  initialShown, measureSource, percentText, rangeKey, resolveSource, settingsText, stepPower, summarize, summaryCache,
+  cyclicSummary, edgeSummary, formatter, initialShown, jobPlan, levelPercent, measureSource, paramUnit, percentText, rangeKey, resolveSource, settingsText, stepPower, summarize, summaryCache,
   tableColumns, traceReader,
 } from '../js/measure-table.js';
 
@@ -76,7 +76,7 @@ test('tableColumns: one column per slot index, gaps and off slots empty, mnemoni
   assert.deepEqual(columns.map((c) => c.slot), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12']);
   const kinds = Object.fromEntries(columns.map((c) => [c.slot, c.kind]));
   assert.deepEqual(kinds, { P1: 'scalar', P2: 'scalar', P3: 'scalar', P4: 'empty', P5: 'empty', P6: 'other', P7: 'empty',
-    P8: 'other', P9: 'thd', P10: 'empty', P11: 'other', P12: 'scalar' });
+    P8: 'edge', P9: 'thd', P10: 'empty', P11: 'other', P12: 'scalar' });
   assert.ok(columns.every((c) => c.range.mode === 'window' && c.segment === 'all' && c.thd === null));
   assert.deepEqual(columns.filter((c) => c.kind !== 'empty').map((c) => c.mnemonic),
     ['mean', 'pkpk', 'npoints', 'skew', 'hper', 'thd', 'futureengine', 'rms']);
@@ -372,12 +372,14 @@ test('sequence statistics retain finite means and deviations at very large or sm
 
 test('summaryCache: one call per result and parameter', () => {
   let calls = 0;
-  const cached = summaryCache((...a) => { calls++; return summarize(...a); });
+  const cached = summaryCache((kind, ...a) => { calls++; return summarize(...a); });
   const r = { segments: [seg(0, { mean: 1, rms: 2 })] };
-  cached(r, 'mean', 1); cached(r, 'mean', 1); cached(r, 'rms', 1);
+  cached('scalar', r, 'mean', 1); cached('scalar', r, 'mean', 1); cached('scalar', r, 'rms', 1);
   assert.equal(calls, 2);
-  cached({ segments: [] }, 'mean', 1);
+  cached('edge', r, 'mean', 1); cached('edge', r, 'mean', 1);
   assert.equal(calls, 3);
+  cached('scalar', { segments: [] }, 'mean', 1);
+  assert.equal(calls, 4);
 });
 
 // ---- 11. Jobs ----------------------------------------------------------------------------------
@@ -573,7 +575,7 @@ const ready = (o = {}) => ({ name: 'C1', unit: 'S', vUnit: 'V', segmentCount: 1,
 function model(columns, inputs, views, o = {}) {
   return buildMeasureModel({ columns, inputs, views, stats: o.defs?.statsOn !== false,
     defs: { slots: columns, gate: { start: null, stop: null }, ...o.defs },
-    profile: o.profile ?? 'hdo', t: fillEn, display: (w) => (w === 'C1' ? 'Ia' : w), perDivOf: o.perDivOf ?? (() => 1),
+    profile: o.profile ?? 'hdo', level: o.level, histo: o.histo, t: fillEn, display: (w) => (w === 'C1' ? 'Ia' : w), perDivOf: o.perDivOf ?? (() => 1),
     total: o.total ?? columns.length });
 }
 
@@ -684,7 +686,7 @@ test('buildMeasureModel: status icons and texts, stale values, errors and the la
   assert.deepEqual([waiting.status.icon, waiting.status.text], ['busy', 'Reading C1…']);
 });
 
-test('buildMeasureModel: status tip notes for gates, whole-range RMS, segments, guessed names and the cap', () => {
+test('buildMeasureModel: status tip notes for gates, measurement rules, segments, guessed names and the cap', () => {
   const rms = scalar({ slot: 'P1', param: 'rms', mnemonic: 'rms' });
   const plain = scalar({ slot: 'P1' });
   const note = (cols, o = {}) => model(cols, o.inputs ?? cols.map(() => ready()), cols.map(() => done(null)), o).statusNote;
@@ -695,9 +697,10 @@ test('buildMeasureModel: status tip notes for gates, whole-range RMS, segments, 
   assert.ok(!has(note([plain], gate(0, 10)), 'measure.gateIgnored'));
   assert.ok(has(note([scalar({ gate: [1, 9] })]), 'measure.gateIgnored'));
   assert.ok(!has(note([plain, { slot: 'P2', kind: 'empty', gate: [1, 9] }]), 'measure.gateIgnored'));
-  assert.ok(has(note([rms]), 'measure.wholeRange'));
-  assert.ok(!has(note([rms], { profile: 'wavesurfer' }), 'measure.wholeRange'));
-  assert.ok(!has(note([plain]), 'measure.wholeRange'));
+  assert.ok(has(note([rms]), 'measure.rules.hdo'));
+  assert.ok(has(note([rms], { profile: 'wavesurfer' }), 'measure.rules.wavesurfer'));
+  assert.ok(!has(note([plain]), 'measure.rules.hdo') && !has(note([plain]), 'measure.rules.wavesurfer'));
+  assert.ok(!Object.hasOwn(I18N.en, 'measure.wholeRange') && !Object.hasOwn(I18N.ko, 'measure.wholeRange'));
   assert.ok(has(note([plain], { inputs: [ready({ segmentCount: 3 })] }), 'measure.segments'));
   assert.ok(has(note([plain], { inputs: [ready({ segmentCount: 3 })], defs: { statsOn: false } }), 'measure.segmentsValue'));
   assert.ok(note([scalar({ slot: 'P3', guess: true })]).includes('Unconfirmed measurement names: P3.'));
@@ -742,6 +745,7 @@ function measureHost() {
     };
     return node;
   };
+  doc.createElementNS = (_ns, tag) => doc.createElement(tag);
   const descendants = (node) => [node, ...node.children.flatMap(descendants)];
   return { doc, host: doc.createElement('div'), descendants };
 }
@@ -862,9 +866,9 @@ const harmonicResult = (thd) => ({ segments: [{ segment: 0, measurements: { thd 
 
 test('one-segment summaries use the real index and THD keeps values and warnings', () => {
   const r = { segments: [seg(1, { mean: 2 })] }, cached = summaryCache();
-  assert.equal(cached(r, 'mean', 3).value, null);
-  assert.equal(cached(r, 'mean', 3, 1).value, 2);
-  assert.equal(cached(r, 'mean', 3, 1).count, 1);
+  assert.equal(cached('scalar', r, 'mean', 3).value, null);
+  assert.equal(cached('scalar', r, 'mean', 3, 1).value, 2);
+  assert.equal(cached('scalar', r, 'mean', 3, 1).count, 1);
   assert.equal(summarize(null, 'thd').status, 'no-data');
   const warning = summarize(harmonicResult({ value: 5, status: 'f0-off-peak', warnings: ['f0-off-peak'] }), 'thd');
   assert.deepEqual([warning.value, warning.status, warning.warnings], [5, 'thd-warning', ['f0-off-peak']]);
@@ -1093,4 +1097,241 @@ test('measurement announcements speak once per pending edit and stop after it se
   a.reset();
   a.paint([p2]);
   assert.deepEqual(lines, ['P2:pkpk(Ia): computing…', `P2:pkpk(Ia): ${value}`, 'P2 removed']);
+});
+
+const edge = (param, o) => ({ ...slotFromEntry({ slot: 'P2', param, source: 'C1' }), ...o });
+const edgeSegment = (segment, param, values) => ({ segment, edges: { parameters: { [param]: values } } });
+const periodStats = { value: 4, mean: 3, min: 2, max: 4, sdev: 0.8165, count: 3, status: 'ok' };
+
+test('measure columns recognize B7 engines and use their single-source mnemonics', () => {
+  const defs = measureDefs(setup(['Amplitude', 'Period', 'HalfPeriod', 'cycles', 'RLEV', 'rms'].flatMap((engine, i) =>
+    slotLines(i + 1, { ParamEngine: `"${engine}"`, Source1: '"C1"', Source2: '"C2"' }))));
+  const { columns } = tableColumns(defs);
+  assert.deepEqual(columns.map((c) => c.kind), ['edge', 'edge', 'edge', 'edge', 'other', 'scalar']);
+  assert.deepEqual(columns.map((c) => headText(c)),
+    ['P1:ampl(C1)', 'P2:per(C1)', 'P3:hper(C1)', 'P4:cycl(C1)', 'P5:rlev(C1)', 'P6:rms(C1)']);
+  assert.deepEqual(columns[2].sources, ['C1']);
+  assert.ok(columns[3].guess);
+});
+
+test('job plans share edge passes and enable cyclic RMS only on time axes under HDO rules', () => {
+  const opts = { profile: 'hdo', level: 50, histo: false };
+  const ws = { ...opts, profile: 'wavesurfer' };
+  const max = scalar({ param: 'max' }), rms = scalar({ param: 'rms' }), period = edge('period');
+  const expected = { profile: 'hdo', aggregation: 'last', retainEvents: false,
+    atLevel: { level: { value: 50, unit: 'percent' } } };
+  const same = jobPlan([max, period], [ready(), ready()], opts);
+  assert.equal(same[0].key, same[1].key);
+  assert.deepEqual(same[0].spec.edges, expected);
+  assert.equal(same[0].spec.cyclic, undefined);
+  assert.deepEqual(jobPlan([rms], [ready()], opts)[0].spec, { edges: expected, cyclic: 100 });
+  assert.deepEqual(jobPlan([rms], [ready()], ws)[0].spec, { edges: false });
+  assert.deepEqual(jobPlan([rms], [ready({ unit: 'Hz' })], opts)[0].spec, { edges: false });
+  const split = [ready(), ready({ key: 'L' })];
+  const [alone, edges] = jobPlan([max, period], split, opts);
+  assert.equal(alone.spec.edges, false);
+  assert.deepEqual(edges.spec.edges, expected);
+  const [plainWS, edgesWS] = jobPlan([max, period], split, ws);
+  assert.equal(plainWS.key, alone.key);
+  assert.ok(edgesWS.key !== edges.key);
+  const [withHisto] = jobPlan([max], [ready()], { ...opts, histo: true });
+  assert.equal(withHisto.spec.histicons, true);
+  assert.ok(withHisto.key !== alone.key);
+  assert.ok(jobPlan([period], [ready({ key: 'L' })], { ...opts, level: 30 })[0].key !== edges.key);
+  for (const [pct, expected] of [[0, 0], [30, 30], [100, 100], [null, 50], [120, 50], [NaN, 50]]) {
+    assert.equal(levelPercent({ levels: { pct } }), expected);
+  }
+});
+
+test('edge summaries preserve last-event values and pool all saved events', () => {
+  const take = (own) => edgeSummary({ segments: [edgeSegment(0, 'period', own)] }, 'period');
+  assert.deepEqual(take(periodStats), periodStats);
+  assert.equal(take({ ...periodStats, count: 1 }).sdev, null);
+  const none = { value: null, count: 0, status: 'too-few-cycles' };
+  assert.deepEqual(take(none), { value: null, mean: null, min: null, max: null, sdev: null, count: 0, status: 'too-few-cycles' });
+  const all = { ...periodStats, value: 8, mean: 2.5, min: 1, max: 8, count: 8, sdev: 2 };
+  const takeTwo = (early, count) => edgeSummary({ segments: [edgeSegment(0, 'period', early),
+    edgeSegment(1, 'period', periodStats)], parameters: { period: all } }, 'period', count);
+  assert.deepEqual(takeTwo(none, 2), { ...all, value: 4 });
+  assert.equal(takeTwo({ ...periodStats, status: 'partial-data' }, 2).status, 'partial-data');
+  assert.deepEqual(takeTwo(periodStats, 3), { ...all, value: null, status: 'last-segment-empty' });
+  assert.equal(edgeSummary({ segments: [edgeSegment(1, 'period', periodStats)] }, 'period', 3, 1).value, 4);
+});
+
+test('cyclic summaries warn whenever a segment falls back and keep data-quality flags', () => {
+  const whole = seg(0, { rms: 4 }), cyclic = { ...whole, cyclic: { measurements: seg(0, { rms: 2 }).measurements } };
+  const take = (...segments) => cyclicSummary({ segments }, 'rms', segments.length);
+  assert.equal(take(cyclic).value, 2);
+  assert.deepEqual([take(whole).value, take(whole).status], [4, 'whole-range']);
+  const both = take(whole, { ...cyclic, segment: 1 });
+  assert.deepEqual([both.value, both.mean, both.status], [2, 3, 'whole-range']);
+  assert.equal(take(seg(0, { rms: 4 }, ['partial-data'])).status, 'partial-data');
+});
+
+test('edge readouts use calibrated axis units, whole counts and unprefixed small percentages', () => {
+  const input = ready(), fmt = (param, value) => formatter(param, input, null)(value);
+  assert.equal(fmt('duty', 40), '40.00 %');
+  assert.equal(fmt('overshootMinus', 0.037285), '0.03729 %');
+  assert.equal(fmt('overshootPlus', 12345.6), formatSI(12345.6, '%', { digits: 4 }));
+  assert.equal(fmt('frequency', 1e6), u('1.000 MHz'));
+  assert.equal(paramUnit('frequency', 'V', 'Hz'), 's');
+  assert.equal(paramUnit('frequency', 'V', 'm'), '1/m');
+  assert.equal(fmt('period', 1e-6), u('1.000 µs'));
+  assert.equal(fmt('edgeAtLevel', 20), '20');
+  assert.equal(fmt('cycles', 19.5), '19.50');
+  assert.equal(fmt('delay', -9.79e-6), u('-9.790 µs'));
+  assert.equal(formatter('amplitude', input, 0.1)(0.8), formatter('max', input, 0.1)(0.8));
+});
+
+test('edge frequency uses seconds on a frequency axis regardless of Hz spelling', () => {
+  for (const unit of ['Hz', 'hz', ' HZ ']) {
+    assert.equal(paramUnit('frequency', 'V', unit), 's');
+    assert.equal(formatter('freqAtLevel', ready({ unit }), null)(1e-3), u('1.000 ms'));
+  }
+});
+
+test('the bilingual HDO rules note limits cycle-based RMS and Sdev to time axes', () => {
+  const col = scalar({ param: 'rms' }), input = ready({ unit: 'Hz' });
+  const columns = [col], inputs = [input];
+  assert.equal(jobPlan(columns, inputs, { profile: 'hdo', level: 50 })[0].spec.edges, false);
+  assert.ok(buildMeasureModel({ columns, inputs }).statusNote.includes('On a time axis, RMS and Sdev'));
+  const ko = buildMeasureModel({ columns, inputs, t: (key) => I18N.ko[key] });
+  assert.ok(ko.statusNote.includes('시간 축에서 RMS와 Sdev'));
+});
+
+test('Histicon visibility leaves the THD job and its memory needs alone', () => {
+  const col = harmonic();
+  const input = columnInput(col, fakeCtx({ names: ['C4'] }).ctx);
+  const opts = { profile: 'hdo', level: 50 };
+  const [off] = jobPlan([col], [input], { ...opts, histo: false });
+  const [on] = jobPlan([col], [input], { ...opts, histo: true });
+  assert.ok(on.key);
+  assert.deepEqual(on, off);
+  assert.equal(on.spec.histicons, undefined);
+});
+
+test('the model shows event Histicon labels, rules, level notes and edge statuses', () => {
+  const columns = [edge('period'), { ...edge('period'), kind: 'other', slot: 'P3' }, { slot: 'P4', kind: 'empty' }];
+  const period = { lo: 9.99e-7, hi: 1.001e-6, count: 19, counts: [0, 2, 1] };
+  const make = (status) => ({ segments: [edgeSegment(0, 'period', { ...periodStats, status })], histicons: { period } });
+  const inputs = [ready(), { status: 'not-computed' }];
+  const views = [done(make('too-few-cycles'))];
+  assert.equal(model(columns, inputs, views).histo, false);
+  const m = model(columns, inputs, views, { histo: true, defs: { statsOn: false } });
+  assert.equal(m.histo, true);
+  assert.equal(m.stats, false);
+  assert.equal(m.columns[0].head, 'P2:per(Ia)');
+  assert.deepEqual(m.columns[0].status, { code: 'too-few-cycles', icon: 'warn', text: 'No whole cycle in range' });
+  assert.equal(m.columns[0].histicon.label, `P2 histicon: 19 values from ${u('999.0 ns')} to ${u('1.001 µs')}`);
+  assert.ok(m.columns[0].histicon.d.startsWith('M2 16'));
+  assert.equal(m.columns[1].histicon.label, 'P3 histicon: no values');
+  assert.equal(m.columns[2].histicon, null);
+  for (const [code, text, icon] of [['flat', 'No pulse: top and base cannot be found', 'warn'], ['ok', 'Valid value', 'ok']]) {
+    assert.deepEqual(model(columns, inputs, [done(make(code))]).columns[0].status, { code, icon, text });
+  }
+  assert.equal(model([scalar()], [], []).rules.shown, false);
+  assert.equal(model([scalar({ param: 'rms' })], [], []).rules.shown, true);
+  assert.deepEqual(m.rules, { shown: true, value: 'hdo' });
+  const at = edge('timeAtLevel', { slot: 'P4', guess: true });
+  assert.ok(model([at], [], [], { level: 30 }).statusNote.includes('the 30 % level'));
+  assert.ok(!model([at], [], [], { level: 50 }).statusNote.includes('the 50 % level between'));
+  assert.ok(!model(columns, [], [], { level: 30 }).statusNote.includes('the 30 % level'));
+  assert.ok(model([at], [], []).statusNote.includes('Unconfirmed measurement names: P4.'));
+});
+
+test('streamed TRC pulses produce rule-dependent width, event statistics and Histicon counts', async () => {
+  let seed = 123;
+  const raw = Int16Array.from({ length: 20000 }, (_, i) => {
+    let t = seed = (seed + 0x6D2B79F5) >>> 0;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    const noise = Math.floor((((t ^ t >>> 14) >>> 0) / 2 ** 32) * 7) - 3;
+    const k = (i + 300) % 1000;
+    let code = 0;
+    if (k >= 100 && k < 120) code = 400 * (k - 100);
+    else if (k === 120) code = 8800;
+    else if (k > 120 && k < 500) code = 8000;
+    else if (k >= 500 && k < 520) code = 8000 - 400 * (k - 500);
+    return code + noise;
+  });
+  const runner = fileRunner(buildTrc({ raw, gain: 1e-4, dt: 1e-9, t0: -10e-6 }));
+  const col = edge('width');
+  const input = ready({ spec: { source: 'C1', window: null } });
+  for (const [profile, width, count] of [['hdo', 600, 20], ['wavesurfer', 400, 19]]) {
+    const [planned] = jobPlan([col], [input], { profile, level: 50, histo: true });
+    const r = await runner.submit({ id: profile, generation: 0, kind: 'measure', spec: planned.spec });
+    assert.close(edgeSummary(r, 'width').value * 1e9, width, 1e-4);
+    assert.equal(edgeSummary(r, 'width').count, count);
+    assert.equal(edgeSummary(r, 'period').count, 19);
+    assert.close(edgeSummary(r, 'duty').value, 40, 0.01 / 40);
+    assert.close(edgeSummary(r, 'amplitude').value, 0.8, 0.0005);
+    assert.equal(r.histicons.period.count, 19);
+  }
+});
+
+test('rules changes share jobs, preserve stale values, and undo and restore with B2', async () => {
+  const { host, descendants } = measureHost(), { ctx } = fakeCtx();
+  const history = createHistory(), runner = fakeRunner();
+  let edits = 0;
+  const defs = measureDefs(setup(['Measure.HistoOn = True', 'Measure.StatsOn = False',
+    ...slotLines(1, { ParamEngine: '"Period"', Source1: '"C1"' }),
+    ...slotLines(2, { ParamEngine: '"rms"', Source1: '"C1"' })]));
+  const table = createMeasureTable(host, { defs, history, runner, ...fakeTimers(), context: { ...ctx, sourceName: (n) => n },
+    onProfileChanged: () => edits++ });
+  table.sync();
+  const select = descendants(host).find((n) => n.className === 'scope-measure-profile');
+  const value = descendants(host).find((n) => n.dataset.row === 'value');
+  const status = descendants(host).find((n) => n.dataset.row === 'status');
+  const hist = descendants(host).find((n) => n.dataset.row === 'histicon');
+  const rmsHisticon = hist.children[2].firstElementChild;
+  const stats = descendants(host).find((n) => n.dataset.row === 'mean');
+  const jobs = () => runner.log.filter(([op]) => op === 'submit');
+  assert.equal(jobs().length, 1);
+  assert.equal(select.value, 'hdo');
+  assert.equal(stats.hidden, true);
+  assert.equal(hist.hidden, false);
+  const measured = { ...seg(0, { rms: 4 }), ...edgeSegment(0, 'period', periodStats),
+    cyclic: { measurements: seg(0, { rms: 2 }).measurements } };
+  runner.resolve(jobs().at(-1)[1], { segments: [measured],
+    histicons: { cyclicRms: { lo: 2, hi: 2, count: 1, counts: [1] } } });
+  await tick();
+  assert.equal(value.children[2].textContent, u('2.000 V'));
+  assert.ok(rmsHisticon.getAttribute('aria-label').includes(u('2.000 V')));
+  select.value = 'wavesurfer';
+  select.emit('change');
+  assert.equal(edits, 1);
+  assert.equal(jobs().length, 2);
+  assert.equal(value.children[2].textContent, u('2.000 V'));
+  assert.equal(status.children[2].firstElementChild.getAttribute('aria-label'), 'Computing…');
+  assert.equal(table.serialize().profile, 'wavesurfer');
+  const saved = table.serialize();
+  assert.ok(history.undo());
+  assert.equal(select.value, 'hdo');
+  assert.ok(history.redo());
+  assert.equal(select.value, 'wavesurfer');
+  assert.equal(edits, 3);
+  history.clear();
+  table.load({ ...saved, profile: 'unknown' });
+  assert.equal(table.serialize().profile, 'hdo');
+  table.load(saved);
+  assert.equal(select.value, 'wavesurfer');
+  assert.equal(history.canUndo(), false);
+  assert.equal(edits, 3);
+  table.dispose();
+  assert.ok(!select.handlers.has('change'));
+});
+
+test('another notebook’s session applies only measurement visibility and statistics', () => {
+  const { host } = measureHost(), { ctx } = fakeCtx();
+  const runner = fakeRunner();
+  const defs = measureDefs(setup(slotLines(1, { ParamEngine: '"Period"', Source1: '"C1"' })));
+  const table = createMeasureTable(host, { defs, profile: 'wavesurfer', runner, ...fakeTimers(),
+    context: { ...ctx, sourceName: (n) => n } });
+  table.sync();
+  table.load({ version: 1, profile: 'hdo', show: true, stats: false, slots: [] }, { slots: false });
+  assert.deepEqual(table.view(), { show: true, stats: false });
+  assert.equal(table.slot('P1').param, 'period');
+  assert.equal(table.serialize().profile, 'wavesurfer');
+  assert.equal(runner.log.filter(([op]) => op === 'submit').length, 1);
+  table.dispose();
 });

@@ -160,3 +160,18 @@ test('fixed measurement bounds on a unitless axis survive saving and reopening',
   assert.deepEqual(slotFromEntry(value.slots[0]).range, range);
   assert.deepEqual(checked(value), { value, warnings: [] });
 });
+
+test('B2 session edge engines upgrade to editable parameters and preserve selection', () => {
+  const legacy = session([
+    { slot: 'P1', param: null, engine: 'period', source: 'C1', segment: 1, range: { mode: 'record' } },
+    { slot: 'P2', param: null, engine: 'cycles', source: 'C1' },
+  ]);
+  const { value, warnings } = checked(legacy);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(checked(value), { value, warnings: [] });
+  const [period, cycles] = value.slots.map(slotFromEntry);
+  assert.deepEqual([period.kind, period.param, period.segment, period.range.mode, headText(period)],
+    ['edge', 'period', 1, 'record', 'P1:per(C1)']);
+  assert.equal(headText(cycles), 'P2:cycl(C1)');
+  assert.equal(cycles.guess, true);
+});

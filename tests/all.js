@@ -40,6 +40,7 @@ import './trace-store.test.js';
 import './pane-font.test.js';
 import './measure.test.js';
 import './measure-edges.test.js';
+import './histicon.test.js';
 import './measure-fixes.test.js';
 import './eres.test.js';
 import './fft.test.js';

@@ -2424,6 +2424,7 @@ export function createScopeView(container, o) {
       perDivOf: (n) => { const p = (state.frame[n] ?? iv.channelFrame[n])?.perDiv; return p > 0 && Number.isFinite(p) ? p : null; },
     },
     history, onEditSlot: editMeasure, onSetup: editMeasureSetup,
+    onProfileChanged: () => o.onTraceChange?.(null),
     onSlotsChanged: (changed, reason) => {
       if (editorOpen() && (editor.kind === 'measureSetup' || (editor.kind === 'measure' && changed.includes(editor.slot)))) {
         closeEditor();

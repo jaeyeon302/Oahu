@@ -1,14 +1,31 @@
 // Measure table slots: edits on the shared history, LNB session data and display preset settings.
 // js/measure-table.js shows and computes the slots.
 
+import { MEASURE_ENGINES } from './lss-defs.js';
+
 export const SCALAR = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'area', 'numPoints', 'first', 'last', 'xMax', 'xMin']);
+// Scope mnemonics and units for the single-source edge parameters.
+export const EDGE_PARAMS = Object.freeze({
+  top: { text: 'top', unit: 'v' }, base: { text: 'base', unit: 'v' }, amplitude: { text: 'ampl', unit: 'v' },
+  overshootPlus: { text: 'ovsp', unit: '%' }, overshootMinus: { text: 'ovsn', unit: '%' },
+  period: { text: 'per', unit: 'h' }, frequency: { text: 'freq', unit: 'inv' }, halfPeriod: { text: 'hper', unit: 'h' },
+  width: { text: 'wid', unit: 'h' }, widthN: { text: 'widn', unit: 'h' }, duty: { text: 'duty', unit: '%' },
+  rise: { text: 'rise', unit: 'h' }, fall: { text: 'fall', unit: 'h' },
+  rise20To80: { text: 'rise2080', unit: 'h' }, fall80To20: { text: 'fall8020', unit: 'h' },
+  delay: { text: 'dly', unit: 'h' }, timeAtLevel: { text: 'time@lv', unit: 'h' }, edgeAtLevel: { text: 'edge@lv', unit: 'n' },
+  cycles: { text: 'cycl', unit: 'n' }, periodAtLevel: { text: 'per@lv', unit: 'h' },
+  freqAtLevel: { text: 'freq@lv', unit: 'inv' }, dutyAtLevel: { text: 'duty@lv', unit: '%' },
+  widthAtLevel: { text: 'widlv', unit: 'h' },
+});
 // The scope's screen abbreviation where available, otherwise the lower-case MAUI mnemonic.
 export const MNEMONIC = Object.freeze({
   max: 'max', min: 'min', peakToPeak: 'pkpk', mean: 'mean', rms: 'rms', sdev: 'sdev', area: 'area',
-  numPoints: 'npoints', first: 'frst', last: 'last', xMax: 'xmax', xMin: 'xmin', halfPeriod: 'hper', thd: 'thd',
+  numPoints: 'npoints', first: 'frst', last: 'last', xMax: 'xmax', xMin: 'xmin', thd: 'thd',
+  ...Object.fromEntries(Object.entries(EDGE_PARAMS).map(([p, { text }]) => [p, text])),
 });
 export const MAX_COLUMNS = 64;
-export const EDIT_PARAMS = Object.freeze([...SCALAR, 'thd']);
+export const EDIT_PARAMS = Object.freeze([...SCALAR, ...Object.keys(EDGE_PARAMS), 'thd']);
+export const MEASURE_PROFILES = Object.freeze(['hdo', 'wavesurfer']);
 export const THD_WINDOWS = Object.freeze(['hann', 'rectangular']);
 export const MEASURE_VERSION = 1;
 export const WINDOW = Object.freeze({ mode: 'window' });
@@ -24,6 +41,7 @@ export function slotNumber(name) {
 export function kindOf(param, { empty } = {}) {
   if (empty) return 'empty';
   if (SCALAR.has(param)) return 'scalar';
+  if (Object.hasOwn(EDGE_PARAMS, param)) return 'edge';
   return param === 'thd' ? 'thd' : 'other';
 }
 
@@ -109,15 +127,21 @@ export function entryOf(s) {
 
 export function slotFromEntry(e) {
   if (e.empty || (e.param == null && !e.engine)) return emptySlot(e.slot);
-  const param = e.param ?? null, engine = e.engine ?? null, source = e.source ?? null;
+  const engine = e.engine ?? null, source = e.source ?? null;
+  const key = engine?.toLowerCase();
+  // B2 sessions saved most edge slots by engine text alone.
+  const imported = Object.hasOwn(MEASURE_ENGINES, key) ? MEASURE_ENGINES[key] : null;
+  const legacyEdge = e.param == null && Object.hasOwn(EDGE_PARAMS, imported?.id);
+  const param = legacyEdge ? imported.id : (e.param ?? null);
   const kind = kindOf(param);
   return { ...emptySlot(e.slot), kind, param, engine, mnemonic: MNEMONIC[param] ?? engine?.toLowerCase() ?? null,
-    guess: e.guess === true, source, sources: kind === 'other' ? e.sources ?? [] : source ? [source] : [],
+    guess: e.guess === true || (legacyEdge && imported.confidence === 'guess'), source, sources: kind === 'other' ? e.sources ?? [] : source ? [source] : [],
     gate: e.gate ?? [null, null], range: e.range ?? WINDOW, segment: e.segment ?? 'all', thd: e.thd ?? null };
 }
 
-export function serializeMeasure({ show, stats, slots }) {
-  return { version: MEASURE_VERSION, show, stats, slots: slots.map(entryOf) };
+export function serializeMeasure({ show, stats, slots, profile }) {
+  return { version: MEASURE_VERSION, show, stats, slots: slots.map(entryOf),
+    ...(MEASURE_PROFILES.includes(profile) && { profile }) };
 }
 
 function savedRange(v) {
@@ -191,9 +215,11 @@ export function measureOf(v, { warn = () => {}, isName }) {
     return null;
   };
   const show = bool('show'), stats = bool('stats');
+  const profile = MEASURE_PROFILES.includes(v.profile) ? { profile: v.profile } : {};
+  if (v.profile !== undefined && !profile.profile) warn('measure.profile', v.profile);
   if (!Array.isArray(v.slots)) {
     if (v.slots !== null) warn('measure.slots', v.slots);
-    return { version: MEASURE_VERSION, show, stats, slots: null };
+    return { version: MEASURE_VERSION, show, stats, slots: null, ...profile };
   }
   if (v.slots.length > MAX_ENTRIES) warn('measure.slots', v.slots.length);
   const slots = [], seen = new Set();
@@ -202,7 +228,7 @@ export function measureOf(v, { warn = () => {}, isName }) {
     if (e) { seen.add(e.slot); slots.push(e); }
   }
   slots.sort((a, b) => slotNumber(a.slot) - slotNumber(b.slot));
-  return { version: MEASURE_VERSION, show, stats, slots };
+  return { version: MEASURE_VERSION, show, stats, slots, ...profile };
 }
 
 export function measureTableOf(v) {

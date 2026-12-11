@@ -14,10 +14,11 @@ import { combineUnits } from './functions.js';
 import { horizontalUnit, sameUnit } from './zoom.js';
 import { decimalBytes, withUnit } from './format.js';
 import { MEASURE_ENGINES } from './lss-defs.js';
-import { MNEMONIC, MAX_COLUMNS, WINDOW, kindOf, emptySlot, createSlotState, columnsOf, nextFree, slotsUsing,
+import { histiconPath } from './histicon.js';
+import { MNEMONIC, EDGE_PARAMS, MEASURE_PROFILES, MAX_COLUMNS, WINDOW, kindOf, emptySlot, createSlotState, columnsOf, nextFree, slotsUsing,
   writtenSources, serializeMeasure, slotFromEntry } from './measure-slots.js';
 
-export { MAX_COLUMNS };
+export { EDGE_PARAMS, MAX_COLUMNS };
 
 export const I18N = {
   en: {
@@ -37,7 +38,21 @@ export const I18N = {
     'measure.live.computing': '{column}: computing…',
     'measure.live.removed': '{slot} removed',
     'measure.gateIgnored': 'The Setup.lss measure gate is not applied.',
-    'measure.wholeRange': "RMS and Sdev use every sample in the range; the instrument's cycle rule (HDO: up to 100 whole cycles) is not applied, so its screen can differ.",
+    'measure.status.flat': 'No pulse: top and base cannot be found',
+    'measure.status.no-edges': 'No edge in range',
+    'measure.status.one-edge': 'Only one edge in range',
+    'measure.status.too-few-cycles': 'No whole cycle in range',
+    'measure.status.no-pulses': 'No whole pulse in range',
+    'measure.status.incomplete-transition': 'No complete transition in range',
+    'measure.status.whole-range': 'No whole cycle: computed over the whole range',
+    'measure.rulesLabel': 'Measurement rules',
+    'measure.profile.hdo': 'HDO',
+    'measure.profile.wavesurfer': 'WaveSurfer',
+    'measure.rules.hdo': "HDO rules: cycles and Width start on the first edge's slope. On a time axis, RMS and Sdev use up to 100 whole cycles from the first 50 % crossing.",
+    'measure.rules.wavesurfer': 'WaveSurfer rules: cycles and Width start on a rising edge; Width, WidthN and Duty use a 22 % hysteresis band; RMS and Sdev use the whole range.',
+    'measure.levelPct': '@level parameters use the {pct} % level between Base and Top (Setup.lss measure level).',
+    'measure.histicon': '{slot} histicon: {num} values from {lo} to {hi}',
+    'measure.histiconEmpty': '{slot} histicon: no values',
     'measure.segments': 'Sources with several segments: value is the last segment; mean, min, max, sdev and num cover all saved segments.',
     'measure.segmentsValue': 'Sources with several segments: value is the last segment.',
     'measure.guess': 'Unconfirmed measurement names: {slots}.',
@@ -88,7 +103,21 @@ export const I18N = {
     'measure.live.computing': '{column}: 계산 중…',
     'measure.live.removed': '{slot} 삭제됨',
     'measure.gateIgnored': 'Setup.lss의 측정 게이트는 적용하지 않습니다.',
-    'measure.wholeRange': 'RMS와 Sdev는 범위 안의 모든 샘플로 계산합니다. 장비의 주기 규칙(HDO: 최대 100주기)은 적용하지 않으므로 장비 화면과 다를 수 있습니다.',
+    'measure.status.flat': '펄스 없음: Top과 Base를 찾을 수 없음',
+    'measure.status.no-edges': '범위 안에 에지 없음',
+    'measure.status.one-edge': '범위 안에 에지가 하나뿐임',
+    'measure.status.too-few-cycles': '범위 안에 완전한 주기 없음',
+    'measure.status.no-pulses': '범위 안에 완전한 펄스 없음',
+    'measure.status.incomplete-transition': '범위 안에 완전한 전환 없음',
+    'measure.status.whole-range': '완전한 주기 없음: 범위 전체로 계산함',
+    'measure.rulesLabel': '측정 규칙',
+    'measure.profile.hdo': 'HDO',
+    'measure.profile.wavesurfer': 'WaveSurfer',
+    'measure.rules.hdo': 'HDO 규칙: 주기와 Width는 첫 에지의 방향에서 시작합니다. 시간 축에서 RMS와 Sdev는 첫 50 % 교차부터 최대 100개의 완전한 주기로 계산합니다.',
+    'measure.rules.wavesurfer': 'WaveSurfer 규칙: 주기와 Width는 상승 에지에서 시작하고, Width·WidthN·Duty는 22 % 히스테리시스 대역을 쓰며, RMS와 Sdev는 범위 전체로 계산합니다.',
+    'measure.levelPct': '@level 파라미터는 Base와 Top 사이 {pct} % 레벨을 씁니다(Setup.lss 측정 레벨).',
+    'measure.histicon': '{slot} 히스티콘: 값 {num}개, {lo}–{hi}',
+    'measure.histiconEmpty': '{slot} 히스티콘: 값 없음',
     'measure.segments': '세그먼트가 여러 개인 소스: value는 마지막 세그먼트, mean·min·max·sdev·num은 저장된 세그먼트 전체입니다.',
     'measure.segmentsValue': '세그먼트가 여러 개인 소스: value는 마지막 세그먼트입니다.',
     'measure.guess': '추정한 측정 이름: {slots}.',
@@ -140,10 +169,17 @@ function translator(t) {
 
 /** In the source's vertical unit: shown at the readout resolution of its V/div. */
 const VERTICAL = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'first', 'last']);
+const AT_LEVEL = new Set(['timeAtLevel', 'edgeAtLevel', 'periodAtLevel', 'freqAtLevel', 'dutyAtLevel', 'widthAtLevel', 'halfPeriod']);
+const CYCLE_PARAMS = new Set(['rms', 'sdev']);
+export const CYCLE_LIMIT = 100; // HDO p. 52, RMS and Std Dev.
+export function levelPercent(defs) {
+  const p = defs?.levels?.pct;
+  return Number.isFinite(p) && p >= 0 && p <= 100 ? p : 50;
+}
 const TWO_SOURCE = new Set(['skew', 'phase', 'dtimeAtLevel', 'setup', 'hold']);
 /** Statistic rows with StatsOn, in the scope's order (HDO p. 53; MAUI p. 5-25). */
 export const STAT_ROWS = Object.freeze(['mean', 'min', 'max', 'sdev', 'num']);
-const ROW_LABELS = Object.freeze({ corner: 'Measure', value: 'value', status: 'status' });
+const ROW_LABELS = Object.freeze({ corner: 'Measure', value: 'value', status: 'status', histicon: 'histicon' });
 /** Tolerance in samples on a window edge, as Save ▸ Data (export-dialog.js). */
 const EDGE = 1e-6;
 const NONE = '---';
@@ -159,7 +195,8 @@ const ICONS = Object.freeze({
 });
 
 /** Status codes the model knows; any other maps to 'failed'. */
-const MEASURE_STATUS = new Set(['ok', 'last-segment-empty', 'not-computed', 'no-source', 'thd-f0', 'no-segment', 'range-unit']);
+const MEASURE_STATUS = new Set(['ok', 'last-segment-empty', 'not-computed', 'no-source', 'thd-f0', 'no-segment', 'range-unit',
+  'flat', 'no-edges', 'one-edge', 'too-few-cycles', 'no-pulses', 'incomplete-transition', 'whole-range']);
 const THD_STATUS = new Set(['no-harmonics', 'too-few-cycles', 'no-fundamental', 'non-coherent']);
 const CODES = new Set([...MEASURE_STATUS, ...THD_STATUS, 'thd-warning', 'computing', 'waiting', 'missing-source',
   'read-failed', 'no-range', 'no-data', 'insufficient-data', 'partial-data', 'clipped', 'numeric-overflow', 'unit', 'memory', 'failed']);
@@ -183,9 +220,9 @@ function column(slot, s) {
   return {
     slot, kind, param, engine,
     mnemonic: Object.hasOwn(MNEMONIC, param) ? MNEMONIC[param] : engine.toLowerCase(),
-    guess: kind === 'scalar' && s.engineConfidence === 'guess',
+    guess: (kind === 'scalar' || kind === 'edge') && s.engineConfidence === 'guess',
     source,
-    sources: [source, rawText(s, 'source2')].filter(Boolean),
+    sources: (kind === 'edge' ? [source] : [source, rawText(s, 'source2')]).filter(Boolean),
     gate: [rawNumber(s, 'gatestart'), rawNumber(s, 'gatestop')],
     range: WINDOW, segment: 'all', thd: null,
   };
@@ -340,20 +377,22 @@ function thdStatus(r) {
   return typeof r?.status === 'string' && r.status !== 'ok' ? r.status : 'failed';
 }
 
-export function summarize(result, param, segmentCount = 1, valueSegment = segmentCount - 1) {
+const wholeMeasurements = (s) => s.measurements;
+const cycleMeasurements = (s) => s.cyclic?.measurements ?? s.measurements;
+export function summarize(result, param, segmentCount = 1, valueSegment = segmentCount - 1, measurementsOf = wholeMeasurements) {
   const segs = result?.segments ?? [];
   const thd = param === 'thd', warnings = new Set();
   const valueOf = (m) => thd ? m.thd?.value : m.values?.[param];
   const codeOf = (m) => thd ? thdStatus(m.thd) : paramStatus(m, param);
   const last = segs.at(-1);
   const lastIn = last?.segment === valueSegment;
-  const lastValue = lastIn ? valueOf(last.measurements) : null;
+  const lastValue = lastIn ? valueOf(measurementsOf(last)) : null;
   const value = Number.isFinite(lastValue) ? lastValue : null;
   const sum = new CompensatedSum();
   let n = 0, scale = 0, reference = 0, mean = 0, m2 = 0, min = Infinity, max = -Infinity;
   let warning = 'ok';
   for (const s of segs) {
-    const m = s.measurements, v = valueOf(m);
+    const m = measurementsOf(s), v = valueOf(m);
     if (thd) for (const w of m.thd?.warnings ?? []) warnings.add(w);
     if (warning === 'ok') {
       const code = codeOf(m);
@@ -381,22 +420,45 @@ export function summarize(result, param, segmentCount = 1, valueSegment = segmen
     if (v < min) min = v;
     if (v > max) max = v;
   }
-  const lastStatus = lastIn ? codeOf(last.measurements) : null;
+  const lastStatus = lastIn ? codeOf(measurementsOf(last)) : null;
   const status = !segs.length ? 'no-data' : !lastIn ? 'last-segment-empty'
     : lastStatus !== 'ok' ? lastStatus : warning;
   return { value, mean: n ? Math.max(-1, Math.min(1, sum.value() / n)) * scale : null, min: n ? min : null, max: n ? max : null,
     sdev: n > 1 ? Math.min(1, Math.sqrt(Math.max(0, m2 / n))) * scale : null, count: n, status, warnings: [...warnings] };
 }
 
-/** summarize, kept per result and parameter (the model asks every frame). */
-export function summaryCache(fn = summarize) {
+const QUALITY = new Set(['partial-data', 'clipped', 'numeric-overflow']);
+export function edgeSummary(result, param, segmentCount = 1, valueSegment = segmentCount - 1) {
+  const segments = result?.segments ?? [], last = segments.at(-1);
+  const lastIn = last?.segment === valueSegment;
+  const own = last?.edges?.parameters?.[param];
+  const all = segments.length > 1 ? result.parameters?.[param] : own;
+  if (!own || !all) return { value: null, mean: null, min: null, max: null, sdev: null, count: 0, status: 'no-data' };
+  const count = all.count ?? 0;
+  const status = !lastIn ? 'last-segment-empty' : own.status !== 'ok' ? own.status
+    : segments.find((s) => QUALITY.has(s.edges?.parameters?.[param]?.status))?.edges.parameters[param].status ?? 'ok';
+  return { value: lastIn ? own.value ?? null : null, mean: count ? all.mean : null,
+    min: count ? all.min : null, max: count ? all.max : null, sdev: count > 1 ? all.sdev : null, count, status };
+}
+
+export function cyclicSummary(result, param, segmentCount = 1, valueSegment = segmentCount - 1) {
+  const summary = summarize(result, param, segmentCount, valueSegment, cycleMeasurements);
+  return summary.status === 'ok' && result.segments.some((s) => !s.cyclic)
+    ? { ...summary, status: 'whole-range' } : summary;
+}
+
+const SUMMARIES = { scalar: summarize, cyclic: cyclicSummary, edge: edgeSummary };
+const summarizeKind = (kind, ...args) => SUMMARIES[kind](...args);
+
+/** Keep summaries per result, mode, parameter and acquisition segment. */
+export function summaryCache(fn = summarizeKind) {
   const cache = new WeakMap();
-  return (result, param, segmentCount = 1, valueSegment = segmentCount - 1) => {
-    if (!result || typeof result !== 'object') return fn(result, param, segmentCount, valueSegment);
+  return (kind, result, param, segmentCount = 1, valueSegment = segmentCount - 1) => {
+    if (!result || typeof result !== 'object') return fn(kind, result, param, segmentCount, valueSegment);
     let byParam = cache.get(result);
     if (!byParam) cache.set(result, byParam = new Map());
-    const key = `${param}/${segmentCount}/${valueSegment}`;
-    if (!byParam.has(key)) byParam.set(key, fn(result, param, segmentCount, valueSegment));
+    const key = `${kind}:${param}/${segmentCount}/${valueSegment}`;
+    if (!byParam.has(key)) byParam.set(key, fn(kind, result, param, segmentCount, valueSegment));
     return byParam.get(key);
   };
 }
@@ -414,6 +476,15 @@ export function paramUnit(param, vUnit = '', hUnit) {
   if (param === 'thd') return '%';
   if (param === 'numPoints') return null;
   const h = horizontalUnit(hUnit);
+  const edgeUnit = Object.hasOwn(EDGE_PARAMS, param) ? EDGE_PARAMS[param].unit : null;
+  if (edgeUnit === 'h') return h;
+  if (edgeUnit === '%') return '%';
+  if (edgeUnit === 'n') return null;
+  if (edgeUnit === 'inv') {
+    if (h === 's') return 'Hz';
+    if (sameUnit(h, 'Hz')) return 's';
+    try { return combineUnits('', h, -1); } catch { return `1/${h}`; }
+  }
   if (param === 'xMin' || param === 'xMax') return h;
   if (param === 'area') {
     try { return combineUnits(vUnit, h); } catch { return vUnit ? `${vUnit}·${h}` : h; }
@@ -431,17 +502,53 @@ export function percentText(v) {
 /** (v) => text of a column's numbers: vertical and area at display resolution, others to 4 digits. */
 export function formatter(param, input, perDiv) {
   if (param === 'thd') return (v) => withUnit(percentText(v), '%');
-  if (param === 'numPoints') return (v) => (Number.isInteger(v) ? String(v) : formatSI(v, '', { digits: 4 }));
+  if (param === 'numPoints' || param === 'edgeAtLevel' || param === 'cycles') {
+    return (v) => Number.isInteger(v) ? String(v) : formatSI(v, '', { digits: 4 });
+  }
   const unit = paramUnit(param, input.vUnit ?? '', input.unit) ?? '';
+  const edgeUnit = Object.hasOwn(EDGE_PARAMS, param) ? EDGE_PARAMS[param].unit : null;
+  if (edgeUnit === '%') return (v) => {
+    const magnitude = Math.abs(v);
+    if (magnitude >= 1e4) return formatSI(v, '%', { digits: 4 });
+    // Round decimal half steps like the fixed-resolution readouts.
+    const scale = 10 ** (3 - Math.floor(Math.log10(magnitude)));
+    const rounded = Number.isFinite(scale) ? Math.sign(v) * (Math.round(magnitude * scale) / scale) : v;
+    return `${rounded.toPrecision(4)} %`;
+  };
   const window = input.spec?.window;
   const hPerDiv = window ? (window.tEnd - window.tStart) / 10 : NaN;
-  const p = VERTICAL.has(param) ? stepPower(perDiv) : param === 'area' ? stepPower(perDiv * hPerDiv) : null;
+  const p = VERTICAL.has(param) || edgeUnit === 'v' ? stepPower(perDiv) : param === 'area' ? stepPower(perDiv * hPerDiv) : null;
   if (p !== null) return (v) => formatStep(v, unit, p);
   return (v) => formatSI(v, unit, { digits: 4 });
 }
 
 // ---------------------------------------------------------------------------------------------
 // Jobs
+
+const cycleRule = (col, input, profile) => profile === 'hdo' && CYCLE_PARAMS.has(col.param)
+  && horizontalUnit(input?.unit) === 's';
+
+export function jobPlan(columns, inputs, { profile, level, histo }) {
+  const edgeKeys = new Set(), cyclicKeys = new Set();
+  columns.forEach((c, i) => {
+    const key = inputs[i]?.key;
+    if (!key) return;
+    const cyclic = c.kind === 'scalar' && cycleRule(c, inputs[i], profile);
+    if (cyclic) cyclicKeys.add(key);
+    if (c.kind === 'edge' || cyclic) edgeKeys.add(key);
+  });
+  return columns.map((c, i) => {
+    const { key, spec } = inputs[i] ?? {};
+    if (!key) return { slot: c.slot, key: null };
+    const edges = edgeKeys.has(key), cyclic = cyclicKeys.has(key) ? CYCLE_LIMIT : 0;
+    const mode = edges ? ['edges', profile, level, cyclic] : ['scalar'];
+    const histicons = Boolean(histo && c.kind !== 'thd'); // THD uses its own job and has no Histicon values.
+    return { slot: c.slot, key: JSON.stringify([key, mode, histicons]), stable: (c.range ?? WINDOW).mode !== 'window',
+      spec: { ...spec, edges: edges && { profile, aggregation: 'last', retainEvents: false,
+        atLevel: { level: { value: level, unit: 'percent' } } },
+        ...(cyclic > 0 && { cyclic }), ...(histicons && { histicons }) } };
+  });
+}
 
 /**
  * Runs one runner job per range key the columns want. sync(columns, {continuous}) with columns
@@ -549,13 +656,13 @@ function statusCode(input, view, s) {
   return { code: s.status };
 }
 
-function statusOf(code, vars, tx, warnings = []) {
-  if (!CODES.has(code)) return statusOf('failed', { detail: code }, tx, warnings);
+function statusOf(code, vars, tx, warnings = [], thd = false) {
+  if (!CODES.has(code)) return statusOf('failed', { detail: code }, tx, warnings, thd);
   const icon = code === 'ok' ? 'ok' : code === 'computing' || code === 'waiting' ? 'busy' : code === 'not-computed' ? 'off' : 'warn';
   const text = code === 'range-unit' && vars?.unit === '' ? tx('measure.status.range-unitless')
     : code === 'unit' && vars?.unit === '' ? tx('measure.thd.status.time-axis')
+    : thd && THD_STATUS.has(code) ? tx(`measure.thd.status.${code}`)
     : MEASURE_STATUS.has(code) ? tx(`measure.status.${code}`, vars)
-    : THD_STATUS.has(code) ? tx(`measure.thd.status.${code}`)
     : code === 'thd-warning' ? ''
     : code === 'failed' && vars?.detail == null ? tx('compute.status.failedGeneric')
     : code === 'memory' ? tx('compute.memory-budget', vars) : tx(`compute.status.${code}`, vars);
@@ -586,19 +693,23 @@ export function settingsText(c, tx = translator()) {
  * empty, stale, cells: {value, mean, min, max, sdev, num} | null, status: {code, icon, text} | null}]}.
  */
 export function buildMeasureModel({ columns, inputs = [], views = [], defs = null, profile = 'hdo', t, display = (w) => w,
-  stats = true, perDivOf = () => null, total = columns.length, summaryOf = summarize }) {
+  stats = true, level = 50, histo = false, perDivOf = () => null, total = columns.length, summaryOf = summarizeKind }) {
   const tx = translator(t);
   const settingsList = [];
   const out = columns.map((c, i) => {
     const head = headText(c, display);
-    if (c.kind === 'empty') return { slot: c.slot, head, title: head, say: null, empty: true, stale: false, cells: null, status: null };
+    if (c.kind === 'empty') return { slot: c.slot, head, title: head, say: null, empty: true, stale: false, cells: null, status: null, histicon: null };
     const settings = settingsText(c, tx);
     if (settings) settingsList.push(`${c.slot}: ${settings}`);
     const title = settings ? `${head} — ${settings}` : head;
     const input = inputs[i] ?? { status: 'waiting', vars: { name: c.source ?? '—' } };
     const view = views[i] ?? { result: null, error: null, pending: false };
-    const computed = c.kind === 'scalar' || c.kind === 'thd';
-    const s = computed && view.result && !input.status ? summaryOf(view.result, c.param, input.segmentCount ?? 1, input.last) : null;
+    // A stale range keeps the same values and histogram it displayed before the rules change.
+    const cyclic = view.pending && view.result ? Boolean(view.result.segments?.[0] && 'cyclic' in view.result.segments[0])
+      : cycleRule(c, input, profile);
+    const kind = c.kind === 'edge' ? 'edge' : cyclic && CYCLE_PARAMS.has(c.param) ? 'cyclic' : 'scalar';
+    const s = c.kind !== 'other' && view.result && !input.status
+      ? summaryOf(kind, view.result, c.param, input.segmentCount ?? 1, input.last) : null;
     const fmt = s ? formatter(c.param, input, perDivOf(input.name)) : null;
     const text = (v) => (fmt && typeof v === 'number' && Number.isFinite(v) ? fmt(v) : NONE);
     const cells = {
@@ -606,10 +717,18 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
       sdev: s && s.count > 1 ? text(s.sdev) : NONE, num: s ? String(s.count) : NONE,
     };
     const { code, vars } = statusCode(input, view, s);
-    const status = statusOf(code, vars, tx, view.pending ? undefined : s?.warnings);
+    const status = statusOf(code, vars, tx, view.pending ? undefined : s?.warnings, c.kind === 'thd');
     const say = status.icon === 'busy' ? null : cells.value === NONE ? status.text
       : status.icon === 'ok' ? cells.value : `${cells.value}, ${status.text}`;
-    return { slot: c.slot, head, title, say, empty: false, stale: Boolean(view.pending && s), cells, status };
+    let histicon = null;
+    if (histo) {
+      const name = kind === 'cyclic' ? (c.param === 'rms' ? 'cyclicRms' : 'cyclicSdev') : c.param;
+      const h = view.result?.histicons?.[name];
+      histicon = h && fmt ? { d: histiconPath(h.counts),
+        label: tx('measure.histicon', { slot: c.slot, num: String(h.count), lo: fmt(h.lo), hi: fmt(h.hi) }) }
+        : { d: '', label: tx('measure.histiconEmpty', { slot: c.slot }) };
+    }
+    return { slot: c.slot, head, title, say, empty: false, stale: Boolean(view.pending && s), cells, status, histicon };
   });
 
   const shownCols = columns.filter((c) => c.kind !== 'empty');
@@ -618,8 +737,11 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   if (movedGate(defs?.gate?.start ?? null, defs?.gate?.stop ?? null) || shownCols.some((c) => movedGate(c.gate[0], c.gate[1]))) {
     notes.push(tx('measure.gateIgnored'));
   }
-  if (profile === 'hdo' && shownCols.some((c) => c.kind === 'scalar' && (c.param === 'rms' || c.param === 'sdev'))) {
-    notes.push(tx('measure.wholeRange'));
+  const rules = { shown: shownCols.some((c) => c.kind === 'edge' || (c.kind === 'scalar' && CYCLE_PARAMS.has(c.param))),
+    value: profile };
+  if (rules.shown) notes.push(tx(`measure.rules.${profile}`));
+  if (level !== 50 && shownCols.some((c) => c.kind === 'edge' && AT_LEVEL.has(c.param))) {
+    notes.push(tx('measure.levelPct', { pct: String(level) }));
   }
   if (columns.some((c, i) => c.kind !== 'empty' && !Number.isInteger(c.segment) && inputs[i]?.segmentCount > 1)) {
     notes.push(tx(stats ? 'measure.segments' : 'measure.segmentsValue'));
@@ -628,7 +750,7 @@ export function buildMeasureModel({ columns, inputs = [], views = [], defs = nul
   if (guessed.length) notes.push(tx('measure.guess', { slots: guessed.join(', ') }));
   if (total > MAX_COLUMNS) notes.push(tx('measure.capped', { shown: columns.length, total }));
   const about = tx(defs?.slots?.length ? 'measure.about' : 'measure.aboutOwn');
-  return { label: tx('measure.table'), about, settingsNote, statusNote: notes.join(' '), stats, columns: out };
+  return { label: tx('measure.table'), about, settingsNote, statusNote: notes.join(' '), stats, histo, rules, columns: out };
 }
 
 export function createAnnouncer({ write, t }) {
@@ -674,9 +796,11 @@ function setAttr(el, name, value) {
  * shown or hidden. Returns {available, shown(), toggle(on?), sync({continuous}), dispose()}.
  */
 export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, context, history, onLayout = () => {},
-  onEditSlot = () => {}, onSetup = () => {}, onSlotsChanged = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  onEditSlot = () => {}, onSetup = () => {}, onSlotsChanged = () => {}, onProfileChanged = () => {},
+  setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const doc = host.ownerDocument;
   const win = doc.defaultView;
+  const defaultProfile = profile, level = levelPercent(defs), histo = defs?.histoOn === true;
   const imported = tableColumns(defs);
   const state = createSlotState({ slots: imported.columns, history, onChange: slotsChanged });
   const tx = translator(t);
@@ -723,19 +847,19 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   thead.append(headRow);
   const tbody = make('tbody');
   const rows = {}, cells = {};
-  for (const r of ['value', ...STAT_ROWS, 'status']) {
+  for (const r of ['value', ...STAT_ROWS, 'status', 'histicon']) {
     const tr = make('tr');
     tr.dataset.row = r;
     const th = make('th', null, ROW_LABELS[r] ?? r);
     th.scope = 'row';
     tr.append(th);
-    if (STAT_ROWS.includes(r)) tr.hidden = true;
+    if (STAT_ROWS.includes(r) || r === 'histicon') tr.hidden = true;
     rows[r] = tr;
     tbody.append(tr);
   }
   const statusLabel = rows.status.firstElementChild;
   statusLabel.classList.add('measure-status-label');
-  let icons = [];
+  let icons = [], histicons = [];
   function headerOf(name) {
     return heads.find((th) => th.dataset.slot === name)?.firstElementChild ?? null;
   }
@@ -766,6 +890,18 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       cells.status[i].append(icon);
       return icon;
     });
+    histicons = histo ? cols.map((c, i) => {
+      if (c.kind === 'empty') return null;
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = doc.createElementNS(ns, 'svg'), path = doc.createElementNS(ns, 'path');
+      svg.setAttribute('class', 'measure-histicon');
+      svg.setAttribute('viewBox', '0 0 64 16');
+      svg.setAttribute('preserveAspectRatio', 'none');
+      svg.setAttribute('role', 'img');
+      svg.append(path);
+      cells.histicon[i].append(svg);
+      return { svg, path };
+    }) : [];
     if (focused && !active.isConnected) (headerOf(focused) ?? setup).focus();
   }
   const clickHead = (e) => {
@@ -775,6 +911,31 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   };
   thead.addEventListener('click', clickHead);
   table.append(caption, colgroup, thead, tbody);
+  const bar = make('div', 'scope-measure-bar');
+  bar.hidden = true;
+  const label = make('label'), ruleText = make('span');
+  const select = make('select', 'scope-measure-profile');
+  const options = MEASURE_PROFILES.map((p) => {
+    const option = make('option');
+    option.value = p;
+    select.append(option);
+    return option;
+  });
+  label.append(ruleText, select);
+  bar.append(label);
+  const onRules = () => {
+    const before = profile, after = select.value;
+    if (!MEASURE_PROFILES.includes(after) || before === after) return;
+    const apply = (p) => {
+      profile = p;
+      sync();
+      onProfileChanged();
+    };
+    if (history) history.perform({ undo: () => apply(before), redo: () => apply(after) });
+    else apply(after);
+  };
+  select.addEventListener('change', onRules);
+
   const settings = make('p', 'measure-settings');
   settings.hidden = true;
   const note = make('span');
@@ -785,7 +946,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   tip.hidden = true;
   const probe = make('div', 'measure-probe');
   probe.setAttribute('aria-hidden', 'true');
-  host.replaceChildren(about, table, settings, note, tip, probe);
+  host.replaceChildren(about, table, bar, settings, note, tip, probe);
   const live = make('p', 'visually-hidden');
   live.setAttribute('aria-live', 'polite');
   live.setAttribute('aria-atomic', 'true');
@@ -891,6 +1052,11 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     const shownRows = model.stats ? ['value', ...STAT_ROWS] : ['value'];
     measure(model.columns.flatMap((m) => (m.cells ? shownRows.map((r) => m.cells[r]) : [])));
     for (const r of STAT_ROWS) rows[r].hidden = !model.stats;
+    rows.histicon.hidden = !model.histo;
+    bar.hidden = !model.rules.shown;
+    if (select.value !== model.rules.value) select.value = model.rules.value;
+    setText(ruleText, tx('measure.rulesLabel'));
+    options.forEach((option) => setText(option, tx(`measure.profile.${option.value}`)));
     setAttr(setup, 'title', tx('measure.setupTitle'));
     model.columns.forEach((m, i) => {
       const b = heads[i].firstElementChild;
@@ -903,6 +1069,11 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
         if (td.classList.contains('is-stale') !== m.stale) td.classList.toggle('is-stale', m.stale);
       }
       if (icons[i] && m.status) setIcon(icons[i], m.status);
+      if (histicons[i] && m.histicon) {
+        const { svg, path } = histicons[i];
+        setAttr(path, 'd', m.histicon.d);
+        setAttr(svg, 'aria-label', m.histicon.label);
+      }
     });
     if (tipFor) {
       if (!targetOf(tipFor)) hideTip();
@@ -913,7 +1084,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   function paint() {
     if (disposed || !shown || slotsDirty) return;
     const views = columns.map((c) => jobs.view(c.slot));
-    const model = buildMeasureModel({ columns, inputs, views, defs, profile, stats, t, display, perDivOf,
+    const model = buildMeasureModel({ columns, inputs, views, defs, profile, level, histo, stats, t, display, perDivOf,
       total: Math.max(imported.total, columns.length), summaryOf });
     update(model);
     announcer.paint(model.columns);
@@ -935,6 +1106,18 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     paint();
   }
 
+  /** Once per scope frame: compares each column's range key, starts or cancels jobs, repaints. */
+  function sync({ continuous = false } = {}) {
+    if (disposed || !shown) return;
+    columns = columnsOf(state.slots());
+    const sig = columns.map((c) => c.slot + c.kind).join();
+    if (sig !== signature) { signature = sig; build(columns); }
+    inputs = columns.map((c) => columnInput(c, context));
+    jobs.sync(jobPlan(columns, inputs, { profile, level, histo }), { continuous: continuous && !slotsDirty });
+    slotsDirty = false;
+    paint();
+  }
+
   const resolve = (w) => resolveSource(w, context.names());
   toggle(initialShown(defs, imported.columns));
 
@@ -953,13 +1136,17 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     setStats(on) { setView({ stats: Boolean(on) }); },
     view: () => ({ show: shown, stats }),
     setView,
-    serialize: () => serializeMeasure({ show: shown, stats, slots: state.slots() }),
+    serialize: () => serializeMeasure({ show: shown, stats, slots: state.slots(), profile }),
     load(v, { slots: withSlots = true } = {}) {
       announcer.reset();
       clearLive();
-      if (!v) return;
-      if (withSlots && Array.isArray(v.slots)) state.replace(v.slots.map(slotFromEntry));
-      setView(v);
+      const previousProfile = profile;
+      if (withSlots) {
+        profile = MEASURE_PROFILES.includes(v?.profile) ? v.profile : defaultProfile;
+        if (Array.isArray(v?.slots)) state.replace(v.slots.map(slotFromEntry));
+      }
+      if (v) setView(v);
+      if (profile !== previousProfile) sync();
     },
     slotSources: () => state.slots().map((s) => ({ slot: s.slot, sources: writtenSources(s).map((w) => resolve(w) ?? w) }))
       .filter((e) => e.sources.length),
@@ -967,24 +1154,14 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     clearSlots: state.clear,
     restoreSlots: state.restore,
     unresolved: () => [...new Set(state.slots().flatMap(writtenSources).filter((w) => !resolve(w)))],
-    /** Once per scope frame: compares each column's range key, starts or cancels jobs, repaints. */
-    sync({ continuous = false } = {}) {
-      if (disposed || !shown) return;
-      columns = columnsOf(state.slots());
-      const sig = columns.map((c) => c.slot + c.kind).join();
-      if (sig !== signature) { signature = sig; build(columns); }
-      inputs = columns.map((c) => columnInput(c, context));
-      jobs.sync(columns.map((c, i) => ({ slot: c.slot, key: inputs[i].key ?? null, spec: inputs[i].spec,
-        stable: c.range.mode !== 'window' })), { continuous: continuous && !slotsDirty });
-      slotsDirty = false;
-      paint();
-    },
+    sync,
     dispose() {
       disposed = true;
       jobs.dispose();
       clearLive();
       live.remove();
       thead.removeEventListener('click', clickHead);
+      select.removeEventListener('change', onRules);
       for (const [type, fn] of Object.entries(listeners)) host.removeEventListener(type, fn);
       win?.removeEventListener('scroll', hideTip, true);
       win?.removeEventListener('resize', hideTip);

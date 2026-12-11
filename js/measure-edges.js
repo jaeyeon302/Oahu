@@ -387,9 +387,10 @@ class EventMetric {
   max = -Infinity;
   overflow = false;
 
-  constructor(retain, account) {
+  constructor(retain, account, observe = null) {
     this.events = retain ? [] : null;
     this.account = account;
+    this.observe = observe;
   }
 
   add(value, start, end) {
@@ -397,6 +398,7 @@ class EventMetric {
       this.overflow = true;
       return;
     }
+    this.observe?.(value);
     if (this.events) {
       this.account(EVENT_BYTES);
       this.events.push({ value, start, end });
@@ -512,15 +514,19 @@ function overshoot(upper, lower, base, top) {
  *
  * Every parameter reports its value, statistics, status and optional events.
  * Set retainEvents to false for a table that only needs statistics.
+ * observe(name, value) receives each event of the 14 event parameters.
+ * cycleLimit > 0 reports cycleSpan, the first run of up to that many whole 50% cycles.
  * Only complete events are returned. Count and level measurements have one gate-wide
  * event per acquisition. thresholds reports the calibrated crossing levels, and
  * crossings reports both polarities with interpolated times.
  */
 export function createEdgeAccumulator(levels, {
   t0 = 0, dt = 1, profile = 'hdo', aggregation = 'last', dutySide = 'high',
-  hysteresis, atLevel = {}, retainEvents = true, account = () => {},
+  hysteresis, atLevel = {}, retainEvents = true, account = () => {}, cycleLimit = 0, observe = null,
 } = {}) {
   validateOptions(profile, aggregation, atLevel.slope);
+  if (!Number.isSafeInteger(cycleLimit) || cycleLimit < 0) throw new RangeError('cycleLimit must be a whole number');
+  if (observe !== null && typeof observe !== 'function') throw new TypeError('observe must be a function');
   if (!Number.isFinite(t0) || !Number.isFinite(dt) || dt <= 0) {
     throw new RangeError('t0 must be finite and dt must be positive and finite');
   }
@@ -548,24 +554,24 @@ export function createEdgeAccumulator(levels, {
   const low20 = detector(percent(20));
   const high80 = detector(percent(80));
   const high90 = detector(percent(90));
-  const makeMetric = () => new EventMetric(retainEvents, account);
+  const makeMetric = (name = null) => new EventMetric(retainEvents, account, name && observe && ((value) => observe(name, value)));
   const duration = (metric) => (a, b, value = (b.index - a.index) * dt) => {
     metric.add(value, time(a.index), time(b.index));
   };
-  const periods = makeMetric();
-  const frequencies = makeMetric();
-  const duties = makeMetric();
-  const widths = makeMetric();
-  const negativeWidths = makeMetric();
-  const customPeriods = makeMetric();
-  const customFrequencies = makeMetric();
-  const customDuties = makeMetric();
-  const customWidths = makeMetric();
-  const halfPeriods = makeMetric();
-  const rises = makeMetric();
-  const falls = makeMetric();
-  const rises20To80 = makeMetric();
-  const falls80To20 = makeMetric();
+  const periods = makeMetric('period');
+  const frequencies = makeMetric('frequency');
+  const duties = makeMetric('duty');
+  const widths = makeMetric('width');
+  const negativeWidths = makeMetric('widthN');
+  const customPeriods = makeMetric('periodAtLevel');
+  const customFrequencies = makeMetric('freqAtLevel');
+  const customDuties = makeMetric('dutyAtLevel');
+  const customWidths = makeMetric('widthAtLevel');
+  const halfPeriods = makeMetric('halfPeriod');
+  const rises = makeMetric('rise');
+  const falls = makeMetric('fall');
+  const rises20To80 = makeMetric('rise20To80');
+  const falls80To20 = makeMetric('fall80To20');
   const reference = makeMetric();
   const outer = transitionTracker(low10, high90, duration(rises), duration(falls));
   const inner = transitionTracker(low20, high80, duration(rises20To80), duration(falls80To20));
@@ -578,6 +584,18 @@ export function createEdgeAccumulator(levels, {
     const firstPart = (a.slope === 'rising') === (side === 'high');
     return 100 * ((firstPart ? middle.index - a.index : b.index - middle.index) / (b.index - a.index));
   };
+  let cycleSpan = null;
+  let cycleEnd = null;
+  let cycleOpen = cycleLimit > 0;
+  // HDO RMS/Sdev: consecutive whole cycles from the first, up to cycleLimit (HDO p. 52).
+  const trackCycle = (a, b) => {
+    if (!cycleOpen) return;
+    if (!cycleSpan) cycleSpan = { start: a.index, end: b.index, count: 1 };
+    else if (a !== cycleEnd) { cycleOpen = false; return; }
+    else { cycleSpan.end = b.index; cycleSpan.count++; }
+    cycleEnd = b;
+    if (cycleSpan.count >= cycleLimit) cycleOpen = false;
+  };
   const addPeriod = duration(periods);
   const addFrequency = duration(frequencies);
   const addReference = duration(reference);
@@ -588,6 +606,7 @@ export function createEdgeAccumulator(levels, {
       const value = (b.index - a.index) * dt;
       addPeriod(a, b, value);
       addFrequency(a, b, 1 / value);
+      trackCycle(a, b);
     } else if (retainEvents && a.slope === 'rising') addReference(a, b);
   });
 
@@ -704,6 +723,7 @@ export function createEdgeAccumulator(levels, {
       const period = result(periods, cycleStatus(standard));
       return {
         profile, aggregation, atLevelSlope, levels, coverage: ranges,
+        cycleSpan: cycleSpan && { ...cycleSpan },
         thresholds: {
           p10: low10.level, p20: low20.level, p50: standard.level,
           p80: high80.level, p90: high90.level, atLevel: custom.level,

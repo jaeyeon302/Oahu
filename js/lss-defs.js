@@ -348,7 +348,8 @@ export function measureDefs(lss) {
     statsOn: booleanOf(common, 'statson'),
     histoOn: booleanOf(common, 'histoon'),
     gate: { start: numberOf(common, 'stdgatestart'), stop: numberOf(common, 'stdgatestop') },
-    levels: { pct: numberOf(common, 'stdlevelpercent'), pct2: numberOf(common, 'stdlevelpercent2') },
+    levels: { pct: numberOf(common, 'stdlevelpercent') ?? numberOf(common, 'stdpercentlevel'),
+      pct2: numberOf(common, 'stdlevelpercent2') ?? numberOf(common, 'stdpercentlevel2') },
     slots: definitions,
   };
 }
