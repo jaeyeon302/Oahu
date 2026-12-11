@@ -81,7 +81,8 @@ as the window allows; a map that does not fit scrolls inside it.
 
 - To put a trace on an axis, drag its box from the descriptor strip onto that axis's slot: X at the
   bottom and Y at the left edge of an XY pane (a slot the pane's legend would cover moves up or
-  down clear of it), X, Y and Z side by side at the bottom of a 3D pane.
+  down clear of it; in a low pane, beside it, narrower if it must), X, Y and Z side by side at the
+  bottom of a 3D pane.
   The slots show while a box is dragged, and dashed for an axis that has no trace yet. `Esc`
   cancels the drag. Zoom traces work as axes too, and the traces on the axes need not be on.
 - **XY**: Y against X, in the Y trace's color, on the X trace's scale across the 10 divisions and
@@ -107,14 +108,15 @@ as the window allows; a map that does not fit scrolls inside it.
   trace is an FFT, **Time** is its frequency: the legend says **Frequency** and the axis `f`.
   After a wheel turn or pan in the time panes, the 3D line follows once the window stops changing.
   The legend shows the time/div and `X <name>`, `Y <name>` and `Z <name>`, each in its trace's
-  color; where they do not fit (a short pane) or would leave the plot much less room,
-  `X <name> · Y <name> · Z <name>` on one line in the line's color. In a narrow or small pane, an
-  axis title that does not fit beside its tick labels ends with "…" and keeps its unit, and is
-  moved inside the plot, along its axis, or turned to run along a steep axis, clear of the other
-  labels (tick labels between an axis's end values make way for it; it is left out only where
-  there is no room at all). In the read-out a long name ends with "…" and keeps its value; in a
-  very small pane the values go side by side, without the point's number when they do not fit
-  with it.
+  color; where they do not fit (a short pane) or would leave the plot much less room (or too
+  narrow for its labels), `X <name> · Y <name> · Z <name>` on one line in the line's color. In a
+  narrow or small pane, an axis title that does not fit beside its tick labels ends with "…" and
+  keeps its unit, and is moved inside the plot, along its axis, or turned to run along a steep
+  axis, clear of the other labels (tick labels between an axis's end values make way for it; it is
+  left out only where there is no room at all). In the read-out a long name ends with "…" and
+  keeps its value (names that would then read the same show their axis letter instead:
+  `X = 1.5 V`); in a very small pane the values go side by side, or without the point's number
+  and closer together, so that each shows whole.
 - In a 3D pane, drag to rotate, use the wheel or a middle-drag to zoom, right-drag or
   `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
   finger rotates, two fingers zoom and pan, a double-tap goes back). This works anywhere in the
@@ -123,13 +125,13 @@ as the window allows; a map that does not fit scrolls inside it.
   wheel still acts on the 3D view, and so does a double-click, except with the **Text** tool
   (there it starts a text).
   Point at the line to read the values of the nearest point. The buttons at its top, beside the
-  legend (in a narrow pane, one **View ▾** menu holds them): **XY**, **XZ**, **YZ** and **ISO**
-  views, **Perspective** (off: orthographic), **Dots**, **1:1** (the same scale on all three
-  axes, when they share a unit) and **All** (instead of the time window, the whole time range
-  that all its traces cover; of a sequence trace, its first segment). Until you move it (a click
-  alone does not, even while a view button turns it), each view is framed so that the axis labels
-  fit, again when the pane changes size. In a very small pane the tick labels that do not fit are
-  left out.
+  legend (at the right when the legend is on the left and reaches the top; in a narrow pane, one
+  **View ▾** menu holds them): **XY**, **XZ**, **YZ** and **ISO** views, **Perspective** (off:
+  orthographic), **Dots**, **1:1** (the same scale on all three axes, when they share a unit) and
+  **All** (instead of the time window, the whole time range that all its traces cover; of a
+  sequence trace, its first segment). Until you move it (a click alone does not, even while a view
+  button turns it), each view is framed so that the axis labels fit, again when the pane changes
+  size. In a very small pane the tick labels that do not fit are left out.
 - In 3D panes the legend and the view buttons have room of their own beside the plot, so they
   never cover it or each other: a strip above the plot (below it for a legend in a bottom corner),
   or in a wide, low pane a column at its side. An XY pane plots on the whole pane, with its legend
@@ -301,7 +303,7 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 | Line | `L` | `Shift` for 45° steps. |
 | Rectangle | `R` | |
 | Circle | `C` | `Shift` for a round one. |
-| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; not an undo step). A text wider than the room to its pane's right edge wraps there at word boundaries, on screen and in the image; the text is not changed, so a wider pane (another layout) shows it as before. One wider than its pane stays where it is and moves left only as far as its longest word needs. |
+| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; not an undo step). A text wider than the room to its pane's right edge wraps there at word boundaries, on screen and in the image; the text is not changed, so a wider pane (another layout) shows it as before. One wider than its pane moves to the pane's left edge when you type it, to wrap at the pane's width; after an edit or a change from its properties bar it stays where it is and moves left only as far as its longest word needs. |
 
 - An annotation selected with the Select tool shows a properties bar: color (swatches or a custom
   color) for all; line width for arrows, lines, rectangles and circles; arrow heads (none,
@@ -335,8 +337,9 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   editable labels. When the scope saved a position for a label (`LabelsPosition`), it points at its
   trace with a leader line that ends in a dot at both ends; other labels are stacked at the top left
   of their pane. A box around a label is off unless turned on (trace editor, or the label's
-  properties bar). A label wider than its pane wraps at word boundaries; when a pane is too narrow
-  for a further column of stacked labels, they go on over its legend rather than over each other.
+  properties bar). A label wider than its pane wraps at word boundaries; when a pane has no room
+  for a further column of stacked labels, they go on over its legend (at the pane's right edge,
+  where its lines are shortest, when there is room) rather than over each other.
 - Division labels saved by older versions still load; double-click one to edit it. No tool makes them.
 - **Keyboard**: with the **Select** tool, `Tab` reaches the annotations as one stop. The arrow keys
   select one and go to the next or previous one in view (its properties bar shows), `Enter` or

@@ -189,7 +189,11 @@ export function formatSI(value, unit, digits = 4) {
  */
 export function shortenLabel(measure, make, label, max) {
   const whole = make(label);
-  if (measure(whole) <= max) return whole;
+  return measure(whole) <= max ? whole : make(`${cutLabel(measure, make, label, max)}…`);
+}
+
+/** The start of `label` (code points) kept by shortenLabel when it is cut: '' at the least. */
+function cutLabel(measure, make, label, max) {
   const chars = Array.from(label);
   let lo = 0;
   let hi = chars.length - 1;
@@ -198,7 +202,7 @@ export function shortenLabel(measure, make, label, max) {
     if (measure(make(`${chars.slice(0, mid).join('')}…`)) <= max) lo = mid;
     else hi = mid - 1;
   }
-  return make(`${chars.slice(0, lo).join('')}…`);
+  return chars.slice(0, lo).join('');
 }
 
 /**
@@ -228,6 +232,12 @@ export function axisTitleSpot({ text, measure, x, y, nx, ny, tickExtent }, rotat
   const cx = x + spacing * nx, cy = y + spacing * ny;
   const [hw, hh] = rotated ? [6, tw / 2] : [tw / 2, 6];
   return { x: cx, y: cy, box: [cx - hw, cy - hh, cx + hw, cy + hh] };
+}
+
+/** The orders of `list` (all of them: a few axis titles), `list` itself first. */
+function orders(list) {
+  if (list.length < 2) return [list];
+  return list.flatMap((first, i) => orders([...list.slice(0, i), ...list.slice(i + 1)]).map((rest) => [first, ...rest]));
 }
 
 /** Px between the spots placeAxisTitle tries along an axis, and how far past its end they go. */
@@ -397,40 +407,63 @@ export function readoutLayout(widths, height, { lineHeight = 15, pad = 5, gap = 
 
 /**
  * The hovered point's read-out in a view `width` x `height` px (pure): its lines in columns
- * (readoutLayout) inside the view, every value whole. `items`: a line's text, or {label, make} for
- * one whose label (a signal name) may be cut with "…" (shortenLabel: `make(label)` keeps the
- * value). Whole when they fit (a name at most as wide as the view); else with less padding when
- * that gives them a further row; else with the names cut as little as needed; else, when even that
- * is too wide, without the first item (the point's index). `measure(text)`: its width.
- * @returns {{lines:string[], layout:ReturnType<typeof readoutLayout>, pad:number}}
+ * (readoutLayout) inside the view, every value whole. `items`: a line's text, or {label, make,
+ * axis} for one whose label (a signal name) may be cut with "…" (`make(label)` keeps the value;
+ * `axis`: its axis letter). The first of these that fits: whole (a name at most as wide as the
+ * view), with less padding when that gives them a further row; the names cut as little as needed
+ * (shortenLabel; a name cut to nothing, or to a start another name has too, which would not tell
+ * them apart, gives its axis letter instead: "X = 2 V", as the legend names the axes); the same
+ * without the first item (the point's index); then with the lines closer together and less padding
+ * (a further row). Else the least too wide of them. `measure(text)`: its width.
+ * @returns {{lines:string[], layout:ReturnType<typeof readoutLayout>, pad:number, side:number,
+ *            lineHeight:number}}  pad: px above and below the lines, side: left and right of them
  */
 export function readoutFit(items, width, height, measure, { lineHeight = 15, gap = 12 } = {}) {
-  const room = width - 14; // inside the box: 1 px from the view's edges, 6 px padding
-  const at = (list, max, pad) => {
-    const lines = list.map((it) => (typeof it === 'string' ? it : shortenLabel(measure, it.make, it.label, max)));
-    return { lines, pad, layout: readoutLayout(lines.map(measure), height - 2, { lineHeight, pad, gap }) };
+  const roomOf = (style) => width - 2 - 2 * style.side; // inside the box, 1 px from the view's edges
+  const lineOf = (it, max, named) => {
+    if (typeof it === 'string') return it;
+    const whole = it.make(it.label);
+    if (measure(whole) <= max) return whole;
+    const kept = cutLabel(measure, it.make, it.label, max);
+    const unclear = !kept || named.some((other) => other !== it && other.label.startsWith(kept));
+    return unclear && it.axis ? it.make(it.axis) : it.make(`${kept}…`);
   };
-  const fits = (r) => r.layout.w <= room;
-  const best = (list) => {
-    let r = at(list, room, 5);
-    if (fits(r)) return r;
-    const tight = at(list, room, 2);
-    if (tight.layout.rows > r.layout.rows) r = tight;
-    if (fits(r)) return r;
-    // The widest names (px) that let it fit.
+  const at = (list, max, style) => {
+    const named = list.filter((it) => typeof it !== 'string');
+    const lines = list.map((it) => lineOf(it, max, named));
+    const layout = readoutLayout(lines.map(measure), height - 2, { lineHeight: style.lineHeight, pad: style.pad, gap });
+    return { lines, layout, ...style };
+  };
+  const over = (r) => r.layout.w - roomOf(r);
+  // Whole names in the first of `styles` they fit, else in the one with the most rows, the names
+  // cut as little as needed (the widest names, px, that let it fit).
+  const best = (list, styles) => {
+    let r = null;
+    for (const style of styles) {
+      const whole = at(list, roomOf(style), style);
+      if (over(whole) <= 0) return whole;
+      if (!r || whole.layout.rows > r.layout.rows) r = whole;
+    }
+    const style = { pad: r.pad, side: r.side, lineHeight: r.lineHeight };
     let lo = 0;
-    let hi = room;
+    let hi = roomOf(style);
     for (let k = 0; k < 12 && hi - lo > 0.5; k++) {
       const mid = (lo + hi) / 2;
-      if (fits(at(list, mid, r.pad))) lo = mid;
+      if (over(at(list, mid, style)) <= 0) lo = mid;
       else hi = mid;
     }
-    return at(list, lo, r.pad);
+    return at(list, lo, style);
   };
-  const r = best(items);
-  if (fits(r) || items.length < 2) return r;
-  const fewer = best(items.slice(1));
-  return fits(fewer) ? fewer : r;
+  const loose = [{ pad: 5, side: 6, lineHeight }, { pad: 2, side: 6, lineHeight }];
+  const tight = [{ pad: 1, side: 3, lineHeight: Math.max(1, lineHeight - 3) }];
+  const fewer = items.length > 1 ? items.slice(1) : items;
+  let least = null;
+  for (const [list, styles] of [[items, loose], [fewer, loose], [fewer, tight]]) {
+    const r = best(list, styles);
+    if (over(r) <= 0) return r;
+    if (!least || over(r) < over(least)) least = r;
+  }
+  return least;
 }
 
 function validateData(data) {
@@ -1146,23 +1179,42 @@ export async function createPlot3D({
       // steep one, clear of the titles placed (placeAxisTitle). Clear of the tick labels when it
       // is whole so; else the inner tick labels in its way make room for more of it (the axes'
       // end ticks, their range, stay); else, when there is no room for it at all, they all do.
+      // In list order; when that leaves one out (one took the only spot left for another, e.g.
+      // slid past the box into the other's corner), in the order that places the most of them
+      // (then of their characters).
       const tickBoxes = ticks.filter(shown).map(boxOf);
       const ends = ticks.filter((t) => t.end && shown(t)).map(boxOf);
       const size = (spot) => (spot ? Array.from(spot.text).length : -1);
-      for (const { axis } of later) {
-        const at = (keep) => placeAxisTitle({ ...axis, measure, w, h, taken: [...taken, ...keep] });
-        let spot = at(tickBoxes);
-        if (spot?.text !== axis.make(axis.label)) {
-          const more = at(ends);
-          if (size(more) > size(spot)) spot = more;
+      const placeAll = (order) => {
+        const room = [...taken];
+        const got = [];
+        for (const { axis } of order) {
+          const at = (keep) => placeAxisTitle({ ...axis, measure, w, h, taken: [...room, ...keep] });
+          let spot = at(tickBoxes);
+          if (spot?.text !== axis.make(axis.label)) {
+            const more = at(ends);
+            if (size(more) > size(spot)) spot = more;
+          }
+          spot ??= at([]);
+          if (!spot) continue;
+          const t = { text: spot.text, x: spot.x, y: spot.y, w: measure(spot.text), rotated: spot.rotated };
+          room.push(boxOf(t));
+          got.push(t);
         }
-        spot ??= at([]);
-        if (!spot) continue;
-        const t = { text: spot.text, x: spot.x, y: spot.y, w: measure(spot.text), rotated: spot.rotated };
+        return { got, chars: got.reduce((sum, t) => sum + size(t), 0) };
+      };
+      let best = placeAll(later);
+      if (best.got.length < later.length) {
+        for (const order of orders(later).slice(1)) {
+          const other = placeAll(order);
+          if (other.got.length > best.got.length || (other.got.length === best.got.length && other.chars > best.chars)) best = other;
+        }
+      }
+      for (const t of best.got) {
         taken.push(boxOf(t));
         texts.push(t);
-        labeled++;
       }
+      labeled += best.got.length;
     }
     ticks.forEach(place);
     return { marks, texts, axes: labeled };
@@ -1274,15 +1326,16 @@ export async function createPlot3D({
     axes.forEach((axis, i) => {
       if (axis.kind === 'series') {
         const value = formatSI(info[AXES[i]], axis.unit);
-        items.push({ label: axis.label, make: (label) => translate('series', { label, value }) });
+        items.push({ label: axis.label, axis: AXES[i].toUpperCase(), make: (label) => translate('series', { label, value }) });
       }
     });
     // In a short view its lines go side by side (readoutLayout); in a narrow or small one a long
-    // signal name is cut ("…") so that every value stays whole and unsqueezed (readoutFit).
-    const { lines, layout: box, pad } = readoutFit(items, width, height, (text) => visible.measureText(text).width);
-    const boxWidth = Math.min(width - 2, 12 + box.w);
+    // signal name is cut ("…", or the axis letter) so that every value stays whole and unsqueezed
+    // (readoutFit).
+    const { lines, layout: box, pad, side, lineHeight } = readoutFit(items, width, height, (text) => visible.measureText(text).width);
+    const boxWidth = Math.min(width - 2, 2 * side + box.w);
     const boxHeight = Math.min(height - 2, box.h + 2 * pad);
-    if (boxWidth <= 12 || boxHeight <= 2 * pad) return;
+    if (boxWidth <= 2 * side || boxHeight <= 2 * pad) return;
     const left = Math.min(width - boxWidth - 1, Math.max(1, pointer.x + 12));
     const top = Math.min(height - boxHeight - 1, Math.max(1, pointer.y + 12));
     visible.fillStyle = WHITE;
@@ -1293,10 +1346,10 @@ export async function createPlot3D({
     visible.fillStyle = TEXT_COLOR;
     visible.textAlign = 'left';
     visible.textBaseline = 'middle';
-    let column = left + 6;
+    let column = left + side;
     box.colWidths.forEach((colWidth, c) => {
       lines.slice(c * box.rows, (c + 1) * box.rows).forEach((line, i) => {
-        visible.fillText(line, column, top + pad + (i + 0.5) * 15, Math.max(1, left + boxWidth - 6 - column));
+        visible.fillText(line, column, top + pad + (i + 0.5) * lineHeight, Math.max(1, left + boxWidth - side - column));
       });
       column += colWidth + 12;
     });

@@ -462,6 +462,49 @@ test('panes: an XY pane\'s axis slots move clear of its legend (drawn over the p
   assert.deepEqual(xySlots(r, { ...r }), s0);
 });
 
+test('panes: in a low XY pane with no free height, a slot goes beside the legend, narrower if it must', () => {
+  const inside = (r, b) => b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h;
+  const apart = (a, b) => a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+  // Panes of 4 × 4 at 1280 × 800 and 1366 × 768, 8 × 1 at 1280 × 800 and 1366 × 768, with the
+  // two-line legend of a long X name in each corner (as measured in the app, relative to the pane).
+  const cases = [
+    [297.5, 112.25, 222, 54], [319, 104.25, 222, 54], [1214, 52.125, 346, 38], [1300, 48.125, 132, 38],
+  ];
+  for (const [w, h, lw, lh] of cases) {
+    const r = { x: 8, y: 8, w, h };
+    const s0 = xySlots(r);
+    for (const corner of ['tl', 'tr', 'bl', 'br']) {
+      const L = { x: r.x + (corner[1] === 'l' ? 4 : w - 4 - lw), y: r.y + (corner[0] === 't' ? 4 : h - 4 - lh), w: lw, h: lh };
+      const s = xySlots(r, L);
+      const what = `${w}×${h} ${corner} ${JSON.stringify(s)}`;
+      for (const b of [s.x, s.y]) {
+        assert.ok(inside(r, b) && apart(b, L), what);
+        assert.ok(b.w >= 48 && b.h === s0.x.h, what);
+        assert.equal(slotAt(r, b.x + b.w / 2, b.y + b.h / 2, 'xy', L), b === s.x ? 'x' : 'y', `hit-tested where drawn: ${what}`);
+      }
+      assert.ok(apart(s.x, s.y), what);
+    }
+  }
+  // 8 × 1, legend top left: no height clear of it, so Y sits right of it, one inset (h / 16) away,
+  // as wide as before, at its height; X stays.
+  const low = { x: 8, y: 8, w: 1214, h: 52.125 };
+  const tl = { x: 12, y: 12, w: 346, h: 38 };
+  const a = xySlots(low, tl), a0 = xySlots(low);
+  assert.deepEqual(a.x, a0.x);
+  assert.deepEqual([a.y.y, a.y.w], [a0.y.y, a0.y.w]);
+  assert.ok(Math.abs(a.y.x - (tl.x + tl.w + low.h / 16)) < 1e-9, JSON.stringify(a.y));
+  // 4 × 4, legend top right: Y keeps its height and its left edge, narrowed to the room left of it.
+  const small = { x: 8, y: 8, w: 297.5, h: 112.25 };
+  const tr = { x: small.x + 297.5 - 4 - 222, y: 12, w: 222, h: 54 };
+  const b = xySlots(small, tr), b0 = xySlots(small);
+  assert.deepEqual([b.y.x, b.y.y], [b0.y.x, b0.y.y]);
+  assert.ok(Math.abs(b.y.x + b.y.w - (tr.x - 6)) < 1e-9 && b.y.w < b0.y.w, JSON.stringify(b.y));
+  // No room as wide as SLOT.min anywhere: the slot stays (over the legend) rather than vanish.
+  const narrow = { x: 0, y: 0, w: 120, h: 60 };
+  const wide = { x: 30, y: 2, w: 88, h: 56 };
+  assert.deepEqual(xySlots(narrow, wide).y, xySlots(narrow).y);
+});
+
 test('panes: the plot area of a 3D pane leaves out the bands of what is drawn over it', () => {
   const r = { x: 8.5, y: 20.25, w: 600, h: 300 };
   assert.deepEqual(plotArea(r, []), r, 'nothing over it: the pane');
@@ -527,8 +570,8 @@ test('panes: a 3D legend may take the whole pane, leaving the menu room at the t
   // At the bottom the menu is not beside it: the whole width.
   assert.deepEqual(legendRoom(r, 'br', { reserve: 80 }), r);
   // At the bottom of a short pane but reaching up to the menu's row (high): as at the top, the menu
-  // being at the top left (the right for a legend at the top left only).
-  assert.deepEqual(legendRoom(r, 'bl', { reserve: 80, high: true }), { x: 90, y: 20, w: 520, h: 300 });
+  // on the other side (top right for a legend on the left).
+  assert.deepEqual(legendRoom(r, 'bl', { reserve: 80, high: true }), { x: 10, y: 20, w: 520, h: 300 });
   assert.deepEqual(legendRoom(r, 'br', { reserve: 80, high: true }), { x: 90, y: 20, w: 520, h: 300 });
   // A reserve wider than the pane leaves 1 px.
   assert.equal(legendRoom({ x: 0, y: 0, w: 50, h: 40 }, 'tr', { reserve: 80 }).w, 1);

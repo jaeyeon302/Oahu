@@ -390,7 +390,7 @@ export const SIDE_GAIN = 1.25;
  * corner of this rect): the pane, so that the legend keeps all its lines (its axes and notes;
  * the plot area leaves it out, plotArea), without `reserve` px at the top on the side opposite the
  * legend's corner when the legend is at the top, or (`high`) in a bottom corner but reaching up
- * to the top of a short pane (a 3D pane's view menu, xyzpane.js).
+ * to the top of a short pane (a 3D pane's view menu goes there, xyzpane.js).
  * @param {{x:number, y:number, w:number, h:number}} rect   the pane
  * @param {string} corner   'tl' | 'tr' | 'bl' | 'br'
  * @param {{reserve?:number, high?:boolean}} [o]
@@ -398,7 +398,7 @@ export const SIDE_GAIN = 1.25;
 export function legendRoom(rect, corner, { reserve = 0, high = false } = {}) {
   const top = high || (corner !== 'bl' && corner !== 'br');
   const cut = top ? Math.max(0, Math.min(reserve, rect.w - 1)) : 0;
-  return { x: corner === 'tl' ? rect.x : rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h };
+  return { x: corner[1] === 'l' ? rect.x : rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h };
 }
 
 /**
@@ -437,15 +437,16 @@ export function plotArea(rect, boxes, { measure = (a) => a.w * a.h } = {}) {
   return best;
 }
 
-/** Size of an axis slot (CSS px); smaller panes get smaller slots. */
-const SLOT = { w: 150, h: 22, inset: 6 };
+/** Size of an axis slot (CSS px); smaller panes get smaller slots; `min`: narrowest one beside a legend. */
+const SLOT = { w: 150, h: 22, inset: 6, min: 48 };
 
 /**
  * Axis slots of an XY pane (CSS px, inside the pane): X centred on the bottom edge, Y centred on
  * the left edge. They show the trace of each axis while a descriptor is dragged (or the axis has
  * none) and are the drop targets that assign a trace to the axis. The pane's legend is drawn over
- * the plot: a slot it would cover moves up or down, the least it can, clear of it (and Y clear of
- * X), inside the pane; with no such place it stays.
+ * the plot: a slot it would cover moves clear of it (and Y clear of X), inside the pane (clearOf):
+ * up or down, the least it can; in a low pane, where there is no such place, beside it, narrower
+ * if it must. It stays only when there is no room at all.
  * @param {{x:number, y:number, w:number, h:number}} rect
  * @param {{x:number, y:number, w:number, h:number}|null} [legend]  the pane's legend box, if any
  * @returns {{x: {x:number,y:number,w:number,h:number}, y: {x:number,y:number,w:number,h:number}}}
@@ -457,20 +458,40 @@ export function xySlots(rect, legend = null) {
   const x = { x: rect.x + (rect.w - w) / 2, y: rect.y + rect.h - h - inset, w, h };
   const y = { x: rect.x + inset, y: rect.y + (rect.h - h) / 2, w, h };
   if (!legend) return { x, y };
-  const placedX = { ...x, y: clearTop(rect, x, [legend], inset) };
-  return { x: placedX, y: { ...y, y: clearTop(rect, y, [legend, placedX], inset) } };
+  const placedX = clearOf(rect, x, [legend], inset);
+  return { x: placedX, y: clearOf(rect, y, [legend, placedX], inset) };
 }
 
 /**
- * Top of box b in rect, moved up or down the least (from b.y) so that it overlaps none of `boxes`,
- * `gap` px from them and from the edges of rect; b.y when there is no such place.
+ * Box b in rect moved the least (|dx| + |dy|) so that it overlaps none of `boxes`, `gap` px from
+ * them and from the edges of rect: up or down if it can; else also sideways, at the height it has
+ * or one `gap` px above or below one of the boxes, into the room the boxes leave across rect there;
+ * else narrowed to such a room (not below SLOT.min px). b itself when it overlaps none, or when
+ * there is no room at all.
  */
-function clearTop(rect, b, boxes, gap) {
+function clearOf(rect, b, boxes, gap) {
   const hits = (top) => boxes.some((o) => b.x < o.x + o.w && o.x < b.x + b.w && top < o.y + o.h && o.y < top + b.h);
-  if (!hits(b.y)) return b.y;
+  if (!hits(b.y)) return b;
   const lo = rect.y + gap, hi = rect.y + rect.h - gap - b.h;
-  const tops = boxes.flatMap((o) => [o.y - gap - b.h, o.y + o.h + gap]).filter((top) => top >= lo && top <= hi && !hits(top));
-  return tops.reduce((best, top) => (best === null || Math.abs(top - b.y) < Math.abs(best - b.y) ? top : best), null) ?? b.y;
+  const tops = [b.y, ...boxes.flatMap((o) => [o.y - gap - b.h, o.y + o.h + gap])].filter((top) => top >= lo && top <= hi);
+  const moved = (c) => Math.abs(c.x - b.x) + Math.abs(c.y - b.y);
+  const least = (list) => list.reduce((best, c) => (best === null || moved(c) < moved(best) ? c : best), null);
+  const upDown = least(tops.filter((top) => !hits(top)).map((top) => ({ ...b, y: top })));
+  if (upDown) return upDown;
+  const whole = [], narrowed = [];
+  const left = rect.x + gap, right = rect.x + rect.w - gap;
+  for (const top of tops) {
+    const cuts = boxes.filter((o) => top < o.y + o.h && o.y < top + b.h)
+      .map((o) => [o.x - gap, o.x + o.w + gap]).sort((p, q) => p[0] - q[0]);
+    let from = left;
+    for (const [a, z] of [...cuts, [right, right]]) {
+      const room = Math.min(a, right) - from;
+      if (room >= b.w) whole.push({ ...b, x: Math.min(Math.max(b.x, from), from + room - b.w), y: top });
+      else if (room >= Math.min(b.w, SLOT.min)) narrowed.push({ ...b, x: from, y: top, w: room });
+      from = Math.max(from, z);
+    }
+  }
+  return least(whole) ?? least(narrowed) ?? b;
 }
 
 /**
