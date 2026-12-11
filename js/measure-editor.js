@@ -1,14 +1,22 @@
 // Editors for the measurement slots and table settings.
 import { mountPopover, showError, parseQuantity, fieldValue, formatSINumber } from './trace-editor.js';
-import { EDIT_PARAMS, MNEMONIC, THD_WINDOWS, WINDOW, f0From } from './measure-slots.js';
+import { EDIT_PARAM_GROUPS, EDIT_PARAMS, MNEMONIC, THD_WINDOWS, WINDOW, f0From } from './measure-slots.js';
 import { headText, resolveSource } from './measure-table.js';
 import { CALC_OPS, HEADER_PARAMS, isCalc, calcWouldCycle } from './measure-derived.js';
 import { bindF0Suggestion } from './measure-f0-editor.js';
 import { settingsPatch, settingsMarkup, bindMeasureSettings } from './measure-settings.js';
 import { sameUnit } from './zoom.js';
+import { addChoiceDescriptions } from './editor-choices.js';
+import { measureDescriptions, descriptionStrings } from './editor-descriptions.js';
 
 export const I18N = {
   en: {
+    ...descriptionStrings(measureDescriptions, 'measure.description.', 0),
+    'measure.group.samples': 'Samples',
+    'measure.group.edges': 'Levels and timing',
+    'measure.group.pairs': 'Two sources',
+    'measure.group.histogram': 'Histogram',
+    'measure.group.other': 'Other measurements',
     'measure.calc.param': 'Math on parameters',
     'measure.calc.first': 'First parameter',
     'measure.calc.operator': 'Operation',
@@ -131,6 +139,12 @@ export const I18N = {
     'measure.param.thd': 'Total harmonic distortion',
   },
   ko: {
+    ...descriptionStrings(measureDescriptions, 'measure.description.', 1),
+    'measure.group.samples': '샘플',
+    'measure.group.edges': '레벨과 타이밍',
+    'measure.group.pairs': '두 소스',
+    'measure.group.histogram': '히스토그램',
+    'measure.group.other': '기타 측정',
     'measure.calc.param': '파라미터 연산',
     'measure.calc.first': '첫째 파라미터',
     'measure.calc.operator': '연산',
@@ -401,12 +415,24 @@ export function openMeasureEditor(o) {
   const empty = !record || record.kind === 'empty', imported = record?.kind === 'other';
   if (empty) addOption(f.param, '', t('measure.chooseParam'));
   if (imported) addOption(f.param, KEEP, t('measure.keepImported', { engine: record.engine ?? record.mnemonic }));
-  for (const id of EDIT_PARAMS) addOption(f.param, id,
-    id === 'calc' ? t('measure.calc.param') : `${MNEMONIC[id]} — ${t(`measure.param.${id}`)}`);
+  for (const [id, params] of Object.entries(EDIT_PARAM_GROUPS)) {
+    const group = doc.createElement('optgroup');
+    group.label = t(`measure.group.${id}`);
+    for (const param of params) addOption(group, param,
+      param === 'calc' ? t('measure.calc.param') : `${MNEMONIC[param]} — ${t(`measure.param.${param}`)}`);
+    f.param.append(group);
+  }
   const initialCalc = Object.hasOwn(CALC_OPS, o.initialCalcOp) ? o.initialCalcOp : null;
   f.param.value = initialCalc ? 'calc' : imported ? KEEP : record?.param ?? '';
   const operands = o.operands ?? [], choices = operands.filter((c) => c.slot !== o.slot && c.kind !== 'empty');
   for (const option of f.param.options) if (option.value === 'calc') option.disabled = !choices.length && !record?.calc;
+  addChoiceDescriptions(f.param, {
+    browse: t('trace.browseDescriptions'),
+    describe(param, disabled) {
+      const description = t(`measure.description.${param === KEEP ? 'imported' : param}`);
+      return param === 'calc' && disabled ? `${description} ${t('measure.description.calcUnavailable')}` : description;
+    },
+  });
   for (const [select, operand] of [[f.calcA, record?.calc?.a], [f.calcB, record?.calc?.b]]) {
     if (initialCalc) addOption(select, '', t('measure.calc.chooseOperand'));
     for (const c of choices) addOption(select, c.slot, headText(c, o.display));

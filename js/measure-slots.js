@@ -29,8 +29,11 @@ export const MNEMONIC = Object.freeze({
   ...Object.fromEntries(Object.entries(EDGE_PARAMS).map(([p, { text }]) => [p, text])),
 });
 export const MAX_COLUMNS = 64;
-export const EDIT_PARAMS = Object.freeze([...SCALAR, ...Object.keys(EDGE_PARAMS), ...Object.keys(PAIR_PARAMS),
-  ...Object.keys(HISTOGRAM_PARAMS), 'thd', ...Object.keys(HEADER_PARAMS), 'calc']);
+export const EDIT_PARAM_GROUPS = Object.freeze({
+  samples: [...SCALAR], edges: Object.keys(EDGE_PARAMS), pairs: Object.keys(PAIR_PARAMS),
+  histogram: Object.keys(HISTOGRAM_PARAMS), other: ['thd', ...Object.keys(HEADER_PARAMS), 'calc'],
+});
+export const EDIT_PARAMS = Object.freeze(Object.values(EDIT_PARAM_GROUPS).flat());
 export const MEASURE_PROFILES = Object.freeze(['hdo', 'wavesurfer']);
 export const THD_WINDOWS = Object.freeze(['hann', 'rectangular']);
 export const MEASURE_VERSION = 1;

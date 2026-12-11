@@ -260,3 +260,11 @@ test('FFT source errors and preview placeholders are localized in English and Ko
     assert.ok(translate('fc.session-axis', { name: 'Fc1' }).includes('Fc1'));
   }
 });
+
+test('all selectable function operators have English and Korean descriptions', () => {
+  for (const op of [...FC_EDITOR_OPS.flatMap(({ ops }) => ops), 'floor', 'roof']) {
+    for (const lang of ['en', 'ko']) {
+      assert.ok(I18N[lang][`fcEditor.description.${op}`]?.trim(), `${lang} ${op}`);
+    }
+  }
+});

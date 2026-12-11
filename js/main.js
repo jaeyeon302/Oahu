@@ -36,7 +36,7 @@ import { withUnit, decimalBytes } from './format.js';
 import { APP_VERSION } from './version.js';
 import { chooseFiles, skippedReason, uniqueTraceNames } from './open-files.js';
 import { I18N as PARSER_I18N, parserMessage, issueVars, undrawableWarning } from './parser-messages.js';
-import { I18N as LSS_I18N } from './lss-defs.js';
+import { I18N as LSS_I18N, channelDefs } from './lss-defs.js';
 import { I18N as LSS_DETAILS_I18N, savedTraceDefinitions, savedMathDefinition } from './lss-details.js';
 import { I18N as MEASURE_I18N } from './measure-table.js';
 import { I18N as MEASURE_EDITOR_I18N } from './measure-editor.js';
@@ -1032,7 +1032,7 @@ function render(s, prev) {
 
   if (s.doc !== prev.doc) {
     const saved = savedTraceDefinitions(s.setup);
-    buildTraceRows(s.doc, saved.math);
+    buildTraceRows(s.doc, saved.math, s.setup);
     buildSavedMeasurements(saved.measurements);
   }
   // No WebGL 2: the Scope tab shows why instead of plots (its tools and Layout stay disabled).
@@ -1203,7 +1203,8 @@ const COLUMNS = ['label', 'points', 'segments', 'dt', 't0', 'unit', 'gain', 'off
 const NUMERIC = new Set(['points', 'segments', 'dt', 't0', 'gain', 'offset']);
 const CLIPPED = new Set(['label', 'warnings']); // long free text, cut with an ellipsis (full text in the tooltip)
 
-function buildTraceRows(doc, math) {
+function buildTraceRows(doc, math, setup) {
+  const filters = new Map(channelDefs(setup).map(({ name, acquisitionEres }) => [name, acquisitionEres]));
   rows = doc.traces.map((entry, i) => {
     const name = traceName(entry);
     const toggle = el('button', { type: 'button', className: 'row-toggle', textContent: name });
@@ -1219,7 +1220,8 @@ function buildTraceRows(doc, math) {
     row.dataset.index = String(i);
     const detailCell = el('td', { colSpan: COLUMNS.length + 1 });
     const detail = el('tr', { className: 'trace-detail', id: `trace-detail-${i}`, hidden: true }, [detailCell]);
-    return { row, toggle, cells, detail, detailCell, math: savedMathDefinition(math, name), state: null };
+    return { row, toggle, cells, detail, detailCell, math: savedMathDefinition(math, name),
+      filter: filters.get(name), state: null };
   });
   $('trace-rows').replaceChildren(...rows.flatMap((r) => [r.row, r.detail]));
 }
@@ -1258,7 +1260,7 @@ function renderTraceRows(s, force) {
     r.cells.warnings.title = warnings;
 
     r.detail.hidden = !tr.expanded;
-    if (tr.expanded) r.detailCell.replaceChildren(traceDetail(entry, s.kind, lss, tr, r.math));
+    if (tr.expanded) r.detailCell.replaceChildren(traceDetail(entry, s.kind, lss, tr, r.math, r.filter));
   });
 }
 
@@ -1278,7 +1280,7 @@ function gridText(useGrid) {
 }
 
 /** Expanded row: position in the file, saved settings and every WAVEDESC field. */
-function traceDetail(entry, kind, lss, tr, math) {
+function traceDetail(entry, kind, lss, tr, math, setting = 'unknown') {
   const pairs = [
     [t('detail.size'), `${formatBytes(entry.size)} (${withUnit(formatInt(entry.size), 'B')})`],
     // Loose .trc files are joined only in memory, so a position means something in an .lnb only.
@@ -1294,13 +1296,15 @@ function traceDetail(entry, kind, lss, tr, math) {
   if (tr.status === 'error') {
     parts.push(el('p', { className: 'error-text', textContent: t('error.trace', issueVars({ detail: tr.error }, tr.issue, t)) }));
   }
-  if (tr.info) {
-    if (tr.info.warnings.length) {
-      parts.push(el('ul', { className: 'detail-warnings' }, warningTexts(tr.info).map((w) => el('li', { textContent: w }))));
-    }
-    const saved = eresDetail(traceName(entry), tr.info, t, DASH);
+  if (tr.info?.warnings.length) {
+    parts.push(el('ul', { className: 'detail-warnings' }, warningTexts(tr.info).map((w) => el('li', { textContent: w }))));
+  }
+  if (tr.info || setting !== 'unknown') {
+    const saved = eresDetail(traceName(entry), tr.info, t, DASH, setting);
     parts.push(el('h3', { textContent: t('eresDetail.title') }), keyValues(saved.rows, 'kv'));
     for (const note of saved.notes) parts.push(el('p', { className: 'muted', textContent: note }));
+  }
+  if (tr.info) {
     parts.push(el('h3', { textContent: t('detail.wavedesc', { template: tr.info.template }) }));
     parts.push(keyValues(Object.entries(tr.info.header).map(([k, v]) => [k, formatHeaderValue(v)]), 'kv kv-mono'));
   }

@@ -31,7 +31,7 @@ import { createEventFcActions, fcMeasurementHeader, fcMeasurementSource } from '
 import { eventInfoText } from './fc-events.js';
 import { createFcComputeClient } from './fc-compute-client.js';
 import { createComputeWorkerHost } from './compute-host.js';
-import { isEresChannel } from './eres-detail.js';
+import { isEresChannel, openEresDetails } from './eres-detail.js';
 import { keepFcSources } from './preset.js';
 import { createHistory } from './history.js';
 import {
@@ -49,7 +49,7 @@ import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImage
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, plainSignalName, stripHeight,
 } from './descriptors.js';
-import { mathDefs, measureDefs, profileForModel } from './lss-defs.js';
+import { channelDefs, mathDefs, measureDefs, profileForModel } from './lss-defs.js';
 import { timeSource } from './measure-pairs.js';
 import { createWorkerRunner } from './compute-worker.js';
 import { MAX_COLUMNS, createMeasureTable, measureSource, sourceInput, resolveSource, traceReader } from './measure-table.js';
@@ -223,6 +223,7 @@ export function createScopeView(container, o) {
   const baseNames = o.doc.traces.map((e) => e.filename.replace(/\.trc$/i, ''));
   let names = baseNames;
   const entryOf = Object.fromEntries(o.doc.traces.map((e) => [e.filename.replace(/\.trc$/i, ''), e]));
+  const acquisitionFilters = new Map(channelDefs(o.lss).map(({ name, acquisitionEres }) => [name, acquisitionEres]));
   const iv = initialView(o.lss, baseNames);
   const recovered = (n) => (o.colors && Object.hasOwn(o.colors, n) ? o.colors[n] : null);
   const state = {
@@ -1947,6 +1948,7 @@ export function createScopeView(container, o) {
     t,
     onSelect: (n) => selectTrace(n),
     onToggle: (n) => setVisible(n, !state.visible[n]),
+    onFilter: (n, button) => showFilter(n, button),
     onPointerDown: (n, e) => startDrag(e, n),
     onTimebase: (el) => editTimebase(el),
     onAdd: (anchor) => {
@@ -2003,7 +2005,7 @@ export function createScopeView(container, o) {
     }
     return buildDescriptorModel({
       names, lss: o.lss, visible: state.visible, traces: withZooms(traces), frames: state.frame,
-      summaries, summaryFirst, status: withZooms(status), descriptions: withZooms(descriptions), eres,
+      summaries, summaryFirst, status: withZooms(status), descriptions: withZooms(descriptions), eres, acquisitionFilters,
       colors: state.color, aliases: state.alias, view: state.view, selected: state.selected,
       progress: withZooms(state.progress), failed: withZooms(state.failed), windows: state.window,
       sources: Object.fromEntries(Object.entries(state.zoom).map(([z, { source }]) => [z, source])),
@@ -2072,6 +2074,7 @@ export function createScopeView(container, o) {
       return { ...meta, hUnit: meta?.hUnit ?? unitOf(root), pane: state.paneOf[n] ?? state.paneOf[root],
         format: meta?.format ?? (Object.hasOwn(entryOf, root) ? 'real' : undefined),
         channel: Object.hasOwn(entryOf, root) && isEresChannel(root),
+        acquisitionEres: acquisitionFilters.get(root),
         filtered: state.fc[root]?.op === 'eres' || state.data[root]?.header?.header?.PROCESSING_DONE === 1 };
     };
     editor = openFunctionEditor({
@@ -2190,6 +2193,22 @@ export function createScopeView(container, o) {
       onApplyEres: Object.hasOwn(entryOf, n) && isEresChannel(n) && (unit == null || isSecondsUnit(unit))
         ? () => openFunction({ source: n, anchor: box, op: 'eres' }) : undefined,
       onClose: () => strip.focus(n),
+    });
+  }
+
+  function showFilter(n, anchorElement) {
+    const setting = acquisitionFilters.get(n);
+    if (typeof setting !== 'number' || !Object.hasOwn(entryOf, n)) return;
+    if (editorOpen() && editor.kind === 'eres-detail' && editor.name === n) { editor.focus(); return; }
+    editor = openEresDetails({
+      container, anchor: anchorElement.getBoundingClientRect(), anchorElement, t, name: n, setting,
+      async readHeader() {
+        const header = measureHeader(n);
+        if (header !== undefined) return header;
+        await headers[n];
+        return measureHeader(n);
+      },
+      onClose: () => anchorElement.focus({ preventScroll: true }),
     });
   }
 

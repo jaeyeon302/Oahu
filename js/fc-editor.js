@@ -4,6 +4,8 @@ import { FC_EDITOR_OPS, fcStatusText } from './fc-scope.js';
 import { resultUnit, sameUnits } from './functions.js';
 import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
 import { sameUnit } from './zoom.js';
+import { addChoiceDescriptions } from './editor-choices.js';
+import { functionDescriptions, descriptionStrings } from './editor-descriptions.js';
 import { ERES_MODELS, getEresFilter } from './eres.js';
 import { EVENT_EDITOR_I18N, eventEditorFields, eventFieldsNeeded, isEventFc,
   readEventEditorFields } from './fc-event-ui.js';
@@ -104,6 +106,7 @@ const labels = {
 
 export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) =>
   [lang, { ...EVENT_EDITOR_I18N[lang],
+    ...descriptionStrings(functionDescriptions, 'fcEditor.description.', i),
     ...Object.fromEntries(Object.entries(labels).map(([key, label]) => ['fcEditor.' + key, label[i]])) }]));
 
 export function operatorText(id, t, lang) {
@@ -140,7 +143,12 @@ export function eresEditorFields(def, t, source = {}) {
     }),
     t('fcEditor.eres.help'),
   ];
-  if (source.channel) notes.push(t('lss.acquisitionEres.unknown'), t('eresDetail.acquisition'));
+  if (source.channel) {
+    const setting = source.acquisitionEres;
+    if (typeof setting === 'number') notes.push(t('eresDetail.configured', { bits: setting }));
+    else if (setting === 'off') notes.push(t('eresDetail.configuredOff'));
+    else notes.push(t('lss.acquisitionEres.unknown'), t('eresDetail.acquisition'));
+  }
   if (source.filtered) notes.push(t('fcEditor.eres.additional'));
   return [
     { key: 'bits', type: 'select', options: bits.choices.map(String), value: String(selected) },
@@ -341,6 +349,10 @@ export function openFunctionEditor(o) {
   }
   operator.value = o.def.op;
   form.append(label(t('fcEditor.operator'), operator));
+  addChoiceDescriptions(operator, {
+    browse: t('trace.browseDescriptions'),
+    describe: (op) => t(`fcEditor.description.${op}`),
+  });
 
   const availableSources = new Set(o.sources.map(({ name }) => name));
   const source = (name, i, text) => {

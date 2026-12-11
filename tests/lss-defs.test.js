@@ -440,3 +440,25 @@ test('LSS identifies two-source and histogram mnemonics', () => {
     assert.deepEqual(MEASURE_ENGINES[key], { id, confidence: 'manual' });
   }
 });
+
+test('saved channel ERes uses the documented channel enum, including collection aliases', () => {
+  const lss = parseLss(`
+    XStreamDSO.Acquisition.C1.EnhanceResType = "None"
+    Set signal = XStreamDSO.Acquisition.Channels("C2")
+    signal.EnhanceResType = "1bits"
+    xstreamdso.acquisition.c2.enhancerestype = "1.5bits"
+    XStreamDSO.Acquisition.Channels("C3").EnhanceResType = " 0.5 bits "
+    XStreamDSO.Acquisition.C4.EnhanceResType = "4bits"
+    XStreamDSO.Acquisition.C5.EnhanceResType = 2
+    XStreamDSO.RemoteSlaveDSO.C9.EnhanceResType = "3bits"
+    XStreamDSO.Math.F1.EnhanceResType = "3bits"
+  `);
+  assert.deepEqual(channelDefs(lss), [
+    { name: 'C1', acquisitionEres: 'off' },
+    { name: 'C2', acquisitionEres: 1.5 },
+    { name: 'C3', acquisitionEres: 0.5 },
+    { name: 'C4', acquisitionEres: 'unknown' },
+    { name: 'C5', acquisitionEres: 'unknown' },
+    { name: 'C9', acquisitionEres: 3 },
+  ]);
+});

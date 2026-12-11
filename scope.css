@@ -117,6 +117,28 @@
 .trace-editor legend { padding: 0 4px; font-weight: 700; }
 .trace-editor .trace-editor-check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .trace-editor input[type="checkbox"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: #212121; }
+.editor-choices { display: grid; gap: 6px; min-width: 0; }
+.editor-choice-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
+.editor-choice-toggle {
+  padding: 3px 6px; border: 1px solid #8a8a8a; border-radius: 0;
+  font: inherit; background: #fff; color: inherit; cursor: pointer;
+}
+.editor-choice-toggle[aria-expanded="true"] { background: #eee; }
+.editor-choice-hint { margin: 0; color: #424242; line-height: 1.45; overflow-wrap: anywhere; }
+.editor-choice-list {
+  position: relative; max-height: min(40vh, 17rem); overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid #8a8a8a; scrollbar-width: thin;
+}
+.editor-choice-list button {
+  display: grid; width: 100%; padding: 6px 8px; gap: 2px;
+  border: 0; border-bottom: 1px solid #e0e0e0; border-radius: 0; background: #fff;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.editor-choice-list button:hover, .editor-choice-list button[aria-current="true"] { background: #e9eff8; }
+.editor-choice-list button:disabled { color: #606060; cursor: default; }
+.editor-choice-toggle:focus-visible, .editor-choice-list button:focus-visible { outline: 2px solid #ff0000; outline-offset: -2px; }
+.editor-choice-list span { color: #424242; line-height: 1.35; overflow-wrap: anywhere; }
+.editor-choice-group { margin: 0; padding: 4px 8px; border-bottom: 1px solid #d5d5d5; background: #f1f1f1; font-weight: 700; }
 .trace-editor.measure-editor { width: min(19rem, calc(100vw - 8px)); }
 .measure-editor input[type="radio"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: #212121; }
 .measure-editor .measure-fixed { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
@@ -124,6 +146,11 @@
 .measure-editor .measure-unit, .measure-editor .measure-of { color: #707070; }
 .measure-editor .measure-one { display: flex; align-items: center; gap: 6px; }
 .measure-editor .measure-one input[name="segment"] { width: 6em; }
+.eres-detail-rows { display: grid; gap: 6px; margin: 0; }
+.eres-detail-rows div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.eres-detail-rows dt { overflow-wrap: anywhere; }
+.eres-detail-rows dd { margin: 0; font-weight: 600; text-align: right; }
+.trace-editor.eres-editor { width: min(22rem, calc(100vw - 8px)); }
 .trace-editor-hint { margin: 0; color: #707070; font-size: 11px; }
 /* The colour picker (js/color-picker.js), kept short: the fieldset's legend names it, the palette
    rows go without their group names (each swatch names itself: "C9, #800000"; screen readers still
@@ -321,7 +348,7 @@
 }
 
 /* Function trace popover and trace editor shortcuts. */
-.fc-editor { width: 260px; }
+.fc-editor { width: min(20rem, calc(100vw - 8px)); }
 .fc-editor label[hidden], .fc-editor small[hidden], .trace-editor-function[hidden] { display: none; }
 .fc-editor-field { display: grid; gap: 3px; min-width: 0; }
 .fc-editor-summary { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

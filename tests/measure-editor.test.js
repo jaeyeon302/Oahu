@@ -145,3 +145,11 @@ test('The editor preserves a saved by-index choice while a sequence header is pe
   elements.byIndex.checked = false;
   assert.equal(parse({ param: 'phase', ...settings.fields() }).patch.pairing, 'verified');
 });
+
+test('all selectable measurements have English and Korean descriptions', () => {
+  for (const param of [...EDIT_PARAMS, 'imported']) {
+    for (const lang of ['en', 'ko']) {
+      assert.ok(I18N[lang][`measure.description.${param}`]?.trim(), `${lang} ${param}`);
+    }
+  }
+});

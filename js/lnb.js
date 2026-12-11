@@ -432,14 +432,12 @@ function findTraces(values, read) {
   return traces;
 }
 
-// MAUI Remote Control and Automation manual pp. 4-20 and 4-22: app.Math.Functions("Fn") is an alias of
-// app.Math.Fn, and app.Measure.Measure("Pn") of app.Measure.Pn. Only these two are rewritten.
-const COLLECTION_ITEM =
-  /(^|\.)(?:(Math)\.Functions\(\s*"(F\d+)"\s*\)|(Measure)\.Measure\(\s*"(P\d+)"\s*\))(?=\.|$)/gi;
+// Documented MAUI aliases, including app.Acquisition.Channels("Cx") for app.Acquisition.Cx.
+const COLLECTION_ITEM = /(^|\.)(?:(Math)\.Functions\(\s*"(F\d+)"\s*\)|(Measure)\.Measure\(\s*"(P\d+)"\s*\)|(Acquisition)\.Channels\(\s*"(C\d+)"\s*\))(?=\.|$)/gi;
 
-/** "X.Measure.Measure("P1").View" -> "X.Measure.P1.View", likewise Math.Functions("F1"). */
 function collectionItems(path) {
-  return path.replace(COLLECTION_ITEM, (_, dot, math, f, measure, p) => `${dot}${math ?? measure}.${f ?? p}`);
+  return path.replace(COLLECTION_ITEM, (_, dot, math, f, measure, p, acquisition, c) =>
+    `${dot}${math ?? measure ?? acquisition}.${f ?? p ?? c}`);
 }
 
 const callCount = (path) => path.split('(').length - 1;
@@ -451,8 +449,8 @@ const callCount = (path) => path.split('(').length - 1;
  * RGB(r,g,b) colours (as "#rrggbb" strings). Comments, On Error, CreateObject, method calls
  * (WebEditor.AddProcessor ..., RecallSetupLocker.Unlock) and any other syntax are skipped. Paths
  * are case-insensitive (VBScript): a property keeps the spelling of its first assignment, and one
- * assigned twice, in any case, keeps its last value. The documented collection items Math.Functions("Fn")
- * and Measure.Measure("Pn") are stored under their short paths Math.Fn and Measure.Pn (see
+ * assigned twice, in any case, keeps its last value. Documented Math, Measure and
+ * Acquisition collection items are stored under their short paths (see
  * collectionItems); a statement with any other call in its path is skipped. The serial number in the
  * header comment is never stored. `traces` is a prototype-free object (see findTraces).
  * @param {string} text

@@ -348,10 +348,21 @@ export function profileForModel(lss) {
     ? 'wavesurfer' : 'hdo';
 }
 
-/** Saved channel flags have no verified mapping to acquisition ERes settings. */
+// WaveRunner Automation Command Reference, p. 1-16: EnhanceResType is the acquisition Noise Filter.
+const CHANNEL_ERES = /^(?:(?:XStreamDSO|app)\.)?(?:Acquisition|RemoteSlaveDSO)\.(C[1-9]\d*)\.EnhanceResType$/i;
+const ERES_BITS = /^(0\.5|1(?:\.5)?|2(?:\.5)?|3)\s*bits?$/i;
+
 export function channelDefs(lss) {
-  return Object.keys(lss?.traces ?? {}).filter((name) => /^C[1-9]\d*$/.test(name))
-    .map((name) => ({ name, acquisitionEres: 'unknown' }));
+  const settings = new Map();
+  for (const [path, value] of valueEntries(lss)) {
+    const channel = CHANNEL_ERES.exec(path)?.[1];
+    if (!channel) continue;
+    const text = typeof value === 'string' ? value.trim() : '';
+    const bits = ERES_BITS.exec(text)?.[1];
+    settings.set(channel.toUpperCase(), bits ? Number(bits) : /^none$/i.test(text) ? 'off' : 'unknown');
+  }
+  const names = new Set([...Object.keys(lss?.traces ?? {}).filter((name) => /^C[1-9]\d*$/.test(name)), ...settings.keys()]);
+  return [...names].map((name) => ({ name, acquisitionEres: settings.get(name) ?? 'unknown' }));
 }
 
 /** Read the table controls and explicitly defined P slots. Missing or mistyped controls are null. */

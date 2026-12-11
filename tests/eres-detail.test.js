@@ -33,3 +33,12 @@ test('ERes details handle missing headers and missing metadata fields', () => {
   assert.equal(noHeader.notes[0], 'Acquisition ERes unknown');
   assert.deepEqual(eresDetail('C1', { header: {} }, t).rows.map(([, value]) => value), ['—', '—']);
 });
+
+test('ERes details keep the saved filter setting and waveform header values distinct', () => {
+  const t = translate('en');
+  const trace = { header: { PROCESSING_DONE: 0, PROCESSING_DONE_NAME: 'no_processing', NOMINAL_BITS: 12 } };
+  const configured = eresDetail('C1', trace, t, '—', 1.5);
+  assert.deepEqual(configured.rows.map(([, value]) => value), ['1.5 bit', 'No processing (0)', '12 bit']);
+  assert.deepEqual(configured.notes, []);
+  assert.deepEqual(eresDetail('C2', null, t, '—', 'off').rows, [['ERes setting (Setup.lss)', 'Off']]);
+});

@@ -35,6 +35,7 @@ export const I18N = {
     // In a box's body when its samples could not be read (as the pane legend: scope.readFailed).
     'descriptors.readFailed': 'read failed',
     'descriptors.calcFailed': 'calc failed',
+    'descriptors.filter': 'Show {name} ERes filter details ({bits} bit)',
     'descriptors.add': 'New function trace',
     'descriptors.addHint': 'Make a function trace (Fc) from other traces.',
     'descriptors.timebase': 'Timebase',
@@ -58,6 +59,7 @@ export const I18N = {
     'descriptors.traceOff': '{label} (꺼짐)',
     'descriptors.readFailed': '읽기 실패',
     'descriptors.calcFailed': '계산 실패',
+    'descriptors.filter': '{name} ERes 필터 세부정보 보기({bits}비트)',
     'descriptors.add': '새 함수 트레이스',
     'descriptors.addHint': '다른 트레이스로 함수 트레이스(Fc)를 만듭니다.',
     // Instrument terms: the headings stay as on the scope.
@@ -261,6 +263,7 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  * @property {[string, string]} header  [trace name, alias (raw, may hold $..$ math)]
  * @property {[string, string]} body    channels: [V/div, offset]; others: [V/div, time/div]
  * @property {boolean} selected      selected boxes are wider and show "/div" units
+ * @property {number} [filterBits]    saved acquisition ERes setting, when enabled
  * @property {boolean} off           the trace is not shown: its box is drawn 80% transparent
  * @property {number|null} progress  0..1 while the trace loads (the body shows "42%"), else null
  * @property {boolean} failed        its samples could not be read: the strip shows "read failed"
@@ -305,7 +308,7 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
   visible = null, progress = {}, failed = {}, windows = {}, sources = {}, hUnits = {}, summaries = {}, status = {},
-  eres = new Set(), summaryFirst = new Set(), descriptions = {},
+  eres = new Set(), summaryFirst = new Set(), descriptions = {}, acquisitionFilters = new Map(),
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -360,6 +363,7 @@ export function buildDescriptorModel({
     const p = finite(own(progress, name));
     const loading = p === null ? null : Math.min(1, Math.max(0, p));
     if (loading !== null) body = [`${Math.round(loading * 100)}%`, ''];
+    const filterBits = acquisitionFilters.get(name);
     const given = own(colors, name);
     const color = typeof given === 'string' && /^#[0-9a-f]{6}$/i.test(given) ? given.toUpperCase() : defaultColor(name);
     return {
@@ -370,6 +374,7 @@ export function buildDescriptorModel({
       body,
       selected: isSelected,
       ...(eres.has(name) && { width: G.eresW }),
+      ...(typeof filterBits === 'number' && { filterBits }),
       off: visible !== null && typeof visible === 'object' ? !own(visible, name) : false,
       progress: loading,
       failed: loading === null && own(failed, name) === true,
@@ -606,6 +611,11 @@ const CSS = `
 .oahu-desc-status[hidden]{display:none}
 .oahu-desc-status.is-error{background:#FFD400;color:#000}
 .oahu-desc-status:not([hidden]) ~ .oahu-desc-line:last-child{margin-left:18px}
+.oahu-desc-filter{position:absolute;z-index:2;left:3px;bottom:2px;display:grid;place-items:center;width:18px;height:18px;padding:0;border:1px solid #606060;border-radius:2px;background:#fff;color:${COLOR.bodyText};font:700 12px/1 ${FAMILY};cursor:pointer}
+.oahu-desc-filter:hover{background:#e9eff8}
+.oahu-desc-filter:focus-visible{outline:2px solid ${COLOR.focus};outline-offset:0}
+.oahu-desc-filter[hidden]{display:none}
+.oahu-desc-item.has-filter .oahu-desc-body .oahu-desc-line:last-child{margin-left:20px}
 .oahu-desc-add{flex:none;width:32px;height:${G.traceH}px;border:1px dashed currentColor;background:${COLOR.body};color:${COLOR.bodyText};font:20px ${FAMILY};cursor:pointer}
 .oahu-desc-add:focus-visible{outline:2px solid ${COLOR.focus};outline-offset:1px}
 .oahu-desc-power{position:absolute;z-index:2;top:${G.powerInset}px;right:${G.powerInset}px;display:grid;place-items:center;width:${G.power}px;height:${G.power}px;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:${COLOR.headText};cursor:pointer;-webkit-appearance:none;appearance:none}
@@ -659,6 +669,7 @@ function setAttr(el, name, value) {
  *   onSelect(name)   click on a box, or Enter / F2 on a focused box; onSelect(null): click on an
  *                    empty part of the strip
  *   onToggle(name)   the box's on/off toggle (never selects, edits or drags)
+ *   onFilter(name, button)              ERes filter details of a channel
  *   onPointerDown(name, event, element)  pointer pressed on a box (to start a drag)
  *   onTimebase(element)  click on the Timebase box, or Enter / F2 / Space on it (to edit the time
  *                    window); without this hook the Timebase box is not interactive
@@ -677,7 +688,7 @@ function setAttr(el, name, value) {
  *            setDropTarget: (name: string|null) => void, dragImage: (name: string) => HTMLElement|null,
  *            setDragCopy: (ghost: HTMLElement, on: boolean) => void, dispose: () => void}}
  */
-export function createDescriptorStrip(container, { t, onSelect, onToggle, onPointerDown, onTimebase, onAdd } = {}) {
+export function createDescriptorStrip(container, { t, onSelect, onToggle, onFilter, onPointerDown, onTimebase, onAdd } = {}) {
   const doc = container.ownerDocument;
   const tx = translator(t);
   ensureStyle(doc);
@@ -843,7 +854,13 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     item.power.className = 'oahu-desc-power';
     item.power.dataset.trace = name;
     item.power.innerHTML = POWER_ICON;
-    item.root.append(item.button, item.power);
+    item.filter = doc.createElement('button');
+    item.filter.type = 'button';
+    item.filter.className = 'oahu-desc-filter';
+    item.filter.textContent = 'F';
+    item.filter.dataset.trace = name;
+    item.filter.setAttribute('aria-haspopup', 'dialog');
+    item.root.append(item.button, item.power, item.filter);
     return item;
   }
 
@@ -857,6 +874,14 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
       name: trace.header[0], alias: plain(trace.header[1]), line1: body[0], line2: body[1],
     }).replace(/\s+:/, ':').replace(/,\s*$/, ''); // no alias: "C6 :" -> "C6:"; loading: no empty line 2
     if (trace.off) label = tx('descriptors.traceOff', { label });
+    const filter = onFilter && trace.filterBits != null;
+    item.filter.hidden = !filter;
+    item.root.classList.toggle('has-filter', Boolean(filter));
+    if (filter) {
+      const title = tx('descriptors.filter', { name: trace.name, bits: trace.filterBits });
+      setAttr(item.filter, 'aria-label', title);
+      setAttr(item.filter, 'title', title);
+    }
     const status = trace.status;
     item.badge.hidden = !status;
     item.badge.classList.toggle('is-error', status?.level === 'error');
@@ -968,6 +993,8 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
 
   root.addEventListener('click', (e) => {
     if (add?.contains(e.target)) { onAdd(add); return; }
+    const filter = e.target.closest?.('.oahu-desc-filter');
+    if (filter && list.contains(filter)) { onFilter?.(filter.dataset.trace, filter); return; }
     const power = powerOf(e.target);
     if (power) {
       onToggle?.(power.dataset.trace);
@@ -1293,11 +1320,19 @@ export async function drawDescriptorStrip(ctx, model, { x = 0, y = 0, width, sca
       const top = b.y + G.headPad;
       gl(tr.header[0], b.x + G.textL, top, { maxWidth: inner(b) - nameInset, color: headColor(tr) });
       drawRuns(g, runs[i], b.x + G.textL, top + G.line, inner(b), headColor(tr), digit[FONT]);
+      const badgeInset = tr.filterBits != null ? 20 : tr.status ? 18 : 0;
       bodyLines(tr, tx).forEach((text, k) => {
         gl(text, b.x + b.w - G.textR, b.y + G.headH + G.bodyPad + k * G.line,
-          { align: 'right', maxWidth: inner(b) - (k === 1 && tr.status ? 18 : 0), color: COLOR.bodyText });
+          { align: 'right', maxWidth: inner(b) - (k === 1 ? badgeInset : 0), color: COLOR.bodyText });
       });
-      if (tr.status) {
+      if (tr.filterBits != null) {
+        g.fillStyle = '#fff';
+        g.fillRect(b.x + 3, b.y + b.h - 20, 18, 18);
+        g.strokeStyle = COLOR.bodyText;
+        g.lineWidth = 1;
+        g.strokeRect(b.x + 3.5, b.y + b.h - 19.5, 17, 17);
+        gl('F', b.x + 12, b.y + b.h - 20, { align: 'center', font: '700 12px ' + FAMILY, color: COLOR.bodyText });
+      } else if (tr.status) {
         const cx = b.x + G.textL + 7, cy = b.y + G.headH + G.bodyPad + G.line + 7;
         g.beginPath();
         g.arc(cx, cy, 6.5, 0, Math.PI * 2);
