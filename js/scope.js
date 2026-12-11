@@ -204,7 +204,7 @@ export function createScopeView(container, o) {
   container.classList.add('scope');
   container.innerHTML = `
     <div class="scope-stage"><canvas class="scope-gl"></canvas><canvas class="scope-overlay"></canvas><div class="scope-legends"></div></div>
-    <div class="scope-measure" hidden></div>
+    <div class="scope-measure" id="scope-measure-panel" hidden></div>
     <div class="scope-strip"></div><span class="scope-compute-status" role="status"></span>`;
   const stage = container.querySelector('.scope-stage');
   const glCanvas = container.querySelector('.scope-gl');
@@ -2939,7 +2939,10 @@ export function createScopeView(container, o) {
       if (reason === 'undo' || reason === 'redo' || reason === 'restore') o.onTraceChange?.(null);
       schedule();
     },
-    onLayout: () => schedule(),
+    onLayout: (shown) => {
+      if (!shown && editorOpen() && (editor.kind === 'measureSetup' || editor.kind === 'measure')) closeEditor();
+      schedule();
+    },
   });
 
   refreshStrip();
@@ -2948,12 +2951,11 @@ export function createScopeView(container, o) {
   void readUnits();
 
   /**
-   * The picture of the screen for the PNG export (Save ▸ Image), at `scale` device pixels per CSS
-   * pixel: the panes (GPU image; overlay with the legends and zero levels; annotations) on top, the
-   * descriptor strip below at the same width, on white. The WebGL buffer is read in the same task as the draw, so
-   * preserveDrawingBuffer is not needed.
+   * Draw the panes at `scale` device pixels per CSS pixel. Full scope also draws the visible
+   * measure table and descriptor strip beneath the panes. Read the WebGL buffer in the same
+   * task as the draw so preserveDrawingBuffer is unnecessary.
    */
-  async function exportCanvas(scale = 2) {
+  async function exportCanvas(scale = 2, { panesOnly = false } = {}) {
     // Hidden (another tab) or squeezed to nothing: an error, not a picture 1 pixel wide.
     if (!glCanvas.clientWidth || !glCanvas.clientHeight) {
       throw Object.assign(new Error(t('scope.imageNoRoom')), { i18nKey: 'scope.imageNoRoom' });
@@ -2969,10 +2971,10 @@ export function createScopeView(container, o) {
     // be fetched are tried again now), for the font chosen last: it can change while this waits.
     if (!paneFontLoaded(state.paneFont)) usePaneFont();
     await fontShown();
-    const tablePrep = measures.shown() ? await prepareMeasureImage(measures, measureHost) : null;
+    const tablePrep = !panesOnly && measures.shown() ? await prepareMeasureImage(measures, measureHost) : null;
     await prepareLegends(scale);
     if (lostKey()) throw lost(lostKey()); // lost while the formulas were drawn
-    const model = stripModel();
+    const model = panesOnly ? null : stripModel();
     const table = tablePrep && measures.shown() ? measures.model() : null;
     const tableGrid = table ? imageGrid(table) : null;
     const preview = [legendPreview, fontPreview];
@@ -2983,7 +2985,7 @@ export function createScopeView(container, o) {
     [legendPreview, fontPreview] = preview;
     const width = glCanvas.clientWidth;
     const panesHeight = glCanvas.height / scale; // CSS px of the panes, as drawn
-    const stripH = layoutDescriptorStrip(model, width).height;
+    const stripH = model ? layoutDescriptorStrip(model, width).height : 0;
     const tableLayout = tableGrid ? layoutMeasureImage(tableGrid, width, tablePrep.measure, tablePrep.style) : null;
     const tableH = tableLayout?.height ?? 0;
     const out = document.createElement('canvas');
@@ -2998,7 +3000,7 @@ export function createScopeView(container, o) {
     render();                       // back to the screen resolution
     await layer.drawToCanvas(g, scale);
     if (tableLayout) drawMeasureImage(g, tableGrid, tableLayout, tablePrep.style, { y: panesHeight, scale });
-    await drawDescriptorStrip(g, model, { x: 0, y: panesHeight + tableH, width, scale, t });
+    if (model) await drawDescriptorStrip(g, model, { x: 0, y: panesHeight + tableH, width, scale, t });
     return out;
   }
 

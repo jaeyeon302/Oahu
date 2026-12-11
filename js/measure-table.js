@@ -1078,8 +1078,8 @@ function setAttr(el, name, value) {
 
 /**
  * Mount the table in `host` (hidden until shown). context: columnInput's ctx plus sourceName(n)
- * (the header's name of trace n) and perDivOf(n) (its V/div, or null). onLayout(): the table was
- * shown or hidden. Returns {available, shown(), toggle(on?), sync({continuous}), dispose()}.
+ * (the header's name of trace n) and perDivOf(n) (its V/div, or null). onLayout(shown) runs when
+ * visibility changes. Returns {available, shown(), toggle(on?), sync({continuous}), dispose()}.
  */
 export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, context, history, onLayout = () => {},
   onEditSlot = () => {}, onMakeFc, onSetup = () => {}, onSlotsChanged = () => {}, onProfileChanged = () => {},
@@ -1582,7 +1582,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       announcer.reset();
       clearLive();
     }
-    onLayout();
+    onLayout(shown);
     return shown;
   }
 

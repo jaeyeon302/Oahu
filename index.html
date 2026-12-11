@@ -68,7 +68,8 @@
           <button type="button" role="menuitem" data-action="save-preset" data-i18n="menu.preset">Display preset…</button>
           <div class="menu-separator" role="separator"></div>
           <button type="button" role="menuitem" data-action="save-data" data-i18n="menu.saveData">Data (.mat, .dat, original files)…</button>
-          <button type="button" role="menuitem" data-action="save-image" data-i18n="menu.saveImage">Image (PNG, 2×)</button>
+          <button type="button" role="menuitem" data-action="save-image" data-i18n="menu.saveImage">Full scope with channel boxes (PNG, 2×)</button>
+          <button type="button" role="menuitem" data-action="save-image-panes" data-i18n="menu.saveImagePanes">Panes only (PNG, 2×)</button>
         </div>
       </div>
     </div>
@@ -182,8 +183,10 @@
                       disabled title="Display options of all panes: font and grid dots" data-i18n-title="display.buttonTitle"><span data-i18n="display.button">Display</span><span class="menu-caret" aria-hidden="true">▾</span></button>
             </div>
             <!-- Measure table of the Setup.lss P slots (js/measure-table.js); main.js syncMeasureButton sets its title. -->
-            <button type="button" class="scope-measure-button" id="scope-measure" aria-pressed="false" disabled
-                    title="Turn the measure table on" data-i18n="measure.button">Measure</button>
+            <button type="button" class="scope-measure-button" id="scope-measure" aria-controls="scope-measure-panel"
+                    aria-pressed="false" disabled title="Turn the measure table on">
+              <span data-i18n="measure.button">Measure</span><span id="scope-measure-state" aria-hidden="true">Off</span>
+            </button>
           </div>
         </div>
         <div class="scope-root" id="scope-root"></div>

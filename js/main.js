@@ -533,6 +533,7 @@ function syncMeasureButton() {
   button.disabled = !scope;
   button.setAttribute('aria-pressed', String(on));
   button.title = t(on ? 'measure.turnOff' : 'measure.turnOn');
+  $('scope-measure-state').textContent = t(on ? 'cell.on' : 'cell.off');
 }
 
 /** Close the popover (another file, another language, a preset or session applied meanwhile). */
@@ -671,11 +672,11 @@ async function readAllTraces(doc, blob) {
 let imageView = null;
 
 /**
- * Save ▸ Image: what the Scope tab shows (panes with annotations, legends and zero levels, and
- * the descriptor strip) as a PNG at twice the CSS resolution, at once, named after the notebook
- * (or the first .trc file). One at a time.
+ * Save the Scope image at twice the CSS resolution, named after the notebook or first .trc file.
+ * Both choices include pane annotations, legends and zero levels. The full scope adds the
+ * visible measure table and descriptor strip.
  */
-async function saveImage() {
+async function saveImage({ panesOnly = false } = {}) {
   const view = scope;
   if (!view || imageView === view) return;
   const name = imageFileName(store.get().file?.names[0]);
@@ -689,7 +690,7 @@ async function saveImage() {
       await nextFrame();
       if (view !== scope) return;
     }
-    const blob = await canvasBlob(await view.exportCanvas(2));
+    const blob = await canvasBlob(await view.exportCanvas(2, { panesOnly }));
     if (view === scope) downloadBlob(blob, name);
   } catch (e) {
     const key = e?.i18nKey; // the app's own message (no room, lost context): in the current language
@@ -1410,7 +1411,8 @@ function syncFileMenus() {
   const { doc, reading } = store.get();
   for (const item of document.querySelectorAll('.menu-list [data-action]')) {
     const { action } = item.dataset;
-    const enabled = action === 'open-file' || (action === 'save-image' ? Boolean(scope) && imageView !== scope
+    const isImage = action === 'save-image' || action === 'save-image-panes';
+    const enabled = action === 'open-file' || (isImage ? Boolean(scope) && imageView !== scope
       : Boolean(scope) || (action === 'save-data' && Boolean(doc) && !reading));
     item.setAttribute('aria-disabled', String(!enabled));
   }
@@ -1428,6 +1430,7 @@ function bindMenus(pick) {
     'save-preset': savePreset,
     'save-data': openExport,
     'save-image': saveImage,
+    'save-image-panes': () => saveImage({ panesOnly: true }),
   };
   menus = createMenus([
     { button: $('open-button'), menu: $('open-menu') },

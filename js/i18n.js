@@ -16,7 +16,8 @@ export const dictionaries = {
     'menu.save': 'Save',
     'menu.saveTitle': 'Save an LNB session, a display preset, data or an image of the screen',
     'menu.saveData': 'Data (.mat, .dat, CSV, original files)…',
-    'menu.saveImage': 'Image (PNG, 2×)',
+    'menu.saveImage': 'Full scope with channel boxes (PNG, 2×)',
+    'menu.saveImagePanes': 'Panes only (PNG, 2×)',
     'lang.label': 'Language',
 
     'empty.title': 'Drop a LabNotebook file here',
@@ -227,7 +228,8 @@ export const dictionaries = {
     'menu.save': '저장',
     'menu.saveTitle': 'LNB 세션, 표시 프리셋, 데이터 또는 화면 이미지 저장',
     'menu.saveData': '데이터(.mat, .dat, CSV, 원본 파일)…',
-    'menu.saveImage': '이미지(PNG, 2×)',
+    'menu.saveImage': '전체 파형 화면 · 채널 박스 포함 (PNG, 2×)',
+    'menu.saveImagePanes': 'Pane 영역만 (PNG, 2×)',
     'lang.label': '언어',
 
     'empty.title': 'LabNotebook 파일을 여기에 끌어다 놓으세요',
