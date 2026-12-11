@@ -323,6 +323,15 @@ export function editorPatch(f, ctx) {
   return extra.error ? extra : { patch: { param, source, range, segment, thd, ...extra.patch } };
 }
 
+export function thdSuggestionRange(fields, ctx, boundsUnit) {
+  // A saved fixed range can be parsed while the source header is still loading.
+  const { patch } = editorPatch({ ...fields, f0: '1' }, { ...ctx, unit: ctx.unit ?? boundsUnit });
+  if (!patch?.range) return null;
+  const { range, segment } = patch;
+  const window = range.mode === 'record' ? null : range.mode === 'fixed' ? range : undefined;
+  return { window, segment };
+}
+
 export function openMeasureEditor(o) {
   const { t, record } = o, doc = o.container.ownerDocument;
   const form = doc.createElement('form');
@@ -470,13 +479,9 @@ export function openMeasureEditor(o) {
     return { unit, segments: count, shown, exact, sourceError, operands, slot: o.slot, ...extra.refresh(source, count) };
   }
   const suggestion = bindF0Suggestion(form, { t, record, onUse() { delete shown.f0; delete exact.f0; }, async request(options) {
-    if (!names.includes(f.source.value)) return { status: 'unavailable' };
-    // Validate the draft range and segment independently of the real f0 field.
-    const ctx = refresh();
-    const { patch } = editorPatch({ ...fields(), f0: '1' }, { ...ctx, unit: ctx.unit ?? boundsUnit });
-    if (!patch || !o.suggestF0) return { status: 'unavailable' };
-    const window = patch.range.mode === 'record' ? null : patch.range.mode === 'fixed' ? patch.range : undefined;
-    return o.suggestF0(f.source.value, { ...options, window, segment: patch.segment });
+    if (f.param.value !== 'thd' || !names.includes(f.source.value) || !o.suggestF0) return { status: 'unavailable' };
+    const range = thdSuggestionRange(fields(), refresh(), boundsUnit);
+    return range ? o.suggestF0(f.source.value, { ...options, ...range }) : { status: 'unavailable' };
   } });
   function autoSuggest() {
     if (f.param.value === 'thd' && names.includes(f.source.value)) void suggestion.start(true);

@@ -13,7 +13,7 @@ import { isFcName } from './fc-model.js';
 import { combineUnits } from './functions.js';
 import { horizontalUnit, sameUnit } from './zoom.js';
 import { decimalBytes, withUnit } from './format.js';
-import { PAIR_PARAMS, PAIR_SLOT, PAIR_CODES, pairInput, pairSummary, pairSummaryCache, formatDegrees, timeSource,
+import { PAIR_PARAMS, PAIR_SLOT, PAIR_CODES, pairInput, pairSummary, pairSummaryCache, pairSegmentMetrics, formatDegrees, timeSource,
   I18N as PAIRS_I18N } from './measure-pairs.js';
 import { HISTOGRAM_PARAMS, HISTOGRAM_CODES, isHistogramSource, histogramParameter, histogramSummary as summarizeHistogram, histogramSummaryCache,
   I18N as HISTOGRAM_I18N } from './histogram-params.js';
@@ -1308,7 +1308,12 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       if (c.kind === 'thd') valueOf = (g) => g.measurements?.thd?.value;
       if (c.kind === 'edge') valueOf = (g) => g.edges?.parameters?.[c.param]?.value;
       if (c.kind === 'histogram') valueOf = (g) => g.histogram && histogramParameter(c.param, g.histogram, c.args).value;
-      if (c.kind === 'pair') { source = s; valueOf = (g) => g.metric.value; }
+      if (c.kind === 'pair' && series) {
+        source = { segments: {
+          [Symbol.iterator]: () => pairSegmentMetrics(c, view.input ?? input, ...view.result, view.profile ?? profile),
+        } };
+        valueOf = (g) => g.metric.value;
+      }
       const unit = c.kind === 'pair' ? (c.param === 'phase' ? '°' : 's')
         : c.kind === 'histogram' ? (HISTOGRAM_PARAMS[c.param].count ? '' : horizontalUnit(input.unit))
         : paramUnit(c.param, input.vUnit, input.unit) ?? '';
@@ -1372,8 +1377,9 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     const sig = columns.map((c) => c.slot + c.kind).join();
     if (sig !== signature) { signature = sig; build(columns); }
     const frameContext = { ...context, profile };
-    computeRows = calcInputs(state.slots(), columns.filter((c) => c.kind !== 'empty'));
-    calcRows = calcInputs(computeRows, columns.filter((c) => c.kind === 'calc'));
+    const visible = columns.filter((c) => c.kind !== 'empty'), formulas = visible.filter((c) => c.kind === 'calc');
+    computeRows = formulas.length ? calcInputs(state.slots(), visible) : visible;
+    calcRows = formulas.length ? calcInputs(computeRows, formulas) : [];
     const jobInputs = computeRows.map((c) => columnInput(c, frameContext));
     inputBySlot = new Map(computeRows.map((c, i) => [c.slot, jobInputs[i]]));
     inputs = columns.map((c) => inputBySlot.get(c.slot));

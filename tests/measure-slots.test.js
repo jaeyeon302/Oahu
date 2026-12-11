@@ -49,8 +49,20 @@ test('Add skips hidden occupied slots while keeping their columns blank', () => 
 test('Legacy imported header engines recover their source from a saved source list', () => {
   const { value } = checked(session([{ slot: 'P70', param: null, engine: 'DTRIG', hidden: true, sources: ['C2'] }]));
   const [saved] = value.slots;
-  assert.deepEqual(saved, { slot: 'P70', param: 'dtrig', source: 'C2', engine: 'DTRIG', hidden: true });
+  assert.deepEqual(saved, { slot: 'P70', param: 'dtrig', hidden: true, source: 'C2', engine: 'DTRIG' });
   assert.deepEqual(writtenSources(slotFromEntry(saved)), ['C2']);
+});
+
+test('A large imported slot list round-trips the operands a displayed CALC needs', () => {
+  const records = Array.from({ length: 299 }, (_, i) => mean(`P${i + 2}`));
+  const chained = { op: 'add', a: 'P300', b: 'P3' };
+  const visible = { op: 'sub', a: 'P299', b: 'P2' };
+  const slots = editSlot(editSlot(records, 'P299', { param: 'calc', calc: chained }), 'P1', { param: 'calc', calc: visible });
+  const { value } = checked(serializeMeasure({ show: true, stats: true, slots }));
+  const byName = new Map(value.slots.map((s) => [s.slot, s]));
+  assert.deepEqual(byName.get('P1').calc, visible);
+  assert.deepEqual(byName.get('P299').calc, chained);
+  assert.equal(byName.get('P300').source, 'C1');
 });
 
 test('measure edits preserve an unchanged import and replace metadata on a real edit', () => {

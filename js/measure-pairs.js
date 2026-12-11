@@ -115,27 +115,39 @@ export function mergeStats(metrics) {
   const { mean, min, max, sdev, count } = stats;
   return { mean, min, max, sdev: count > 1 ? sdev : null, count };
 }
+/** Per-segment metrics in acquisition order. The runner results and pairs are already ordered. */
+export function* pairSegmentMetrics(col, input, result1, result2, profile) {
+  const s1 = result1?.segments ?? [], s2 = result2?.segments ?? [];
+  let x = 0, y = 0;
+  for (const [i, j] of input.pairs) {
+    while (s1[x]?.segment < i) x++;
+    while (s2[y]?.segment < j) y++;
+    const a = s1[x]?.segment === i ? s1[x].edges : null;
+    const b = s2[y]?.segment === j ? s2[y].edges : null;
+    if (a && b) yield { segment: i, metric: measureEdgePair(a, b,
+      { profile, aggregation: 'last', skewAtLevel: Boolean(col.skewAtLevel), retainEvents: false, param: col.param })[col.param] };
+  }
+}
+
 /** Table numbers from the two settled runner results (compute-jobs `measure`, :206–247). */
 export function pairSummary(col, input, result1, result2, profile) {
-  const map = (result) => {
-    const byIndex = new Map();
-    for (const { segment, edges } of result?.segments ?? []) byIndex.set(segment, edges);
-    return byIndex;
-  };
-  const s1 = map(result1), s2 = map(result2), per = [];
-  for (const [i, j] of input.pairs) {
-    const a = s1.get(i), b = s2.get(j);
-    if (a && b) per.push({ segment: i, metric: measureEdgePair(a, b,
-      { profile, aggregation: 'last', skewAtLevel: Boolean(col.skewAtLevel), retainEvents: false, param: col.param })[col.param] });
+  const lastSegment = input.pairs.at(-1)?.[0];
+  let any = false, last = null, quality = null, earlier = null;
+  function* metrics() {
+    for (const { segment, metric } of pairSegmentMetrics(col, input, result1, result2, profile)) {
+      any = true;
+      if (segment === lastSegment) last = metric;
+      if (!quality && ['partial-data', 'clipped', 'numeric-overflow'].includes(metric.status)) quality = metric.status;
+      if (!earlier && metric.status !== 'ok' && metric.status !== 'no-data') earlier = metric.status;
+      yield metric;
+    }
   }
-  const last = per.find((p) => p.segment === input.pairs.at(-1)?.[0])?.metric;
+  const stats = mergeStats(metrics());
   const value = last?.value ?? null;
-  const quality = per.find(({ metric }) => ['partial-data', 'clipped', 'numeric-overflow'].includes(metric.status));
-  const earlier = per.find(({ metric }) => metric.status !== 'ok' && metric.status !== 'no-data');
-  const status = !per.length ? 'no-data' : !last ? 'last-segment-empty'
+  const status = !any ? 'no-data' : !last ? 'last-segment-empty'
     : value === null ? (last.status === 'ok' ? 'no-pairs' : last.status)
-    : input.warning ?? (last.status !== 'ok' ? last.status : quality?.metric.status ?? earlier?.metric.status ?? 'ok');
-  return { value, ...mergeStats(per.map((p) => p.metric)), status, segments: per };
+    : input.warning ?? (last.status !== 'ok' ? last.status : quality ?? earlier ?? 'ok');
+  return { value, ...stats, status };
 }
 /** Memo: WeakMap(result1) → WeakMap(result2) → Map(settings key), like B1's summaryCache. */
 export function pairSummaryCache(fn = pairSummary) {

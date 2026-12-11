@@ -1,5 +1,5 @@
 import { test, assert } from './harness.js';
-import { editorPatch, I18N, KEEP } from '../js/measure-editor.js';
+import { bindCalcValidation, editorPatch, I18N, KEEP, thdSuggestionRange } from '../js/measure-editor.js';
 import { EDIT_PARAMS } from '../js/measure-slots.js';
 import { bindMeasureSettings } from '../js/measure-settings.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
@@ -50,6 +50,15 @@ test('measurement editor counts segments from one and checks THD input', () => {
   for (const f0 of ['0', 'abc']) assert.equal(parse({ param: 'thd', f0 }).error.key, 'measure.invalidFrequency');
 });
 
+test('THD suggestion can use saved fixed bounds while the source header loads', () => {
+  const f = { ...fields, param: 'thd', range: 'fixed', f0: '', segmentMode: 'one' };
+  assert.deepEqual(thdSuggestionRange(f, { unit: null, segments: null }, 's'), {
+    window: { mode: 'fixed', tStart: -0.001, tEnd: 0.001, unit: 's' }, segment: 1,
+  });
+  assert.equal(thdSuggestionRange(f, { unit: null, segments: null }, null), null);
+  assert.equal(thdSuggestionRange(f, { unit: 's', segments: 1 }, 'Hz').segment, 'all');
+});
+
 test('measurement editor strings have matching parameters and placeholders in English and Korean', () => {
   const { en, ko } = I18N;
   const vars = (str) => [...str.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
@@ -59,6 +68,31 @@ test('measurement editor strings have matching parameters and placeholders in En
     assert.deepEqual(vars(en[key]), vars(ko[key]), key);
     for (const term of Object.keys(FORBIDDEN_KO_TERMS)) assert.ok(!ko[key].includes(term), key);
   }
+});
+
+test('CALC leaves both operands invalid when an operand change still makes a cycle', () => {
+  function operand() {
+    const attrs = new Map();
+    let onInput;
+    return { getAttribute: (name) => attrs.get(name) ?? null, setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name), addEventListener: (_, listener) => { onInput = listener; },
+      focus() {}, input() { onInput?.(); } };
+  }
+  const calcA = operand(), calcB = operand(), apply = {}, error = { hidden: true };
+  const form = { elements: { calcA, calcB }, querySelector: (s) => s === '.trace-editor-error' ? error : apply,
+    querySelectorAll: () => [] };
+  const validate = bindCalcValidation(form, (key) => key, 'P1');
+  validate(true);
+  calcA.input();
+  validate(true);
+  assert.ok(apply.disabled && !error.hidden);
+  for (const select of [calcA, calcB]) {
+    assert.equal(select.getAttribute('aria-invalid'), 'true');
+    assert.equal(select.getAttribute('aria-describedby'), error.id);
+  }
+  validate(false);
+  assert.ok(!apply.disabled && error.hidden);
+  for (const select of [calcA, calcB]) assert.equal(select.getAttribute('aria-invalid'), null);
 });
 
 test('Editor validates both pair levels and histogram arguments', () => {

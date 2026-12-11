@@ -4,7 +4,7 @@
 import { MEASURE_ENGINES } from './lss-defs.js';
 import { PAIR_PARAMS } from './measure-pairs.js';
 import { HISTOGRAM_PARAMS, histogramArgs } from './histogram-params.js';
-import { HEADER_PARAMS, isCalc } from './measure-derived.js';
+import { calcInputs, HEADER_PARAMS, isCalc } from './measure-derived.js';
 
 export const SCALAR = new Set(['max', 'min', 'peakToPeak', 'mean', 'rms', 'sdev', 'area', 'numPoints', 'first', 'last', 'xMax', 'xMin']);
 // Scope mnemonics and units for the single-source edge parameters.
@@ -202,6 +202,14 @@ export function slotFromEntry(e) {
 }
 
 export function serializeMeasure({ show, stats, slots, profile }) {
+  if (slots.length > MAX_ENTRIES) {
+    const shown = slots.filter((s) => !s.hidden && s.kind !== 'empty' && Number.isFinite(slotNumber(s.slot)));
+    if (shown.some((s) => s.kind === 'calc')) {
+      // The session validator caps entries. Keep displayed formulas and their operands together.
+      const used = calcInputs(slots, shown), included = new Set(used.map((s) => s.slot));
+      slots = used.concat(slots.filter((s) => !included.has(s.slot)));
+    }
+  }
   return { version: MEASURE_VERSION, show, stats, slots: slots.map(entryOf),
     ...(MEASURE_PROFILES.includes(profile) && { profile }) };
 }
