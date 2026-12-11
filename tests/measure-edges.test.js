@@ -403,6 +403,64 @@ test('replay validates counts and supports verified whole-chunk clipping flags',
   assert.throws(() => accumulator.push(data, { clipped: [true] }), /cover/);
 });
 
+function cyclePulse(length = 25000, offset = 0) {
+  return Float64Array.from({ length }, (_, i) => {
+    const k = (i + offset) % 100;
+    if (k < 10 || k >= 54) return 0;
+    if (k < 14) return (k - 10) / 4;
+    return k < 50 ? 1 : 1 - (k - 50) / 4;
+  });
+}
+
+test('edge observers see exactly the retained event values, in order and across chunks', () => {
+  function observe(samples, chunks) {
+    const events = [];
+    const result = analyze(samples, { cycleLimit: 100, observe: (name, value) => events.push([name, value]) }, { chunks });
+    return { result, events };
+  }
+  const pulse = cyclePulse(), { result, events } = observe(pulse);
+  const names = ['period', 'frequency', 'duty', 'width', 'widthN', 'periodAtLevel', 'freqAtLevel', 'dutyAtLevel',
+    'widthAtLevel', 'halfPeriod', 'rise', 'fall', 'rise20To80', 'fall80To20'];
+  assert.deepEqual([...new Set(events.map(([name]) => name))].sort(), names.slice().sort());
+  for (const name of names) {
+    assert.deepEqual(events.filter(([key]) => key === name).map(([, value]) => value), eventValues(result.parameters[name]));
+  }
+  for (const size of [1, 7, 4096]) {
+    const chunks = Array.from({ length: Math.ceil(pulse.length / size) }, (_, i) => Math.min(pulse.length, (i + 1) * size));
+    const split = observe(pulse, chunks);
+    assert.deepEqual(split.events, events);
+    assert.deepEqual(split.result.cycleSpan, result.cycleSpan);
+  }
+});
+
+test('edge cycle spans cap at 100 cycles and stop at the first gap', () => {
+  const pulse = cyclePulse(), result = analyze(pulse, { cycleLimit: 100 });
+  assert.deepEqual(result.cycleSpan, { start: 12, end: 10012, count: 100 });
+  assert.equal(result.parameters.period.count, 249);
+  assert.deepEqual(analyze(pulse), { ...result, cycleSpan: null });
+  const gapped = cyclePulse(1000);
+  gapped[350] = NaN;
+  assert.deepEqual(analyze(gapped, { cycleLimit: 100 }).cycleSpan, { start: 12, end: 312, count: 3 });
+});
+
+test('edge cycle spans follow the rules profile and exact-level contacts', () => {
+  const sine = Float64Array.from({ length: 2250 }, (_, i) => Math.round(1e4 * (0.5 + Math.sin(2 * Math.PI * i / 1000))) * 1e-4);
+  assert.deepEqual(analyze(sine, { cycleLimit: 100 }).cycleSpan, { start: 500, end: 1500, count: 1 });
+  const high = cyclePulse(1000, 30);
+  assert.equal(analyze(high, { cycleLimit: 100, profile: 'hdo' }).cycleSpan.start, 22);
+  assert.equal(analyze(high, { cycleLimit: 100, profile: 'wavesurfer' }).cycleSpan.start, 82);
+});
+
+test('edge options validate cycle limits and observer types', () => {
+  const levels = createLevelAccumulator().result();
+  for (const cycleLimit of [-1, 1.5]) {
+    assert.throws(() => createEdgeAccumulator(levels, { cycleLimit }), /cycleLimit/);
+    try { createEdgeAccumulator(levels, { cycleLimit }); } catch (e) { assert.ok(e instanceof RangeError); }
+  }
+  assert.throws(() => createEdgeAccumulator(levels, { observe: 'x' }), /observe/);
+  try { createEdgeAccumulator(levels, { observe: 'x' }); } catch (e) { assert.ok(e instanceof TypeError); }
+});
+
 // Run standalone with Node, or import into any harness runner.
 if (typeof process !== 'undefined' && process.argv[1]?.endsWith('/measure-edges.test.js')) {
   const { fail } = await run(console.log);

@@ -35,6 +35,9 @@ import { chooseFiles, skippedReason, uniqueTraceNames } from './open-files.js';
 import { I18N as PARSER_I18N, parserMessage, issueVars, undrawableWarning } from './parser-messages.js';
 import { I18N as LSS_I18N } from './lss-defs.js';
 import { I18N as LSS_DETAILS_I18N, savedTraceDefinitions, savedMathDefinition } from './lss-details.js';
+import { I18N as MEASURE_I18N } from './measure-table.js';
+import { I18N as MEASURE_EDITOR_I18N } from './measure-editor.js';
+import { I18N as MEASURE_CORE_I18N } from './measure.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -55,6 +58,7 @@ const GPU = hasWebGL2();
 for (const table of [
   ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
   LSS_I18N, LSS_DETAILS_I18N,
+  MEASURE_I18N, MEASURE_EDITOR_I18N, MEASURE_CORE_I18N,
 ]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
@@ -397,6 +401,7 @@ function disposeScope() {
   syncFileMenus();
   renderAnnotateTools(); // disabled until the next scope view (never without WebGL 2)
   syncDisplayButton();
+  syncMeasureButton();
 }
 
 async function syncScope(s) {
@@ -423,6 +428,7 @@ async function syncScope(s) {
     applyLastPreset(doc);
     syncLayoutSelect();
     syncDisplayButton();
+    syncMeasureButton();
     renderAnnotateTools();
     syncFileMenus();
     fileReady = rememberFile(s);
@@ -508,6 +514,14 @@ const fontIn = (view) => view.paneFont?.() ?? DEFAULT_PANE_FONT;
 function syncDisplayButton() {
   $('scope-display').disabled = !scope;
   if (!scope) closeDisplay();
+}
+
+/** Measure (Scope tab toolbar) shows or hides the measure table while a scope view is open. */
+function syncMeasureButton() {
+  const button = $('scope-measure'), on = Boolean(scope?.measure.shown());
+  button.disabled = !scope;
+  button.setAttribute('aria-pressed', String(on));
+  button.title = t(on ? 'measure.turnOff' : 'measure.turnOn');
 }
 
 /** Close the popover (another file, another language, a preset or session applied meanwhile). */
@@ -717,6 +731,7 @@ async function saveSession() {
   if (view !== scope) return;
   const session = sessionFromState(scope.state, {
     file: sessionFile, annotations: scope.annotations.serialize(), plot3d: scope.plot3d.serialize(),
+    measure: scope.measure.serialize(),
     version: APP_VERSION, base: loadedSession, // its unknown fields only: the known ones come from the state
     // What a smaller layout hides: the panes the traces go back to, the pane types set aside.
     chosen: scope.chosenPanes(), aside: scope.panesAside(),
@@ -734,7 +749,9 @@ async function saveSession() {
  */
 function savePreset() {
   if (!scope) return;
-  const preset = presetFromState(scope.state, getLanguage(), { base: loadedPreset ?? loadLastPreset() });
+  const preset = presetFromState(scope.state, getLanguage(), {
+    base: loadedPreset ?? loadLastPreset(), measureTable: scope.measure.view(),
+  });
   loadedPreset = preset;
   saveLastPreset(preset);
   downloadJson(preset, presetFileName(preset.name || store.get().record?.title || 'oahu'));
@@ -776,8 +793,9 @@ async function openJson(file) {
   if (!v.ok) { showNotice((tr) => issueMessage(v.errors[0], tr), undefined, from); return; }
   if (kind === 'preset') {
     closeDisplay();
-    scope.applyState(applyPreset(v.value, scope.state), { preset: true });
+    scope.applyState(applyPreset(v.value, scope.state, { measure: true }), { preset: true });
     syncLayoutSelect();
+    syncMeasureButton();
     if (v.value.language && v.value.language !== store.get().lang) store.set({ lang: v.value.language });
     saveLastPreset(v.value);
     loadedPreset = v.value;
@@ -817,6 +835,9 @@ async function openJson(file) {
     scope.annotations.load(match === 'match' ? v.value.annotations
       : { ...incoming.serialize(), items: mergeSessionAnnotations(scope.annotations.list(), incoming.list(), traces, own, moved) });
   }
+  // Restore measurements after their sources and the annotations.
+  scope.measure.load(v.value.measure ?? null, { slots: match !== 'different' });
+  syncMeasureButton();
   scope.history.clear(); // a restored session starts a new undo timeline
   loadedSession = match === 'match' ? v.value : null;
   unsaved = false;
@@ -1006,6 +1027,7 @@ function render(s, prev) {
   if (langChanged) {
     closeDisplay(); // written in the previous language
     scope?.refresh(); // the scope stays; its strip and labels are translated in place
+    syncMeasureButton();
   }
   if (langChanged || s.traces !== prev.traces) renderTraceRows(s, langChanged);
   if (langChanged || s.screen !== prev.screen || s.doc !== prev.doc) renderScreen(s);
@@ -1498,6 +1520,12 @@ function bindEvents() {
   $('session-input').addEventListener('change', (e) => openJson(e.target.files[0]));
   $('scope-layout').addEventListener('change', (e) => changeLayout(e.target.value));
   $('scope-display').addEventListener('click', toggleDisplay);
+  $('scope-measure').addEventListener('click', () => {
+    if (!scope) return;
+    scope.measure.toggle();
+    syncMeasureButton();
+    markEdited();
+  });
   $('scope-pane-types').addEventListener('click', (e) => scope?.editPaneTypes(e.currentTarget));
   for (const b of document.querySelectorAll('.annotate-tools [data-tool]')) {
     b.addEventListener('click', () => { scope?.setTool(b.dataset.tool); renderAnnotateTools(); });

@@ -2,7 +2,8 @@ import { assert, test } from './harness.js';
 import { buildTrc } from './fixtures.js';
 import { fromBytes } from '../js/lnb.js';
 import { parseTrcHeader } from '../js/trc.js';
-import { BUDGET_KEY, createBudget, createRunner, sourceFromResult } from '../js/compute-jobs.js';
+import { BUDGET_KEY, createBudget, createRunner, reservation, sourceFromResult } from '../js/compute-jobs.js';
+import { HISTICON_BYTES } from '../js/histicon.js';
 import { createMeasurementAccumulator, thdBytes } from '../js/measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, measureEdgePair } from '../js/measure-edges.js';
 import { createEresStream } from '../js/eres.js';
@@ -559,4 +560,101 @@ test('100 million synthetic TRC samples stream through both measurement passes (
       `${mib(peakReserved)} MiB reserved, ${mib(before.arrayBuffers)} → ${mib(peakBuffers)} MiB sampled ArrayBuffers, ` +
       `${mib(before.rss)} → ${mib(peakRss)} MiB sampled RSS`);
   }
+});
+
+const sine = (n) => range(n, (i) => Math.round(1e4 * (0.5 + Math.sin(2 * Math.PI * i / 1000))) * 1e-4);
+const cycles = { edges: { profile: 'hdo', aggregation: 'last', retainEvents: false }, cyclic: 100, histicons: true };
+
+test('HDO measurement rereads only the whole-cycle samples and reports cumulative progress', async () => {
+  const trace = source(sine(2250));
+  const progress = [];
+  const runner = createRunner({ readSource: () => trace, block: 300, onProgress: (p) => progress.push(p) });
+  const result = await runner.submit(measureJob('cycles', 'C1', cycles));
+  const [{ measurements, cyclic, edges }] = result.segments;
+  const { measurements: cycleStats, ...span } = cyclic;
+  assert.deepEqual(span, { cycles: 1, first: 500, count: 1000 });
+  assert.close(cycleStats.values.rms, 0.86602543, 1e-7);
+  assert.close(measurements.values.rms, 0.90569909, 1e-7);
+  assert.close(cycleStats.values.sdev, 0.70710681, 1e-7);
+  assert.ok(progress.every((p, i) => p.done >= (progress[i - 1]?.done ?? 0) && p.done <= p.total));
+  const last = progress.at(-1);
+  assert.deepEqual([last.phase, last.done, last.total], ['cycles', 5500, 5500]);
+  assert.equal(Object.keys(result.histicons).length, 37);
+  assert.equal(result.histicons.period.count, edges.parameters.period.count);
+  assert.equal(result.histicons.top.count, 1);
+  const split = await createRunner({ readSource: () => trace, block: 7 }).submit(measureJob('split', 'C1', cycles));
+  assert.deepEqual(split.segments[0].cyclic, cyclic);
+  assert.deepEqual(split.histicons, result.histicons);
+});
+
+test('measurement cycle fallback and Histicon fields follow the job options', async () => {
+  const runner = createRunner({ readSource: () => source(new Array(500).fill(0.25)), block: 300 });
+  const dc = await runner.submit(measureJob('dc', 'C1', cycles));
+  assert.equal(dc.segments[0].cyclic, null);
+  assert.equal(dc.segments[0].edges.parameters.period.status, 'flat');
+  assert.equal(dc.histicons.cyclicRms.lo, 0.25);
+  const ordinary = await runner.submit(measureJob('ordinary', 'C1', { edges: cycles.edges }));
+  assert.ok(!Object.hasOwn(ordinary, 'histicons'));
+  assert.ok(!Object.hasOwn(ordinary.segments[0], 'cyclic'));
+  const scalar = await runner.submit(measureJob('scalar', 'C1', { edges: false, histicons: true }));
+  assert.deepEqual(Object.keys(scalar.histicons).sort(),
+    ['area', 'first', 'last', 'max', 'mean', 'min', 'numPoints', 'peakToPeak', 'rms', 'sdev', 'xMax', 'xMin']);
+});
+
+test('sequence cycle fallback and event histograms respect saved segment boundaries', async () => {
+  const segments = [{ first: 0, count: 2000, t0: 0 }, { first: 2000, count: 1500, t0: 0 }];
+  const trace = source(sine(3500), { segments });
+  for (const block of [7, 300]) {
+    const runner = createRunner({ readSource: () => trace, block });
+    const result = await runner.submit(measureJob('sequence', 'C1', cycles));
+    const [a, b] = result.segments;
+    assert.deepEqual([a.cyclic.cycles, a.cyclic.first, a.cyclic.count], [1, 500, 1000]);
+    assert.equal(b.cyclic, null);
+    assert.equal(result.parameters.period.count, 1);
+    assert.equal(result.histicons.period.count, 1);
+    assert.equal(result.histicons.top.count, 2);
+    assert.equal(result.histicons.cyclicRms.count, 2);
+  }
+});
+
+test('the measure reservation covers cyclic results and bounded Histicon bins', () => {
+  const prepared = { views: [{ meta: { count: 1000 }, parts: [{}, {}] }] };
+  const base = reservation(measureJob('base', 'C1', { edges: {} }), prepared, 256);
+  const extra = reservation(measureJob('extra', 'C1', cycles), prepared, 256);
+  assert.equal(extra - base, 2 * 1024 + HISTICON_BYTES * 37);
+});
+
+test('empty, single-sample and invalid sequences produce only finite Histicon observations', async () => {
+  const trace = source([2, NaN, Infinity, -Infinity], { segments: [
+    { first: 0, count: 0 }, { first: 0, count: 1 }, { first: 1, count: 3 },
+  ] });
+  const runner = createRunner({ readSource: () => trace, block: 2 });
+  const result = await runner.submit(measureJob('short', 'C1', cycles));
+  assert.deepEqual(result.segments.map(({ segment, cyclic, edges }) =>
+    [segment, cyclic, edges.parameters.period.status]), [[1, null, 'flat'], [2, null, 'no-data']]);
+  assert.equal(result.parameters.period.count, 0);
+  assert.equal(result.histicons.period, undefined);
+  assert.deepEqual([result.histicons.cyclicRms.count, result.histicons.cyclicRms.lo], [1, 2]);
+});
+
+test('cancelling the cycle pass releases the reservation and skips the remaining replay', async () => {
+  const budget = createBudget(1024 ** 2);
+  const trace = source(sine(2250)), block = 300;
+  let reads = 0, replay = 0;
+  const runner = createRunner({ budget, block, readSource: () => ({ ...trace, read(first, count) {
+    reads++;
+    return trace.read(first, count);
+  } }) });
+  await failure(runner.submit(measureJob('cycle', 'C1', cycles), {
+    onProgress({ id, phase }) {
+      if (phase === 'cycles') {
+        replay++;
+        assert.ok(runner.cancel(id));
+      }
+    },
+  }), 'name', 'AbortError');
+  await runner.submit(measureJob('next', 'C1', { edges: false, range: { count: 1 } }));
+  assert.equal(reads, 2 * Math.ceil(trace.count / block) + 2);
+  assert.equal(replay, 1);
+  assert.equal(budget.available, 1024 ** 2);
 });

@@ -116,8 +116,9 @@ test('LSS definitions: HalfPeriod maps and Null stays distinguishable from unkno
     'Measure.P2.ParamEngine = "HalfPeriod" : Measure.P2.Source1 = "C8"',
     'Measure.P3.ParamEngine = "Null" : Measure.P3.View = True : Measure.P3.Source1 = "C1"',
     'Measure.P4.ParamEngine = "InventedEngine"',
+    'Measure.P5.ParamEngine = "None"',
   ]);
-  const [period, empty, unknown] = measureDefs(lss).slots;
+  const [period, empty, unknown, none] = measureDefs(lss).slots;
   assert.equal(period.param, 'halfPeriod');
   assert.equal(period.confidence, 'guess');
   assert.equal(period.engineConfidence, 'manual');
@@ -127,6 +128,9 @@ test('LSS definitions: HalfPeriod maps and Null stays distinguishable from unkno
   assert.equal(unknown.empty, undefined);
   assert.equal(unknown.param, null);
   assert.equal(unknown.confidence, 'guess');
+  // HDO "None" is a cleared slot, like Null (PLAN §4.1).
+  assert.equal(none.empty, true);
+  assert.equal(none.param, null);
 });
 
 test('LSS definitions: level, edge and two-source engines map to measure-edges ids', () => {
@@ -418,4 +422,11 @@ test('LSS definitions: large input with sparse and very long numeric indices', (
   })));
   assert.deepEqual(mathDefs(lss).map(({ name, op }) => [name, op]),
     [['F1', 'deskew'], [`F${firstLarge}`, 'square'], [`F${secondLarge}`, 'absolute']]);
+});
+
+test('measure level percentages accept both Setup.lss spellings', () => {
+  const levels = (...lines) => measureDefs(setup(lines)).levels;
+  assert.deepEqual(levels('Measure.StdPercentLevel = 30', 'Measure.StdPercentLevel2 = 70'), { pct: 30, pct2: 70 });
+  assert.deepEqual(levels('Measure.StdPercentLevel = 30', 'Measure.StdLevelPercent = 40',
+    'Measure.StdLevelPercent2 = 60'), { pct: 40, pct2: 60 });
 });

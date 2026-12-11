@@ -16,6 +16,7 @@
 //   invalid one gives the default ("times", 100). decimationNote: whether the legends of XY panes
 //   note that their curve is decimated (layout.js DECIMATION_NOTE), for all panes; written like
 //   paneFont and gridDots, and a preset without it, or with an invalid one, gives the default (true).
+//   measureTable?: {show?, stats?}; applied when a preset is opened explicitly. Setup.lss decides at notebook open.
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
 //   { schema: "oahu.session/1", createdWith: "oahu <version>", file: {name, size, fingerprint},
 //     grid: {rows, cols}, paneOf, visible, colors, lineWidths, lineModes?, frames: {name: {center, perDiv}},
@@ -33,6 +34,8 @@
 //   the preset. Corners and arrangements are not in presets. decimationNote, paneFont and gridDots:
 //   as in the preset (missing or invalid: the default).
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
+//   measure?: {version: 1, show, stats, slots, profile?}, restored after annotations. A different notebook
+//   keeps its slots and applies the visibility and statistics settings.
 //   windows: {name: {tStart, tEnd}} own time windows of the notebook's non-channel traces; a trace
 //   not listed follows the global view ({} = all follow), except one whose horizontal axis is not
 //   time (an FFT in Hz), which shows its whole record. A window is in its trace's horizontal unit.
@@ -77,6 +80,7 @@ import {
   parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE, DECIMATION_NOTE, decimationNoteOf,
 } from './layout.js';
 import { isZoomName, canOwnWindow, zoomNumber, sameWindow } from './zoom.js';
+import { measureOf, measureTableOf } from './measure-slots.js';
 import {
   DEFAULT_LINE_WIDTH, DEFAULT_LINE_MODE, LINE_WIDTH_RANGE, LINE_MODES, lineWidthOf, lineModeOf,
 } from './line-style.js';
@@ -324,7 +328,7 @@ function warner() {
 // Preset
 
 const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'decimationNote',
-  'paneFont', 'gridDots'];
+  'paneFont', 'gridDots', 'measureTable'];
 const PRESET_TRACE_KEYS = ['color', 'lineWidth', 'mode'];
 
 /**
@@ -358,6 +362,7 @@ export function validatePreset(obj) {
   const decimationNote = optional('decimationNote', obj.decimationNote, decimationNoteOf);
   const paneFont = optional('paneFont', obj.paneFont, paneFontOf);
   const gridDots = optional('gridDots', obj.gridDots, gridDotsOf);
+  const measureTable = optional('measureTable', obj.measureTable, measureTableOf);
   const value = {
     schema: PRESET_SCHEMA,
     name,
@@ -368,6 +373,7 @@ export function validatePreset(obj) {
     ...(decimationNote !== null ? { decimationNote } : {}),
     ...(paneFont !== null ? { paneFont } : {}),
     ...(gridDots !== null ? { gridDots } : {}),
+    ...(measureTable ? { measureTable } : {}),
     ...extras(obj, PRESET_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -380,7 +386,7 @@ export function validatePreset(obj) {
  * not in this file and its unknown fields are kept, so one lab preset can grow across notebooks.
  * @param {Object} state           scope state
  * @param {string} lang            UI language ('en' | 'ko')
- * @param {{name?: string, base?: Object}} [o]
+ * @param {{name?: string, base?: Object, measureTable?: {show?: boolean, stats?: boolean}}} [o]
  */
 export function presetFromState(state, lang, o = {}) {
   const base = o.base ?? null;
@@ -410,6 +416,7 @@ export function presetFromState(state, lang, o = {}) {
     decimationNote: decimationNoteOf(state.decimationNote),
     paneFont: paneFontOf(state.paneFont),
     gridDots: gridDotsOf(state.gridDots),
+    measureTable: measureTableOf(o.measureTable) ?? base?.measureTable ?? null,
   }).value;
 }
 
@@ -421,6 +428,7 @@ export function presetFromState(state, lang, o = {}) {
  * o.layout is false) the default
  * layout, with traces moved off panes that no longer exist. Does not modify `state`.
  * preset.language (null = keep) is for the caller to pass to setLanguage.
+ * Pass o.measure when opening a preset explicitly to apply its measure table settings too.
  * @returns {{color:Object, lineWidth:Object, lineMode:Object, legendFontSize?:number, decimationNote:boolean,
  *            paneFont:string, gridDots:number, grid?:{rows:number,cols:number}, paneOf?:Object}}
  */
@@ -446,13 +454,14 @@ export function applyPreset(preset, state, o = {}) {
     patch.grid = grid;
     patch.paneOf = reassignPanes(state.paneOf ?? {}, grid.rows * grid.cols);
   }
+  if (o.measure && preset.measureTable) patch.measureTable = { ...preset.measureTable };
   return patch;
 }
 
 /**
  * Whether `preset` changes anything in `state` when applied: a layout, a legend font size, a
  * decimation note setting, a font on the panes or grid dots' opacity other than the state's, or a
- * colour or line width for a trace in this file (not a zoom trace).
+ * colour or line width for a trace in this file (not a zoom trace). Automatic presets ignore measureTable.
  */
 export function presetApplies(preset, state) {
   if (preset.defaultLayout || legendFontSizeOf(preset.legendFontSize) !== null) return true;
@@ -503,7 +512,7 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'decimationNote', 'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units'];
+  'decimationNote', 'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units', 'measure'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
@@ -658,6 +667,7 @@ export function validateSession(obj) {
     (v) => paneKindsOf(v, { warn, isName: isTraceName, path: 'panesAside' }));
   // Not an object: ignored with a warning, as a session without units (its windows in seconds).
   const units = optional('units', obj.units, (v) => (isObject(v) ? unitsOf(v, warn) : null));
+  const measure = optional('measure', obj.measure, (v) => measureOf(v, { warn, isName: isTraceName }));
   const value = {
     schema: SESSION_SCHEMA,
     createdWith: optional('createdWith', obj.createdWith,
@@ -693,6 +703,7 @@ export function validateSession(obj) {
     ...(panesAside && Object.keys(panesAside).length ? { panesAside } : {}),
     // Only when present: sessions saved before, or before any unit was known, have none.
     ...(units ? { units } : {}),
+    ...(measure ? { measure } : {}),
     ...extras(obj, SESSION_KEYS),
   };
   return { ok: true, errors: [], warnings, value };
@@ -710,6 +721,7 @@ export function validateSession(obj) {
  * @param {{name:string, size:number, fingerprint?:string|null}} [o.file]  the open notebook
  * @param {*} [o.annotations]  JSON from the annotation layer
  * @param {*} [o.plot3d]       JSON camera states of the 3D panes
+ * @param {Object} [o.measure] serialized measurement slots and table settings
  * @param {string} [o.version] app version for createdWith
  * @param {Object} [o.base]    a validated session loaded earlier: its unknown fields are kept
  * @param {Object<string, number>} [o.chosen]  the scope's chosen panes (scope.chosenPanes()):
@@ -798,6 +810,7 @@ export function sessionFromState(state, o = {}) {
     gridDots: gridDotsOf(state.gridDots),
     annotations: o.annotations ?? null,
     plot3d: o.plot3d ?? null,
+    measure: o.measure ?? o.base?.measure ?? null,
     windows: isObject(state.window) ? windows : null,
     zooms: isObject(state.zoom) ? zooms : null,
     aliases: real(state.alias),

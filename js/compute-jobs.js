@@ -3,6 +3,7 @@ import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks } from 
 import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
   sequenceEdgeStatistics, EDGE_SAMPLE_BYTES } from './measure-edges.js';
+import { HISTICON_BYTES, createHisticon } from './histicon.js';
 import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from './fc-model.js';
 import * as fn from './functions.js';
 import { spectrum } from './fft.js';
@@ -228,12 +229,31 @@ function workerEventReservation(reserve, limit = Infinity) {
   };
 }
 
+// Parameters measured once per segment (gate-wide); event parameters reach `observe` per event.
+const GATE_PARAMS = ['base', 'top', 'amplitude', 'overshootPlus', 'overshootMinus', 'delay', 'timeAtLevel',
+  'edgeAtLevel', 'cycles'];
+// Histicon names: 12 scalar values, 23 edge parameters, and the HDO cycle RMS/Sdev.
+const HISTICON_NAMES = 37;
+
+function pushScalar(stats, { values, codes, clipped }, rails) {
+  const flagged = clipped === true || clipped?.some?.(Boolean) || (rails &&
+    (codes ?? values).some((value) => value <= rails.min || value >= rails.max));
+  stats.push(values, { clipped: Boolean(flagged) });
+}
+
 async function* measure(spec, view, block, context, account) {
   const results = [];
   const useEdges = spec.edges !== false;
   const retainEvents = spec.edges?.retainEvents ?? (spec.edgeBytes !== undefined);
+  const cycleLimit = useEdges ? spec.cyclic ?? 0 : 0;
+  const histicons = spec.histicons ? new Map() : null;
+  const observe = histicons && ((name, value) => {
+    let h = histicons.get(name);
+    if (!h) histicons.set(name, h = createHisticon());
+    h.add(value);
+  });
   let done = 0;
-  const total = view.meta.count * (useEdges ? 2 : 1);
+  let total = view.meta.count * (useEdges ? 2 : 1);
   for (const part of view.parts) {
     const axis = { t0: part.t0, dt: view.dt };
     if (!part.count) continue;
@@ -244,19 +264,18 @@ async function* measure(spec, view, block, context, account) {
       const count = Math.min(block, part.count - first);
       const data = await pull(view, part, first, count, context);
       const { values, codes, clipped } = data;
-      const rails = spec.levels?.clipRange;
-      const flagged = clipped === true || clipped?.some?.(Boolean) || (rails &&
-        (codes ?? values).some((value) => value <= rails.min || value >= rails.max));
-      stats.push(values, { clipped: Boolean(flagged) });
+      pushScalar(stats, data, spec.levels?.clipRange);
       levels?.push(values, { codes, clipped });
       done += count;
       yield { phase: 'levels', done, total };
     }
     const levelResult = levels?.result() ?? null;
+    const measurements = stats.result();
     let edges = null;
+    let cyclic = null;
     if (levelResult) {
       const accumulator = createEdgeAccumulator(levelResult, { ...spec.edges, ...axis, retainEvents,
-        account: account.add ?? account });
+        account: account.add ?? account, cycleLimit, observe });
       for (let first = 0; first < part.count; first += block) {
         const count = Math.min(block, part.count - first);
         const data = await pull(view, part, first, count, context);
@@ -275,11 +294,37 @@ async function* measure(spec, view, block, context, account) {
         yield { phase: 'edges', done, total };
       }
       edges = accumulator.result();
+      // HDO RMS/Sdev: one more pass over the samples of up to cycleLimit whole cycles (HDO p. 52).
+      const span = edges.cycleSpan;
+      const start = span ? Math.ceil(span.start) : 0;
+      const end = span ? Math.min(part.count, Math.ceil(span.end)) : 0;
+      if (end > start) {
+        const cycleStats = createMeasurementAccumulator({ step: axis.dt, origin: axis.t0 + start * axis.dt });
+        total += end - start;
+        for (let first = start; first < end; first += block) {
+          const count = Math.min(block, end - first);
+          const data = await pull(view, part, first, count, context);
+          pushScalar(cycleStats, data, spec.levels?.clipRange);
+          done += count;
+          yield { phase: 'cycles', done, total };
+        }
+        cyclic = { cycles: span.count, first: start, count: end - start, measurements: cycleStats.result() };
+      }
     }
-    results.push({ segment: part.index, first: part.first, measurements: stats.result(),
-      levels: levelResult, edges });
+    if (observe) {
+      for (const [name, value] of Object.entries(measurements.values)) if (name !== 'thd') observe(name, value);
+      if (edges) for (const name of GATE_PARAMS) observe(name, edges.parameters[name].value);
+      if (cycleLimit) {
+        const values = (cyclic?.measurements ?? measurements).values;
+        observe('cyclicRms', values.rms);
+        observe('cyclicSdev', values.sdev);
+      }
+    }
+    results.push({ segment: part.index, first: part.first, measurements, levels: levelResult, edges,
+      ...(cycleLimit && { cyclic }) });
   }
-  return { segments: results, ...(useEdges && results.length > 1 && { parameters: sequenceEdgeStatistics(results) }) };
+  return { segments: results, ...(useEdges && results.length > 1 && { parameters: sequenceEdgeStatistics(results) }),
+    ...(histicons && { histicons: Object.fromEntries([...histicons].map(([name, h]) => [name, h.result()])) }) };
 }
 
 export function overlap(view, part, others) {
@@ -533,7 +578,9 @@ export function reservation(job, prepared, block, stream) {
     const thd = job.spec.thd;
     const fitBytes = thd ? view.parts.reduce((max, { count }) =>
       Math.max(max, thdBytes(count, thd.frequency, view.dt)), 0) : 0;
-    return 12 * maxCount + 65536 + resultBytes * view.parts.length + levelBytes + fitBytes;
+    const cycleBytes = job.spec.cyclic ? 1024 * view.parts.length : 0;
+    const histiconBytes = job.spec.histicons ? HISTICON_BYTES * HISTICON_NAMES : 0;
+    return 12 * maxCount + 65536 + resultBytes * view.parts.length + levelBytes + fitBytes + cycleBytes + histiconBytes;
   }
 
   const { definition: { op }, meta, format } = prepared;
