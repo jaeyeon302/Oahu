@@ -8,7 +8,7 @@ import { createStore } from './state.js';
 import { t, getLanguage, setLanguage, hasStoredLanguage, applyI18n, dictionaries } from './i18n.js';
 import { I18N as ANNOTATE_I18N } from './annotate-layer.js';
 import {
-  I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob, exportTraceList, exportDialogStatus, closeExportDialog,
+  I18N as EXPORT_I18N, openExportDialog, downloadBlob, canvasBlob, exportTraceList, fcExportEntries, exportDialogStatus, closeExportDialog,
   exportWindows,
 } from './export-dialog.js';
 import { I18N as XY_I18N } from './xyview.js';
@@ -612,12 +612,13 @@ async function openExport() {
     const traces = await exportTraceList(s.doc, loaded, (entry) => readTraceHeader(s.doc, entry));
     // Another file opened (or is opening) meanwhile: this dialog would export the previous one.
     if (store.get().doc !== s.doc || store.get().opening || scope !== view) return;
-    // The own windows the view shows (a trace not in seconds: its own window in its unit, else its
-    // whole record; never a Setup.lss window or the timebase's).
+    const { entries, pending: fcPending, unavailable: fcUnavailable } = fcExportEntries(view?.fcExports?.());
+    const all = [...traces, ...entries];
+    // Traces with their own horizontal axis use the window in that unit.
     const scopeState = view
-      ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, traces) }
+      ? { ...view.state, window: exportWindows(view.state.window, view.lssWindows ?? {}, all) }
       : undefined;
-    openExportDialog({ doc: s.doc, traces, scopeState, store: { file: s.blob }, t });
+    openExportDialog({ doc: s.doc, traces: all, fcPending, fcUnavailable, scopeState, store: { file: s.blob }, t });
   } finally {
     if (exportOpening === s.doc) exportOpening = null;
   }

@@ -3,6 +3,7 @@
 Install NumPy and SciPy in a virtual environment:
   python3 -m venv .venv && .venv/bin/pip install numpy scipy && .venv/bin/python tests/verify_mat.py file.mat
 Use python3 tests/verify_mat.py file.mat [file.dat --var NAME].
+Computed Fc structs add provenance fields and may pad ragged segment columns with NaN.
 
 S = load('Trace--00000.mat');   % one struct per trace variable
 c = S.C1;                        % fields: t, y, dt, t0, unit_x, unit_y, name
@@ -16,6 +17,7 @@ import sys
 from pathlib import Path
 
 FIELDS = ("t", "y", "dt", "t0", "unit_x", "unit_y", "name")
+FC_FIELDS = FIELDS + ("source", "processing", "recipe", "software")
 
 
 def read_header(path):
@@ -36,24 +38,33 @@ def check_trace(name, value, np):
     if value.shape != (1, 1):
         raise ValueError(f"{name}: expected a scalar struct")
     trace = value[0, 0]
-    if tuple(getattr(trace, "_fieldnames", ())) != FIELDS:
-        raise ValueError(f"{name}: expected exactly these fields in order: {', '.join(FIELDS)}")
+    fields = tuple(getattr(trace, "_fieldnames", ()))
+    if fields not in (FIELDS, FC_FIELDS):
+        raise ValueError(f"{name}: unexpected fields or field order")
+    if fields == FC_FIELDS:
+        if any(getattr(trace, field).dtype.kind not in ("S", "U") for field in FC_FIELDS[len(FIELDS):]):
+            raise ValueError(f"{name}: expected text provenance fields")
     t, y = trace.t, trace.y
     if t.ndim != 2 or t.shape != y.shape:
         raise ValueError(f"{name}: expected equally shaped 2-D time and amplitude arrays")
     if trace.dt.shape != (1, 1) or trace.t0.shape != (1, 1):
         raise ValueError(f"{name}: expected scalar dt and t0")
     dt, t0 = trace.dt.item(), trace.t0.item()
-    if not np.isfinite(dt) or dt <= 0 or not np.isfinite(t0) or not np.all(np.isfinite(t)):
+    padding = np.isnan(t) if fields == FC_FIELDS else np.zeros(t.shape, dtype=bool)
+    if (not np.isfinite(dt) or dt <= 0 or not np.isfinite(t0)
+            or not np.all(np.isfinite(t[~padding]))):
         raise ValueError(f"{name}: expected finite times and finite positive dt")
+    if np.any(padding[:-1] & ~padding[1:]) or not np.all(np.isnan(y[padding])):
+        raise ValueError(f"{name}: expected trailing NaN padding in both matrices")
     # A partial-range export starts later than t0, so only check that t0 is not after the first time.
     if t.shape[0] and t.shape[1] == 1 and t[0, 0] < t0 - abs(dt) * 1e-6:
         raise ValueError(f"{name}: first time {t[0, 0]} is before t0 {t0}")
     discrepancy = np.abs(np.diff(t, axis=0) - dt)
-    max_error = float(discrepancy.max(initial=0))
+    valid_steps = ~padding[:-1] & ~padding[1:]
+    max_error = float(discrepancy[valid_steps].max(initial=0))
     # Tolerate rounding in each double addition and subtraction at the local time scale.
     scale = np.maximum(np.maximum(np.abs(t[:-1]), np.abs(t[1:])), dt)
-    if np.any(discrepancy > 4 * np.finfo(float).eps * scale):
+    if np.any(discrepancy[valid_steps] > 4 * np.finfo(float).eps * scale[valid_steps]):
         raise ValueError(f"{name}: max |diff(t) - dt| = {max_error:.6g} s exceeds roundoff")
     print(f"{name} {t.shape[0]} x {t.shape[1]}, max |diff(t) - dt| = {max_error:.6g} s")
     return trace
@@ -63,6 +74,8 @@ def compare_dat(path, trace, np):
     data = np.loadtxt(path, ndmin=2)
     t = trace.t.ravel(order="F")
     y = trace.y.ravel(order="F")
+    rows = np.isfinite(t)
+    t, y = t[rows], y[rows]
     if not t.size and not data.size:
         print("Text export has the expected empty range")
         return

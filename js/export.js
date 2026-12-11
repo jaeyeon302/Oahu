@@ -1,3 +1,7 @@
+import { checkAborted } from './range-decode.js';
+
+export const WINDOW_EDGE = 1e-6; // sample tolerance at a display window edge
+
 const exponentBits = new DataView(new ArrayBuffer(8));
 const PART_LIMIT = 8 * 1024 * 1024;
 const DAT_BLOCK = 65536; // samples read at a time from a resident trace
@@ -91,6 +95,11 @@ export function nominalInterval(dt) {
   return value;
 }
 
+// Keep the nominal TRC interval for traces on its grid. Derived grids keep their exact step.
+export function exportInterval(trace) {
+  return Math.fround(trace.dt) === trace.dt ? nominalInterval(trace.dt) : trace.dt;
+}
+
 function checkShape(trace) {
   if (!trace || !Number.isSafeInteger(trace.count) || trace.count < 0 ||
       !Number.isSafeInteger(trace.segmentCount) || trace.segmentCount < 1 ||
@@ -141,6 +150,51 @@ function segmentOrigin(trace, segment) {
 
 function firstTime(trace, segment, first, dt) {
   return accumulate(segmentOrigin(trace, segment), dt, first);
+}
+
+/** Packed TraceData sample runs, using the same selected rows in every sequence segment. */
+export function traceParts(trace, window = null) {
+  const table = trace.segments?.sequence ? trace.segments : null;
+  const runs = table ? table.parts ?? Array.from({ length: table.S }, (_, s) =>
+    ({ first: s * table.P, count: table.P, t0: table.starts[s] }))
+    : [{ first: 0, count: trace.count, t0: trace.t0 }];
+  let lo = 0, hi = Infinity;
+  if (window && trace.dt > 0) {
+    lo = Infinity;
+    hi = -Infinity;
+    for (const { t0 } of runs) {
+      lo = Math.min(lo, Math.ceil((window.tStart - t0) / trace.dt - WINDOW_EDGE));
+      hi = Math.max(hi, Math.floor((window.tEnd - t0) / trace.dt + WINDOW_EDGE));
+    }
+    if (Number.isNaN(lo) || Number.isNaN(hi)) { lo = 0; hi = Infinity; }
+    lo = Math.max(0, lo);
+  }
+  return runs.map(({ first, count, t0 }) => {
+    const steps = Math.min(lo, count);
+    return { index: first + steps, count: Math.max(0, Math.min(count - 1, hi) - steps + 1), origin: t0, steps };
+  });
+}
+
+function checkParts(parts, count) {
+  const index = (n) => Number.isSafeInteger(n) && n >= 0;
+  if (!Array.isArray(parts) || !parts.length || parts.some((p) => !index(p?.index) ||
+      !index(p.count) || !index(p.steps) || p.index > count - p.count || typeof p.origin !== 'number')) {
+    throw new RangeError('export: invalid parts');
+  }
+  return parts;
+}
+
+function checkTraceData(trace) {
+  if (typeof trace?.rawRange !== 'function' || !Number.isSafeInteger(trace.count) || trace.count < 0 ||
+      !Number.isFinite(trace.dt) || trace.dt <= 0 || !Number.isFinite(trace.t0)) {
+    throw new TypeError('export: invalid trace grid');
+  }
+  if (trace.header !== null && !(Number.isFinite(trace.gain) && Number.isFinite(trace.offset))) {
+    throw new TypeError('export: trace gain and offset must be numbers');
+  }
+  if (trace.resident === false && typeof trace.readRawRange !== 'function') {
+    throw new TypeError('export: a trace that is not resident needs readRawRange');
+  }
 }
 
 /** Binary exponent e of a finite, non-zero x: 2^e <= |x| < 2^(e+1). */
@@ -211,23 +265,15 @@ function checkOptions(options) {
 export function datChunks(trace, options = {}) {
   const data = typeof trace?.rawRange === 'function';
   const floating = data && trace.header === null;
-  if (data) {
-    if (!Number.isSafeInteger(trace.count) || trace.count < 0 || !Number.isFinite(trace.dt) || trace.dt <= 0 ||
-        !Number.isFinite(trace.t0)) throw new TypeError('export: invalid trace grid');
-    if (!floating && !(Number.isFinite(trace.gain) && Number.isFinite(trace.offset))) {
-      throw new TypeError('export: trace gain and offset must be numbers');
-    }
-    if (trace.resident === false && typeof trace.readRawRange !== 'function') {
-      throw new TypeError('export: a trace that is not resident needs readRawRange');
-    }
-  } else {
+  if (data) checkTraceData(trace);
+  else {
     checkShape(trace);
     checkTrace(trace);
   }
   checkOptions(options);
   const {
     subformat = 'time+amplitude', timePrecision = 10, ampPrecision = floating ? 9 : 6, expDigits = 2,
-    first, count, linesPerChunk = 65536,
+    first, count, parts, signal, linesPerChunk = 65536,
   } = options;
   if (subformat !== 'time+amplitude' && subformat !== 'amplitude') {
     throw new Error('export: unknown .dat subformat');
@@ -238,29 +284,37 @@ export function datChunks(trace, options = {}) {
   if (!Number.isSafeInteger(linesPerChunk) || linesPerChunk < 1) {
     throw new RangeError('export: linesPerChunk must be a positive integer');
   }
-  const table = data && trace.segments?.sequence ? trace.segments : null;
-  const segmentCount = data ? table?.S ?? 1 : trace.segmentCount;
-  const range = exportRange({ count: trace.count, segmentCount }, first, count);
   const withTime = subformat === 'time+amplitude';
-  const dt = !withTime ? 0 : floating ? trace.dt : nominalInterval(trace.dt);
-  // Per segment: record index of its first row, its rows and the time of that row (a window
-  // starts range.first samples after the segment's origin).
+  const dt = !withTime ? 0 : data ? exportInterval(trace) : nominalInterval(trace.dt);
   const rows = [];
-  for (let s = 0; s < segmentCount; s++) {
-    let index = range.first + s * range.rows, count = range.rows, origin;
-    if (!data) origin = segmentOrigin(trace, s);
-    else if (!table) origin = trace.t0;
-    else {
-      index = table.parts?.[s].first ?? s * table.P;
-      count = table.parts?.[s].count ?? table.P;
-      origin = table.parts?.[s].t0 ?? table.starts[s];
+  if (parts !== undefined) {
+    if (!data || first !== undefined || count !== undefined) {
+      throw new RangeError('export: parts need TraceData and no first or count');
     }
-    rows.push({ index, count, time: withTime ? accumulate(origin, dt, range.first) : 0 });
+    for (const part of checkParts(parts, trace.count)) {
+      rows.push({ ...part, time: withTime ? accumulate(part.origin, dt, part.steps) : 0 });
+    }
+  } else {
+    const table = data && trace.segments?.sequence ? trace.segments : null;
+    const segmentCount = data ? table?.S ?? 1 : trace.segmentCount;
+    const range = exportRange({ count: trace.count, segmentCount }, first, count);
+    // A full sequence writes each segment at its own trigger-relative origin.
+    for (let s = 0; s < segmentCount; s++) {
+      let index = range.first + s * range.rows, count = range.rows, origin;
+      if (!data) origin = segmentOrigin(trace, s);
+      else if (!table) origin = trace.t0;
+      else {
+        index = table.parts?.[s].first ?? s * table.P;
+        count = table.parts?.[s].count ?? table.P;
+        origin = table.parts?.[s].t0 ?? table.starts[s];
+      }
+      rows.push({ index, count, time: withTime ? accumulate(origin, dt, range.first) : 0 });
+    }
   }
   const settings = { dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk, floating };
-  if (!data) return writeDat(rows, settings, (start, end) => trace.raw.subarray(start, end), trace);
-  if (trace.resident !== false) return writeDat(rows, settings, (start, end) => trace.rawRange(start, end), trace);
-  return writeDatAsync(rows, settings, trace);
+  if (!data) return writeDat(rows, settings, (start, end) => trace.raw.subarray(start, end), trace, signal);
+  if (trace.resident !== false) return writeDat(rows, settings, (start, end) => trace.rawRange(start, end), trace, signal);
+  return writeDatAsync(rows, settings, trace, signal);
 }
 
 /** Lines into chunks of at most `linesPerChunk` lines (and about PART_LIMIT characters). */
@@ -299,10 +353,12 @@ function* datLines(samples, row, { withTime, timePrecision, ampPrecision, expDig
   }
 }
 
-function* writeDat(rows, settings, read, trace) {
+function* writeDat(rows, settings, read, trace, signal) {
+  checkAborted(signal);
   const sink = chunker(settings.linesPerChunk);
   for (const row of rows) {
     for (let at = row.index, end = row.index + row.count; at < end;) {
+      checkAborted(signal);
       const stop = Math.min(end, at + DAT_BLOCK);
       yield* datLines(read(at, stop), row, settings, trace, sink);
       at = stop;
@@ -312,31 +368,32 @@ function* writeDat(rows, settings, read, trace) {
   if (rest) yield rest;
 }
 
-async function* writeDatAsync(rows, settings, trace) {
-  const sink = chunker(settings.linesPerChunk);
-  // Reads end on tile edges, in one read session (`hold`, fc-trace.js): each tile of a tiled Fc
-  // is computed once, also when it holds many segments.
-  const step = trace.rawTiles?.size ?? DAT_BLOCK;
-  const hold = new Map();
-  let previous = -1;
-  const release = rows.some((row) => row.count) ? trace.reserveRawRead?.() : null;
-  try {
-    for (const row of rows) {
-      for (let at = row.index, end = row.index + row.count; at < end;) {
-        const tile = Math.floor(at / step);
-        if (tile !== previous) hold.clear();
-        previous = tile;
-        const stop = Math.min(end, (tile + 1) * step);
-        yield* datLines(await trace.readRawRange(at, stop, { hold }), row, settings, trace, sink);
-        at = stop;
-      }
-    }
-    const rest = sink.rest();
-    if (rest) yield rest;
-  } finally {
-    hold.clear();
-    release?.();
+// End a read on a tile edge. The shared hold keeps adjacent segments in the same tile.
+async function* sampleBlocks(trace, index, count, signal, hold) {
+  const tiled = trace.resident === false;
+  const step = tiled ? trace.rawTiles?.size ?? DAT_BLOCK : DAT_BLOCK;
+  for (let at = index, end = index + count; at < end;) {
+    checkAborted(signal);
+    const stop = Math.min(end, (Math.floor(at / step) + 1) * step);
+    const samples = tiled ? await trace.readRawRange(at, stop, { signal, hold }) : trace.rawRange(at, stop);
+    checkAborted(signal);
+    if (samples?.length !== stop - at) throw new Error('export: short computed trace read');
+    yield samples;
+    at = stop;
   }
+}
+
+async function* writeDatAsync(rows, settings, trace, signal) {
+  checkAborted(signal);
+  const sink = chunker(settings.linesPerChunk);
+  const hold = new Map();
+  for (const row of rows) {
+    for await (const samples of sampleBlocks(trace, row.index, row.count, signal, hold)) {
+      yield* datLines(samples, row, settings, trace, sink);
+    }
+  }
+  const rest = sink.rest();
+  if (rest) yield rest;
 }
 
 const unsafeFileChars = /[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/g;
@@ -400,7 +457,7 @@ function unnamedMatrixLength(dataLength) {
   return 8 + matrixPayloadLength(0, elementLength(dataLength));
 }
 
-const STRUCT_FIELDS_LENGTH = 8 + elementLength(FIELD_WIDTH * FIELDS.length);
+const structFieldsLength = (count) => 8 + elementLength(FIELD_WIDTH * count);
 const SCALAR_MATRIX_LENGTH = unnamedMatrixLength(8);
 
 function utf8Width(codePoint) {
@@ -423,8 +480,20 @@ function matLayout(item, taken) {
   }
   const variable = matVariableName(source, taken);
   const range = exportRange(trace, item.first, item.count);
-  const chars = [hUnit, vUnit, name].map((str) => ({ str, size: utf8Length(str) }));
-  let dataLength = STRUCT_FIELDS_LENGTH + 2 * unnamedMatrixLength(8 * range.count) + 2 * SCALAR_MATRIX_LENGTH;
+  const extra = item.extra ?? [];
+  if (!Array.isArray(extra)) throw new TypeError('export: invalid extra MAT fields');
+  const fields = [...FIELDS];
+  const strings = [hUnit, vUnit, name];
+  for (const pair of extra) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' ||
+        !/^[a-z][a-z0-9_]{0,30}$/.test(pair[0]) || fields.includes(pair[0]) || typeof pair[1] !== 'string') {
+      throw new TypeError('export: invalid extra MAT fields');
+    }
+    fields.push(pair[0]);
+    strings.push(pair[1]);
+  }
+  const chars = strings.map((str) => ({ str, size: utf8Length(str) }));
+  let dataLength = structFieldsLength(fields.length) + 2 * unnamedMatrixLength(8 * range.count) + 2 * SCALAR_MATRIX_LENGTH;
   for (const { size } of chars) dataLength += unnamedMatrixLength(size);
   const payloadLength = matrixPayloadLength(variable.length, dataLength);
   if (payloadLength > 0x7fffffff) {
@@ -433,7 +502,7 @@ function matLayout(item, taken) {
   if (range.rows > 0x7fffffff || segmentCount > 0x7fffffff) {
     throw new RangeError(`export: MAT variable ${variable} exceeds the dimension limit`);
   }
-  return { trace, variable, range, chars, dataLength, payloadLength };
+  return { trace, variable, range, fields, chars, dataLength, payloadLength };
 }
 
 export function matByteLength(items) {
@@ -489,12 +558,12 @@ function matrixPrefix(arrayClass, rows, cols, name, dataLength) {
   return bytes;
 }
 
-function fieldNames() {
-  const bytes = new Uint8Array(STRUCT_FIELDS_LENGTH);
+function fieldNames(fields) {
+  const bytes = new Uint8Array(structFieldsLength(fields.length));
   const view = new DataView(bytes.buffer);
   view.setInt32(writeTag(view, 0, MI_INT32, 4), FIELD_WIDTH, true);
-  const start = writeTag(view, 8, MI_INT8, FIELD_WIDTH * FIELDS.length);
-  for (let i = 0; i < FIELDS.length; i++) writeAscii(bytes, start + i * FIELD_WIDTH, FIELDS[i]);
+  const start = writeTag(view, 8, MI_INT8, FIELD_WIDTH * fields.length);
+  for (let i = 0; i < fields.length; i++) writeAscii(bytes, start + i * FIELD_WIDTH, fields[i]);
   return bytes;
 }
 
@@ -589,14 +658,92 @@ export function matParts(items, options = {}) {
 
 function* writeMat(layouts, header) {
   yield header;
-  for (const { trace, variable, range, chars, dataLength } of layouts) {
+  for (const { trace, variable, range, fields, chars, dataLength } of layouts) {
     const dt = nominalInterval(trace.dt);
     yield matrixPrefix(MX_STRUCT, 1, 1, variable, dataLength);
-    yield fieldNames();
+    yield fieldNames(fields);
     yield* waveformMatrix(trace, range, dt, true);
     yield* waveformMatrix(trace, range, dt, false);
     yield* scalarMatrix(dt);
     yield* scalarMatrix(trace.t0);
     for (const str of chars) yield* charMatrix(str);
+  }
+}
+
+
+function dataLayout(item, taken) {
+  const { trace, parts } = item;
+  checkTraceData(trace);
+  checkParts(parts, trace.count);
+  const rows = parts.reduce((max, p) => Math.max(max, p.count), 0);
+  const count = rows * parts.length;
+  if (!Number.isSafeInteger(count)) throw new RangeError('export: MAT sample count is too large');
+  const shape = {
+    name: item.label ?? trace.name, count, segmentCount: parts.length,
+    hUnit: trace.hUnit ?? '', vUnit: trace.vUnit ?? '',
+  };
+  const layout = matLayout({ trace: shape, name: item.name, extra: item.extra }, taken);
+  const dt = exportInterval(trace);
+  return { ...layout, trace, parts, rows, dt, t0: accumulate(parts[0].origin, dt, parts[0].steps) };
+}
+
+export function matDataByteLength(items) {
+  if (!Array.isArray(items)) throw new TypeError('export: MAT items must be an array');
+  const taken = new Set();
+  return items.reduce((bytes, item) => bytes + 8 + dataLayout(item, taken).payloadLength, HEADER_BYTES);
+}
+
+function* doubleParts(count, valueAt, signal) {
+  const limit = PART_LIMIT / 8;
+  for (let first = 0; first < count; first += limit) {
+    checkAborted(signal);
+    const size = Math.min(limit, count - first);
+    const part = new Uint8Array(8 * size);
+    const view = new DataView(part.buffer);
+    for (let i = 0; i < size; i++) view.setFloat64(8 * i, valueAt(first + i), true);
+    yield part;
+  }
+}
+
+async function* dataMatrix(layout, withTime, signal) {
+  const { trace, parts, rows, dt } = layout;
+  const size = 8 * rows * parts.length;
+  yield matrixPrefix(MX_DOUBLE, rows, parts.length, '', elementLength(size));
+  yield tag(MI_DOUBLE, size);
+  const hold = new Map();
+  for (const part of parts) {
+    if (withTime) {
+      let time = accumulate(part.origin, dt, part.steps);
+      yield* doubleParts(part.count, () => {
+        const value = time;
+        time += dt;
+        return value;
+      }, signal);
+    } else {
+      for await (const samples of sampleBlocks(trace, part.index, part.count, signal, hold)) {
+        const valueAt = trace.header === null ? (i) => samples[i] : (i) => trace.gain * samples[i] - trace.offset;
+        yield* doubleParts(samples.length, valueAt, signal);
+      }
+    }
+    yield* doubleParts(rows - part.count, () => NaN, signal);
+  }
+}
+
+/** MAT v5 for computed TraceData, with bounded reads and NaN padding for ragged sequences. */
+export async function* matDataParts(items, { now = new Date(), signal } = {}) {
+  if (!Array.isArray(items)) throw new TypeError('export: MAT items must be an array');
+  const taken = new Set();
+  checkAborted(signal);
+  yield makeHeader(now);
+  for (const item of items) {
+    const l = dataLayout(item, taken);
+    checkAborted(signal);
+    yield matrixPrefix(MX_STRUCT, 1, 1, l.variable, l.dataLength);
+    yield fieldNames(l.fields);
+    yield* dataMatrix(l, true, signal);
+    yield* dataMatrix(l, false, signal);
+    yield* scalarMatrix(l.dt);
+    yield* scalarMatrix(l.t0);
+    for (const str of l.chars) yield* charMatrix(str);
   }
 }

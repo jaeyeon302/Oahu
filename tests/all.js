@@ -17,6 +17,7 @@ import './trace-editor.test.js';
 import './align.test.js';
 import './preset.test.js';
 import './export-dialog.test.js';
+import './fc-export.test.js';
 import './descriptors.test.js';
 import './format.test.js';
 import './validate-fuzz.test.js';

@@ -13,10 +13,13 @@
 // vendor/README.md): it is given every exported byte, so it is not loaded from a CDN.
 
 import {
-  accumulate, datChunks, exportFileName, formatG, matByteLength, matParts, matVariableName, nominalInterval,
+  accumulate, datChunks, exportFileName, exportInterval, formatG, matByteLength, matDataByteLength,
+  matDataParts, matParts, matVariableName, nominalInterval, traceParts, WINDOW_EDGE as EDGE,
 } from './export.js';
+import { FC_OPERATORS, fcExportTitle, fcSummary } from './fc-model.js';
 import { withUnit } from './format.js';
-import { decodeCodes } from './range-decode.js';
+import { checkAborted, createAbort, decodeCodes } from './range-decode.js';
+import { APP_VERSION } from './version.js';
 import { hasOwnAxis, recordWindow, sameWindow } from './zoom.js';
 
 /** @typedef {import('./types.js').LnbDocument} LnbDocument */
@@ -39,7 +42,6 @@ const CHUNK_BYTES = 8 * 2 ** 20;         // bytes per read when copying original
 const GAP_BYTES = 64 * 2 ** 10;
 const FLUSH_BYTES = 32 * 2 ** 20;        // output gathered before it is handed to a Blob
 const ESTIMATE_POINTS = 64;              // values formatted to estimate a .dat line
-const EDGE = 1e-6;                       // tolerance, in samples, for points on a window edge
 const COUNTER_MAX = 99999;
 const DAT_SUBFORMAT = { dat: 'time+amplitude', 'dat-amplitude': 'amplitude' };
 const UNSAFE_FILE_CHARS = /[\\/:*?"<>|\x00-\x1f\x7f]/g;
@@ -51,6 +53,11 @@ export const I18N = {
     'export.points': '{points} points',
     'export.segments': '{points} points in {segments} segments',
     'export.unreadable': 'cannot be read: original file only',
+    'export.fcNote': '{summary} · {points} points',
+    'export.fcNoteSegments': '{summary} · {points} points in {segments} segments',
+    'export.fcPending': 'Still computing: {names}. Reopen Export when they finish.',
+    'export.fcUnavailable': 'No computed result: {names}.',
+    'export.warn.padded': '{name}: shorter segments are padded with NaN in the MAT file.',
     'export.range': 'Range',
     'export.range.view': 'Current view, {start} to {end}',
     'export.range.viewEach': "Current view (each trace's own window)",
@@ -86,6 +93,11 @@ export const I18N = {
     'export.points': '{points}점',
     'export.segments': '{segments}개 세그먼트, {points}점',
     'export.unreadable': '읽을 수 없음: 원본 파일로만 내보낼 수 있음',
+    'export.fcNote': '{summary} · {points}점',
+    'export.fcNoteSegments': '{summary} · {segments}개 세그먼트, {points}점',
+    'export.fcPending': '계산 중: {names}. 완료 후 내보내기를 다시 여세요.',
+    'export.fcUnavailable': '계산 결과 없음: {names}.',
+    'export.warn.padded': '{name}: MAT 파일에서 짧은 세그먼트의 빈 칸을 NaN으로 채웁니다.',
     'export.range': '범위',
     'export.range.view': '현재 화면, {start}부터 {end}까지',
     'export.range.viewEach': '현재 화면 (트레이스별 표시 범위)',
@@ -257,6 +269,74 @@ export function exportTraceList(doc, loaded, readHeader) {
   }));
 }
 
+/** Locale-independent MAT provenance, with the defaults of this version recorded. */
+export function fcProvenance(def, defOf, sourceOf = (name) => name) {
+  const recipes = [], seen = new Set(), queue = [def];
+  for (let i = 0; i < queue.length; i++) {
+    const { name, op, sources, params } = queue[i];
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const spec = FC_OPERATORS[op].params;
+    recipes.push({ name, op, sources: [...sources], params: Object.fromEntries(
+      Object.entries(spec).map(([key, { default: fallback }]) => [key, params?.[key] ?? fallback])) });
+    for (const source of sources) {
+      const upstream = defOf(sourceOf(source));
+      if (upstream) queue.push(upstream);
+    }
+  }
+  return [['source', def.sources.join(', ')], ['processing', fcSummary(def)],
+    ['recipe', JSON.stringify(recipes)], ['software', `oahu ${APP_VERSION}`]];
+}
+
+/** Export channels of completed calculations in the same order as the scope results. */
+export function fcExportEntries(fcs) {
+  const entries = [];
+  for (const { name, def, result } of fcs?.items ?? []) {
+    const channels = Object.entries(result.channels);
+    const extra = fcProvenance(def, fcs.defOf, fcs.sourceOf);
+    for (const [key, trace] of channels) {
+      const label = channels.length === 1 ? name : `${name}_${key}`;
+      const runs = traceParts(trace);
+      const header = {
+        name: label, base: name, count: trace.count, segmentCount: runs.length, dt: trace.dt, t0: trace.t0,
+        pointsPerSegment: runs.reduce((max, r) => Math.max(max, r.count), 0),
+        hUnit: trace.hUnit, vUnit: trace.vUnit, segments: runs.map((r) => ({ triggerOffset: r.origin })),
+      };
+      entries.push({ header, pyramid: trace.pyramid, fc: { trace, def, tag: fcExportTitle(def), extra } });
+    }
+  }
+  return { entries, pending: fcs?.pending ?? [], unavailable: fcs?.unavailable ?? [] };
+}
+
+export function fcFileTitle(title, tag) {
+  const name = title.trim();
+  return name && name !== 'Trace' ? `${name}-${tag}` : tag;
+}
+
+export function estimateFcDatBytes(trace, parts, subformat) {
+  const lines = parts.reduce((total, part) => total + part.count, 0);
+  if (!lines) return 0;
+  const first = parts.find((part) => part.count);
+  const extent = pyramidRange(trace.pyramid);
+  const floating = trace.header === null;
+  const [lo, hi] = extent?.every(Number.isFinite) ? extent : [-1, 1];
+  const dt = exportInterval(trace);
+  let time = first.origin, row = 0, chars = 0;
+  for (let k = 0; k < ESTIMATE_POINTS; k++) {
+    const frac = k / (ESTIMATE_POINTS - 1);
+    const sample = (1 - frac) * lo + frac * hi;
+    const value = floating ? sample : trace.gain * Math.round(sample) - trace.offset;
+    chars += formatG(value, floating ? 9 : 6).length + 2;
+    if (subformat === 'time+amplitude') {
+      const next = first.steps + Math.round(frac * (first.count - 1));
+      time = accumulate(time, dt, next - row);
+      row = next;
+      chars += formatG(time, 10).length + 1;
+    }
+  }
+  return Math.round(lines * chars / ESTIMATE_POINTS);
+}
+
 /**
  * The notebook entry of trace `name` ("C1"). When two entries have that name (loose .trc files of
  * one name from two folders, a damaged notebook) the last one, as in the scope view (its entryOf)
@@ -288,10 +368,11 @@ export function exportWindows(own, lss, traces) {
   const out = Object.assign(Object.create(null), own);
   for (const { header: h } of traces) {
     if (!h || !hasOwnAxis(h.hUnit)) continue;
-    if (Object.hasOwn(out, h.name) && Object.hasOwn(lss, h.name) && sameWindow(out[h.name], lss[h.name])) delete out[h.name];
-    if (!out[h.name]) {
+    const name = h.base ?? h.name;
+    if (Object.hasOwn(out, name) && Object.hasOwn(lss, name) && sameWindow(out[name], lss[name])) delete out[name];
+    if (!out[name]) {
       const whole = recordWindow(h);
-      if (whole) out[h.name] = whole;
+      if (whole) out[name] = whole;
     }
   }
   return out;
@@ -410,7 +491,7 @@ export function planExport({
       plan.files.push({ name: uniqueFileName((suffix) => stem + suffix + ext, taken), size: entry.size, entry });
     }
   } else {
-    planTraces(plan, traces, window, budget, fileName);
+    planTraces(plan, traces, window, budget, title, counter);
     if (plan.errors.length) return plan;
   }
 
@@ -423,39 +504,51 @@ export function planExport({
   return plan;
 }
 
-function planTraces(plan, traces, window, budget, fileName) {
+function fcMatItem(item) {
+  return { trace: item.fc.trace, name: item.variable, label: item.name, parts: item.parts, extra: item.fc.extra };
+}
+
+function planTraces(plan, traces, window, budget, title, counter) {
+  const fileName = (source, ext, name = title) => exportFileName({ source, title: name, counter, ext });
   const taken = new Set();
   const datNames = new Set(); // .dat files in one ZIP, lower case (uniqueFileName)
   const windowOf = typeof window === 'function' ? (name) => window(name) ?? null : () => window;
   let matBytes = MAT_HEADER_BYTES;
-  for (const { header: h, pyramid } of traces) {
-    const { first, rows } = rangeIndices(h, windowOf(h.name));
+  for (const { header: h, pyramid, fc } of traces) {
+    const window = windowOf(h.base ?? h.name);
+    const parts = fc && traceParts(fc.trace, window);
+    const { first, rows } = fc ? { rows: parts.reduce((max, p) => Math.max(max, p.count), 0) } : rangeIndices(h, window);
     if (!rows) {
       plan.warnings.push({ key: 'export.warn.emptyTrace', vars: { name: h.name } });
       continue;
     }
-    const count = rows * h.segmentCount;
-    const rawBytes = count * (h.word ? 2 : 1);
+    const count = fc ? parts.reduce((total, part) => total + part.count, 0) : rows * h.segmentCount;
+    const rawBytes = fc ? 0 : count * (h.word ? 2 : 1);
     if (rawBytes > budget) {
       plan.errors.push({
         key: 'export.error.budget', vars: { name: h.name, size: formatBytes(rawBytes), budget: formatBytes(budget) },
       });
       continue;
     }
-    const item = { name: h.name, header: h, first, rows, count, rawBytes };
+    const item = { name: h.name, header: h, first, rows, count, rawBytes,
+      ...(fc && { fc, parts, title: fcFileTitle(title, fc.tag) }) };
     if (plan.format === 'mat') {
       item.variable = matVariableName(h.name, taken);
       const shape = { name: h.name, count, segmentCount: h.segmentCount, hUnit: h.hUnit, vUnit: h.vUnit };
       try {
-        matBytes += matByteLength([{ trace: shape, name: item.variable }]) - MAT_HEADER_BYTES;
+        const length = fc ? matDataByteLength([fcMatItem(item)]) : matByteLength([{ trace: shape, name: item.variable }]);
+        matBytes += length - MAT_HEADER_BYTES;
       } catch (e) {
         if (!(e instanceof RangeError)) throw e;
         plan.errors.push({ key: 'export.error.matLimit', vars: { name: h.name } });
         continue;
       }
+      if (fc && rows * parts.length !== count) plan.warnings.push({ key: 'export.warn.padded', vars: { name: h.name } });
     } else {
-      const size = estimateDatBytes(h, first, rows, DAT_SUBFORMAT[plan.format], pyramidRange(pyramid));
-      plan.files.push({ name: uniqueFileName((suffix) => fileName(h.name + suffix, 'dat'), datNames), size, item });
+      const subformat = DAT_SUBFORMAT[plan.format];
+      const size = fc ? estimateFcDatBytes(fc.trace, parts, subformat)
+        : estimateDatBytes(h, first, rows, subformat, pyramidRange(pyramid));
+      plan.files.push({ name: uniqueFileName((suffix) => fileName(h.name + suffix, 'dat', item.title), datNames), size, item });
       plan.exact = false;
     }
     plan.items.push(item);
@@ -465,8 +558,8 @@ function planTraces(plan, traces, window, budget, fileName) {
     plan.errors.push({ key: 'export.error.empty' });
   }
   if (plan.format === 'mat' && plan.items.length) {
-    const single = plan.items.length === 1 ? plan.items[0].name : '';
-    plan.files.push({ name: fileName(single, 'mat'), size: matBytes });
+    const single = plan.items.length === 1 ? plan.items[0] : null;
+    plan.files.push({ name: fileName(single?.name ?? '', 'mat', single?.title), size: matBytes });
   }
 }
 
@@ -543,15 +636,21 @@ export async function loadExportTrace(source, entry, item) {
  * is that header followed by its variables).
  * @param {{name:string, variable?:string}[]} items
  * @param {(item:Object) => Promise<Trace>} load
- * @param {{now?: Date}} [options]
+ * @param {{now?: Date, signal?: AbortSignal}} [options]
  * @returns {AsyncGenerator<Uint8Array>}
  */
-export async function* matFileParts(items, load, options = {}) {
-  const now = options.now ?? new Date();
-  for (let i = 0; i < items.length; i++) {
-    const trace = await load(items[i]);
+export async function* matFileParts(items, load, { now = new Date(), signal } = {}) {
+  for (const [i, item] of items.entries()) {
+    checkAborted(signal);
+    let parts;
+    if (item.fc) parts = matDataParts([fcMatItem(item)], { now, signal });
+    else {
+      const trace = await load(item);
+      parts = matParts([{ trace, name: item.variable ?? trace.name }], { now });
+    }
     let skip = i ? MAT_HEADER_BYTES : 0;
-    for (const part of matParts([{ trace, name: items[i].variable ?? trace.name }], { now })) {
+    for await (const part of parts) {
+      checkAborted(signal);
       if (skip >= part.length) {
         skip -= part.length;
         continue;
@@ -704,6 +803,8 @@ const BLOB_TYPE = { mat: 'application/octet-stream', dat: 'text/plain', 'dat-amp
  * @param {LnbDocument} o.doc
  * @param {Object[]} o.traces       the notebook's traces in notebook order (exportTraceList): TraceData
  *                                  (header, pyramid) or {header}; {name, error} when unreadable
+ * @param {string[]} [o.fcPending] Fc names whose calculation is still in progress
+ * @param {string[]} [o.fcUnavailable] Fc names with no computed result
  * @param {{visible?:Object<string,boolean>, view?:{tStart:number,tEnd:number}|null,
  *          window?:Object<string,{tStart:number,tEnd:number}>}} [o.scopeState]
  *                                  scope state: visible traces are checked first; view is the
@@ -727,28 +828,33 @@ export function openExportDialog(o) {
   const ownWindow = (name) => (Object.hasOwn(windows, name) && windows[name]) || null;
   const viewOf = (name) => ownWindow(name) ?? view;
   const nameOf = (td) => td.header?.name ?? td.name;
-  const eachOwn = o.traces.some((td) => td.header && ownWindow(td.header.name));
+  const eachOwn = o.traces.some(({ header }) => header && ownWindow(header.base ?? header.name));
   const id = `oahu-export-${++dialogCount}`;
-  const byName = new Map(o.traces.map((td) => [nameOf(td), td]));
   injectStyle();
 
   // ---- form ----
   const heading = make('h2', { id: `${id}-title`, textContent: t('export.title') });
-  const traceBoxes = o.traces.map(({ header: h, name, error }) => {
+  const traceBoxes = o.traces.map(({ header: h, name, error, fc }) => {
     if (!h) {
       // Its header cannot be read: only its original file can be saved (update() enables it).
       const label = option('checkbox', 'trace', name, name, t('export.unreadable'));
       label.title = error;
       return label;
     }
-    const note = h.segmentCount > 1
-      ? t('export.segments', { points: h.count.toLocaleString('en-US'), segments: h.segmentCount })
-      : t('export.points', { points: h.count.toLocaleString('en-US') });
+    const vars = { points: h.count.toLocaleString('en-US'), segments: h.segmentCount };
+    if (fc) vars.summary = fcSummary(fc.def, t);
+    const note = fc
+      ? h.segmentCount > 1 ? t('export.fcNoteSegments', vars) : t('export.fcNote', vars)
+      : h.segmentCount > 1 ? t('export.segments', vars) : t('export.points', vars);
     const label = option('checkbox', 'trace', h.name, h.name, note);
-    label.firstChild.checked = visible ? !!visible[h.name] : true;
+    label.firstChild.checked = visible ? !!visible[h.base ?? h.name] : true;
     return label;
   });
-  const traceSet = group(t('export.traces'), make('div', { className: 'oahu-export-list' }, ...traceBoxes));
+  const traceNotes = [];
+  if (o.fcPending?.length) traceNotes.push(t('export.fcPending', { names: o.fcPending.join(', ') }));
+  if (o.fcUnavailable?.length) traceNotes.push(t('export.fcUnavailable', { names: o.fcUnavailable.join(', ') }));
+  const traceSet = group(t('export.traces'), make('div', { className: 'oahu-export-list' }, ...traceBoxes),
+    ...traceNotes.map((textContent) => make('p', { className: 'oahu-export-muted', textContent })));
 
   const rangeOptions = [option('radio', 'range', 'full', t('export.range.full'))];
   if (eachOwn) {
@@ -800,6 +906,7 @@ export function openExportDialog(o) {
   // ---- state ----
   let busy = false;
   let cancelled = false;
+  let abort;
   let failure = null;     // message of the last failed export, shown until the next change
   let result = null;
 
@@ -812,7 +919,7 @@ export function openExportDialog(o) {
 
   function currentPlan() {
     const format = checked('format');
-    const chosen = traceBoxes.filter((label) => label.firstChild.checked).map((label) => byName.get(label.firstChild.value));
+    const chosen = o.traces.filter((_, i) => traceBoxes[i].firstChild.checked);
     return planExport({
       traces: format === 'original' ? chosen : chosen.filter((td) => td.header),
       format,
@@ -820,7 +927,7 @@ export function openExportDialog(o) {
       title: titleInput.value,
       counter: counterValue(),
       budget,
-      originals: format === 'original' ? originalEntries(o.doc, chosen.map(nameOf)) : [],
+      originals: format === 'original' ? originalEntries(o.doc, chosen.filter((td) => !td.fc).map(nameOf)) : [],
     });
   }
 
@@ -832,15 +939,14 @@ export function openExportDialog(o) {
   }
 
   function update() {
-    // A trace that cannot be read is offered for the original files only (unchecked otherwise).
     const notOriginal = checked('format') !== 'original';
-    for (const label of traceBoxes) {
+    traceBoxes.forEach((label, i) => {
+      const { header, fc } = o.traces[i];
       const input = label.firstChild;
-      if (byName.get(input.value).header) continue;
-      input.disabled = notOriginal;
-      if (input.disabled) input.checked = false;
+      input.disabled = fc ? !notOriginal : !header && notOriginal;
+      if (input.disabled && !header) input.checked = false;
       label.classList.toggle('is-disabled', input.disabled);
-    }
+    });
     const plan = currentPlan();
     traceSet.disabled = busy;
     rangeSet.disabled = busy || plan.format === 'original';
@@ -893,7 +999,7 @@ export function openExportDialog(o) {
   /** Output files of a plan: name, whether to deflate in a ZIP, and a part generator. */
   function outputs(plan) {
     if (plan.format === 'mat') {
-      return [{ name: plan.files[0].name, deflate: false, parts: () => matFileParts(plan.items, load) }];
+      return [{ name: plan.files[0].name, deflate: false, parts: () => matFileParts(plan.items, load, { signal: abort.signal }) }];
     }
     if (plan.format === 'original') {
       return plan.files.map((file) => ({ name: file.name, deflate: false, parts: () => entryParts(file.entry) }));
@@ -903,7 +1009,9 @@ export function openExportDialog(o) {
       name: file.name,
       deflate: true,
       async* parts() {
-        yield* datChunks(await load(file.item), { subformat });
+        const { item } = file;
+        if (item.fc) yield* datChunks(item.fc.trace, { subformat, parts: item.parts, signal: abort.signal });
+        else yield* datChunks(await load(item), { subformat });
       },
     }));
   }
@@ -974,6 +1082,7 @@ export function openExportDialog(o) {
     if (busy) return;
     const plan = update();
     if (plan.errors.length) return;
+    abort = createAbort();
     setBusy(true);
     try {
       const { name, blob } = await produce(plan);
@@ -984,7 +1093,7 @@ export function openExportDialog(o) {
       result = name;
       dialog.close();
     } catch (error) {
-      if (error === CANCELLED) {
+      if (error === CANCELLED || cancelled) {
         dialog.close();
         return;
       }
@@ -993,13 +1102,16 @@ export function openExportDialog(o) {
     }
   });
   cancelButton.addEventListener('click', () => {
-    if (busy) cancelled = true;     // the writer stops at its next chunk and closes the dialog
-    else dialog.close();
+    if (busy) {
+      cancelled = true;
+      abort?.abort();
+    } else dialog.close();
   });
   dialog.addEventListener('cancel', (event) => {
     if (!busy) return;
     event.preventDefault();
     cancelled = true;
+    abort?.abort();
   });
 
   const opener = document.activeElement;
@@ -1007,6 +1119,7 @@ export function openExportDialog(o) {
   return new Promise((resolve) => {
     dialog.addEventListener('close', () => {
       cancelled = true;   // closed by any means while writing: the writer stops and saves nothing
+      abort?.abort();
       if (active === handle) active = null;
       dialog.remove();
       opener?.focus?.();

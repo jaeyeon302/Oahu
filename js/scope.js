@@ -2910,6 +2910,16 @@ export function createScopeView(container, o) {
     deleteImpact,
     /** Function trace recipes (immutable, in numeric order) and status of their current runs. */
     fcDefs: () => sortFcNames(Object.keys(state.fc)).map((n) => state.fc[n]),
+    fcExports() {
+      const items = [], pending = [], unavailable = [];
+      for (const name of sortFcNames(Object.keys(state.fc))) {
+        const result = runs.result(name);
+        if (result) items.push({ name, def: state.fc[name], result });
+        else if (runs.busy(name)) pending.push(name);
+        else unavailable.push(name);
+      }
+      return { items, pending, unavailable, defOf: (name) => state.fc[name] ?? null, sourceOf };
+    },
     async sessionTraceMeta(name) {
       if (fcMeta[name]) return fcMeta[name];
       if (state.data[name]) return cachedTraceMeta(state.data[name]);
