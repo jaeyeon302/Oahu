@@ -14,11 +14,10 @@
 //   stays in [0, 1) and is exactly 0 when an instant coincides with a sample, which then gives
 //   gain * raw - offset exactly (no interpolation error for shared time axes).
 //
-// Memory and time: each call reads every trace with ONE rawRange(start, end) over the index span
-// it needs. TraceStore serves that as a view of resident raw codes, a copy of at most 4 cached
-// 1 M-sample tiles, or null (wider spans, tiles still loading). When it is null the finest kept
-// pyramid level is used instead and the result is flagged approximate. The output and the work
-// here are bounded by maxPoints, never by the record length.
+// Code traces use one rawRange call. TraceStore serves that as a view of resident codes, a
+// copy of at most 4 cached tiles, or null (wider spans, tiles still loading). When it is null
+// the finest kept pyramid level is used. Computed traces read in batches because a rawRange
+// spanning their stored blocks copies samples, even when only a few output instants are needed.
 
 /** @typedef {import('./view.js').TraceData} TraceData */
 /** @typedef {{tStart: number, tEnd: number}} TimeWindow  Closed interval [tStart, tEnd] in seconds. */
@@ -38,6 +37,12 @@ function axisOf(trace, segment) {
   if (!Number.isSafeInteger(count) || count < 0) throw new TypeError('align: count must be a non-negative integer');
   if (!(dt > 0) || !Number.isFinite(dt)) throw new TypeError('align: dt must be a positive finite number');
   if (!Number.isFinite(t0)) throw new TypeError('align: t0 must be a finite number');
+  const parts = trace.segments?.parts;
+  if (parts) {
+    const part = Number.isInteger(segment) && parts[segment];
+    if (!part) throw new RangeError(`align: segment ${segment} is out of range (0..${parts.length - 1})`);
+    return { trace, first: part.first, n: part.count, start: part.t0, dt };
+  }
   const segments = trace.segments ?? trace.header?.segments ?? [];
   const segmentCount = trace.segmentCount ?? trace.header?.segmentCount ?? 1;
   if (!Number.isSafeInteger(segmentCount) || segmentCount < 1 || count % segmentCount !== 0) {
@@ -117,34 +122,44 @@ function pyramidCode(pyr, level, u) {
 }
 
 /**
- * Physical values of `ax` at ascending instants `times` (all inside the axis span) into `out`.
- * Returns true when the pyramid had to stand in for raw samples (approximate values; NaN when
- * the trace has no kept pyramid level either).
+ * Read physical values of `ax` at ascending instants inside its span. `write` gets null for a
+ * float gap, including interpolation touching a gap. Returns true when raw data is unavailable.
  */
-function valuesAt(ax, times, out) {
+function valuesAt(ax, times, write) {
   const m = times.length;
   if (m === 0) return false;
   const { trace, first, n } = ax;
   const jA = lastAtOrBefore(ax, times[0]);
   const jB = Math.min(n - 1, lastAtOrBefore(ax, times[m - 1]) + 1);
-  const raw = trace.rawRange(first + jA, first + jB + 1);
-  const level = raw ? 0 : finestLevel(trace.pyramid);
+  const floating = trace.header === null;
+  const batch = floating ? 65536 : jB - jA + 1;
+  let base = jA, end = Math.min(jB + 1, base + batch);
+  let raw = trace.rawRange(first + base, first + end);
+  let approximate = !raw;
+  // Summary min/max intentionally ignores NaNs, so it cannot answer an exact float read.
+  const level = raw || floating ? 0 : finestLevel(trace.pyramid);
   const { gain, offset } = trace;
   for (let k = 0; k < m; k++) {
     const t = times[k];
     const j = lastAtOrBefore(ax, t);
     const tj = timeOf(ax, j);
     const f = j < n - 1 ? (t - tj) / (timeOf(ax, j + 1) - tj) : 0;
+    if (floating && j + (f === 0 ? 0 : 1) >= end) {
+      base = j;
+      end = Math.min(jB + 1, base + batch);
+      raw = trace.rawRange(first + base, first + end);
+      approximate ||= !raw;
+    }
     let code;
     if (raw) {
-      const a = raw[j - jA];
-      code = f === 0 ? a : (1 - f) * a + f * raw[j + 1 - jA];
+      const a = raw[j - base];
+      code = f === 0 ? a : (1 - f) * a + f * raw[j + 1 - base];
     } else {
       code = level ? pyramidCode(trace.pyramid, level, first + j + f) : NaN;
     }
-    out[k] = gain * code - offset;
+    write(k, floating ? (Number.isNaN(code) ? null : code) : gain * code - offset);
   }
-  return !raw;
+  return approximate;
 }
 
 /**
@@ -184,8 +199,8 @@ export function overlapWindow(traces, view = null, opts = {}) {
  * @param {AlignOptions} [opts]  opts.segment indexes [master, ...others]
  * @returns {{t: Float64Array, values: Float64Array[], approximate: boolean, stride: number}}
  *          values[0] is the master, then `others` in order; all empty when there is no common
- *          instant. approximate: some trace had no raw samples resident and was read from its
- *          finest pyramid level (block midpoints), see valuesAt.
+ *          instant. Float gaps are encoded as NaN in these typed arrays. approximate: some trace
+ *          had no raw samples resident (code traces can be read from pyramid block midpoints).
  */
 export function alignedSeries(master, others, window, maxPoints, opts = {}) {
   if (!Number.isSafeInteger(maxPoints) || maxPoints < 1) throw new RangeError('align: maxPoints must be a positive integer');
@@ -202,7 +217,7 @@ export function alignedSeries(master, others, window, maxPoints, opts = {}) {
   let approximate = false;
   const values = axes.map((ax) => {
     const out = new Float64Array(count);
-    if (valuesAt(ax, t, out)) approximate = true;
+    if (valuesAt(ax, t, (k, value) => { out[k] = value ?? NaN; })) approximate = true;
     return out;
   });
   return { t, values, approximate, stride };

@@ -11,7 +11,7 @@ import { withinOneSegment } from './segments.js';
 import { lineStyleOf } from './line-style.js';
 import { TraceStore } from './trace-store.js';
 import {
-  initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, wantedPanes, choosePanes, copyFrame,
+  initialView, paneRects, headerVerticalFrame as acquisitionFrame, autoVerticalFrame, reassignPanes, wantedPanes, choosePanes, copyFrame,
   timebaseView, zeroLevelMarkers, legendLayout, legendLineRoom, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
   LEGEND_FONT_RANGE, LEGEND_FONT_SIZE, DECIMATION_NOTE, decimationNoteOf, timePaneTraces,
 } from './layout.js';
@@ -46,6 +46,47 @@ import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
 import { DEFAULT_GRID_DOTS, gridDotsOf, snapGridDots } from './display-options.js';
 import { DEFAULT_PANE_FONT, isPaneFont, loadPaneFont, paneFontFamily, paneFontLoaded } from './pane-font.js';
+
+/** Physical value at time t. A sequence uses the first segment with a sample there. */
+export function valueAt(d, time) {
+  if (!d) return null;
+  const i = sampleIndexAt(d, time);
+  if (i < 0) return null;
+  // Only samples in memory: a pointer move must not read a 1 M-sample tile from the file.
+  const raw = d.rawRange(i, i + 1, { fetch: false });
+  if (d.header === null) {
+    const value = raw?.[0] ?? NaN;
+    return Number.isNaN(value) ? null : value;
+  }
+  if (raw) return d.gain * raw[0] - d.offset;
+  // Raw not resident: middle of the finest kept min/max block.
+  for (let k = 1; k <= d.pyramid.levelCount; k++) {
+    const lv = d.pyramid.levels[k];
+    if (!lv) continue;
+    const block = d.pyramid.factor ** k, p = Math.floor(i / block);
+    // A sequence trace: no value from a block that mixes two segments.
+    if (!withinOneSegment(d.segments, p * block, Math.min((p + 1) * block, d.count))) return null;
+    return d.gain * (lv[2 * p] + lv[2 * p + 1]) / 2 - d.offset;
+  }
+  return null;
+}
+
+/** The trace's acquisition frame, or a frame from the measured extent for a computed trace. */
+export function headerVerticalFrame(d) {
+  return d.header === null ? topLevelFrame(d) : acquisitionFrame(d.header);
+}
+
+export function topLevelFrame(d) {
+  const top = d.pyramid.levels[d.pyramid.levelCount];
+  const floating = d.header === null;
+  let mn = floating ? Infinity : 32767, mx = floating ? -Infinity : -32768;
+  for (let i = 0; i < top.length; i += 2) {
+    if (top[i] < mn) mn = top[i];
+    if (top[i + 1] > mx) mx = top[i + 1];
+  }
+  if (floating && (!Number.isFinite(mn) || !Number.isFinite(mx))) return autoVerticalFrame(1, 0, 0, 0);
+  return autoVerticalFrame(d.gain, d.offset, mn, mx);
+}
 
 /**
  * Trace colours as shown on the scope, recovered from the notebook's ScreenDump.png.
@@ -272,7 +313,7 @@ export function createScopeView(container, o) {
   const layer = createAnnotationLayer(stage, {
     annotations,
     getPanes: paneInfos,
-    valueAt,
+    valueAt: (name, time) => valueAt(dataOf(name), time),
     t,
     onChange: () => o.onAnnotationsChange?.(),
     // A legend opens its settings instead; Alt/Option + press pans the panes with any tool.
@@ -709,27 +750,6 @@ export function createScopeView(container, o) {
     return typeof alias === 'string' && alias.trim() ? alias : lssAlias(n);
   }
 
-  /** Physical value of a trace at time t (leader lines and snapping); null outside the record. */
-  function valueAt(name, time) {
-    const d = dataOf(name);
-    if (!d) return null;
-    const i = sampleIndexAt(d, time); // a sequence trace: the first segment with a point there
-    if (i < 0) return null;
-    // Only samples in memory: a pointer move must not read a 1 M-sample tile from the file.
-    const raw = d.rawRange(i, i + 1, { fetch: false });
-    if (raw) return d.gain * raw[0] - d.offset;
-    // Raw not resident: middle of the finest kept min/max block.
-    for (let k = 1; k <= d.pyramid.levelCount; k++) {
-      const lv = d.pyramid.levels[k];
-      if (!lv) continue;
-      const block = d.pyramid.factor ** k, p = Math.floor(i / block);
-      // A sequence trace: no value from a block that mixes two segments.
-      if (!withinOneSegment(d.segments, p * block, Math.min((p + 1) * block, d.count))) return null;
-      return d.gain * (lv[2 * p] + lv[2 * p + 1]) / 2 - d.offset;
-    }
-    return null;
-  }
-
   // Load displayed traces first (channels before math, as listed), then nothing else until asked.
   // A zoom trace loads its source. The store runs two loads at a time in this order; `first`: ahead
   // of the waiting ones (a trace the user turned on).
@@ -751,7 +771,7 @@ export function createScopeView(container, o) {
       delete state.failed[name];
       settleUnit(name, d.hUnit, recordWindow(d.header));
       // Keep a frame the user already set in the trace editor.
-      state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d.header) ?? topLevelFrame(d);
+      state.frame[name] ??= iv.channelFrame[name] ?? headerVerticalFrame(d) ?? topLevelFrame(d);
       // Zoom traces of it restored without a frame start with its frame.
       for (const [z, { source }] of Object.entries(state.zoom)) {
         if (source === name && !state.frame[z]) state.frame[z] = { ...state.frame[name] };
@@ -874,13 +894,6 @@ export function createScopeView(container, o) {
         // load() says what is wrong with it
       }
     }
-  }
-
-  function topLevelFrame(d) {
-    const top = d.pyramid.levels[d.pyramid.levelCount];
-    let mn = 32767, mx = -32768;
-    for (let i = 0; i < top.length; i += 2) { if (top[i] < mn) mn = top[i]; if (top[i + 1] > mx) mx = top[i + 1]; }
-    return autoVerticalFrame(d.gain, d.offset, mn, mx);
   }
 
   // ---- rendering ----------------------------------------------------------------------------

@@ -17,8 +17,8 @@
 //   traces are drawn early and planned (memory) in that order. If the worker fails to start or
 //   dies, every load rejects with an error whose `worker` is true, at once.
 
-import { pyramidBytes } from './lod.js';
-import { overlayBytes, overlayLayout, segmentTable } from './segments.js';
+import { pairType, PyramidBuilder, pyramidBytes } from './lod.js';
+import { computedSegmentTable, OverlayBuilder, overlayBytes, overlayLayout, overlayPyramid, segmentTable } from './segments.js';
 import { parseTrcHeader } from './trc.js';
 
 const TILE = 1 << 20;
@@ -64,8 +64,8 @@ export function createLoadQueue(limit) {
 }
 
 /**
- * How to load a trace whose samples take `size` bytes, `sampleBytes` each (2 for 16-bit codes, 1
- * for 8-bit; read from its header), when `used` bytes (pyramids and resident raw codes) are taken
+ * How to load a trace whose samples take `size` bytes, `sampleBytes` each (1 or 2 for codes,
+ * 4 or 8 for floats), when `used` bytes (pyramids and resident raw samples) are taken
  * of `budget`. Its pyramid keeps levels from keepFrom up: 1, or 2 above 256 MiB, raised (up to
  * MAX_KEEP_FROM) while the pyramid would not fit; raw codes are kept only when they fit as well.
  * `overlay`: bytes of a sequence trace's overlay (segments.js overlayBytes), kept whatever
@@ -76,11 +76,96 @@ export function createLoadQueue(limit) {
  */
 export function planLoad(size, used, budget, sampleBytes = 1, overlay = 0) {
   const count = Math.floor(size / sampleBytes);
+  const valueBytes = Math.max(2, sampleBytes);
   let keepFrom = size > 256 * MiB ? 2 : 1;
-  while (keepFrom < MAX_KEEP_FROM && used + overlay + pyramidBytes(count, keepFrom) > budget) keepFrom++;
-  const pyramid = pyramidBytes(count, keepFrom) + overlay;
+  while (keepFrom < MAX_KEEP_FROM && used + overlay + pyramidBytes(count, keepFrom, undefined, valueBytes) > budget) keepFrom++;
+  const pyramid = pyramidBytes(count, keepFrom, undefined, valueBytes) + overlay;
   const keepRaw = used + pyramid + size <= budget;
   return { keepFrom, keepRaw, pyramid, raw: keepRaw ? size : 0, overBudget: used + pyramid > budget };
+}
+
+/**
+ * Collect a computed grid into resident TraceData. Metadata uses the compute runner's
+ * {count, dt, t0, hUnit, vUnit, segments: [{first, count, t0}]} shape. Push each result
+ * channel separately (e.g. push(block.values, block.first)). The builder takes ownership of
+ * the arrays. Reads inside a block are views; a read spanning blocks copies just that range.
+ */
+export function createFloatTraceBuilder(meta, { keepFrom = 1 } = {}) {
+  const { name, count, dt, hUnit = 's', vUnit = '' } = meta;
+  if (!Number.isSafeInteger(count) || count < 0 || !Number.isFinite(dt) || dt <= 0) {
+    throw new RangeError('Float trace: invalid count or sample interval');
+  }
+  const segments = computedSegmentTable(meta.segments ?? [], count);
+  const t0 = segments?.starts[0] ?? meta.t0 ?? (count ? NaN : 0);
+  if (!Number.isFinite(t0)) throw new RangeError('Float trace: invalid start');
+  const blocks = [];
+  let ArrayType, pyramid, overlay, trace;
+  let next = 0;
+
+  function rawRange(start, end) {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > count) {
+      throw new RangeError('Float trace: range is outside the record');
+    }
+    if (start === end) return new ArrayType(0);
+    // Locate the first block with any samples in the requested range.
+    let lo = 0, hi = blocks.length;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      const { first, samples } = blocks[mid];
+      if (first + samples.length <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    const { first, samples } = blocks[lo];
+    if (end <= first + samples.length) return samples.subarray(start - first, end - first);
+    const out = new ArrayType(end - start);
+    for (let at = start; at < end; lo++) {
+      const block = blocks[lo];
+      const stop = Math.min(end, block.first + block.samples.length);
+      out.set(block.samples.subarray(at - block.first, stop - block.first), at - start);
+      at = stop;
+    }
+    return out;
+  }
+
+  return {
+    push(samples, first = next) {
+      if (trace) throw new Error('Float trace: already finished');
+      const Type = pairType(samples);
+      if (Type === Int16Array || (ArrayType && Type !== ArrayType)) {
+        throw new TypeError('Float trace: use one float sample type for all blocks');
+      }
+      if (first !== next || first + samples.length > count) {
+        throw new RangeError(`Float trace: expected a block at ${next} within ${count} samples`);
+      }
+      if (!pyramid) {
+        ArrayType = Type;
+        pyramid = new PyramidBuilder(count, { keepFrom, ArrayType });
+        if (segments?.sequence) {
+          const layout = overlayLayout(segments, dt, { valueBytes: Type.BYTES_PER_ELEMENT });
+          overlay = new OverlayBuilder(segments, layout, Type);
+        }
+      }
+      if (samples.length) {
+        pyramid.push(samples);
+        overlay?.push(samples, first);
+        blocks.push({ first, samples });
+        next += samples.length;
+      }
+    },
+    finish() {
+      if (trace) return trace;
+      if (next !== count) throw new RangeError(`Float trace: got ${next} of ${count} samples`);
+      ArrayType ??= Float64Array; // Empty compute results have no block to infer the type from.
+      pyramid ??= new PyramidBuilder(count, { keepFrom, ArrayType });
+      trace = {
+        name, count, dt, t0, hUnit, vUnit, header: null, gain: 1, offset: 0,
+        sampleBytes: ArrayType.BYTES_PER_ELEMENT, resident: true, rawTiles: null, rawRange,
+        segments, pyramid: pyramid.finish().result(),
+        overlay: overlay ? overlayPyramid(overlay.finish()) : null,
+      };
+      return trace;
+    },
+  };
 }
 
 export class TraceStore {

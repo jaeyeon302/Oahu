@@ -1,7 +1,7 @@
-// Draw one trace into one pane for a given time window. Connects the trace data (raw codes +
+// Draw one trace into one pane for a given time window. Connects the trace data (samples +
 // LOD pyramid, each trace with its own dt and t0) to the GPU renderer in plot.js.
 
-import { chooseLevel, columnEnvelope } from './lod.js';
+import { chooseLevel, columnEnvelope, pairType } from './lod.js';
 import { overlayWindow, rawTileCount, segmentIndexAt, segmentRanges } from './segments.js';
 import { withUnit } from './format.js';
 
@@ -12,8 +12,12 @@ import { withUnit } from './format.js';
  * @property {number} t0           Time of sample 0 (s).
  * @property {number} gain
  * @property {number} offset       value = gain*raw - offset
+ * @property {string} vUnit
+ * @property {string} hUnit
+ * @property {Object|null} header  Parsed TRC header, or null for physical float samples.
+ * @property {boolean} resident   Whether every raw sample is in memory.
  * @property {Object} pyramid      From lod.js (buildPyramid / PyramidBuilder.result()).
- * @property {(start: number, end: number) => (Int8Array|Int16Array|null)} rawRange
+ * @property {(start: number, end: number, opts?: {fetch?: boolean}) => (Int8Array|Int16Array|Float32Array|Float64Array|null)} rawRange
  *           Raw samples [start, end) if resident, else null (the finest kept level is drawn instead).
  * @property {{size: number, limit: number, bytes?: number, cache?: object, cacheBytes?: number}|null} [rawTiles]
  *           Not resident: raw is read in tiles of `size` samples (`bytes` each), at most `limit`
@@ -32,7 +36,7 @@ const RAW_LIMIT = 16;
  */
 const MAX_SEGMENTS = 64;
 
-let envScratch = new Int16Array(4096);
+const envScratch = new Map();
 let xsScratch = new Float32Array(4096);
 
 /**
@@ -68,7 +72,9 @@ export function drawTrace(renderer, rect, trace, view, vertical, color, style, f
       const count = tiles ? rawTileCount(ranges, sq.P, tiles.size) : 0;
       const rawRange = tiles && count > tiles.limit ? null : frameRawRange(trace, frameTiles, count);
       for (const { s } of ranges) {
-        drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, rawRange, sq.starts[s], trace.dt, s * sq.P, (s + 1) * sq.P);
+        const first = sq.parts?.[s].first ?? s * sq.P;
+        const count = sq.parts?.[s].count ?? sq.P;
+        drawRecord(renderer, rect, view, scale, color, style, trace.pyramid, rawRange, sq.starts[s], trace.dt, first, first + count);
       }
     }
     return;
@@ -158,9 +164,14 @@ function drawRecord(renderer, rect, view, scale, color, style, pyr, rawRange, t0
     if (b > a) { iA = a; iB = b; } else if (!fallback) return;
     cols = Math.max(1, Math.round(totalCols * (iB - iA) * dt / span));
   }
-  if (envScratch.length < 2 * cols) envScratch = new Int16Array(4 * cols);
-  columnEnvelope(pyr, level, iA, iB, cols, envScratch);
-  renderer.drawEnvelope(rect, envScratch, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span, style);
+  const ArrayType = pairType(pyr.levels[level]);
+  let env = envScratch.get(ArrayType);
+  if (!env || env.length < 2 * cols) {
+    env = new ArrayType(Math.max(4096, 4 * cols));
+    envScratch.set(ArrayType, env);
+  }
+  columnEnvelope(pyr, level, iA, iB, cols, env);
+  renderer.drawEnvelope(rect, env, cols, scale, color, (tA + iA * dt) / span, (tA + iB * dt) / span, style);
 }
 
 /** Time window that shows the whole trace (a sequence: all segments overlaid). */

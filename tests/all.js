@@ -47,6 +47,8 @@ import './fc-model.test.js';
 import './lss-defs.test.js';
 import './range-decode.test.js';
 import './compute-jobs.test.js';
+import './float-trace.test.js';
+import './float-plot.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

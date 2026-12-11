@@ -201,11 +201,19 @@ function checkOptions(options) {
 }
 
 export function datChunks(trace, options = {}) {
-  checkShape(trace);
-  checkTrace(trace);
+  const floating = trace?.header === null && typeof trace.rawRange === 'function';
+  const parts = floating ? trace.segments?.parts : null;
+  const segmentCount = floating ? (parts?.length ?? 1) : trace?.segmentCount;
+  if (floating) {
+    if (!Number.isSafeInteger(trace.count) || trace.count < 0 || !Number.isFinite(trace.dt) || trace.dt <= 0 ||
+        !Number.isFinite(trace.t0)) throw new TypeError('export: invalid float trace grid');
+  } else {
+    checkShape(trace);
+    checkTrace(trace);
+  }
   checkOptions(options);
   const {
-    subformat = 'time+amplitude', timePrecision = 10, ampPrecision = 6, expDigits = 2,
+    subformat = 'time+amplitude', timePrecision = 10, ampPrecision = floating ? 9 : 6, expDigits = 2,
     first, count, linesPerChunk = 65536,
   } = options;
   if (subformat !== 'time+amplitude' && subformat !== 'amplitude') {
@@ -217,22 +225,40 @@ export function datChunks(trace, options = {}) {
   if (!Number.isSafeInteger(linesPerChunk) || linesPerChunk < 1) {
     throw new RangeError('export: linesPerChunk must be a positive integer');
   }
-  const range = exportRange(trace, first, count);
+  const range = exportRange({ count: trace.count, segmentCount }, first, count);
   const withTime = subformat === 'time+amplitude';
-  const dt = withTime ? nominalInterval(trace.dt) : 0;
-  return writeDat(trace, range, dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk);
+  let dt = 0;
+  if (withTime) dt = floating ? trace.dt : nominalInterval(trace.dt);
+  return writeDat(trace, range, { dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk,
+    floating, parts, segmentCount });
 }
 
-function* writeDat(trace, range, dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk) {
+function* writeDat(trace, range, { dt, withTime, timePrecision, ampPrecision, expDigits, linesPerChunk,
+  floating, parts, segmentCount }) {
   if (!range.count) return;
-  const { raw, gain, offset, segmentCount } = trace;
+  const { raw, gain, offset } = trace;
   let index = range.first;
   let lines = 0;
   let chunk = '';
   for (let s = 0; s < segmentCount; s++) {
-    let time = withTime ? firstTime(trace, s, range.first, dt) : 0;
-    for (let i = 0; i < range.rows; i++, index++) {
-      const amplitude = formatNumber(gain * raw[index] - offset, ampPrecision, expDigits);
+    let time = 0;
+    if (withTime) {
+      time = floating ? accumulate(parts?.[s]?.t0 ?? trace.t0, dt, range.first) : firstTime(trace, s, range.first, dt);
+    }
+    const rows = parts?.[s]?.count ?? range.rows;
+    let samples, start;
+    for (let i = 0; i < rows; i++, index++) {
+      let value;
+      if (floating) {
+        if (!samples || index === start + samples.length) {
+          start = index;
+          samples = trace.rawRange(start, start + Math.min(rows - i, 65536));
+        }
+        value = samples[index - start];
+      } else {
+        value = gain * raw[index] - offset;
+      }
+      const amplitude = floating && Number.isNaN(value) ? 'NaN' : formatNumber(value, ampPrecision, expDigits);
       if (withTime) {
         chunk += formatNumber(time, timePrecision, expDigits) + ' ' + amplitude + '\r\n';
         time += dt;

@@ -2,9 +2,9 @@
 //
 // One canvas covers every pane; each pane is drawn with gl.viewport + gl.scissor (one WebGL
 // context for the whole app avoids the browser's per-page context limit and makes PNG export a
-// single capture). Traces are uploaded as raw ADC codes (Int16) and the vertex shader applies
-// gain/offset and the pane's vertical scale. The CPU decides WHICH samples to draw: at most two
-// per pixel column (min/max envelope from the LOD pyramid, see lod.js) or the raw samples when
+// single capture). Traces are uploaded as ADC codes (Int16) or physical samples (Float32).
+// The vertex shader applies gain/offset and the pane's vertical scale. The CPU draws at most two
+// samples per pixel column (min/max envelope from the LOD pyramid, see lod.js) or raw samples when
 // zoomed in, so the per-frame cost depends on the pane width, never on the record length.
 //
 // Coordinates: pane rectangles are in CSS pixels relative to the canvas; x positions handed to
@@ -22,6 +22,24 @@
 // work per frame is the same.
 
 import { isHairline as hairline, quadSize as quadPixels } from './line-style.js';
+import { pairType } from './lod.js';
+
+function traceAttributes(size, floating) {
+  return { x: new Float32Array(size), y: floating ? new Float32Array(size) : new Int16Array(size), count: 0 };
+}
+
+/** Fill the arrays uploaded to WebGL. skipGaps compacts dots; polylines retain gap positions. */
+export function packTraceAttributes(xs, samples, count, out = traceAttributes(count, pairType(samples) !== Int16Array),
+  skipGaps = false) {
+  let n = 0;
+  for (let i = 0; i < count; i++) {
+    if (skipGaps && !Number.isFinite(Math.fround(samples[i]))) continue;
+    out.x[n] = xs[i];
+    out.y[n++] = samples[i];
+  }
+  out.count = n;
+  return out;
+}
 
 const VS_TRACE = `#version 300 es
 in float a_x;
@@ -264,9 +282,7 @@ export function createPlotRenderer(canvas, opts = {}) {
   gl.bindBuffer(gl.ARRAY_BUFFER, xBuf);
   gl.enableVertexAttribArray(aX);
   gl.vertexAttribPointer(aX, 1, gl.FLOAT, false, 0, 0);
-  gl.bindBuffer(gl.ARRAY_BUFFER, rawBuf);
   gl.enableVertexAttribArray(aRaw);
-  gl.vertexAttribPointer(aRaw, 1, gl.SHORT, false, 0, 0); // raw codes -> float, not normalised
 
   // Wide lines and dots: the corners of one quad per vertex, the segment ends per instance (their
   // pointers into xBuf/rawBuf are set per draw: see drawQuads).
@@ -298,14 +314,16 @@ export function createPlotRenderer(canvas, opts = {}) {
   gl.bindVertexArray(null);
 
   let dpr = 1;
-  let xScratch = new Float32Array(4096);
-  let rawScratch = new Int16Array(4096);
+  let codeScratch = traceAttributes(4096, false);
+  let floatScratch = traceAttributes(4096, true);
 
-  function ensureScratch(n) {
-    if (xScratch.length < n) {
-      xScratch = new Float32Array(n * 2);
-      rawScratch = new Int16Array(n * 2);
+  function ensureScratch(n, floating) {
+    if (floating) {
+      if (floatScratch.x.length < n) floatScratch = traceAttributes(2 * n, true);
+      return floatScratch;
     }
+    if (codeScratch.x.length < n) codeScratch = traceAttributes(2 * n, false);
+    return codeScratch;
   }
 
   /** Map a CSS-pixel rect to device pixels in GL's bottom-left origin and set viewport+scissor. */
@@ -334,11 +352,8 @@ export function createPlotRenderer(canvas, opts = {}) {
     gl.uniform1f(traceU.u_pointSize, Math.max(1, Math.round(dpr)));
   }
 
-  /**
-   * Draw `instances` quads (wide segments or dots) from the uploaded points: instance i has end a
-   * at point i*stride and end b at point i*stride + offB.
-   */
-  function drawQuads(instances, stride, offB, scale, color, style) {
+  /** Draw quads from the uploaded points. Instance i starts at first + i*stride and ends offB later. */
+  function drawQuads(instances, stride, offB, scale, color, style, floating = false, first = 0) {
     gl.useProgram(quadProg);
     gl.uniform1f(quadU.u_gain, scale.gain);
     gl.uniform1f(quadU.u_offset, scale.offset);
@@ -350,20 +365,64 @@ export function createPlotRenderer(canvas, opts = {}) {
     gl.uniform1i(quadU.u_dots, style.mode === 'dots' ? 1 : 0);
     gl.bindVertexArray(quadVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, xBuf);
-    gl.vertexAttribPointer(quadA.a_xa, 1, gl.FLOAT, false, 4 * stride, 0);
-    gl.vertexAttribPointer(quadA.a_xb, 1, gl.FLOAT, false, 4 * stride, 4 * offB);
+    gl.vertexAttribPointer(quadA.a_xa, 1, gl.FLOAT, false, 4 * stride, 4 * first);
+    gl.vertexAttribPointer(quadA.a_xb, 1, gl.FLOAT, false, 4 * stride, 4 * (first + offB));
     gl.bindBuffer(gl.ARRAY_BUFFER, rawBuf);
-    gl.vertexAttribPointer(quadA.a_ra, 1, gl.SHORT, false, 2 * stride, 0);
-    gl.vertexAttribPointer(quadA.a_rb, 1, gl.SHORT, false, 2 * stride, 2 * offB);
+    const type = floating ? gl.FLOAT : gl.SHORT;
+    const bytes = floating ? Float32Array.BYTES_PER_ELEMENT : Int16Array.BYTES_PER_ELEMENT;
+    // Attribute strides and offsets are in bytes, including the first sample of a run.
+    gl.vertexAttribPointer(quadA.a_ra, 1, type, false, bytes * stride, bytes * first);
+    gl.vertexAttribPointer(quadA.a_rb, 1, type, false, bytes * stride, bytes * (first + offB));
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instances);
     gl.bindVertexArray(null);
   }
 
-  function upload(count) {
+  function upload({ x, y }, count) {
     gl.bindBuffer(gl.ARRAY_BUFFER, xBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, xScratch.subarray(0, count), gl.STREAM_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, x.subarray(0, count), gl.STREAM_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, rawBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, rawScratch.subarray(0, count), gl.STREAM_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, y.subarray(0, count), gl.STREAM_DRAW);
+  }
+
+  function bindThin(floating) {
+    gl.bindVertexArray(traceVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, rawBuf);
+    // Both attributes are floats in GLSL. SHORT converts the ADC code without normalizing it.
+    gl.vertexAttribPointer(aRaw, 1, floating ? gl.FLOAT : gl.SHORT, false, 0, 0);
+  }
+
+  function drawFloatEnvelope(attrs, env, columns, x0, dx, scale, color, style) {
+    const thin = hairline(style);
+    const { x, y } = attrs;
+    let n = 0, points = 2 * columns;
+    // A min/max pair has no information about the continuity within its block. Draw independent
+    // vertical strokes so a mixed block or column never joins the samples on either side of a gap.
+    for (let c = 0; c < columns; c++) {
+      const mn = Math.fround(env[2 * c]), mx = Math.fround(env[2 * c + 1]);
+      if (mn > mx || !Number.isFinite(mn) || !Number.isFinite(mx)) continue;
+      const at = x0 + (c + 0.5) * dx;
+      if (thin && mn === mx) {
+        // A zero-length GL.LINES primitive need not cover a pixel. Batch these as points.
+        x[--points] = at; y[points] = mn;
+      } else {
+        x[n] = at; y[n++] = mn;
+        x[n] = at; y[n++] = mx;
+      }
+    }
+    const pointCount = 2 * columns - points;
+    if (!n && !pointCount) return;
+    x.copyWithin(n, points, 2 * columns);
+    y.copyWithin(n, points, 2 * columns);
+    upload(attrs, n + pointCount);
+    if (!thin) {
+      drawQuads(n / 2, 2, 1, scale, color, style, true);
+      return;
+    }
+    setTraceUniforms(scale, color);
+    bindThin(true);
+    if (n) gl.drawArrays(gl.LINES, 0, n);
+    if (pointCount) gl.drawArrays(gl.POINTS, n, pointCount);
+    gl.bindVertexArray(null);
   }
 
   return {
@@ -434,7 +493,7 @@ export function createPlotRenderer(canvas, opts = {}) {
     /**
      * Draw a per-column min/max envelope (from lod.columnEnvelope).
      * @param {{x:number,y:number,w:number,h:number}} rect  Pane in CSS px.
-     * @param {Int16Array} env  [min, max] per column; empty columns have min > max.
+     * @param {Int16Array|Float32Array|Float64Array} env  [min, max] per column; empty columns have min > max.
      * @param {number} columns
      * @param {{gain:number, offset:number, center:number, perDiv:number}} scale
      *        value = gain*raw - offset; center = value at the pane's vertical centre; perDiv = units/div.
@@ -447,8 +506,14 @@ export function createPlotRenderer(canvas, opts = {}) {
     drawEnvelope(rect, env, columns, scale, color, x0 = 0, x1 = 1, style = null) {
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
-      ensureScratch(2 * columns);
+      const floating = pairType(env) !== Int16Array;
+      const attrs = ensureScratch(2 * columns, floating);
+      const { x: xScratch, y: rawScratch } = attrs;
       const dx = (x1 - x0) / columns;
+      if (floating) {
+        drawFloatEnvelope(attrs, env, columns, x0, dx, scale, color, style);
+        return;
+      }
       if (style?.mode === 'dots') {
         let n = 0;
         for (let c = 0; c < columns; c++) {
@@ -458,19 +523,18 @@ export function createPlotRenderer(canvas, opts = {}) {
           xScratch[n] = x; rawScratch[n++] = mn;
           xScratch[n] = x; rawScratch[n++] = mx;
         }
-        if (n) { upload(n); drawQuads(n / 2, 2, 1, scale, color, style); }
+        if (n) { upload(attrs, n); drawQuads(n / 2, 2, 1, scale, color, style); }
         return;
       }
       const thin = hairline(style);
-      if (thin) setTraceUniforms(scale, color);
-      gl.bindVertexArray(traceVao);
+      if (thin) { setTraceUniforms(scale, color); bindThin(false); }
       // Zig-zag through each run of non-empty columns: min,max | max,min | ... so consecutive
       // columns join with vertical strokes instead of diagonals.
       let n = 0;
       let flip = false;
       const flush = () => {
         if (n > 1) {
-          upload(n);
+          upload(attrs, n);
           if (thin) gl.drawArrays(gl.LINE_STRIP, 0, n);
           else drawQuads(n - 1, 1, 1, scale, color, style);
         }
@@ -491,7 +555,7 @@ export function createPlotRenderer(canvas, opts = {}) {
     /**
      * Draw raw samples as a polyline.
      * @param {Float32Array|number[]} xs   normalised x per sample (0..1, may extend past the edges)
-     * @param {Int8Array|Int16Array} raw   raw codes, same length as xs (or `count`)
+     * @param {Int8Array|Int16Array|Float32Array|Float64Array} raw   samples, same length as xs (or `count`)
      * @param {{width:number, mode:'line'|'dots'}} [style]  line-style.js lineStyleOf; omitted: the
      *        1 px line. Dots: one dot per sample
      */
@@ -499,19 +563,34 @@ export function createPlotRenderer(canvas, opts = {}) {
       if (!(count > 0)) return;
       gl.enable(gl.SCISSOR_TEST);
       usePane(rect);
-      ensureScratch(count);
-      for (let i = 0; i < count; i++) { xScratch[i] = xs[i]; rawScratch[i] = raw[i]; }
-      if (!hairline(style)) {
-        upload(count);
-        // Dots: a == b per sample. Line: segment i joins samples i and i+1 (one sample: a square).
-        if (style.mode === 'dots') drawQuads(count, 1, 0, scale, color, style);
-        else drawQuads(Math.max(1, count - 1), 1, count > 1 ? 1 : 0, scale, color, style);
+      const floating = pairType(raw) !== Int16Array;
+      const attrs = ensureScratch(count, floating);
+      const dots = style?.mode === 'dots';
+      const { count: n } = packTraceAttributes(xs, raw, count, attrs, floating && dots);
+      if (!n) return;
+      upload(attrs, n);
+      if (dots) {
+        drawQuads(n, 1, 0, scale, color, style, floating);
         return;
       }
-      setTraceUniforms(scale, color);
-      gl.bindVertexArray(traceVao);
-      upload(count);
-      gl.drawArrays(count === 1 ? gl.POINTS : gl.LINE_STRIP, 0, count);
+      const thin = hairline(style);
+      if (thin) { setTraceUniforms(scale, color); bindThin(floating); }
+      const drawRun = (first, length) => {
+        if (thin) gl.drawArrays(length === 1 ? gl.POINTS : gl.LINE_STRIP, first, length);
+        else drawQuads(Math.max(1, length - 1), 1, length > 1 ? 1 : 0, scale, color, style, floating, first);
+      };
+      if (floating) {
+        // Explicit draw ranges prevent both LINE_STRIP and instanced quads from ever referencing
+        // a gap vertex. Upload once even when the visible data contains many separate runs.
+        let first = 0;
+        for (let i = 0; i <= n; i++) {
+          if (i < n && Number.isFinite(attrs.y[i])) continue;
+          if (i > first) drawRun(first, i - first);
+          first = i + 1;
+        }
+      } else {
+        drawRun(0, n);
+      }
       gl.bindVertexArray(null);
     },
 

@@ -1,13 +1,20 @@
-// Min/max level-of-detail pyramid for raw waveform codes (Int8/Int16). DOM-free.
+// Min/max level-of-detail pyramid for waveform codes and physical float samples. DOM-free.
 //
 // Level k (k >= 1) stores one [min, max] pair per FACTOR^k raw samples, interleaved in an
-// Int16Array: [min0, max0, min1, max1, ...]. Raw codes are kept (not physical values) so the
-// GPU can apply gain/offset in the shader and the pyramid stays 1/FACTOR^k * 2 of the raw size.
+// a typed array: [min0, max0, min1, max1, ...]. Integer codes use Int16 pairs and retain
+// their gain/offset for the GPU. Floats keep their sample width; NaNs contribute no extent.
 //
 // The builder is incremental: feed samples in order, in chunks of any size, so a trace never
 // has to be resident as a whole (LNB files have no size limit).
 
 export const LOD_FACTOR = 8;
+
+/** Pair storage for a given sample array (or number[] of integer codes). */
+export function pairType(samples) {
+  if (samples instanceof Float32Array) return Float32Array;
+  if (samples instanceof Float64Array) return Float64Array;
+  return Int16Array;
+}
 
 /** Number of [min,max] pairs at `level` for `count` samples. */
 export function pairCount(count, level, factor = LOD_FACTOR) {
@@ -15,14 +22,14 @@ export function pairCount(count, level, factor = LOD_FACTOR) {
 }
 
 /**
- * Bytes of the pyramid levels from `keepFrom` up for `count` samples (Int16 pairs), counting
+ * Bytes of the pyramid levels from `keepFrom` up for `count` samples, counting
  * every level down to one pair: an upper bound of what PyramidBuilder keeps.
  */
-export function pyramidBytes(count, keepFrom = 1, factor = LOD_FACTOR) {
+export function pyramidBytes(count, keepFrom = 1, factor = LOD_FACTOR, valueBytes = 2) {
   let bytes = 0;
   for (let k = Math.max(1, keepFrom); ; k++) {
     const pairs = pairCount(count, k, factor);
-    bytes += 4 * pairs;
+    bytes += 2 * valueBytes * pairs;
     if (pairs <= 1) return bytes;
   }
 }
@@ -36,6 +43,7 @@ export class PyramidBuilder {
    *                                 to build higher ones). Use 2 or 3 for very large traces. At
    *                                 most the top level: that one is always kept.
    * @param {number} [o.topPairs=1024] Stop adding levels once a level has at most this many pairs.
+   * @param {typeof Int16Array|typeof Float32Array|typeof Float64Array} [o.ArrayType=Int16Array]
    */
   constructor(count, o = {}) {
     this.count = count;
@@ -45,18 +53,21 @@ export class PyramidBuilder {
     this.levelCount = 1;
     while (pairCount(count, this.levelCount, this.factor) > topPairs) this.levelCount++;
     this.keepFrom = Math.min(Math.max(1, o.keepFrom ?? 1), this.levelCount);
-    this.levels = [];       // levels[k] = Int16Array of pairs (undefined when not kept), k >= 1
+    const ArrayType = o.ArrayType ?? Int16Array;
+    this.emptyMin = ArrayType === Int16Array ? 32767 : Infinity;
+    this.emptyMax = ArrayType === Int16Array ? -32768 : -Infinity;
+    this.levels = [];       // levels[k] = typed array of pairs (undefined when not kept), k >= 1
     this.cursor = [];       // next pair index per level
     this.acc = [];          // running [min, max, filled] per level
     for (let k = 1; k <= this.levelCount; k++) {
-      if (k >= this.keepFrom) this.levels[k] = new Int16Array(2 * pairCount(count, k, this.factor));
+      if (k >= this.keepFrom) this.levels[k] = new ArrayType(2 * pairCount(count, k, this.factor));
       this.cursor[k] = 0;
-      this.acc[k] = [32767, -32768, 0];
+      this.acc[k] = [this.emptyMin, this.emptyMax, 0];
     }
     this.pushed = 0;
   }
 
-  /** Feed the next raw samples (Int8Array/Int16Array/number[]). */
+  /** Feed the next samples. Use the corresponding ArrayType for float input. */
   push(samples) {
     const f = this.factor;
     const a1 = this.acc[1];
@@ -67,7 +78,7 @@ export class PyramidBuilder {
       if (v > mx) mx = v;
       if (++filled === f) {
         this._emit(1, mn, mx);
-        mn = 32767; mx = -32768; filled = 0;
+        mn = this.emptyMin; mx = this.emptyMax; filled = 0;
       }
     }
     a1[0] = mn; a1[1] = mx; a1[2] = filled;
@@ -82,7 +93,7 @@ export class PyramidBuilder {
       const a = this.acc[k];
       if (a[2] > 0) {
         const mn = a[0], mx = a[1];
-        a[0] = 32767; a[1] = -32768; a[2] = 0;
+        a[0] = this.emptyMin; a[1] = this.emptyMax; a[2] = 0;
         this._emit(k, mn, mx);
       }
     }
@@ -107,7 +118,7 @@ export class PyramidBuilder {
       if (mx > a[1]) a[1] = mx;
       if (++a[2] === this.factor) {
         const pmn = a[0], pmx = a[1];
-        a[0] = 32767; a[1] = -32768; a[2] = 0;
+        a[0] = this.emptyMin; a[1] = this.emptyMax; a[2] = 0;
         this._emit(k + 1, pmn, pmx);
       }
     }
@@ -121,7 +132,7 @@ export class PyramidBuilder {
 
 /** Build a whole pyramid from samples already in memory. */
 export function buildPyramid(raw, o = {}) {
-  const b = new PyramidBuilder(raw.length, o);
+  const b = new PyramidBuilder(raw.length, { ArrayType: pairType(raw), ...o });
   b.push(raw);
   return b.finish().result();
 }
@@ -145,19 +156,23 @@ export function chooseLevel(pyr, samplesPerColumn) {
  * Column c covers samples [start + c*w, start + (c+1)*w), w = (end-start)/columns. Blocks that
  * straddle a column edge are included in both columns, so the envelope never misses a peak
  * (it may extend by at most one block, which is less than half a column by chooseLevel).
- * Writes [min, max] raw codes into `out` (Int16Array of length >= 2*columns); columns with no
- * data get min > max (32767, -32768). Returns `out`.
+ * Writes [min, max] into `out` (same type as the level, length >= 2*columns); empty columns
+ * get min > max (32767, -32768 for codes, Infinity, -Infinity for floats). Returns `out`.
  */
-export function columnEnvelope(pyr, level, start, end, columns, out = new Int16Array(2 * columns)) {
+export function columnEnvelope(pyr, level, start, end, columns, out) {
   const data = pyr.levels[level];
   if (!data) throw new Error(`pyramid level ${level} is not kept`);
+  const ArrayType = pairType(data);
+  out ??= new ArrayType(2 * columns);
+  const emptyMin = ArrayType === Int16Array ? 32767 : Infinity;
+  const emptyMax = ArrayType === Int16Array ? -32768 : -Infinity;
   const block = pyr.factor ** level;
   const pairs = data.length / 2;
   const w = (end - start) / columns;
   for (let c = 0; c < columns; c++) {
     const s0 = Math.max(0, start + c * w);
     const s1 = Math.min(pyr.count, start + (c + 1) * w);
-    let mn = 32767, mx = -32768;
+    let mn = emptyMin, mx = emptyMax;
     if (s1 > s0) {
       const p0 = Math.floor(s0 / block);
       const p1 = Math.min(pairs, Math.ceil(s1 / block));
