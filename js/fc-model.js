@@ -26,6 +26,7 @@ const MAX_SWEEPS = 1_000_000;
 const MAX_INDEX = Number.MAX_SAFE_INTEGER;
 const MAX_NUMBER = Number.MAX_VALUE;
 
+export const isFftFc = (op) => op === 'fft' || op === 'fftAverage';
 export const isSweepFc = (op) => op === 'average' || op === 'envelope' || op === 'floor' || op === 'roof';
 export const isStreamFc = (op) => isSweepFc(op) || op === 'derivative' || op === 'integral' || op === 'fir' || op === 'iir';
 
@@ -143,6 +144,9 @@ const issueLabels = {
   grid: ['{name}: the result has no valid sample grid.', '{name}: 결과의 샘플 격자가 올바르지 않습니다.'],
   'short-segment': ['{name}: Every segment needs more than {trim} samples for this ERes setting.',
     '{name}: 이 ERes 설정을 사용하려면 세그먼트마다 샘플이 {trim}개보다 많아야 합니다.'],
+  'session-axis': ['{name}: saved windows use a different horizontal unit.', '{name}: 저장된 창의 가로축 단위가 다릅니다.'],
+  'fft-capped': ['FFT used the first {used} samples per segment.', 'FFT에 세그먼트마다 처음 {used}개 샘플을 사용했습니다.'],
+  'fft-gap': ['FFT found a non-finite sample in segment {segment}.', 'FFT 입력 세그먼트 {segment}에 유한하지 않은 샘플이 있습니다.'],
   'fft-segments': ['{name}: FFT averaging needs segments of equal length.', '{name}: FFT 평균에는 길이가 같은 세그먼트가 필요합니다.'],
   'session-display': ['{name}: a saved display setting was ignored ({field}).', '{name}: 저장된 표시 설정을 무시했습니다({field}).'],
   'session-operator': ['{name}: This operator is unavailable in the function editor.',
@@ -285,7 +289,7 @@ const infix = { sum: '+', difference: '−', product: '×', ratio: '÷' };
 const paramOf = (def, op, param) => own(def.params, param) ?? op.params[param].default;
 const isEvent = (def) => def.op === 'trend' || def.op === 'track' ||
   (def.op === 'histogram' && def.params?.mode === 'measurement');
-const isSpectrum = (op) => op.id === 'fft' || op.id === 'fftAverage';
+const isSpectrum = (op) => isFftFc(op.id);
 
 function english(key, vars = {}) {
   return (I18N.en[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => vars[name] ?? match);
@@ -759,10 +763,12 @@ function fftGrid(dt, count, p) {
   } catch {
     throw new MetadataError('parameter', 'length');
   }
-  if (!Number.isFinite(1 / dt)) throw new MetadataError('grid');
   const { length, used, bytes } = plan;
+  const df = (1 / length) / dt;
+  const bins = Math.floor(length / 2) + 1;
+  if (!Number.isFinite(1 / dt) || !Number.isFinite(bins * df) || !(df > 0)) throw new MetadataError('grid');
   return {
-    ...singleGrid((1 / length) / dt, Math.floor(length / 2) + 1, 0, 'frequency'),
+    ...singleGrid(df, bins, 0, 'frequency'),
     fft: { length, used, bytes: bytes + 8 * used, capped: p.lengthMode === 'scope' && used < count },
   };
 }
@@ -828,8 +834,10 @@ function operationGrid(def, p, a, b) {
     }
     case 'fftAverage': {
       const count = segments[0].count;
-      if (segments.slice(1, p.sweeps ?? segments.length).some((s) => s.count !== count)) {
-        throw new MetadataError('fft-segments');
+      const sweeps = p.sweeps ?? segments.length;
+      requireParam(sweeps <= segments.length, 'sweeps');
+      for (let i = 1; i < sweeps; i++) {
+        if (segments[i].count !== count) throw new MetadataError('fft-segments');
       }
       return fftGrid(dt, count, p);
     }
@@ -882,14 +890,17 @@ function operationGrid(def, p, a, b) {
   }
 }
 
+export function fftLengthMode(params, legacy = false) {
+  return own(params, 'lengthMode') ?? (legacy || own(params, 'length') != null ? 'exact' : 'scope');
+}
+
 function describe(def, found) {
   const { name } = def;
   const errors = [];
   const op = FC_OPERATORS[def.op];
   const settings = Object.fromEntries(Object.entries(op.params).map(([param, spec]) =>
     [param, own(def.params, param) ?? spec.default]));
-  if (Object.hasOwn(op.params, 'lengthMode') && settings.length !== null &&
-      !Object.hasOwn(def.params, 'lengthMode')) settings.lengthMode = 'exact';
+  if (isFftFc(def.op)) settings.lengthMode = fftLengthMode(def.params);
   const sources = def.sources.map((source) => {
     const result = found(source);
     const vars = { name, source };
@@ -1019,7 +1030,10 @@ export function validateFcDefinition(def, ctx) {
 /** Check and describe a recipe in one metadata pass. */
 export function inspectFcDefinition(def, ctx, { provenance = false } = {}) {
   const { meta, errors } = inspect(def, ctx);
-  if (!meta) return { meta: null, errors };
+  return { errors, meta: meta ? publicMeta(meta, provenance) : null };
+}
+
+function publicMeta(meta, provenance) {
   let count = 0;
   const segments = meta.segments.map((segment) => {
     const first = count;
@@ -1027,7 +1041,7 @@ export function inspectFcDefinition(def, ctx, { provenance = false } = {}) {
     const { t0, origin, index, triggerTime, sequence } = segment;
     return { first, count: segment.count, t0, ...(provenance && { origin, index, triggerTime, sequence }) };
   });
-  return { errors, meta: {
+  return {
     hUnit: meta.hUnit, vUnit: meta.vUnit, dt: meta.dt, t0: segments[0]?.t0 ?? null,
     count, segments: segments.length > 1 ? segments : [],
     ...(provenance && segments.length === 1 && segments[0].origin !== undefined && { sequencePart: segments[0] }),
@@ -1035,7 +1049,7 @@ export function inspectFcDefinition(def, ctx, { provenance = false } = {}) {
     ...(meta.source2Resampled !== undefined && { source2Resampled: meta.source2Resampled }),
     ...(provenance && meta.sweep && { sweep: meta.sweep }),
     ...(meta.fft && { fft: meta.fft }),
-  } };
+  };
 }
 
 /** Null means the definition is invalid. An empty result has count 0 and t0 null. */
@@ -1070,9 +1084,7 @@ function sessionEntry(recipe, raw, warnings, legacy = false) {
     params.bits ??= FC_OPERATORS.eres.params.bits.default;
     params.model ??= legacy ? ERES_MODELS[1] : ERES_MODELS[0];
   }
-  if (op === 'fft' || op === 'fftAverage') {
-    params.lengthMode ??= legacy || params.length != null ? 'exact' : 'scope';
-  }
+  if (isFftFc(op)) params.lengthMode = fftLengthMode(params, legacy);
   for (const [field, normalize] of Object.entries(displayFields)) {
     if (!Object.hasOwn(raw, field)) continue;
     const value = normalize(raw[field]);
@@ -1133,10 +1145,13 @@ export function parseFcs(json, ctx, options) {
     wanted.set(name, def);
     context.defs.set(name, def);
   }
-  for (const [name, { errors }] of evaluate(context, wanted.keys(), options)) {
+  for (const [name, { errors, meta }] of evaluate(context, wanted.keys(), options)) {
     if (!wanted.has(name)) continue;
     warnings.push(...errors);
-    if (!errors.length) defs.push(wanted.get(name));
+    if (!errors.length) {
+      defs.push(wanted.get(name));
+      options?.onMeta?.(name, publicMeta(meta, true));
+    }
   }
   return { defs, warnings };
 }

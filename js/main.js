@@ -855,9 +855,9 @@ async function openJson(file) {
       ...(v.value.zooms ?? []).map((z) => [z.name, z.source])]);
     const moved = unitMoved(v.value.units, scope.units(), sourceOf, traces);
     const kept = match === 'match' ? [] : scope.annotations.list();
-    scope.annotations.load(match === 'match' && !fcRestore.skipped.size ? v.value.annotations
+    scope.annotations.load(match === 'match' && !fcRestore.skipped.size && !fcRestore.wrongAxis.size ? v.value.annotations
       : { ...incoming.serialize(), items: mergeSessionAnnotations(kept, incoming.list(), traces, own,
-        (n) => fcRestore.skipped.has(n) || moved(n)) });
+        (n) => fcRestore.skipped.has(n) || fcRestore.wrongAxis.has(n) || moved(n)) });
   }
   // Restore measurements after their sources and the annotations.
   scope.measure.load(v.value.measure ?? null, { slots: match !== 'different' });

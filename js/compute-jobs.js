@@ -4,12 +4,13 @@ import { createMeasurementAccumulator, thdBytes } from './measure.js';
 import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
   sequenceEdgeStatistics, EDGE_SAMPLE_BYTES } from './measure-edges.js';
 import { HISTICON_BYTES, createHisticon } from './histicon.js';
-import { FC_OPERATORS, dependencyOrder, inspectFcDefinition, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
+import { FC_OPERATORS, dependencyOrder, fftLengthMode, inspectFcDefinition,
+  isFftFc, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
 import { createEventSink } from './fc-events.js';
 import { EVENT_PARAMS, atLevelOf } from './measure-params.js';
 import { MAX_HISTOGRAM_BINS, isHistogramSource } from './histogram-params.js';
 import * as fn from './functions.js';
-import { spectrum } from './fft.js';
+import { FFT_GAP, prepareSpectrum, spectrumWorkspace } from './fft.js';
 import { createEresStream } from './eres.js';
 import { correlationGrid, correlationPlan, createCorrelator } from './correlate.js';
 import { BUDGET_KEY, budgetError } from './compute-budget.js';
@@ -196,6 +197,7 @@ export async function prepare(job, context, readSource) {
   if (!meta) throw fail(errors[0].key, errors[0].vars);
   const settings = Object.fromEntries(Object.entries(operator.params)
     .map(([key, { default: value }]) => [key, definition.params?.[key] ?? value]));
+  if (isFftFc(definition.op)) settings.lengthMode = fftLengthMode(definition.params);
   const format = operator.format === 'source' ? views[0].format : operator.format;
   return { views, definition, operator, settings, format, meta };
 }
@@ -410,7 +412,7 @@ function streamOperator(op, settings, dt) {
 }
 
 export function fcBlockSize(op, settings, block) {
-  if (isStreamFc(op)) block = Math.min(block, BLOCK_SAMPLES);
+  if (isStreamFc(op) || isFftFc(op)) block = Math.min(block, BLOCK_SAMPLES);
   if (op !== 'fir' && op !== 'iir') return block;
   const sections = settings.sections?.length ? settings.sections : [settings];
   const width = sections.reduce((sum, { a, b }) => sum + Math.max(a?.length ?? 0, b.length), 0);
@@ -539,32 +541,46 @@ async function* eventReducer({ definition: { op }, views: [view], settings: p, m
   yield* emitTiles({ values }, block);
 }
 
-const fftParts = (op, view, p) => op === 'fft' ? [view.parts[p.segment]]
-  : view.parts.slice(0, p.sweeps ?? view.parts.length);
-
-async function* fftFc({ definition: { op }, views: [view], settings: p, meta }, block, context) {
-  const parts = fftParts(op, view, p);
+async function* fftFc({ definition: { op }, views: [view], settings: p, meta }, block, context,
+  { first = 0, end = meta.count } = {}) {
+  const sweeps = op === 'fft' ? 1 : p.sweeps ?? view.parts.length;
+  const average = op === 'fftAverage' ? new Float64Array(end - first) : null;
   const { used, length } = meta.fft;
-  const options = { ...p, length, lengthMode: 'exact', unit: view.vUnit };
-  const input = new Float64Array(used);
-  let average = null;
-  let done = 0;
-  for (const part of parts) {
-    for (let first = 0; first < used; first += block) {
-      const { values } = await pull(view, part, first, Math.min(block, used - first), context);
-      input.set(values, first);
-      done += values.length;
-      yield { phase: 'input', done, total: used * parts.length };
+  const workspace = spectrumWorkspace(used, view.dt, { ...p, length, lengthMode: 'exact', unit: view.vUnit });
+  // Input, transform, and accumulation each have a share of the progress per sweep.
+  const total = 3 * sweeps + 1;
+  for (let sweep = 0; sweep < sweeps; sweep++) {
+    const part = view.parts[op === 'fft' ? p.segment : sweep];
+    const read = async (first, count) => (await pull(view, part, first, count, context)).values;
+    try {
+      for await (const { phase, fraction } of prepareSpectrum(workspace, read, { ...context, block })) {
+        yield { phase, done: 3 * sweep + (phase === 'input' ? 0 : 1) + fraction, total };
+      }
+    } catch (error) {
+      if (error instanceof RangeError && error.message === FFT_GAP) {
+        throw fail('fc.fft-gap', { segment: part.index + 1 });
+      }
+      throw error;
     }
-    const result = spectrum(input, view.dt, options);
-    if (op === 'fft') {
-      yield* emitTiles({ values: result.values }, block);
-      return;
+    if (!average) break;
+    const weight = 1 / (sweep + 1);
+    for (let at = first; at < end; at += block) {
+      checkAborted(context.signal);
+      const stop = Math.min(end, at + block);
+      const values = workspace.readBins(at, stop);
+      for (let i = 0; i < values.length; i++) {
+        const index = at - first + i;
+        average[index] = sweep ? fn.linear(average[index], values[i], weight) : values[i];
+      }
+      yield { phase: 'transform', done: 3 * sweep + 2 + (stop - first) / (end - first), total };
     }
-    average = fn.averageSweep(result.values, { sweeps: parts.length }, average);
-    yield;
   }
-  yield* emitTiles({ values: average.values }, block);
+  for (let at = first; at < end; at += block) {
+    checkAborted(context.signal);
+    const stop = Math.min(end, at + block);
+    yield { phase: 'output', done: 3 * sweeps + (stop - first) / (end - first), total,
+      data: { values: average ? average.subarray(at - first, stop - first) : workspace.readBins(at, stop) } };
+  }
 }
 
 async function* correlate({ views, settings: p }, block, context) {
@@ -591,10 +607,10 @@ async function* correlate({ views, settings: p }, block, context) {
   }
 }
 
-export function runFc(prepared, block, context) {
+export function runFc(prepared, block, context, bins) {
   const op = prepared.definition.op;
   block = fcBlockSize(op, prepared.settings, block);
-  if (op === 'fft' || op === 'fftAverage') return fftFc(prepared, block, context);
+  if (isFftFc(op)) return fftFc(prepared, block, context, bins);
   if (op === 'correlate') return correlate(prepared, block, context);
   if (isSweepFc(op)) return sweepFc(prepared, block, context);
   if (op === 'histogram' && prepared.settings.mode === 'samples') return sampleHistogram(prepared, block, context);
@@ -602,7 +618,12 @@ export function runFc(prepared, block, context) {
   return segmentFc(prepared, block, context);
 }
 
-export function reservation(job, prepared, block, stream) {
+export function fftWorkBytes(meta, op, block, bins = meta.count) {
+  return meta.fft.bytes + 4096 + 48 * (Math.min(block, Math.max(meta.fft.used, bins)) + 17)
+    + (op === 'fftAverage' ? 8 * bins : 0);
+}
+
+export function reservation(job, prepared, block, stream, bins = prepared.meta?.count) {
   const { views: [view], settings: p } = prepared;
   // Byte read, raw codes, physical values and clipping flags, plus kernel state and results.
   const maxCount = Math.min(block, view.meta.count);
@@ -622,10 +643,9 @@ export function reservation(job, prepared, block, stream) {
   const { definition: { op }, meta, format } = prepared;
   const width = keysFor(format).length * 8;
   let bytes = (stream ? 0 : meta.count * width + (Math.ceil(meta.count / block) + meta.segments.length) * 512) + 4096;
+  if (meta.fft) return bytes - 4096 + fftWorkBytes(meta, op, block, bins);
   bytes += (prepared.views.length > 1 || isSweepFc(op) || op === 'correlate' ? 96 : 48)
-    * (Math.min(block, Math.max(meta.fft?.used ?? view.meta.count, meta.count)) + 17);
-  bytes += meta.fft?.bytes ?? 0;
-  if (op === 'fftAverage') bytes += 16 * meta.count;
+    * (Math.min(block, Math.max(view.meta.count, meta.count)) + 17);
   if (op === 'correlate') {
     let max = 0;
     for (const [left, right] of pairs(prepared.views, p)) {
@@ -682,7 +702,9 @@ async function* fcJob(prepared, block, context) {
       at += take;
       if (position < size) continue;
       done += size;
-      yield { phase: 'output', done, total: meta.count,
+      const progress = meta.fft ? { done: update.total - 1 + done / meta.count, total: update.total }
+        : { done, total: meta.count };
+      yield { phase: 'output', ...progress,
         block: { index: blockIndex++, first: part.first + first, segment, ...output } };
       published = true;
       first += size;

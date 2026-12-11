@@ -24,9 +24,9 @@ import {
 import { readTrcHeader } from './trc.js';
 import { createAbort } from './range-decode.js';
 import { createBudget } from './compute-jobs.js';
-import { deletePlan, dependencyOrder, fcSummary, isStreamFc } from './fc-model.js';
+import { deletePlan, dependencyOrder, fcSummary, isFftFc, isStreamFc } from './fc-model.js';
 import { cachedTraceMeta, createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor,
-  fcRecordWindow, fcSource, fcStatusText, freezeRecipe, sortFcNames } from './fc-scope.js';
+  fcRecordWindow, fcSource, fcStatusText, freezeRecipe, planFcAxisEdit, sortFcNames } from './fc-scope.js';
 import { defaultSources, editorSources, openFunctionEditor } from './fc-editor.js';
 import { createEventFcActions, fcMeasurementHeader, fcMeasurementSource } from './fc-event-ui.js';
 import { eventInfoText } from './fc-events.js';
@@ -328,7 +328,9 @@ export function createScopeView(container, o) {
   // (session field units): checked when the trace's unit is known (settleAxis), then forgotten.
   let claimedUnit = nameMap();
   const fcMeta = nameMap();
+  const fcFrameReset = new Set();
   const loading = nameMap();
+  const fftSources = nameMap();
 
   // ---- zoom traces: names and data ------------------------------------------------------------
   /** A zoom trace made here (membership by state.zoom: a notebook may hold a real "Zc1.trc"). */
@@ -361,10 +363,10 @@ export function createScopeView(container, o) {
   const announcements = createFcAnnouncements(t, (text) => { computeStatus.textContent = text; });
   function announceFc(n, status) {
     const op = state.fc[n]?.op;
-    if (op === 'eres' || isStreamFc(op)) announcements.show(n, status);
+    if (op === 'eres' || isStreamFc(op) || isFftFc(op)) announcements.show(n, status);
   }
   const runs = createFcRuns({
-    defs: () => state.fc, zooms: () => state.zoom, sourceData,
+    defs: () => state.fc, zooms: () => state.zoom, sourceData, fftSourceData,
     pool: createBudget(), workBudget: computePool, computeClient,
     onProgress(n, fraction) {
       if (!fraction) announceFc(n, { key: 'fc.waiting', vars: { name: n } });
@@ -375,7 +377,9 @@ export function createScopeView(container, o) {
       if (result.format !== 'envelope') state.data[n] = result.trace;
       delete state.progress[n];
       delete state.failed[n];
-      state.frame[n] ??= copyFrameOf(overlayFrame(state.fc[n])) ?? topLevelFrame(result.trace, result.channels.high);
+      const useTopLevel = fcFrameReset.delete(n);
+      const overlay = useTopLevel ? null : overlayFrame(state.fc[n]);
+      state.frame[n] ??= copyFrameOf(overlay) ?? topLevelFrame(result.trace, result.channels.high);
       if (!fcMeta[n]) settleFc(n, result.meta);
       for (const z of familyOf(n).slice(1)) state.frame[z] ??= copyFrameOf(state.frame[n]);
       announceFc(n, { key: 'fc.ready', vars: { name: n } });
@@ -397,10 +401,13 @@ export function createScopeView(container, o) {
     onReadError: o.onReadError,
     onTileError: announceFc,
     onReleased: () => retryFc(),
-    onWorkReleased: () => retryFc({ workOnly: true }),
+    onWorkReleased() {
+      retryFc({ workOnly: true });
+      if (Object.keys(state.fc).some((n) => isFftFc(state.fc[n].op) && runs.error(n)?.key === 'fc.memory')) schedule();
+    },
   });
   const fc = createFcCommands({
-    state, baseNames, sourceData, t, takenNames: () => takenNames(), disposed: () => disposed,
+    state, baseNames, sourceData, fftSourceData, t, takenNames: () => takenNames(), disposed: () => disposed,
     meta: (n) => fcMeta[n], commitCreate: addFcStep, commitEdit: editFcStep,
   }, runs);
 
@@ -678,6 +685,7 @@ export function createScopeView(container, o) {
     fcMeta[n] = meta;
     hUnit[n] = meta.hUnit;
     records[n] = fcRecordWindow(meta);
+    if (hasOwnAxis(meta.hUnit) && records[n]) state.homeWindow[n] ??= copyWindow(records[n]);
     axisWindows(n);
   }
 
@@ -694,8 +702,10 @@ export function createScopeView(container, o) {
     runs.drop(n);
     delete state.fc[n];
     delete fcMeta[n];
+    fcFrameReset.delete(n);
     delete hUnit[n];
     delete records[n];
+    delete claimedUnit[n];
     dropDisplay(n);
   }
 
@@ -727,29 +737,66 @@ export function createScopeView(container, o) {
     });
   }
 
-  function editFcStep(def, changes) {
-    const n = def.name;
-    const frames = changes.filter(({ resetFrame }) => resetFrame).flatMap(({ name }) => familyOf(name));
-    const affected = changes.map(({ name }) => name);
-    const before = { def: state.fc[n], frames: frames.map((m) => [m, copyFrameOf(state.frame[m])]) };
-    const after = { def, frames: frames.map((m) => [m, null]) };
-    record((next) => {
-      fc.cancelEdit(n);
-      runs.invalidate(n);
-      state.fc[n] = next.def;
-      for (const [m, frame] of next.frames) {
-        if (frame) state.frame[m] = copyFrameOf(frame);
-        else delete state.frame[m];
+  function editFcStep(def, changes, install) {
+    const { before, after } = planFcAxisEdit(def, changes, {
+      recipe: state.fc[def.name], familyOf, recordOf: (n) => records[n], claimOf: (n) => claimedUnit[n],
+      displayOf: (n) => ({ window: copyWindow(state.window[n]), home: copyWindow(state.homeWindow[n]),
+        frame: copyFrameOf(state.frame[n]) }),
+      panes: paneInfos, annotations: () => annotations.list(),
+      anchorViewOf(n, axes) {
+        const panes = new Map();
+        for (let p = 0; p < state.grid.rows * state.grid.cols; p++) {
+          const compatible = paneTraces(p).filter((m) => !axes.has(m) && sameUnit(unitOf(m), unitOf(n)));
+          if (!compatible.length) continue;
+          const window = followedTrace(compatible);
+          panes.set(p, { window, view: window === null ? state.view : windowOf(window) });
+        }
+        return { window: windowOf(n), frame: state.frame[n], panes };
+      },
+    });
+    history.perform({ undo: () => applyFcEdit(before), redo() {
+      const initial = install;
+      install = null;
+      applyFcEdit(after, initial);
+    } });
+  }
+
+  function applyFcEdit(next, install) {
+    const n = next.def.name;
+    fc.cancelEdit(n);
+    if (!install) runs.invalidate(n);
+    state.fc[n] = next.def;
+    const affected = [];
+    const set = (map, name, value) => {
+      if (value != null) map[name] = value;
+      else delete map[name];
+    };
+    for (const { name, meta, record, unit, claim, displays, resetFrame } of next.families) {
+      if (resetFrame) fcFrameReset.add(name);
+      else fcFrameReset.delete(name);
+      set(fcMeta, name, meta);
+      set(hUnit, name, unit);
+      set(records, name, record);
+      set(claimedUnit, name, claim);
+      for (const [member, { window, home, frame }] of displays) {
+        set(state.window, member, copyWindow(window));
+        set(state.homeWindow, member, copyWindow(home));
+        set(state.frame, member, copyFrameOf(frame));
+        affected.push(member);
       }
-      for (const m of affected) settleFc(m, fc.describe(state.fc[m]).meta);
-      ownChanged(affected.flatMap(familyOf));
-      retryFc();
-    }, before, after);
+      settleAxis(name);
+    }
+    install?.();
+    if (next.annotations.size) annotations.replace(annotations.list().map((item) => next.annotations.get(item.id) ?? item));
+    ownChanged(affected);
+    retryFc();
   }
 
   function statusOf(n) {
     const error = runs.error(n);
-    const info = fcMeta[n]?.source2Resampled ? t('fc.source2-resampled') : eventInfoText(runs.result(n)?.info, t);
+    const fft = fcMeta[n]?.fft;
+    const info = fft?.capped ? t('fc.fft-capped', { used: fft.used })
+      : fcMeta[n]?.source2Resampled ? t('fc.source2-resampled') : eventInfoText(runs.result(n)?.info, t);
     return { error, info, computing: runs.busy(n), progress: state.progress[n] ?? null,
       revision: runs.revision(n) };
   }
@@ -994,6 +1041,13 @@ export function createScopeView(container, o) {
     if (!Object.hasOwn(entryOf, name)) return null;
     await load(name);
     return state.data[name] ?? null;
+  }
+
+  function fftSourceData(name) {
+    if (!Object.hasOwn(entryOf, name)) return null;
+    if (state.data[name]) return state.data[name];
+    return fftSources[name] ??= readRecordHeader(name)
+      .then((header) => store.rangeSource(entryOf[name], header), () => null);
   }
 
   async function loadNow(name, first) {
@@ -1977,7 +2031,7 @@ export function createScopeView(container, o) {
     const recipe = def ?? { op, sources: [first, second], params: {} };
     const info = (n) => {
       const root = fcSource(n, state.zoom);
-      const meta = isFc(root) ? fcMeta[root] : state.data[root] ? cachedTraceMeta(state.data[root]) : null;
+      const meta = isFc(root) ? fcMeta[root] : fc.sourceMeta(root);
       return { ...meta, hUnit: meta?.hUnit ?? unitOf(root), pane: state.paneOf[n] ?? state.paneOf[root],
         channel: Object.hasOwn(entryOf, root) && isEresChannel(root),
         filtered: state.fc[root]?.op === 'eres' || state.data[root]?.header?.header?.PROCESSING_DONE === 1 };
@@ -1994,6 +2048,7 @@ export function createScopeView(container, o) {
       eventProfile: profileForModel(o.lss), windowOf,
       resolveEvent: (def) => eventActions.resolve(def, { signal: ctl.signal }),
       eventError: eventActions.errorText,
+      workAvailable: runs.workAvailable,
       onApply: async (def, { pane }) => {
         const result = edit ? await fc.edit(edit, def, { signal: ctl.signal }) : await fc.create(def, { pane, token });
         if (!result.issue) lastOp = defaultFunctionOperator(def.op, lastOp);
@@ -3002,7 +3057,7 @@ export function createScopeView(container, o) {
     applyState(patch, { preset = false } = {}) {
       // An open popover closes first: a legend preview it undoes must not undo the new state.
       closeEditor();
-      const { alias, window: windows, zooms, fcs, restoreOrder, units,
+      const { alias, window: windows, zooms, fcs, fcMeta: savedFcMeta, restoreOrder, units,
         chosenPane: chosen, paneKindsAside: aside, measureTable, ...rest } = patch;
       if (fcs) {
         const functions = dependencyOrder(state.fc, state.zoom).map(({ name }) => name).reverse();
@@ -3081,7 +3136,7 @@ export function createScopeView(container, o) {
               state.paneKind[p] = { kind: 'yt' };
               firstTime = p;
             }
-            addFc(freezeRecipe(def), { ...def, pane: isTimePane(state.paneKind, p) ? p : firstTime });
+            addFc(freezeRecipe(def), { ...def, pane: isTimePane(state.paneKind, p) ? p : firstTime }, savedFcMeta?.get(n));
           } else {
             const spec = copies.get(n);
             addZoom({ ...spec, source: fcSource(spec.source, state.zoom) });

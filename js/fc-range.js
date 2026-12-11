@@ -1,13 +1,13 @@
 // Indexed Fc evaluation. Segment positions stay relative to the original source grids.
 import { boundary, fcBlockSize, interpolate, keysFor, overlap, pairs, prepare, pull, reservation, runFc, sweepBlock } from './compute-jobs.js';
 import { createEresStream, getEresFilter } from './eres.js';
-import { isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
+import { isFftFc, isStreamFc, isSweepFc, prepareSweep } from './fc-model.js';
 import * as fn from './functions.js';
 import { BLOCK_SAMPLES, checkAborted, codesToValues } from './range-decode.js';
 import { TRACE_TILE_SAMPLES } from './trace-store.js';
 
 const residentOps = new Set([
-  'fft', 'fftAverage', 'histogram', 'trend', 'track', 'correlate',
+  'histogram', 'trend', 'track', 'correlate',
 ]);
 const ERES_TRIGGER = new Float64Array(1);
 /**
@@ -229,7 +229,8 @@ export async function prepareFcRange(definition, sources, options) {
 
 /** Use the same evaluator with serializable descriptors and bounded raw readers. */
 export async function prepareFcRangeFromReaders(definition, sources, {
-  tileSize = TRACE_TILE_SAMPLES, block = BLOCK_SAMPLES, floatType = Float64Array, signal,
+  tileSize = isFftFc(definition.op) ? BLOCK_SAMPLES : TRACE_TILE_SAMPLES,
+  block = BLOCK_SAMPLES, floatType = Float64Array, signal,
 } = {}) {
   if (!Number.isSafeInteger(tileSize) || tileSize <= 0 || !Number.isSafeInteger(block) || block <= 0 ||
       (floatType !== Float32Array && floatType !== Float64Array)) throw new RangeError('Invalid Fc range options');
@@ -250,6 +251,7 @@ export async function prepareFcRangeFromReaders(definition, sources, {
   const eres = op === 'eres' ? getEresFilter(p.bits, p.model) : null;
   const sections = op === 'fir' || op === 'iir' ? (p.sections?.length ? p.sections : [p]) : [];
   const state = stateLayout(op, sections);
+  const fft = isFftFc(op);
   const residentOnly = residentOps.has(op);
   const meta = { ...prepared.meta, name };
   const sweep = isSweepFc(op) ? prepareSweep(view.parts, view.dt, p) : null;
@@ -257,8 +259,8 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     throw new Error('Invalid Fc sweep grid');
   }
   const parts = sweep ? (meta.count ? [{ first: 0, count: meta.count }] : [])
-    : residentOnly ? [] : outputParts(prepared, eres);
-  const ArrayType = codeScale ? Int16Array : isStreamFc(op) ? Float64Array : floatType;
+    : residentOnly || fft ? [] : outputParts(prepared, eres);
+  const ArrayType = codeScale ? Int16Array : (isStreamFc(op) || fft) ? Float64Array : floatType;
   const gain = codeScale ? source.gain / codeScale : 1;
   const offset = codeScale ? source.offset : 0;
   const fields = keysFor(format);
@@ -366,16 +368,17 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     // One read session for the pass: each tile of a tiled source is computed once.
     const context = { signal, hold: new Map(), workPool };
     const pause = yieldToHost(signal);
-    if (residentOnly) {
+    if (residentOnly || fft) {
       let first = 0;
       for await (const update of runFc(prepared, block, context)) {
         checkAborted(signal);
         await pause();
         if (update?.data) {
           const data = stored(update.data);
-          yield { first, data };
+          yield { first, data, ...(fft && { done: update.done, total: update.total, phase: update.phase }) };
           first += data[fields[0]].length;
         } else if (update?.info) range.info = update.info;
+        else if (fft) yield update;
       }
       return;
     }
@@ -407,6 +410,18 @@ export async function prepareFcRangeFromReaders(definition, sources, {
     const start = tile * tileSize;
     const end = Math.min(start + tileSize, meta.count);
     const output = Object.fromEntries(fields.map((key) => [key, new ArrayType(end - start)]));
+    if (fft) {
+      let at = 0;
+      for await (const update of runFc(prepared, block, context, { first: start, end })) {
+        checkAborted(signal);
+        await pause();
+        if (!update?.data) continue;
+        const { values } = update.data;
+        output.values.set(values, at);
+        at += values.length;
+      }
+      return output.values;
+    }
     for (let s = partIndex(start); s < parts.length && parts[s].first < end; s++) {
       const part = parts[s];
       let at = Math.max(0, start - part.first);
@@ -433,7 +448,9 @@ export async function prepareFcRangeFromReaders(definition, sources, {
   const range = { definition, meta, format, fields, ArrayType, gain, offset, block, tileSize, residentOnly, firstPass, computeTile,
     ...(eres && { eresRead }),
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
-    workBytes: reservation(job, prepared, block, true) + heldBytes + transportBytes, sourceWorkBytes,
+    workBytes: reservation(job, prepared, block, true) + heldBytes + transportBytes,
+    ...(fft && { tileWorkBytes: reservation(job, prepared, block, true, Math.min(tileSize, meta.count)) + heldBytes }),
+    sourceWorkBytes,
   };
   return range;
 }

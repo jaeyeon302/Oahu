@@ -2,6 +2,10 @@
 // convention, with an unnormalized forward transform. No power-of-two input restriction.
 
 import { combineUnits, sameUnits } from './functions.js';
+import { checkAborted } from './range-decode.js';
+
+const BATCH = 65536;
+export const FFT_GAP = 'FFT input has a gap';
 
 function nextPowerOfTwo(n) {
   let m = 1;
@@ -31,9 +35,28 @@ function twiddles(n) {
   return count > 1 ? [new Float64Array(count), new Float64Array(count)] : [null, null];
 }
 
-function radix2(real, imaginary, inverse = false, [cosines, sines] = twiddles(real.length)) {
+function tableBatch(real, imaginary, cosines, sines, half, at, end) {
+  for (let start = at; start < end; start += 2 * half) {
+    for (let i = 0; i < half; i++) {
+      const left = start + i;
+      const right = left + half;
+      const c = cosines[i];
+      const s = sines[i];
+      const re = real[right] * c - imaginary[right] * s;
+      const im = real[right] * s + imaginary[right] * c;
+      real[right] = real[left] - re;
+      imaginary[right] = imaginary[left] - im;
+      real[left] += re;
+      imaginary[left] += im;
+    }
+  }
+}
+
+function* radix2(real, imaginary, inverse, [cosines, sines]) {
   const n = real.length;
   let reverse = 0;
+  const stages = 1 + Math.log2(n) + Number(inverse);
+  let stage = 0;
   for (let i = 1; i < n; i++) {
     let bit = n >> 1;
     while (reverse & bit) {
@@ -49,35 +72,29 @@ function radix2(real, imaginary, inverse = false, [cosines, sines] = twiddles(re
       real[reverse] = re;
       imaginary[reverse] = im;
     }
+    if (i % BATCH === 0) yield (i / n) / stages;
   }
-  // Small stages have many blocks: walk the blocks in order with a table of the stage's factors
-  // (the same values as the loop below computes, so results do not depend on the path). Large
-  // stages have few blocks, where stepping the factor keeps a few sequential streams.
+  yield ++stage / stages;
   const tableSize = cosines?.length ?? 0;
   for (let size = 2; size <= n; size *= 2) {
     const half = size / 2;
     const angle = (inverse ? 2 : -2) * Math.PI / size;
+    // Use the same factors in both loop orders. Small stages run over consecutive sample blocks.
     if (half > 1 && half <= tableSize && n / size > STREAMS) {
       for (let i = 0; i < half; i++) {
         cosines[i] = Math.cos(angle * i);
         sines[i] = Math.sin(angle * i);
       }
-      for (let start = 0; start < n; start += size) {
-        for (let i = 0; i < half; i++) {
-          const left = start + i;
-          const right = left + half;
-          const c = cosines[i];
-          const s = sines[i];
-          const re = real[right] * c - imaginary[right] * s;
-          const im = real[right] * s + imaginary[right] * c;
-          real[right] = real[left] - re;
-          imaginary[right] = imaginary[left] - im;
-          real[left] += re;
-          imaginary[left] += im;
-        }
+      // Both lengths are powers of two, and each group contains at most BATCH butterflies.
+      for (let at = 0; at < n; at += 2 * BATCH) {
+        const end = Math.min(n, at + 2 * BATCH);
+        tableBatch(real, imaginary, cosines, sines, half, at, end);
+        if (end < n) yield (stage + end / n) / stages;
       }
+      yield ++stage / stages;
       continue;
     }
+    let done = 0;
     for (let i = 0; i < half; i++) {
       const c = Math.cos(angle * i);
       const s = Math.sin(angle * i);
@@ -89,27 +106,40 @@ function radix2(real, imaginary, inverse = false, [cosines, sines] = twiddles(re
         imaginary[right] = imaginary[left] - im;
         real[left] += re;
         imaginary[left] += im;
+        if (++done % BATCH === 0) yield (stage + 2 * done / n) / stages;
       }
     }
+    yield ++stage / stages;
   }
   if (inverse) {
     for (let i = 0; i < n; i++) {
       real[i] /= n;
       imaginary[i] /= n;
+      if ((i + 1) % BATCH === 0) yield (stage + (i + 1) / n) / stages;
     }
   }
 }
 
 // Bluestein expresses e^(-2πijk/n) as two negative chirps and a positive convolution
 // chirp. The convolution is linear over the required indices, padded to >= 2n - 1.
-function bluestein(real, imaginary) {
-  const n = real.length;
+function convolutionOf(n) {
+  if ((n & (n - 1)) === 0) return null;
   const size = nextPowerOfTwo(2 * n - 1);
   checkLength(size);
-  const ar = new Float64Array(size);
-  const ai = new Float64Array(size);
-  const br = new Float64Array(size);
-  const bi = new Float64Array(size);
+  return Array.from({ length: 4 }, () => new Float64Array(size));
+}
+
+function* bluestein(real, imaginary, [ar, ai, br, bi], tables) {
+  const n = real.length;
+  const size = ar.length;
+  for (let i = 0; i < size; i += BATCH) {
+    const end = Math.min(i + BATCH, size);
+    ar.fill(0, i, end);
+    ai.fill(0, i, end);
+    br.fill(0, i, end);
+    bi.fill(0, i, end);
+    yield end / size / 7;
+  }
   // Reduce i² modulo 2n by summing successive odd integers, preserving the phase even
   // when i² itself would no longer be an exact double.
   let square = 0;
@@ -126,16 +156,17 @@ function bluestein(real, imaginary) {
       bi[size - i] = s;
     }
     square = (square + 2 * i + 1) % (2 * n);
+    if ((i + 1) % BATCH === 0) yield (1 + (i + 1) / n) / 7;
   }
-  const tables = twiddles(size);
-  radix2(ar, ai, false, tables);
-  radix2(br, bi, false, tables);
+  for (const done of radix2(ar, ai, false, tables)) yield (2 + done) / 7;
+  for (const done of radix2(br, bi, false, tables)) yield (3 + done) / 7;
   for (let i = 0; i < size; i++) {
     const re = ar[i] * br[i] - ai[i] * bi[i];
     ai[i] = ar[i] * bi[i] + ai[i] * br[i];
     ar[i] = re;
+    if ((i + 1) % BATCH === 0) yield (4 + (i + 1) / size) / 7;
   }
-  radix2(ar, ai, true, tables);
+  for (const done of radix2(ar, ai, true, tables)) yield (5 + done) / 7;
   square = 0;
   for (let i = 0; i < n; i++) {
     const angle = Math.PI * square / n;
@@ -144,12 +175,13 @@ function bluestein(real, imaginary) {
     real[i] = ar[i] * c + ai[i] * s;
     imaginary[i] = ai[i] * c - ar[i] * s;
     square = (square + 2 * i + 1) % (2 * n);
+    if ((i + 1) % BATCH === 0) yield (6 + (i + 1) / n) / 7;
   }
+  yield 1;
 }
 
-function transform(real, imaginary) {
-  if ((real.length & (real.length - 1)) === 0) radix2(real, imaginary);
-  else bluestein(real, imaginary);
+function transform(real, imaginary, convolution, tables = twiddles(convolution?.[0].length ?? real.length)) {
+  return convolution ? bluestein(real, imaginary, convolution, tables) : radix2(real, imaginary, false, tables);
 }
 
 export function fft(real, imaginary = null) {
@@ -159,7 +191,7 @@ export function fft(real, imaginary = null) {
   const im = imaginary ? Float64Array.from(imaginary) : new Float64Array(re.length);
   let peak = 0;
   for (let i = 0; i < re.length; i++) peak = Math.max(peak, Math.abs(re[i]), Math.abs(im[i]));
-  if (!Number.isFinite(peak)) throw new RangeError('FFT input has a gap');
+  if (!Number.isFinite(peak)) throw new RangeError(FFT_GAP);
   // A power-of-two scale leaves normal inputs of either sign exact. Bluestein's largest
   // intermediate grows quadratically in the input length, which is bounded by checkLength.
   const scale = peak > 2 ** 950 ? 2 ** 512 : 1;
@@ -169,7 +201,7 @@ export function fft(real, imaginary = null) {
       im[i] /= scale;
     }
   }
-  transform(re, im);
+  for (const _ of transform(re, im, convolutionOf(re.length))) { /* synchronous caller */ }
   if (scale !== 1) {
     for (let i = 0; i < re.length; i++) {
       re[i] *= scale;
@@ -196,19 +228,24 @@ const windows = Object.freeze({
   blackmanHarris: Object.freeze([0.42242, -0.49724, 0.08034]),
 });
 
-export function windowWeights(name, length) {
-  checkLength(length);
+function windowFor(name, length) {
   const key = name === 'hanning' || name === 'vonHann' ? 'hann' : name;
   if (!Object.hasOwn(windows, key)) throw new RangeError('unknown FFT window');
   const coefficients = windows[key];
-  const weights = new Float64Array(length);
-  if (length === 1 || coefficients.length === 1) return weights.fill(1);
-  for (let i = 0; i < length; i++) {
+  if (length === 1 || coefficients.length === 1) return () => 1;
+  return (i) => {
     const angle = 2 * Math.PI * i / length;
     let weight = coefficients[0];
     for (let j = 1; j < coefficients.length; j++) weight += coefficients[j] * Math.cos(j * angle);
-    weights[i] = weight;
-  }
+    return weight;
+  };
+}
+
+export function windowWeights(name, length) {
+  checkLength(length);
+  const weight = windowFor(name, length);
+  const weights = new Float64Array(length);
+  for (let i = 0; i < length; i++) weights[i] = weight(i);
   return weights;
 }
 
@@ -276,7 +313,16 @@ function product(a, b, c, d = 1) {
  * divided by resistance for voltage. PSD uses the window's sum of squared weights.
  * Suppression sets bin 0 to zero. Unrepresentable outputs are gaps.
  */
-export function spectrum(samples, dt, {
+export function spectrum(samples, dt, options) {
+  const workspace = spectrumWorkspace(samples.length, dt, options);
+  workspace.load(samples, 0, workspace.used);
+  for (const _ of workspace.transform()) { /* synchronous caller */ }
+  const { readBins, count, dt: df, hUnit, unit, length, used } = workspace;
+  return { values: readBins(0, count), t0: 0, dt: df, hUnit, unit, length, used };
+}
+
+/** One caller-owned workspace, reused for each sweep under a single reservation. */
+export function spectrumWorkspace(count, dt, {
   length, lengthMode, window = 'rectangular', output = 'magnitude',
   suppressDC = false, unit = 'V', impedance = 50,
 } = {}) {
@@ -287,59 +333,97 @@ export function spectrum(samples, dt, {
   const isPower = output === 'powerSpectrum' || output === 'powerDensity';
   const resistance = isPower && sameUnits(unit, 'V') ? impedance : 1;
   if (!Number.isFinite(resistance) || !(resistance > 0)) throw new RangeError('invalid FFT impedance');
-  const { length: n, used } = spectrumPlan(samples.length, { length, lengthMode });
+  const { length: n, used } = spectrumPlan(count, { length, lengthMode });
   const df = (1 / n) / dt;
-  if (!Number.isFinite(1 / dt) || !Number.isFinite(df) || !(df > 0)) {
+  const bins = Math.floor(n / 2) + 1;
+  if (!Number.isFinite(1 / dt) || !Number.isFinite(bins * df) || !(df > 0)) {
     throw new RangeError('FFT frequencies out of range');
   }
-  const weights = windowWeights(window, used);
-  let peak = 0;
-  for (let i = 0; i < used; i++) peak = Math.max(peak, Math.abs(samples[i]));
-  if (!Number.isFinite(peak)) throw new RangeError('FFT input has a gap');
-  const inputScale = peak || 1;
-  let sum = 0;
-  let energy = 0;
-  let dc = 0;
-  let nyquist = 0;
+  const weightAt = windowFor(window, used);
   const real = new Float64Array(n);
   const imaginary = new Float64Array(n);
-  for (let i = 0; i < used; i++) {
-    const weight = weights[i];
-    const sample = samples[i] / inputScale * weight;
-    real[i] = sample;
-    sum += weight;
-    energy += weight * weight;
-    dc += sample;
-    nyquist += i % 2 ? -sample : sample;
-  }
-  transform(real, imaginary);
-  const values = new Float64Array(Math.floor(n / 2) + 1);
-  for (let k = 0; k < values.length; k++) {
-    if (k === 0 && suppressDC) continue;
-    const endpoint = k === 0 || 2 * k === n;
-    const re = k === 0 ? dc : endpoint ? nyquist : real[k];
-    const im = endpoint ? 0 : imaginary[k];
-    const scale = endpoint ? 1 : 2;
-    let value;
-    switch (output) {
-      case 'real': value = (scale * re / sum) * inputScale; break;
-      case 'imaginary': value = (scale * im / sum) * inputScale; break;
-      case 'phase': value = re === 0 && im === 0 ? 0 : Math.atan2(im, re) * 180 / Math.PI; break;
-      case 'powerDensity': {
-        const rms = product(Math.hypot(re, im) * Math.sqrt(scale / energy), inputScale,
-          Math.sqrt(dt), 1 / Math.sqrt(resistance));
-        value = rms * rms;
-        break;
-      }
-      case 'powerSpectrum': {
-        const rms = product(Math.hypot(re, im) * Math.sqrt(scale) / sum, inputScale,
-          1 / Math.sqrt(resistance));
-        value = rms * rms;
-        break;
-      }
-      default: value = Math.hypot((scale * re / sum) * inputScale, (scale * im / sum) * inputScale);
+  const convolution = convolutionOf(n);
+  const tables = twiddles(convolution?.[0].length ?? n);
+  let peak = 0;
+  let inputScale, sum, energy, dc, nyquist;
+
+  function load(samples, first, length = samples.length) {
+    for (let i = 0; i < length; i++) {
+      const sample = samples[i];
+      if (!Number.isFinite(sample)) throw new RangeError(FFT_GAP);
+      peak = Math.max(peak, Math.abs(sample));
+      real[first + i] = sample;
     }
-    values[k] = Number.isFinite(value) ? value : NaN;
   }
-  return { values, t0: 0, dt: df, hUnit: 'Hz', unit: outputUnit(output, unit), length: n, used };
+
+  function* run() {
+    inputScale = peak || 1;
+    peak = sum = energy = dc = nyquist = 0;
+    for (let first = 0; first < n; first += BATCH) {
+      const end = Math.min(first + BATCH, n);
+      imaginary.fill(0, first, end);
+      real.fill(0, Math.max(first, used), end);
+      for (let i = first; i < Math.min(end, used); i++) {
+        const weight = weightAt(i);
+        const sample = real[i] / inputScale * weight;
+        real[i] = sample;
+        sum += weight;
+        energy += weight * weight;
+        dc += sample;
+        nyquist += i % 2 ? -sample : sample;
+      }
+      yield end / n / 2;
+    }
+    for (const done of transform(real, imaginary, convolution, tables)) yield (1 + done) / 2;
+  }
+
+  function readBins(first, end) {
+    const values = new Float64Array(end - first);
+    for (let k = first; k < end; k++) {
+      if (k === 0 && suppressDC) continue;
+      const endpoint = k === 0 || 2 * k === n;
+      const re = k === 0 ? dc : endpoint ? nyquist : real[k];
+      const im = endpoint ? 0 : imaginary[k];
+      const scale = endpoint ? 1 : 2;
+      let value;
+      switch (output) {
+        case 'real': value = (scale * re / sum) * inputScale; break;
+        case 'imaginary': value = (scale * im / sum) * inputScale; break;
+        case 'phase': value = re === 0 && im === 0 ? 0 : Math.atan2(im, re) * 180 / Math.PI; break;
+        case 'powerDensity': {
+          const rms = product(Math.hypot(re, im) * Math.sqrt(scale / energy), inputScale,
+            Math.sqrt(dt), 1 / Math.sqrt(resistance));
+          value = rms * rms;
+          break;
+        }
+        case 'powerSpectrum': {
+          const rms = product(Math.hypot(re, im) * Math.sqrt(scale) / sum, inputScale,
+            1 / Math.sqrt(resistance));
+          value = rms * rms;
+          break;
+        }
+        default: value = Math.hypot((scale * re / sum) * inputScale, (scale * im / sum) * inputScale);
+      }
+      values[k - first] = Number.isFinite(value) ? value : NaN;
+    }
+    return values;
+  }
+  return { count: bins, dt: df, hUnit: 'Hz', unit: outputUnit(output, unit), length: n, used,
+    load, transform: run, readBins };
+}
+
+/** Drive a reserved workspace in bounded steps, reporting input and transform progress. */
+export async function* prepareSpectrum(workspace, read, { block, signal }) {
+  for (let first = 0; first < workspace.used; first += block) {
+    checkAborted(signal);
+    const samples = await read(first, Math.min(block, workspace.used - first));
+    checkAborted(signal);
+    workspace.load(samples, first);
+    yield { phase: 'input', fraction: (first + samples.length) / workspace.used };
+  }
+  checkAborted(signal);
+  for (const fraction of workspace.transform()) {
+    yield { phase: 'transform', fraction };
+    checkAborted(signal);
+  }
 }

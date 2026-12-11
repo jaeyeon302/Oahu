@@ -4,6 +4,8 @@
 import { assert, test } from './harness.js';
 import { xyPairs } from '../js/align.js';
 import { BUDGET_KEY, createBudget } from '../js/compute-jobs.js';
+import { createAbort } from '../js/range-decode.js';
+import { spectrum } from '../js/fft.js';
 import { datChunks } from '../js/export.js';
 import { createComputedTraceBuilder, createFcTrace, planFcMemory } from '../js/fc-trace.js';
 import { prepareFcRange } from '../js/fc-range.js';
@@ -371,4 +373,112 @@ test('Fc cache: a ±Infinity HORIZ_OFFSET reserves no overlay: no memory notice,
       store.dispose();
     }
   }
+});
+
+test('FFT Average keeps a pyramid and replays cross-tile ranges and a short final tile', async () => {
+  const size = 29;
+  const sweep = Float64Array.from({ length: size }, (_, i) => Math.sin(i / 4));
+  const raw = Float64Array.from({ length: 2 * size }, (_, i) => (i < size ? 1 : 3) * sweep[i % size]);
+  const C1 = source(raw, { sizes: [size, size], times: [5, -3] });
+  const def = { name: 'Fc1', op: 'fftAverage', sources: ['C1'], params: { window: 'hann' } };
+  const budget = createBudget(2200);
+  const result = await createFcTrace(def, { C1 }, { tileSize: 7, block: 4, budget });
+  const { trace, plan } = result;
+  assert.equal(trace.resident, false);
+  assert.equal(plan.raw, 0);
+  assert.equal(trace.count, 15);
+  assert.equal(trace.rawRange(0, trace.count, { fetch: false }), null);
+  const options = { window: 'hann', output: 'powerSpectrum' };
+  const left = spectrum(raw.subarray(0, size), C1.dt, options).values;
+  const right = spectrum(raw.subarray(size), C1.dt, options).values;
+  const reference = left.map((sample, i) => 0.5 * sample + 0.5 * right[i]);
+  sameValues(await trace.readRawRange(5, 10), reference.subarray(5, 10));
+  sameValues(await trace.readRawRange(12, 15), reference.subarray(12, 15));
+  sameValues(await result.computeTile(2), reference.subarray(14));
+  const { factor, levels } = trace.pyramid;
+  for (let level = trace.pyramid.keepFrom; level < levels.length; level++) {
+    const span = factor ** level;
+    for (let i = 0; i < levels[level].length / 2; i++) {
+      const slice = reference.subarray(i * span, (i + 1) * span);
+      assert.equal(levels[level][2 * i], Math.min(...slice));
+      assert.equal(levels[level][2 * i + 1], Math.max(...slice));
+    }
+  }
+  result.dispose();
+  assert.equal(budget.available, 2200);
+});
+
+test('FFT tile readers share a producer, serialize distinct transforms and release work on abort', async () => {
+  const raw = Float64Array.from({ length: 41 }, (_, i) => Math.sin(i));
+  const base = source(raw);
+  const reads = [];
+  let gate = null;
+  let active = 0, peak = 0;
+  const C1 = { ...base, async readRawRange(first, end) {
+    active++;
+    peak = Math.max(active, peak);
+    reads.push([first, end]);
+    try {
+      if (gate) await gate;
+      return raw.subarray(first, end);
+    } finally { active--; }
+  } };
+  const def = { name: 'Fc1', op: 'fft', sources: ['C1'], params: {} };
+  const storage = createBudget(4096);
+  const work = createBudget(1 << 20);
+  const result = await createFcTrace(def, { C1 }, { tileSize: 7, block: 5, budget: storage, workBudget: work });
+  const fullPassReads = reads.length;
+  reads.length = 0;
+  let release;
+  gate = new Promise((resolve) => { release = resolve; });
+  const ctl = createAbort();
+  const a = result.trace.readRawRange(1, 3);
+  const b = result.trace.readRawRange(2, 6);
+  const c = result.trace.readRawRange(12, 13, { signal: ctl.signal });
+  await settle();
+  assert.equal(reads.length, 1);
+  assert.ok(work.available < 1 << 20);
+  release();
+  gate = null;
+  const expected = spectrum(raw, C1.dt).values;
+  sameValues(await a, expected.subarray(1, 3));
+  sameValues(await b, expected.subarray(2, 6));
+  sameValues(await c, expected.subarray(12, 13));
+  assert.equal(reads.length, fullPassReads * 2);
+  assert.equal(peak, 1);
+  assert.ok(reads.every(([first, end]) => end - first <= 5 && end <= raw.length));
+  assert.equal(work.available, 1 << 20);
+
+  gate = new Promise((resolve) => { release = resolve; });
+  const cancelled = result.trace.readRawRange(16, 17);
+  await settle();
+  const wait = assert.rejects(() => cancelled, /aborted/);
+  result.dispose();
+  assert.ok(work.available < 1 << 20);
+  release();
+  await wait;
+  assert.equal(work.available, 1 << 20);
+  assert.equal(storage.available, 4096);
+});
+
+test('A cold FFT detail tile keeps the pyramid when work is held and retries once work frees', async () => {
+  const raw = Float64Array.from({ length: 29 }, (_, i) => Math.sin(i));
+  const C1 = source(raw);
+  const budget = createBudget(1 << 20);
+  const errors = [];
+  const def = { name: 'Fc1', op: 'fft', sources: ['C1'], params: {} };
+  const { trace, dispose } = await createFcTrace(def, { C1 }, { tileSize: 7, workBudget: budget,
+    onReadError: (error) => errors.push(error.key) });
+  const token = budget.reserve(budget.available);
+  assert.equal(trace.rawRange(0, 2), null);
+  await idle();
+  assert.equal(trace.rawRange(0, 2), null);
+  await idle();
+  assert.deepEqual(errors, [BUDGET_KEY]);
+  assert.ok(trace.pyramid.levelCount > 0);
+  budget.release(token);
+  assert.equal(trace.rawRange(0, 2), null);
+  await idle();
+  sameValues(trace.rawRange(0, 2), spectrum(raw, C1.dt).values.subarray(0, 2));
+  dispose();
 });

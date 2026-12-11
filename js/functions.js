@@ -181,7 +181,7 @@ function boundary(ax, t, afterEqual = false) {
   return lo;
 }
 
-function linear(a, b, f) {
+export function linear(a, b, f) {
   if (!Number.isFinite(a) || !Number.isFinite(b)) return NaN;
   if (a === b) return a;
   const peak = Math.max(Math.abs(a), Math.abs(b));

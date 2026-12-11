@@ -19,6 +19,7 @@ test('Fc editor offers arithmetic, streaming and measurement operators with thei
     'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'derivative', 'integral',
     'eres', 'fir', 'iir', 'average', 'envelope',
     'trend', 'track', 'histogram',
+    'fft', 'fftAverage',
   ]);
   assert.deepEqual(ids.map((id) => FC_OPERATORS[id].arity), ids.map((_, i) => i < 4 ? 2 : 1));
   assert.equal(operatorText('sum', t('en'), 'en'), 'Sum');
@@ -203,4 +204,32 @@ test('B5 editor settings distinguish an explicit time, requested sweeps, and eff
   const disjoint = streamEditorInfo(envelope, { segments: [segments[0], { ...segments[1], t0: 8 }], dt: 1 });
   assert.equal(disjoint.fieldError.key, 'fcEditor.stream.noOverlap');
   assert.deepEqual(disjoint.notices.find(({ key }) => key.endsWith('.used')).vars, { used: 2, total: 2 });
+});
+
+test('FFT editor round-trips custom length, one-based segment, window, output, DC and impedance', () => {
+  const params = { segment: 1, length: 17, window: 'blackmanHarris', output: 'powerDensity',
+    suppressDC: true, impedance: 100 };
+  const info = { segments1: 4, unit: 'V' };
+  const def = recipe('fft', ['C1'], params);
+  const rows = paramFields('fft', def, info);
+  const values = Object.fromEntries(rows.map(({ key, value }) => [key, value]));
+  assert.equal(values.segment, '2');
+  assert.equal(values.lengthMode, 'custom');
+  assert.deepEqual(parse('fft', { ...values, impedance: '0.1 kΩ' }, info).params, { lengthMode: 'exact', window: 'blackmanHarris', output: 'powerDensity',
+    length: 17, segment: 1, suppressDC: true, impedance: 100 });
+  assert.equal(parse('fft', { ...values, length: '4.5' }, info).field, 'length');
+  assert.equal(parse('fft', { ...values, impedance: '0' }, info).field, 'impedance');
+  assert.deepEqual(parse('fft', { ...values, lengthMode: 'zeroFill' }, info).params,
+    { lengthMode: 'zeroFill', window: 'blackmanHarris', output: 'powerDensity', segment: 1, suppressDC: true, impedance: 100 });
+  assert.ok(!paramFields('fft', def, { ...info, lengthChoice: 'truncate' }).some(({ key }) => key === 'length'));
+  assert.ok(!paramFields('fft', def, { ...info, unit: 'A' }).some(({ key }) => key === 'impedance'));
+  assert.deepEqual(parse('fftAverage', { sweeps: '', output: 'powerSpectrum' }, info).params, { lengthMode: 'scope' });
+  assert.deepEqual(parse('fftAverage', { sweeps: '1', output: 'powerDensity' }, info).params,
+    { lengthMode: 'scope', output: 'powerDensity', sweeps: 1 });
+  assert.equal(parse('fftAverage', { sweeps: '5' }, info).field, 'sweeps');
+  assert.equal(issueText({ key: 'fc.fft-segments', vars: { name: 'Fc1' } }, def, info, t('en')).field, 'sweeps');
+  assert.equal(issueText({ key: 'fc.domain', vars: { name: 'Fc1' } }, def, info, t('ko')).field, 'source1');
+  const issue = issueText({ key: 'fc.parameter', vars: { name: 'Fc1', param: 'length' } }, def, info, t('en'));
+  assert.equal(issue.field, 'length');
+  assert.ok(issue.text.includes('FFT points'));
 });
