@@ -45,7 +45,7 @@ export const dictionaries = {
     'tab.scope': 'Scope',
     'tab.traces': 'Traces',
     'tab.screen': 'Original screen',
-    'scope.hint': 'Wheel: zoom time (FFT: frequency) · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace (none: of the pane’s traces) · Double-click: reset',
+    'scope.hint': 'Wheel: zoom time/frequency · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale selected/all traces · Double-click: reset',
     'scope.layout': 'Layout',
     'brand.home': 'O‘ahu home',
     'trace.editTitle': 'Edit trace {name}',

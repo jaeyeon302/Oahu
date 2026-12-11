@@ -486,7 +486,11 @@ test('i18n: the zoom dialog and the toolbar hint (R15 stage 3)', async () => {
   // (r15-plan.md item 11 had "zoom time"; the wheel also zooms an FFT's frequency. Not "horizontal
   // zoom": in an XY pane the wheel changes the X trace's window, not the X axis. Shift+wheel scales
   // the pane's traces when none is selected, in an XY pane X too: not only "vertical".)
-  assert.equal(en['scope.hint'], 'Wheel: zoom time (FFT: frequency) · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale of the selected trace (none: of the pane’s traces) · Double-click: reset');
+  assert.equal(en['scope.hint'], 'Wheel: zoom time/frequency · Drag: zoom area · Alt+drag or sideways scroll: pan · Shift+wheel: scale selected/all traces · Double-click: reset');
+  // The hint shares the toolbar row from a 1185 px wide window up, 389 px wide there: two lines
+  // of 12 px Helvetica Neue or Arial hold about 142 characters (the hint before 6b25b75 had 140);
+  // a third line makes the page scroll with a notebook open.
+  assert.ok(en['scope.hint'].length <= 142, `${en['scope.hint'].length} characters`);
   assert.equal(ko['scope.hint'], '휠: 시간(FFT는 주파수) 확대·축소 · 드래그: 확대 영역 · Alt+드래그 또는 가로 스크롤: 이동 · Shift+휠: 선택한 트레이스(없으면 그 Pane의 트레이스)의 배율 · 더블클릭: 처음 화면');
   assert.deepEqual([en['zoom.title'], ko['zoom.title']], ['Zoom', '확대']);
   assert.deepEqual([en['zoom.showIn'], ko['zoom.showIn']], ['Show in', '표시할 Pane']);

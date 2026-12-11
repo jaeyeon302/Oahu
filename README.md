@@ -81,7 +81,8 @@ as the window allows; a map that does not fit scrolls inside it.
 
 - To put a trace on an axis, drag its box from the descriptor strip onto that axis's slot: X at the
   bottom and Y at the left edge of an XY pane (a slot the pane's legend would cover moves up or
-  down clear of it), X, Y and Z side by side at the bottom of a 3D pane.
+  down clear of it; in a low pane, beside it, narrower if it must), X, Y and Z side by side at the
+  bottom of a 3D pane.
   The slots show while a box is dragged, and dashed for an axis that has no trace yet. `Esc`
   cancels the drag. Zoom traces work as axes too, and the traces on the axes need not be on.
 - **XY**: Y against X, in the Y trace's color, on the X trace's scale across the 10 divisions and
