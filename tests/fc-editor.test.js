@@ -18,6 +18,7 @@ test('Fc editor offers arithmetic, streaming and measurement operators with thei
     'sum', 'difference', 'product', 'ratio', 'absolute', 'invert', 'reciprocal', 'square', 'sqrt',
     'exp', 'exp10', 'ln', 'log10', 'rescale', 'deskew', 'segment', 'sparse', 'derivative', 'integral',
     'eres', 'fir', 'iir', 'average', 'envelope',
+    'trend', 'track', 'histogram',
   ]);
   assert.deepEqual(ids.map((id) => FC_OPERATORS[id].arity), ids.map((_, i) => i < 4 ? 2 : 1));
   assert.equal(operatorText('sum', t('en'), 'en'), 'Sum');
