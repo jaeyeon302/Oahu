@@ -152,6 +152,12 @@ test('time fields: a per-div too small to give a window at its centre is refused
   assert.ok(!givesWindow(1e-15, 12500), '1 f/div at 12.5 kHz');
   assert.ok(!givesWindow(1e-18, 1000), '1 a/div at 1 ks');
   assert.ok(!givesWindow(1e-20, 1000));
+  // A window 1 ulp wide (it exists: the editors made it) gives none from its fields left as shown
+  // (span / 10, the rounded centre), so the editors check only values typed in.
+  for (const w of [{ tStart: 8192 - 2 ** -40, tEnd: 8192 }, { tStart: 12000, tEnd: 12000 + 2 ** -39 }]) {
+    assert.ok(w.tEnd > w.tStart);
+    assert.ok(!givesWindow((w.tEnd - w.tStart) / 10, (w.tStart + w.tEnd) / 2), `${w.tStart} to ${w.tEnd}`);
+  }
   // As layout.js timebaseView: not positive or not finite is no window either.
   for (const [p, c] of [[0, 0], [-1, 0], [NaN, 0], [Infinity, 0], [1, NaN], [1, Infinity]]) {
     assert.ok(!givesWindow(p, c), `${p} at ${c}`);

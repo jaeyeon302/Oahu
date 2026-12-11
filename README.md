@@ -250,7 +250,7 @@ for example `F2 500 mV/div · 5 kHz/div` and `M1 1 V/div · 20 ms/div`, so a leg
 lines than before and a short pane still shows the traces' scales. When traces of a pane have the
 same signal name (a zoom trace beside its source), the trace name follows it:
 `Ia (Zc1) 600 mV/div · 2 ms/div`. When a line is too long, the signal name is cut with "…" and the
-scale stays whole. A trace whose samples could not be read
+trace name and scale stay whole. A trace whose samples could not be read
 shows **read failed** instead of its scale, here and in its box in the descriptor strip (its
 message is shown once; it is read again only when the file is opened again). Click the legend to
 set:

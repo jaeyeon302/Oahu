@@ -971,8 +971,8 @@ export function createScopeView(container, o) {
   // have different horizontal scales (an own window of another width, an FFT in Hz), there is no
   // time/div line and every trace line ends with its own: "Z1 1 V/div · 2 ms/div" (zoom.js
   // legendScales), so a short pane keeps its vertical scales. Traces of a pane with one signal
-  // name show their trace name too: "Ia (Zc1)" (zoom.js legendNames). The signal name
-  // is the alias, else the trace name, with $..$ drawn as MathJax (formula images cached by
+  // name show their trace name too: "Ia (Zc1)" (zoom.js legendNames; kept whole with the scale when
+  // a long signal name is cut with "…"). The signal name is the alias, else the trace name, with $..$ drawn as MathJax (formula images cached by
   // textbox.js, so a frame draws them without waiting). The items are arranged per pane in one
   // row, two rows or one column (default; layout.js legendLayout: a table too wide for the pane
   // wraps to more rows).
@@ -1150,7 +1150,9 @@ export function createScopeView(container, o) {
       if (scales.text) lines.push({ color: '#212121', runs: [{ type: 'text', value: scales.text }] });
       own = scales.own;
     }
-    // Traces of the pane with one signal name (a zoom trace beside its source) also show their trace name.
+    // Traces of the pane with one signal name (a zoom trace beside its source) also show their trace
+    // name: at the start of the line's tail, which stays whole, so a long signal name cut with "…"
+    // still tells the lines apart ("Long signal… (Zc1) 1 V/div · 2 ms/div").
     const shownNames = legendNames(inPane.map((n) => ({ name: n, label: displayName(n), zoom: isZoom(n) })));
     inPane.forEach((n, i) => {
       const f = state.frame[n];
@@ -1159,8 +1161,9 @@ export function createScopeView(container, o) {
         : state.failed[sourceOf(n)] ? t('scope.readFailed')
           : [f ? formatPerDiv(f.perDiv, dataOf(n)?.vUnit || '') : '', Object.hasOwn(own, n) ? own[n] : '']
             .filter(Boolean).join(' · ');
-      const runs = labelRuns(shownNames[i], state.color[n], dpr, size);
-      lines.push({ color: state.color[n], runs, tail: value ? ` ${value}` : '' });
+      const { label, trace } = shownNames[i];
+      const tail = [trace === null ? '' : `(${trace})`, value].filter(Boolean).join(' ');
+      lines.push({ color: state.color[n], runs: labelRuns(label, state.color[n], dpr, size), tail: tail ? ` ${tail}` : '' });
     });
     const widths = lines.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0));
     // An XY or 3D pane's plot keeps clear of its legend (panes.js plotArea), which keeps all its
@@ -1699,7 +1702,7 @@ export function createScopeView(container, o) {
       t,
       onApply: ({ perDiv, center }) => {
         const view = timebaseView(perDiv, center);
-        if (!view) return;
+        if (!view) return; // the fields of a window 1 ulp wide, left as shown: the view stays
         state.view = view;
         refreshStrip();
         schedule();

@@ -144,21 +144,27 @@ test('legend scales: one line when the traces read the same, else each on its tr
 
 test('legend names: traces of a pane with one signal name show their trace name', () => {
   const e = (name, label, zoom = false) => ({ name, label, zoom });
-  assert.deepEqual(legendNames([]), []);
-  assert.deepEqual(legendNames([e('C1', 'Ia'), e('C2', '$i_{b}$')]), ['Ia', '$i_{b}$'], 'all different: signal names');
+  // As the legend reads them: the trace name, if any, in brackets after the signal name.
+  const shown = (entries) => legendNames(entries).map(({ label, trace }) => (trace === null ? label : `${label} (${trace})`));
+  assert.deepEqual(shown([]), []);
+  assert.deepEqual(shown([e('C1', 'Ia'), e('C2', '$i_{b}$')]), ['Ia', '$i_{b}$'], 'all different: signal names');
   // A zoom trace beside its source (its alias copied): the source keeps its name.
-  assert.deepEqual(legendNames([e('C1', 'Ia'), e('C2', '$i_{b}$'), e('Zc1', 'Ia', true)]), ['Ia', '$i_{b}$', 'Ia (Zc1)']);
-  assert.deepEqual(legendNames([e('C1', 'Ia'), e('Zc1', 'Ia', true), e('Zc2', 'Ia', true)]), ['Ia', 'Ia (Zc1)', 'Ia (Zc2)']);
+  assert.deepEqual(shown([e('C1', 'Ia'), e('C2', '$i_{b}$'), e('Zc1', 'Ia', true)]), ['Ia', '$i_{b}$', 'Ia (Zc1)']);
+  assert.deepEqual(shown([e('C1', 'Ia'), e('Zc1', 'Ia', true), e('Zc2', 'Ia', true)]), ['Ia', 'Ia (Zc1)', 'Ia (Zc2)']);
   // Zoom traces without their source: none of them is the original.
-  assert.deepEqual(legendNames([e('Zc1', 'Ia', true), e('Zc2', 'Ia', true)]), ['Ia (Zc1)', 'Ia (Zc2)']);
+  assert.deepEqual(shown([e('Zc1', 'Ia', true), e('Zc2', 'Ia', true)]), ['Ia (Zc1)', 'Ia (Zc2)']);
   // Two notebook traces with one alias: both named.
-  assert.deepEqual(legendNames([e('C1', 'Ia'), e('C2', 'Ia'), e('Zc1', 'Ia', true)]), ['Ia (C1)', 'Ia (C2)', 'Ia (Zc1)']);
+  assert.deepEqual(shown([e('C1', 'Ia'), e('C2', 'Ia'), e('Zc1', 'Ia', true)]), ['Ia (C1)', 'Ia (C2)', 'Ia (Zc1)']);
   // A trace whose signal name is its trace name stays as it is; formulas keep their $..$.
-  assert.deepEqual(legendNames([e('C2', 'C2'), e('C1', 'C2')]), ['C2', 'C2 (C1)']);
-  assert.deepEqual(legendNames([e('F1', '$v_{dc}$'), e('Zc3', '$v_{dc}$', true)]), ['$v_{dc}$', '$v_{dc}$ (Zc3)']);
+  assert.deepEqual(shown([e('C2', 'C2'), e('C1', 'C2')]), ['C2', 'C2 (C1)']);
+  assert.deepEqual(shown([e('F1', '$v_{dc}$'), e('Zc3', '$v_{dc}$', true)]), ['$v_{dc}$', '$v_{dc}$ (Zc3)']);
   // In another pane the copy is alone: its signal name only.
-  assert.deepEqual(legendNames([e('Zc1', 'Ia', true)]), ['Ia']);
-  assert.deepEqual(legendNames([e('constructor', 'x'), e('__proto__', 'x')]), ['x (constructor)', 'x (__proto__)']);
+  assert.deepEqual(shown([e('Zc1', 'Ia', true)]), ['Ia']);
+  assert.deepEqual(shown([e('constructor', 'x'), e('__proto__', 'x')]), ['x (constructor)', 'x (__proto__)']);
+  // The trace name is kept apart from the signal name: the legend keeps it whole, with the scale,
+  // when it cuts a long signal name with "…".
+  const long = 'Long signal name for phase C measured at the output';
+  assert.deepEqual(legendNames([e('C3', long), e('Zc1', long, true)]), [{ label: long, trace: null }, { label: long, trace: 'Zc1' }]);
 });
 
 test('window math: zoom about a fraction, minimum span, pan, same', () => {

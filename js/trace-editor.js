@@ -79,7 +79,8 @@ export function fieldValue(text, shownText, exact, parse = parseNumber) {
  * Whether 10 divisions of `perDiv` around `center` give a window (layout.js timebaseView): perDiv
  * positive and finite, center finite, and perDiv not so small that the window's edges are the
  * same number that far from 0 (1 fs/div at 12 kHz). The Time and Timebase fields refuse such a
- * per-div with their usual invalid-value message.
+ * per-div typed in with their usual invalid-value message. Not fields left as shown: a window
+ * 1 ulp wide (8191.999999999999 to 8192) gives none from its span / 10 and rounded centre.
  * @param {number} perDiv
  * @param {number} center
  */
@@ -561,12 +562,15 @@ export function openTraceEditor(o) {
         showError(form, form.timeCenter, o.t(axis ? 'trace.invalidNumber' : 'timebase.invalidCenter'));
         return;
       }
-      // Too small to give a window at that centre: refused like any other invalid per-div.
-      if (!follow && !givesWindow(timePerDiv, timeCenter)) {
+      const edited = form.timePerDiv.value !== shownTime.perDiv || form.timeCenter.value !== shownTime.center;
+      // A value typed in that is too small to give a window at that centre: refused like any other
+      // invalid per-div. Only typed values: fields left as shown change no window (the host keeps
+      // it), and a window 1 ulp wide may not come back from its rounded centre (givesWindow);
+      // "Whole record" sets the record itself.
+      if (!follow && edited && !isWhole && !givesWindow(timePerDiv, timeCenter)) {
         showError(form, form.timePerDiv, o.t(axis ? 'trace.invalidScale' : 'timebase.invalidPerDiv'));
         return;
       }
-      const edited = form.timePerDiv.value !== shownTime.perDiv || form.timeCenter.value !== shownTime.center;
       time = { follow, perDiv: timePerDiv, center: timeCenter, edited, ...(isWhole ? { whole: true } : {}) };
     }
     const label = o.label
@@ -724,8 +728,11 @@ export function openTimebaseEditor(o) {
     const center = fieldValue(form.center.value, shown.center, o.center, parseTime);
     if (!(perDiv > 0 && Number.isFinite(perDiv))) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
     if (!Number.isFinite(center)) { showError(form, form.center, o.t('timebase.invalidCenter')); return; }
-    // Too small to give a window at that centre: refused like any other invalid time/div.
-    if (!givesWindow(perDiv, center)) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
+    // A value typed in that is too small to give a window at that centre: refused like any other
+    // invalid time/div. Both fields as shown are the window shown, which may not come back from its
+    // rounded centre when 1 ulp wide (givesWindow): Apply then closes and the host keeps the view.
+    const edited = form.perDiv.value !== shown.perDiv || form.center.value !== shown.center;
+    if (edited && !givesWindow(perDiv, center)) { showError(form, form.perDiv, o.t('timebase.invalidPerDiv')); return; }
     // Not wider than the zoom-out limit (maxText may round it up a little: that is the limit).
     perDiv = perDivWithin(perDiv, o.maxPerDiv);
     if (Number.isNaN(perDiv)) { showError(form, form.perDiv, o.t('timebase.tooWide', { max: o.maxText ?? '' })); return; }

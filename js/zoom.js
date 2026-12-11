@@ -268,11 +268,14 @@ export function legendScales(items, fallback = null) {
 /**
  * The names a pane's legend shows for its traces: each trace's signal name (`label`), except
  * where traces of the pane share one (a zoom trace beside its source: both "Ia"): those show the
- * trace name after it ("Ia (Zc1)"), so that each line, and the scale on it, names one trace. The
- * notebook trace among them keeps the bare signal name when it is the only one that is not a zoom
- * trace (the original), and so does a trace whose signal name is its own trace name.
+ * trace name after it (`trace`: "Ia (Zc1)"), so that each line, and the scale on it, names one
+ * trace. The notebook trace among them keeps the bare signal name when it is the only one that is
+ * not a zoom trace (the original), and so does a trace whose signal name is its own trace name.
+ * The trace name is kept apart so that the legend can keep it whole with the scale after it when
+ * it cuts a long signal name with "…".
  * @param {{name:string, label:string, zoom?:boolean}[]} entries  the pane's traces in order
- * @returns {string[]}  the name shown for each entry, in that order
+ * @returns {{label:string, trace:string|null}[]}  for each entry, in that order: its signal name
+ *          and the trace name shown after it (null: none)
  */
 export function legendNames(entries) {
   const all = new Map();
@@ -282,8 +285,8 @@ export function legendNames(entries) {
     if (!zoom) notebook.set(label, (notebook.get(label) ?? 0) + 1);
   }
   return entries.map(({ name, label, zoom }) => {
-    if (all.get(label) < 2 || label === name || (!zoom && notebook.get(label) === 1)) return label;
-    return `${label} (${name})`;
+    const bare = all.get(label) < 2 || label === name || (!zoom && notebook.get(label) === 1);
+    return { label, trace: bare ? null : name };
   });
 }
 
