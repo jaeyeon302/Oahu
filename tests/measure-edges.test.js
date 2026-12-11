@@ -101,10 +101,13 @@ test('HDO starts Period and Width at the first crossing; WaveSurfer starts on ri
   assert.deepEqual(eventValues(falling.parameters.dutyAtLevel), [31.25, 100 * (6.5 / 12)]);
 });
 
-test('mean and last are available, and frequency averages the reciprocals', () => {
+test('Value defaults to the last event, and Mean averages the individual event values', () => {
   const samples = square(40, [3, 6, 11, 15, 23, 27, 35]);
-  const mean = analyze(samples).parameters;
-  const last = analyze(samples, { aggregation: 'last' }).parameters;
+  const mean = analyze(samples, { aggregation: 'mean' }).parameters;
+  const result = analyze(samples);
+  assert.equal(result.aggregation, 'last');
+  const last = result.parameters;
+  assert.deepEqual(last, analyze(samples, { aggregation: 'last' }).parameters);
   assert.deepEqual(eventValues(mean.period), [8, 12, 12]);
   assert.close(mean.period.value, 32 / 3);
   assert.equal(last.period.value, 12);

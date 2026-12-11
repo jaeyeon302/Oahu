@@ -1,13 +1,33 @@
 import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
-import { mathDefs, measureDefs } from '../js/lss-defs.js';
+import { channelDefs, fcRecipes, mathDefs, measureDefs, profileForModel } from '../js/lss-defs.js';
+import { parseFcs, resultMeta, serializeFcs } from '../js/fc-model.js';
 
 const setup = (extra) => parseLss(decodeText(buildLss({ extra })));
 const emptyMeasure = {
   mode: null, show: null, statsOn: null, histoOn: null,
   gate: { start: null, stop: null }, levels: { pct: null, pct2: null }, slots: [],
 };
+
+test('LSS model selects edge rules, and saved channel ERes remains unknown', () => {
+  const notebook = (model) => parseLss(`' LECROY,${model},SYNTHETIC,0.0
+    XStreamDSO.Acquisition.C1.View = True : XStreamDSO.Acquisition.C1.NoiseFilter = "Off"
+    XStreamDSO.Acquisition.C2.View = False : XStreamDSO.Acquisition.C2.NoiseFilter = "1 bit"
+    XStreamDSO.Acquisition.C3.View = True : XStreamDSO.Acquisition.C3.NoiseFilter = "2 bit"
+    XStreamDSO.Math.F1.View = True`);
+  const ws = notebook('wAvEsUrFeR 4321HD');
+  assert.equal(ws.model, 'wAvEsUrFeR 4321HD');
+  assert.equal(profileForModel(ws), 'wavesurfer');
+  for (const lss of [notebook('HDO4321'), notebook('FutureScope'), parseLss(''), undefined, { model: 12 }]) {
+    assert.equal(profileForModel(lss), 'hdo');
+  }
+  assert.deepEqual(channelDefs(ws), [
+    { name: 'C1', acquisitionEres: 'unknown' }, { name: 'C2', acquisitionEres: 'unknown' },
+    { name: 'C3', acquisitionEres: 'unknown' },
+  ]);
+  assert.deepEqual(channelDefs(), []);
+});
 
 test('LSS definitions: standard vertical slots, table flags, gate and levels', () => {
   const lss = setup([
@@ -27,11 +47,11 @@ test('LSS definitions: standard vertical slots, table flags, gate and levels', (
     mode: 'StdVertical', show: true, statsOn: true, histoOn: false,
     gate: { start: -4.25, stop: 3.5 }, levels: { pct: 40, pct2: 60 },
     slots: [
-      { slot: 'P1', view: true, engine: 'pkpk', sources: ['C2'], param: 'peakToPeak', confidence: 'manual',
+      { slot: 'P1', view: true, engine: 'pkpk', sources: ['C2'], param: 'peakToPeak', confidence: 'guess', engineConfidence: 'manual',
         raw: { ParamEngine: 'pkpk', View: true, Source1: 'C2' } },
-      { slot: 'P3', view: true, engine: 'Maximum', sources: ['C2'], param: 'max', confidence: 'manual',
+      { slot: 'P3', view: true, engine: 'Maximum', sources: ['C2'], param: 'max', confidence: 'guess', engineConfidence: 'manual',
         raw: { ParamEngine: 'Maximum', View: true, Source1: 'C2' } },
-      { slot: 'P7', view: false, engine: 'SDEV', sources: ['C2'], param: 'sdev', confidence: 'manual',
+      { slot: 'P7', view: false, engine: 'SDEV', sources: ['C2'], param: 'sdev', confidence: 'guess', engineConfidence: 'manual',
         raw: { ParamEngine: 'SDEV', View: false, Source1: 'C2' } },
     ],
   });
@@ -61,15 +81,15 @@ test('LSS definitions: My Measure with mixed engines, aliases, reassignment and 
     mode: 'MyMeasure', show: false, statsOn: false, histoOn: true,
     gate: { start: 0, stop: null }, levels: { pct: null, pct2: null },
     slots: [
-      { slot: 'P1', view: true, engine: 'numPoints', sources: ['c2'], param: 'numPoints', confidence: 'guess',
+      { slot: 'P1', view: true, engine: 'numPoints', sources: ['c2'], param: 'numPoints', confidence: 'guess', engineConfidence: 'guess',
         raw: { ParamEngine: 'numPoints', View: true, Source1: 'c2' } },
-      { slot: 'P3', view: true, engine: 'MeAn', sources: ['C4'], param: 'mean', confidence: 'manual',
+      { slot: 'P3', view: true, engine: 'MeAn', sources: ['C4'], param: 'mean', confidence: 'guess', engineConfidence: 'manual',
         raw: { ParamEngine: 'MeAn', Source1: 'C4', View: true } },
-      { slot: 'P4', view: false, engine: 'Null', sources: [], param: null, confidence: 'manual', empty: true,
+      { slot: 'P4', view: false, engine: 'Null', sources: [], param: null, confidence: 'guess', engineConfidence: 'manual', empty: true,
         raw: { ParamEngine: 'Null', View: false } },
-      { slot: 'P5', view: null, engine: 'FutureEngine', sources: ['TP01'], param: null, confidence: 'guess',
+      { slot: 'P5', view: null, engine: 'FutureEngine', sources: ['TP01'], param: null, confidence: 'guess', engineConfidence: 'guess',
         raw: { ParamEngine: 'FutureEngine', Source2: 'TP01' } },
-      { slot: 'P21', view: true, engine: 'Skew', sources: ['F3', 'C8'], param: null, confidence: 'manual',
+      { slot: 'P21', view: true, engine: 'Skew', sources: ['F3', 'C8'], param: null, confidence: 'guess', engineConfidence: 'manual',
         raw: { pArAmEnGiNe: 'Skew', Source2: 'C8', source1: 'F3', view: true,
           'Operator.Slope': 'Positive', 'Accept.Level': 0.25 } },
     ],
@@ -84,7 +104,8 @@ test('LSS definitions: HalfPeriod maps and Null stays distinguishable from unkno
   ]);
   const [period, empty, unknown] = measureDefs(lss).slots;
   assert.equal(period.param, 'halfPeriod');
-  assert.equal(period.confidence, 'manual');
+  assert.equal(period.confidence, 'guess');
+  assert.equal(period.engineConfidence, 'manual');
   assert.equal(empty.empty, true);
   assert.equal(empty.param, null);
   assert.equal(empty.raw.Source1, 'C1');
@@ -132,6 +153,66 @@ test('LSS definitions: MathMode activates only the chosen stages and groups name
   assert.equal(incomplete.confidence, 'guess');
   assert.deepEqual(staleOnly.operators, []);
   assert.equal(staleOnly.op, null);
+});
+
+test('LSS recipes: Rescale creates one Fc and a two-stage FFT uses a hidden intermediate', () => {
+  const [single, chained, binary, explicit] = mathDefs(setup([
+    'Math.F1.MathMode = "OneOperator" : Math.F1.Operator1 = "Rescale" : Math.F1.Operator2 = "Unknown"',
+    'Math.F1.Source1 = "C1" : Math.F1.View = True',
+    'Math.F1.Rescale.Multiplier = 2.75 : Math.F1.Rescale.Adder = -1.5',
+    'Math.F1.Rescale.Unit = "Custom" : Math.F1.Rescale.CustomUnit = "A"',
+    'Math.F2.MathMode = "TwoOperators" : Math.F2.Operator2 = "FFT" : Math.F2.Operator1 = "ERes"',
+    'Math.F2.Source1 = "C1" : Math.F2.View = True',
+    'Math.F2.Operator1Setup.Bits = 1.5 : Math.F2.FFT.Window = "VonHann" : Math.F2.FFT.OutputType = "PowerSpectrum"',
+    'Math.F3.MathMode = "TwoOperators" : Math.F3.Operator1 = "Sum" : Math.F3.Operator2 = "Difference"',
+    'Math.F3.Source1 = "C1" : Math.F3.Source2 = "C2" : Math.F3.Source3 = "C3"',
+    'Math.F4.MathMode = "TwoOperators" : Math.F4.Operator01 = "Abs" : Math.F4.Operator2 = "Difference"',
+    'Math.F4.Source01 = "C1" : Math.F4.Operator2Setup.Source2 = "Fc1"',
+  ]));
+  const traces = { C1: { count: 16, dt: 1, t0: 0, hUnit: 's', vUnit: 'V' } };
+  const scaled = fcRecipes(single, new Set(['fc1']));
+  assert.deepEqual(scaled, { defs: [
+    { name: 'Fc2', op: 'rescale', sources: ['C1'], params: { multiplier: 2.75, adder: -1.5, override: 'A' }, visible: true },
+  ], reasonKey: null });
+  assert.equal(resultMeta(scaled.defs[0], { traces }).vUnit, 'A');
+  assert.equal(traces.C1.vUnit, 'V');
+  const fft = fcRecipes(chained, { traces, defs: scaled.defs, takenNames: ['fC1', 'Fc4'] });
+  assert.deepEqual(fft, { defs: [
+    { name: 'Fc3', op: 'eres', sources: ['C1'], params: { bits: 1.5, model: 'noise-matched-v2' }, visible: false },
+    { name: 'Fc5', op: 'fft', sources: ['Fc3'], params: { window: 'hann', output: 'powerSpectrum', lengthMode: 'scope' }, visible: true },
+  ], reasonKey: null });
+  const session = serializeFcs(fft.defs);
+  const restored = parseFcs(session, { traces });
+  assert.deepEqual(restored, { defs: session.defs, warnings: [] });
+  assert.deepEqual(resultMeta(fft.defs[1], { traces, defs: fft.defs }), {
+    hUnit: 'Hz', vUnit: 'W', dt: 1 / 6, t0: 0, count: 4, segments: [],
+    fft: { length: 6, used: 6, bytes: 736, capped: false },
+  });
+  assert.deepEqual(fcRecipes(binary), { defs: [
+    { name: 'Fc1', op: 'sum', sources: ['C1', 'C2'], params: {}, visible: false },
+    { name: 'Fc2', op: 'difference', sources: ['Fc1', 'C3'], params: {} },
+  ], reasonKey: null });
+  assert.deepEqual(fcRecipes(explicit), { defs: [
+    { name: 'Fc2', op: 'absolute', sources: ['C1'], params: {}, visible: false },
+    { name: 'Fc3', op: 'difference', sources: ['Fc2', 'Fc1'], params: {} },
+  ], reasonKey: null });
+});
+
+test('LSS recipes: missing or unsupported stages, sources and parameters give one reason', () => {
+  const recipes = mathDefs(setup([
+    'Math.F1.Operator1 = "FutureMath" : Math.F1.Source1 = "C1"',
+    'Math.F2.MathMode = "TwoOperators" : Math.F2.Operator1 = "Abs" : Math.F2.Operator2 = "Filter"',
+    'Math.F2.Source1 = "C1"',
+    'Math.F3.MathMode = "TwoOperators" : Math.F3.Operator1 = "Abs" : Math.F3.Operator3 = "Square"',
+    'Math.F3.Source1 = "C1"',
+    'Math.F4.Operator1 = "Sum" : Math.F4.Source2 = "C1" : Math.F4.Source3 = "C2"',
+    'Math.F5.Operator1 = "ERes" : Math.F5.Source1 = "C1" : Math.F5.ERes.Bits = 1.25',
+    'Math.F6.Operator1 = "FIR" : Math.F6.Source1 = "C2"',
+    'Math.F7.Operator1 = "Rescale" : Math.F7.Source1 = "C3" : Math.F7.Rescale.Unit = "Custom"',
+  ]));
+  assert.deepEqual(recipes.map((recipe) => fcRecipes(recipe)),
+    ['operator', 'operator', 'stages', 'sources', 'settings', 'settings', 'settings']
+      .map((reason) => ({ defs: null, reasonKey: 'lss.fc-' + reason })));
 });
 
 test('LSS definitions: FFT, sum, rescale, ERes and a chained function', () => {
@@ -206,9 +287,9 @@ test('LSS definitions: broken types, missing fields and prototype names are safe
   assert.deepEqual(measure, {
     ...emptyMeasure,
     slots: [
-      { slot: 'P2', view: null, engine: '__proto__', sources: [], param: null, confidence: 'guess',
+      { slot: 'P2', view: null, engine: '__proto__', sources: [], param: null, confidence: 'guess', engineConfidence: 'guess',
         raw: { ParamEngine: '__proto__', Source1: '' } },
-      { slot: 'P3', view: null, engine: null, sources: [], param: null, confidence: 'guess',
+      { slot: 'P3', view: null, engine: null, sources: [], param: null, confidence: 'guess', engineConfidence: 'guess',
         raw: { view: 'False', ParamEngine: true, Source1: 4, ['__proto__']: 'slot', constructor: 'literal' } },
     ],
   });
@@ -253,7 +334,7 @@ test('LSS definitions: large input with sparse and very long numeric indices', (
   const { slots } = measureDefs(lss);
   assert.deepEqual(slots, Array.from({ length: count }, (_, i) => ({
     slot: `P${(i + 1) * 3}`, view: null, engine: i === 0 ? 'FRST' : 'PNTS', sources: [],
-    param: i === 0 ? 'first' : 'numPoints', confidence: 'manual', raw: { ParamEngine: i === 0 ? 'FRST' : 'PNTS' },
+    param: i === 0 ? 'first' : 'numPoints', confidence: 'guess', engineConfidence: 'manual', raw: { ParamEngine: i === 0 ? 'FRST' : 'PNTS' },
   })));
   assert.deepEqual(mathDefs(lss).map(({ name, op }) => [name, op]),
     [['F1', 'deskew'], [`F${firstLarge}`, 'square'], [`F${secondLarge}`, 'absolute']]);

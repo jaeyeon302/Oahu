@@ -1,6 +1,27 @@
 // Definitions from parseLss(). Paths are already resolved through Set aliases.
 // Mapping keys are lowercase. A manual citation identifies a documented Automation name,
 // operator caption or IEEE mnemonic, even if the manual doesn't list the saved LSS enum.
+import { FC_OPERATORS, eresFc, nextFcName, serializeFcs } from './fc-model.js';
+
+export const I18N = {
+  en: {
+    'lss.confidence.guess': 'Unconfirmed',
+    'lss.acquisitionEres.unknown': 'Acquisition ERes unknown',
+    'lss.fc-operator': 'The saved math stage has no supported function trace operator.',
+    'lss.fc-stages': 'The saved math trace is missing an operator or has an unsupported stage layout.',
+    'lss.fc-sources': 'The saved math trace is missing a source.',
+    'lss.fc-settings': 'The saved math trace has unsupported operator settings.',
+  },
+  ko: {
+    'lss.confidence.guess': '추정',
+    'lss.acquisitionEres.unknown': '획득 ERes 알 수 없음',
+    'lss.fc-operator': '저장된 수학 단계에 대응하는 함수 트레이스 연산이 없습니다.',
+    'lss.fc-stages': '저장된 수학 트레이스에 연산이 누락되었거나 지원하지 않는 단계 구성입니다.',
+    'lss.fc-sources': '저장된 수학 트레이스에 소스가 누락되었습니다.',
+    'lss.fc-settings': '저장된 수학 트레이스에 지원하지 않는 연산 설정이 있습니다.',
+  },
+};
+
 const manual = (id) => Object.freeze({ id, confidence: 'manual' });
 const guess = (id) => Object.freeze({ id, confidence: 'guess' });
 const unknown = guess(null);
@@ -233,6 +254,17 @@ function rawOf(fields) {
   return raw;
 }
 
+/** The parsed notebook model selects the edge rules. HDO is the fallback. */
+export function profileForModel(lss) {
+  return typeof lss?.model === 'string' && /\bwave[\s-]*surfer/i.test(lss.model) ? 'wavesurfer' : 'hdo';
+}
+
+/** Saved channel flags have no verified mapping to acquisition ERes settings. */
+export function channelDefs(lss) {
+  return Object.keys(lss?.traces ?? {}).filter((name) => /^C[1-9]\d*$/.test(name))
+    .map((name) => ({ name, acquisitionEres: 'unknown' }));
+}
+
 /** Read the table controls and explicitly defined P slots. Missing or mistyped controls are null. */
 export function measureDefs(lss) {
   const { common, slots } = groupProperties(lss, MEASURE_PATH);
@@ -242,7 +274,8 @@ export function measureDefs(lss) {
     const { id, confidence, empty } = mapping(MEASURE_ENGINES, engine);
     definitions.push({
       slot: `P${index}`, view: booleanOf(fields, 'view'), engine,
-      sources: sourcesOf(fields), param: id, confidence, ...(empty && { empty }), raw: rawOf(fields),
+      sources: sourcesOf(fields), param: id, confidence: 'guess', engineConfidence: confidence,
+      ...(empty && { empty }), raw: rawOf(fields),
     });
   }
   return {
@@ -317,4 +350,90 @@ export function mathDefs(lss) {
     });
   }
   return definitions;
+}
+
+const foldedFields = (fields) => new Map(Object.entries(fields ?? {}).map(([key, value]) =>
+  [key.toLowerCase().replace(/^(source|operator)0+(?=\d+$)/, '$1'), value]));
+const enumKey = (value) => typeof value === 'string' ? value.toLowerCase().replace(/[\s_-]+/g, '') : value;
+
+function recipeOperator(name) {
+  const key = name?.trim().toLowerCase();
+  const id = mapping(MATH_OPERATORS, name).id;
+  if (id === 'extrema') return 'envelope';
+  if (id === 'complexMagnitude') return 'spack';
+  if (key === 'fir') return 'fir';
+  if (key === 'sinx' || key === 'sinx/x') return 'sinx';
+  return id;
+}
+
+function recipeParams(op, name, setup) {
+  const params = {};
+  for (const [param, spec] of Object.entries(FC_OPERATORS[op].params)) {
+    const key = param.toLowerCase();
+    let value = setup.has(key) ? setup.get(key) : param === 'output' ? setup.get('outputtype') : undefined;
+    if (value === undefined) continue;
+    if (param === 'window' && ['vonhann', 'hanning'].includes(enumKey(value))) value = 'hann';
+    if (spec.type === 'choice') value = spec.choices.find((choice) => enumKey(choice) === enumKey(value)) ?? value;
+    params[param] = value;
+  }
+  if (op === 'rescale' && !Object.hasOwn(params, 'override')) {
+    const unit = nameValue(setup.get('unit'));
+    if (enumKey(unit) === 'custom') {
+      if (typeof setup.get('customunit') === 'string') params.override = setup.get('customunit');
+    } else if (unit !== null) params.override = unit;
+  }
+  if (op === 'average' && enumKey(name) === 'continuousaverage') params.mode ??= 'continuous';
+  return params;
+}
+
+/** Translate a parsed F trace into ordered Fc recipes, or report a reason with defs: null.
+ * The second stage takes the first result as Source1. A binary stage consumes the next
+ * top-level source for Source2, unless its own Source2 is given explicitly.
+ */
+export function fcRecipes(mathDef, taken = []) {
+  const fail = (reasonKey) => ({ defs: null, reasonKey: 'lss.fc-' + reasonKey });
+  const operators = mathDef?.operators;
+  const stages = mathDef?.mathMode === 'TwoOperators' ? 2 : 1;
+  if (!Array.isArray(operators) || operators.length !== stages || operators.some((name) => !nameValue(name))) {
+    return fail('stages');
+  }
+  const raw = foldedFields(mathDef.raw);
+  const opAt = (stage) => raw.size ? nameValue(raw.get(`operator${stage}`)) : operators[stage - 1];
+  const names = Array.from({ length: stages }, (_, i) => opAt(i + 1));
+  if (names.some((name) => name === null)) return fail('stages');
+  const setups = names.map((_, i) => foldedFields(mathDef.setup?.[`Operator${i + 1}Setup`]));
+
+  // Accept the same name collections and context as nextFcName, and also reserve the saved inputs.
+  const sources = mathDef.sources ?? [];
+  const context = typeof taken?.[Symbol.iterator] === 'function' ? { takenNames: taken } : taken;
+  const extraSources = setups.map((settings) => settings.get('source2')).filter(nameValue);
+  const namesTaken = { ...context, takenNames: [...(context?.takenNames ?? []), ...sources, ...extraSources] };
+  const defs = [];
+  let nextSource = 1;
+  for (const [i, name] of names.entries()) {
+    const op = recipeOperator(name);
+    if (!Object.hasOwn(FC_OPERATORS, op)) return fail('operator');
+    const settings = setups[i];
+    const input = () => {
+      const index = nextSource++;
+      return raw.size ? raw.get(`source${index}`) : sources[index - 1];
+    };
+    const inputs = [i === 0 ? input() : defs[i - 1].name];
+    if (FC_OPERATORS[op].arity === 2) inputs.push(settings.has('source2') ? settings.get('source2') : input());
+    if (inputs.some((source) => !nameValue(source))) return fail('sources');
+    const params = recipeParams(op, name, settings);
+    if ((op === 'fir' && !Object.hasOwn(params, 'b')) ||
+        (op === 'rescale' && enumKey(settings.get('unit')) === 'custom' && !Object.hasOwn(params, 'override'))) {
+      return fail('settings');
+    }
+    const recipe = op === 'eres' ? eresFc(inputs[0], params.bits ?? FC_OPERATORS.eres.params.bits.default, namesTaken)
+      : { name: nextFcName(namesTaken), op, sources: inputs, params: {} };
+    Object.assign(recipe.params, params);
+    if (i < stages - 1) recipe.visible = false;
+    else if (typeof mathDef.view === 'boolean') recipe.visible = mathDef.view;
+    defs.push(recipe);
+    namesTaken.takenNames.push(recipe.name);
+  }
+  const clean = serializeFcs(defs).defs;
+  return clean.length === defs.length ? { defs: clean, reasonKey: null } : fail('settings');
 }

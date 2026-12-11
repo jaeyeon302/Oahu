@@ -1,0 +1,408 @@
+import { assert, test } from './harness.js';
+import { buildTrc } from './fixtures.js';
+import { fromBytes } from '../js/lnb.js';
+import { parseTrcHeader } from '../js/trc.js';
+import { BUDGET_KEY, createBudget, createRunner, sourceFromResult } from '../js/compute-jobs.js';
+import { createMeasurementAccumulator } from '../js/measure.js';
+import { createEdgeAccumulator, createLevelAccumulator } from '../js/measure-edges.js';
+import { createEresStream } from '../js/eres.js';
+import { spectrum, spectrumBytes } from '../js/fft.js';
+import * as fn from '../js/functions.js';
+
+const measureJob = (id, source, spec, generation = 1) => ({ id, generation, kind: 'measure', spec: { source, ...spec } });
+const definition = (op, sources, params = {}, name = 'Fc1') => ({ name, op, sources, params });
+const fcJob = (def, spec, generation = 1) =>
+  ({ id: def.name, generation, kind: 'fc', spec: { definition: def, ...spec } });
+const source = (values, meta) => {
+  const samples = Float64Array.from(values);
+  return { count: samples.length, dt: 1, t0: 0, hUnit: 's', vUnit: 'V', ...meta,
+    read: (first, count) => samples.subarray(first, first + count) };
+};
+const flatten = (result, key = 'values') => result.blocks.flatMap((block) => [...block[key]]);
+const range = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+
+function exact(actual, expected) {
+  assert.equal(actual.length, expected.length);
+  for (let i = 0; i < actual.length; i++) assert.equal(actual[i], expected[i], 'sample ' + i);
+}
+
+async function failure(promise, field, expected) {
+  const error = await promise.then(() => null, (error) => error);
+  assert.ok(error, 'expected rejection');
+  assert.equal(error[field], expected);
+  return error;
+}
+
+test('TRC measurement runs both passes on the valid gate and agrees with direct kernels', async () => {
+  const raw = range(80, (i) => i % 12 < 6 ? -20 : 40);
+  raw[55] = 127;
+  const trc = buildTrc({ raw, word: false, gain: 0.25, offset: 0.125,
+    dt: 0.25, segments: 2, trigTimes: [[1, -7], [3, 9]] });
+  const desc = new DataView(trc.buffer, 11);
+  desc.setInt32(124, 3, true);
+  desc.setInt32(128, 32, true);
+  const header = parseTrcHeader(trc, trc.length);
+  const levels = { clipRange: { min: -128, max: 127 } };
+  const edges = { profile: 'wavesurfer', aggregation: 'last' };
+  const thd = { frequency: 0.3, harmonics: 4, window: 'rectangular' };
+  const codes = Int8Array.from(raw.slice(43, 68));
+  const values = Float64Array.from(codes, (x) => header.gain * x - header.offset);
+  const t0 = 9.75;
+  const directStats = createMeasurementAccumulator({ step: 0.25, origin: t0,
+    thd: { ...thd, sampleCount: codes.length } });
+  directStats.push(values, { clipped: true });
+  const directLevels = createLevelAccumulator(levels);
+  directLevels.push(values, { codes });
+  const levelResult = directLevels.result();
+  const directEdges = createEdgeAccumulator(levelResult, { ...edges, dt: 0.25, t0 });
+  directEdges.push(values, { codes });
+
+  for (const block of [1, 7, 37]) {
+    const trace = { source: fromBytes(trc), entry: { offset: 0 }, header };
+    const runner = createRunner({ readSource: () => trace, block });
+    const result = await runner.submit(measureJob('P1', 'C1',
+      { range: { segment: 1, first: 0, count: 28 }, levels, edges, thd }));
+    assert.deepEqual(result.segments, [{ segment: 1, first: 43, measurements: directStats.result(),
+      levels: levelResult, edges: directEdges.result() }]);
+  }
+});
+
+test('pointwise, causal streams and interpolation are independent of block size', async () => {
+  const values = Float64Array.from(range(19, (i) => i === 8 ? NaN : Math.sin(i)));
+  const trace = source(values, { dt: 0.2, t0: -1 });
+  const sections = [{ b: [0.2, 0.3], a: [1, -0.25] }, { b: [1, -0.125], a: [1] }];
+  const integral = { multiplier: 2, adder: 5, start: -0.6 };
+  const cases = [
+    [definition('rescale', ['C1'], { multiplier: 2, adder: 5 }),
+      fn.pointwise('rescale', values, null, { multiplier: 2, adder: 5 })],
+    [definition('integral', ['C1'], integral), fn.integralChunk(values.subarray(2), trace.dt, integral).values],
+    [definition('derivative', ['C1']), fn.derivativeChunk(values, trace.dt).values],
+    [definition('iir', ['C1'], { sections }),
+      sections.reduce((v, s) => fn.filterChunk(v, s).values, values)],
+    [definition('eres', ['C1'], { bits: 1 }), createEresStream(1).push(values)],
+    [definition('sparse', ['C1'], { factor: 3, phase: 2 }),
+      fn.sparseChunk({ ...trace, samples: values }, 3, 2).values],
+    ...['linear', 'quadratic', 'sinc'].map((method) => [definition('interpolate', ['C1'], { method, factor: 3 }),
+      fn.interpolateChunk({ ...trace, samples: values }, { method, factor: 3 }).values]),
+  ];
+  for (const block of [1, 5, 32]) {
+    const runner = createRunner({ readSource: () => trace, block });
+    for (const [def, expected] of cases) {
+      const result = await runner.submit(fcJob(def));
+      exact(flatten(result), expected);
+      result.blocks.forEach((chunk, i) => {
+        assert.equal(chunk.index, i);
+        assert.ok(chunk.values.length <= block);
+      });
+    }
+  }
+});
+
+test('binary jobs align different sample grids and keep second-source reads bounded', async () => {
+  const left = source(range(13, (i) => i * 2), { dt: 0.37, t0: -0.4 });
+  const right = source(range(801, (i) => i / 13), { dt: 0.005, t0: -0.011 });
+  const pair = fn.alignChunks({ ...left, samples: left.read(0, left.count) },
+    { ...right, samples: right.read(0, right.count) });
+  const expected = fn.pointwise('difference', pair.left, pair.right);
+  for (const block of [1, 4, 17]) {
+    const runner = createRunner({ block, readSource: (name) => name === 'C1' ? left : {
+      ...right, read(first, count) {
+        assert.ok(count <= block + 1, 'bounded interpolation halo');
+        return right.read(first, count);
+      },
+    } });
+    const result = await runner.submit(fcJob(definition('difference', ['C1', 'C2'])));
+    assert.equal(result.t0, pair.t0);
+    exact(flatten(result), expected);
+  }
+});
+
+test('sequence Fc jobs reset state and can feed envelope and complex Fc results back to the runner', async () => {
+  const a = source([1, 3, 5, 7, 9, 10, 6, 4, 2], {
+    segments: [{ count: 5, t0: 0 }, { count: 4, t0: 1 }],
+  });
+  const b = source(range(9, (i) => (i + 1) / 2), { segments: a.segments });
+  const cached = new Map();
+  const runner = createRunner({ block: 2, readSource: (name) =>
+    cached.has(name) ? sourceFromResult(cached.get(name)) : { A: a, B: b }[name] });
+  const der = await runner.submit(fcJob(definition('derivative', ['A'])));
+  assert.deepEqual(der.segments, [{ first: 0, count: 4, t0: 0 }, { first: 4, count: 3, t0: 1 }]);
+  exact(flatten(der), [2, 2, 2, 2, -4, -2, -2]);
+  assert.deepEqual(der.blocks.map(({ segment, first }) => [segment, first]), [[0, 0], [0, 2], [1, 4], [1, 6]]);
+
+  const env = await runner.submit(fcJob(definition('envelope', ['A'], { sweeps: 2 })));
+  cached.set('Fc1', env);
+  const zoom = await runner.submit(fcJob(definition('zoom', ['Fc1'], {}, 'Fc2')));
+  exact(flatten(zoom, 'low'), [3, 5, 4, 2]);
+  exact(flatten(zoom, 'high'), [10, 6, 7, 9]);
+
+  const phase = await runner.submit(fcJob(definition('phaseShift', ['A', 'B'],
+    { degrees: 37, pairing: 'byIndex' }, 'Fc3')));
+  cached.set('Fc3', phase);
+  const mag = await runner.submit(fcJob(definition('spack', ['Fc3'], {}, 'Fc4')));
+  exact(flatten(mag), fn.complexMagnitude(flatten(phase, 'real'), flatten(phase, 'imaginary')));
+});
+
+test('FFT, correlation and sequence reducers agree with prototype results', async () => {
+  const values = Float64Array.from([1, 0, -1, 0, 4, 2, 1, 0]);
+  const trace = source(values, { segments: [{ count: 4, t0: 0 }, { count: 4, t0: 1 }] });
+  for (const block of [1, 3, 19]) {
+    const runner = createRunner({ block, readSource: () => trace });
+    const fft = await runner.submit(fcJob(definition('fft', ['C1'], { segment: 1, length: 7 })));
+    const expected = spectrum(values.subarray(4), 1, { length: 7 });
+    assert.equal(fft.dt, expected.dt);
+    exact(flatten(fft), expected.values);
+    const settings = { output: 'powerDensity', sweeps: 2 };
+    const avg = await runner.submit(fcJob(definition('fftAverage', ['C1'], settings)));
+    const first = fn.averageSweep(spectrum(values.subarray(0, 4), 1, settings).values, settings);
+    exact(flatten(avg), fn.averageSweep(spectrum(values.subarray(4), 1, settings).values, settings, first).values);
+    const hist = { min: -1, max: 4, bins: 5 };
+    exact(flatten(await runner.submit(fcJob(definition('histogram', ['C1'], hist)))),
+      fn.histogramChunk(values, hist).values);
+    const trend = await runner.submit(fcJob(definition('trend', ['C1'], { measurement: 'max' })));
+    exact(flatten(trend), [1, 4]);
+    const track = await runner.submit(fcJob(definition('track', ['C1'],
+      { eventTimes: [0, 2], count: 3, measurement: 'max' })));
+    exact(flatten(track), [1, 2.5, 4]);
+    const corr = await runner.submit(fcJob(definition('correlate', ['C1', 'C1'], { length: 2 })));
+    exact(flatten(corr), [1, 0, -1, 20, 10, 4]);
+  }
+});
+
+test('Fc chains can resolve an uncached job at concurrency one and reject cycles before lookups', async () => {
+  const base = source([1, 2, -3, 4, -5]);
+  const first = definition('square', ['C1'], {}, 'Fc1');
+  const second = definition('derivative', ['Fc1'], {}, 'Fc2');
+  const cache = new Map();
+  let reads = 0;
+  const runner = createRunner({ block: 2, concurrency: 1, async readSource(name, context) {
+    reads++;
+    if (name === 'C1') return base;
+    if (!cache.has(name)) {
+      assert.deepEqual(context.dependencyOrder.map(({ name }) => name), ['Fc1', 'Fc2']);
+      const result = await runner.submit(fcJob(context.definition, { definitions: [first, second] }, context.job.generation));
+      cache.set(name, sourceFromResult(result));
+    }
+    return cache.get(name);
+  } });
+  exact(flatten(await runner.submit(fcJob(second, { definitions: [second, first] }))), [3, 5, 7, 9]);
+  exact(flatten(await runner.submit(fcJob(second, { definitions: [second, first] }))), [3, 5, 7, 9]);
+  assert.equal(reads, 3);
+  const cycle = definition('square', ['Fc2'], {}, 'Fc1');
+  await failure(runner.submit(fcJob(second, { definitions: [cycle, second] })), 'key', 'fc.cycle');
+  assert.equal(reads, 3);
+});
+
+test('block scheduling is fair and caps in-flight reads', async () => {
+  const entered = deferred();
+  const unlock = deferred();
+  let inFlight = 0;
+  let peak = 0;
+  const progress = [];
+  const runner = createRunner({ block: 2, concurrency: 1,
+    onProgress: (p) => progress.push([p.id, p.done]), readSource(name) {
+      return { ...source(range(name === 'long' ? 18 : 2, (i) => i)), async read(first, count) {
+        peak = Math.max(peak, ++inFlight);
+        if (name === 'long' && first === 0) {
+          entered.resolve();
+          await unlock.promise;
+        }
+        inFlight--;
+        return new Float64Array(count);
+      } };
+    } });
+  const long = runner.submit(measureJob('long', 'long', { edges: false }));
+  await entered.promise;
+  const short = runner.submit(measureJob('short', 'short', { edges: false }));
+  unlock.resolve();
+  await short;
+  assert.deepEqual(progress.slice(0, 2), [['long', 2], ['short', 2]]);
+  await long;
+  assert.equal(peak, 1);
+});
+
+test('cancellation keeps the in-flight reservation and drops a late previous generation', async () => {
+  const entered = deferred();
+  const unlock = deferred();
+  const progress = [];
+  const budget = createBudget(500000);
+  const runner = createRunner({ budget, block: 4, onProgress: (p) => progress.push(p.id),
+    readSource(name) {
+      if (name !== 'blocked') return source([5]);
+      return { ...source([1, 2, 3]), async read(first, count) {
+        entered.resolve();
+        await unlock.promise;
+        return new Float64Array(count);
+      } };
+    } });
+  const old = failure(runner.submit(measureJob('same', 'blocked', { edges: false }, 3), {
+    onProgress: () => { throw new Error('stale progress'); },
+  }), 'name', 'AbortError');
+  await entered.promise;
+  const available = budget.available;
+  const fresh = runner.submit(measureJob('same', 'new', { edges: false }, 4));
+  await old;
+  assert.equal(budget.available < 500000, true);
+  await fresh;
+  assert.equal(budget.available, available);
+  unlock.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(budget.available, 500000);
+  assert.deepEqual(progress, ['same']);
+  await failure(runner.submit(measureJob('old', 'new', {}, 3)), 'name', 'AbortError');
+  runner.cancelGeneration(4);
+  await failure(runner.submit(measureJob('retired', 'new', {}, 4)), 'name', 'AbortError');
+});
+
+test('cancel between blocks stops a replay and forbids progress from the remaining blocks', async () => {
+  let reads = 0;
+  const runner = createRunner({ block: 2, readSource: () => ({ ...source([1, 2, 3, 4, 5]),
+    read(first, count) {
+      reads++;
+      return new Float64Array(count);
+    },
+  }) });
+  const promise = runner.submit(measureJob('P1', 'C1'), { onProgress(progress) {
+    if (progress.phase === 'edges') assert.ok(runner.cancel(progress.id));
+  } });
+  await failure(promise, 'name', 'AbortError');
+  assert.equal(reads, 4);
+});
+
+test('reservations refuse immediately before reads and FFT accounts for its input', async () => {
+  const count = 8192;
+  const budget = createBudget(spectrumBytes(count) + 8 * count - 1);
+  let reads = 0;
+  const runner = createRunner({ budget, block: 32, readSource: () => ({
+    count, dt: 1, hUnit: 's', vUnit: 'V', read() { reads++; throw new Error('unexpected read'); },
+  }) });
+  const token = runner.reserve(budget.available - 10);
+  await failure(runner.submit(measureJob('P1', 'C1', { edges: false })), 'key', BUDGET_KEY);
+  assert.ok(runner.release(token));
+  assert.equal(runner.release(token), false);
+  await failure(runner.submit(fcJob(definition('fft', ['C1']))), 'key', BUDGET_KEY);
+  assert.equal(reads, 0);
+  assert.equal(budget.available, spectrumBytes(count) + 8 * count - 1);
+});
+
+test('FFT cancellation while collecting the input publishes no spectral blocks', async () => {
+  let reads = 0;
+  const budget = createBudget(2 ** 20);
+  const runner = createRunner({ block: 25, budget, readSource: () => ({
+    count: 200, dt: 1, hUnit: 's', vUnit: 'V', read(first, count) {
+      reads++;
+      return new Float64Array(count);
+    },
+  }) });
+  const job = fcJob(definition('fft', ['C1']));
+  const cancelled = runner.submit(job, {
+    onProgress(update) {
+      assert.equal(update.phase, 'input');
+      assert.equal(update.total, 200);
+      if (update.done === 50) runner.cancel(update.id);
+    },
+    onBlock() { throw new Error('unexpected spectrum block'); },
+  });
+  await failure(cancelled, 'name', 'AbortError');
+  assert.equal(reads, 2);
+  // Cancellation can settle before the suspended iterator has returned its reservation.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(budget.available, 2 ** 20);
+});
+
+test('an edge-heavy measurement stops at its specified event allowance', async () => {
+  const budget = createBudget(4 * 2 ** 20);
+  const samples = range(256, (i) => i % 2);
+  const runner = createRunner({ budget, block: 16, readSource: () => source(samples) });
+  await failure(runner.submit(measureJob('P1', 'C1', { edgeBytes: 1024 })), 'key', BUDGET_KEY);
+  assert.equal(budget.available, 4 * 2 ** 20);
+});
+
+test('Fc sink receives transferable blocks with backpressure under a bounded budget', async () => {
+  const count = 12000;
+  const result = [];
+  let reads = 0;
+  const runner = createRunner({ block: 256, budget: 40000, readSource: () => ({
+    count, dt: 1, hUnit: 's', vUnit: 'V',
+    read(first, length) {
+      reads++;
+      return Float64Array.from({ length }, (_, i) => first + i);
+    },
+  }) });
+  const job = fcJob(definition('invert', ['C1']));
+  await failure(runner.submit(job), 'key', BUDGET_KEY);
+  assert.equal(reads, 0);
+  let next = 0;
+  const info = await runner.submit(job, { async onBlock(chunk) {
+    assert.equal(chunk.first, next);
+    assert.equal(chunk.generation, 1);
+    const seen = reads;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reads, seen);
+    // As a Worker would post it (the buffer transferred); the JavaScriptCore shell has no
+    // structuredClone, so there the block is copied.
+    const values = typeof structuredClone === 'function'
+      ? structuredClone(chunk.values, { transfer: [chunk.values.buffer] }) : chunk.values.slice();
+    next += values.length;
+    result.push(...values);
+  } });
+  assert.equal(info.count, count);
+  assert.equal(info.blocks, undefined);
+  exact(result, range(count, (i) => -i));
+});
+
+// The full 10^8-sample run takes several seconds, so tests/all.js runs it only when asked:
+// OAHU_BENCH=1 node tests/all.js (elsewhere, and in JavaScriptCore, it streams 10^6 samples).
+const BENCH = typeof process !== 'undefined' && process.env?.OAHU_BENCH === '1';
+
+test('100 million synthetic TRC samples stream through both measurement passes (10^6 unless OAHU_BENCH=1)', async () => {
+  const count = BENCH ? 100_000_000 : 1_000_000;
+  const prefix = buildTrc({ raw: [7], word: false, gain: 0.125, offset: 0.5, dt: 1, blockHeader: false });
+  const desc = new DataView(prefix.buffer);
+  desc.setInt32(60, count, true);
+  desc.setInt32(116, count, true);
+  desc.setInt32(128, count - 1, true);
+  const header = parseTrcHeader(prefix, prefix.length - 1 + count);
+  let maxRead = 0;
+  let bytesRead = 0;
+  const trace = { header, entry: { offset: 0 }, source: { read(offset, length) {
+    assert.ok(offset >= header.dataStart && offset + length <= header.dataStart + count);
+    maxRead = Math.max(maxRead, length);
+    bytesRead += length;
+    return new Uint8Array(length).fill(7);
+  } } };
+  const budget = createBudget(16 * 2 ** 20);
+  let peakReserved = 0;
+  let peakBuffers = 0;
+  let peakRss = 0;
+  const before = typeof process !== 'undefined' ? process.memoryUsage() : null;
+  const start = performance.now();
+  const runner = createRunner({ budget, readSource: () => trace, onProgress() {
+    peakReserved = Math.max(peakReserved, 16 * 2 ** 20 - budget.available);
+    if (before) {
+      const usage = process.memoryUsage();
+      peakBuffers = Math.max(peakBuffers, usage.arrayBuffers);
+      peakRss = Math.max(peakRss, usage.rss);
+    }
+  } });
+  const result = await runner.submit(measureJob('P1', 'C1'));
+  const [part] = result.segments;
+  assert.equal(part.measurements.values.numPoints, count);
+  assert.equal(part.measurements.values.mean, 0.375);
+  assert.equal(part.levels.status, 'flat');
+  assert.equal(part.edges.crossings.standard.length, 0);
+  assert.equal(bytesRead, 2 * count);
+  assert.equal(maxRead, 262144);
+  assert.equal(budget.available, 16 * 2 ** 20);
+  const mib = (value) => (value / 2 ** 20).toFixed(2);
+  if (before) {
+    console.log(`     benchmark: ${((performance.now() - start) / 1000).toFixed(2)} s, ` +
+      `${mib(peakReserved)} MiB reserved, ${mib(before.arrayBuffers)} → ${mib(peakBuffers)} MiB sampled ArrayBuffers, ` +
+      `${mib(before.rss)} → ${mib(peakRss)} MiB sampled RSS`);
+  }
+});

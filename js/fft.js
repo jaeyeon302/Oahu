@@ -183,8 +183,10 @@ function lengthOf(count, length, mode) {
   throw new RangeError('unknown FFT length mode');
 }
 
-/** FFT length, consumed input and upper bound for large arrays, exclusive of the input. */
-export function spectrumPlan(count, { length, lengthMode = 'exact' } = {}) {
+/** FFT length, consumed input and upper bound for large arrays, exclusive of the input.
+ * With no length policy the plan takes at most one million samples from the start of the segment.
+ */
+export function spectrumPlan(count, { length, lengthMode = length === undefined ? 'scope' : 'exact' } = {}) {
   if (!Number.isSafeInteger(count) || count < 1) throw new RangeError('FFT length out of range');
   const n = lengthOf(count, length, lengthMode);
   checkLength(n);
@@ -230,7 +232,7 @@ function product(a, b, c, d = 1) {
  * Suppression sets bin 0 to zero. Unrepresentable outputs are gaps.
  */
 export function spectrum(samples, dt, {
-  length, lengthMode = 'exact', window = 'rectangular', output = 'magnitude',
+  length, lengthMode, window = 'rectangular', output = 'magnitude',
   suppressDC = false, unit = 'V', impedance = 50,
 } = {}) {
   if (!Number.isFinite(dt) || !(dt > 0)) throw new RangeError('FFT interval must be positive and finite');

@@ -1,5 +1,5 @@
 import { assert, test } from './harness.js';
-import { fft, spectrum, spectrumBytes, windowWeights } from '../js/fft.js';
+import { fft, spectrum, spectrumBytes, spectrumPlan, windowWeights } from '../js/fft.js';
 import { complexMagnitude } from '../js/functions.js';
 
 function samplesEqual(actual, expected) {
@@ -123,12 +123,31 @@ test('Fc FFT has complex, phase, power and PSD outputs with declared units', () 
   const power = spectrum(sine, 0.5, { output: 'powerSpectrum' });
   samplesEqual(power.values, [0, 0.01, 0]);
   assert.equal(power.unit, 'W');
+  const defaultDensity = spectrum(sine, 0.5, { output: 'powerDensity' });
+  samplesEqual(defaultDensity.values, [0, 0.02, 0]);
+  assert.equal(defaultDensity.unit, 'W/Hz');
   const density = spectrum(sine, 0.5, { output: 'powerDensity', impedance: 100 });
   samplesEqual(density.values, [0, 0.01, 0]);
   assert.equal(density.unit, 'W/Hz');
   assert.equal(spectrum(sine, 0.5, { output: 'powerDensity', unit: 'A' }).unit, 'A^2/Hz');
   const ampPower = spectrum(sine, 0.5, { output: 'powerSpectrum', unit: 'A' });
   samplesEqual(ampPower.values, [0, 0.5, 0]);
+});
+
+test('Fc spectrum defaults to one million points, with an explicit full-record policy', () => {
+  assert.deepEqual(spectrumPlan(1_048_576), { length: 1_000_000, used: 1_000_000, bytes: 95_108_872 });
+  assert.deepEqual(spectrumPlan(1_048_576, { lengthMode: 'exact' }),
+    { length: 1_048_576, used: 1_048_576, bytes: 29_360_136 });
+  const signal = new Float64Array(1_048_576);
+  signal[1_000_000] = 1_048_576;
+  const capped = spectrum(signal, 1);
+  const full = spectrum(signal, 1, { lengthMode: 'exact' });
+  assert.equal(capped.length, 1_000_000);
+  assert.equal(capped.used, 1_000_000);
+  assert.equal(capped.values[0], 0);
+  assert.equal(full.length, 1_048_576);
+  assert.equal(full.used, 1_048_576);
+  assert.equal(full.values[0], 1);
 });
 
 test('Fc FFT complex components match a direct DFT and SPACK equals Magnitude', () => {

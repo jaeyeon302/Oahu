@@ -1,0 +1,830 @@
+// DOM-free compute jobs. The caller supplies source access and owns completed results.
+import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks } from './range-decode.js';
+import { createMeasurementAccumulator } from './measure.js';
+import { createEdgeAccumulator, createLevelAccumulator } from './measure-edges.js';
+import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from './fc-model.js';
+import * as fn from './functions.js';
+import { spectrum, spectrumBytes } from './fft.js';
+import { createEresStream } from './eres.js';
+
+const MiB = 2 ** 20;
+const DEFAULT_BUDGET = 512 * MiB;
+export const BUDGET_KEY = 'compute.memory-budget';
+const keysFor = (format) => format === 'complex' ? ['real', 'imaginary']
+  : format === 'envelope' ? ['low', 'high'] : ['values'];
+const index = (n) => Number.isSafeInteger(n) && n >= 0;
+const step = (n) => Number.isFinite(n) && n > 0;
+const timeAt = (part, dt, i) => part.t0 + i * dt;
+const fail = (key, vars = {}) => Object.assign(new Error(key), { key, vars });
+const budgetError = (bytes, available) => fail(BUDGET_KEY, { bytes, available });
+
+function boundary(part, dt, time, after = false) {
+  let lo = 0;
+  let hi = part.count;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    const at = timeAt(part, dt, mid);
+    if (at < time || (after && at === time)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function trim(part, dt, first, count) {
+  return { ...part, first: part.first + first, t0: timeAt(part, dt, first), count };
+}
+
+function trcSource({ source, entry, header: h }) {
+  const segments = [];
+  for (let s = 0; s < h.segmentCount; s++) {
+    const part = { first: s * h.pointsPerSegment, base: s * h.pointsPerSegment, count: h.pointsPerSegment,
+      t0: h.segmentCount > 1 ? (h.segments[s]?.triggerOffset ?? h.t0) : h.t0,
+      triggerTime: h.segments[s]?.triggerTime };
+    const valid = blockPlan(h, { segment: s, block: Math.max(1, part.count) })[Symbol.iterator]().next().value;
+    segments.push({ ...part, first: valid?.first ?? part.first, count: valid?.count ?? 0 });
+  }
+  return {
+    ...h, segments,
+    async read(first, count, { signal }) {
+      let result;
+      await readBlocks(source, entry, h, blockPlan(h, { first, count, block: count }),
+        (block) => { result = block; }, { signal });
+      return result;
+    },
+  };
+}
+
+function sourceView(raw, range = {}) {
+  const input = raw?.source && raw.entry && raw.header ? trcSource(raw) : raw;
+  if (!input || typeof input.read !== 'function' || !index(input.count) || !step(input.dt)) {
+    throw fail('compute.source');
+  }
+  const { dt, count, hUnit = 's', vUnit = '', format = 'real' } = input;
+  const { first = 0, count: length, segment } = range;
+  if (!index(first) || (length !== undefined && (!index(length) || !index(first + length)))) {
+    throw fail('compute.range');
+  }
+  let next = 0;
+  let parts = input.segments?.length ? input.segments.map((part, i) => {
+    const start = part.first ?? next;
+    const n = part.count ?? count / input.segments.length;
+    next = start + n;
+    return { first: start, base: part.base ?? start, count: n, index: i,
+      t0: part.t0 ?? part.triggerOffset ?? input.t0, triggerTime: part.triggerTime };
+  }) : [{ first: 0, count, t0: input.t0 ?? 0, base: 0, index: 0 }];
+  if (segment != null) {
+    if (!index(segment) || !parts[segment]) throw fail('compute.range');
+    parts = [parts[segment]];
+  }
+  const start = (segment == null ? 0 : parts[0].base) + first;
+  const end = length === undefined ? count : start + length;
+  if (!index(start) || !index(end)) throw fail('compute.range');
+  parts = parts.map((part) => {
+    if (!index(part.first) || !index(part.count) || part.first + part.count > count ||
+        (part.count && !Number.isFinite(part.t0))) throw fail('compute.source-grid');
+    const lo = Math.min(part.count, Math.max(0, start - part.first));
+    const hi = Math.min(part.count, end - part.first);
+    const selected = trim(part, dt, lo, Math.max(0, hi - lo));
+    selected.t0 = timeAt(part, dt, selected.first - part.base);
+    return selected;
+  });
+  // Keep empty segments for explicit selection and pairing. The model packs nonempty output.
+  let total = 0;
+  const segments = parts.map(({ t0, count, triggerTime }) => {
+    const first = total;
+    total += count;
+    return { t0, count, first, triggerTime };
+  });
+  return { input, parts, dt, hUnit, vUnit, format,
+    meta: { count: total, dt, hUnit, vUnit, format, segments } };
+}
+
+async function pull(view, part, first, count, context) {
+  checkAborted(context.signal);
+  const raw = await view.input.read(part.first + first, count, context);
+  checkAborted(context.signal);
+  const data = floatArray(raw) ? { values: raw } : raw;
+  for (const key of keysFor(view.format)) {
+    if (!floatArray(data?.[key]) || data[key].length !== count) {
+      throw fail('compute.short-read', { first: part.first + first, count });
+    }
+  }
+  return data;
+}
+
+function floatArray(values) {
+  return values instanceof Float64Array || values instanceof Float32Array;
+}
+
+function graph(definition, definitions) {
+  const recipes = new Map();
+  const supplied = definitions instanceof Map ? definitions.values()
+    : Array.isArray(definitions) ? definitions : Object.values(definitions ?? {});
+  for (const recipe of supplied) recipes.set(recipe.name, recipe);
+  recipes.set(definition.name, definition);
+  // Check the requested branch, including a cycle with no leaf source.
+  const required = new Map();
+  const pending = [definition];
+  while (pending.length) {
+    const recipe = pending.pop();
+    if (required.has(recipe.name)) continue;
+    required.set(recipe.name, recipe);
+    for (const name of recipe.sources ?? []) {
+      if (recipes.has(name)) pending.push(recipes.get(name));
+    }
+  }
+  const ordered = dependencyOrder(required);
+  if (ordered.length !== required.size) throw fail('fc.cycle', { name: definition.name });
+  return { recipes, ordered };
+}
+
+async function prepare(job, context, readSource) {
+  const { spec } = job;
+  const open = async (name, range, dependencies) => {
+    checkAborted(context.signal);
+    const raw = await readSource(name, { ...context, range,
+      definition: dependencies?.recipes.get(name), dependencyOrder: dependencies?.ordered });
+    checkAborted(context.signal);
+    return sourceView(raw, range);
+  };
+  if (job.kind === 'measure') {
+    const view = await open(spec.source, spec.range);
+    if (view.format !== 'real') throw fail('compute.source-format');
+    return { views: [view] };
+  }
+
+  const definition = spec.definition;
+  if (!Array.isArray(definition?.sources) || !Object.hasOwn(FC_OPERATORS, definition.op)) {
+    throw fail('fc.definition');
+  }
+  const operator = FC_OPERATORS[definition.op];
+  if (definition.sources.length !== operator.arity) {
+    throw fail('fc.arity', { name: definition.name, expected: operator.arity });
+  }
+  const dependencies = graph(definition, spec.definitions);
+  const views = [];
+  for (const [i, name] of definition.sources.entries()) {
+    views.push(await open(name, spec.ranges?.[i], dependencies));
+  }
+  // Distinct gates on the same trace still need their own metadata.
+  const aliases = definition.sources.map((name, i) =>
+    i && name === definition.sources[0] && (spec.ranges?.[0] || spec.ranges?.[1])
+      ? (name === 'Source2' ? 'Source1' : 'Source2') : name);
+  const recipe = { ...definition, sources: aliases };
+  const distinctGates = aliases.some((name, i) => name !== definition.sources[i]);
+  const traces = new Map(aliases.map((name, i) => {
+    const { meta, parts } = views[i];
+    const segments = distinctGates ? meta.segments.map((part, j) =>
+      ({ ...part, triggerTime: parts[j].index })) : meta.segments;
+    return [name, { ...meta, segments }];
+  }));
+  const { ok, errors } = validateFcDefinition(recipe, { traces });
+  if (!ok) throw fail(errors[0].key, errors[0].vars);
+  const settings = Object.fromEntries(Object.entries(operator.params)
+    .map(([key, { default: value }]) => [key, definition.params?.[key] ?? value]));
+  const format = operator.format === 'source' ? views[0].format : operator.format;
+  return { views, definition, operator, settings, format, meta: resultMeta(recipe, { traces }) };
+}
+
+// The prototype returns event objects for each crossing and complete cycle. Bound their
+// growth separately from the sample blocks. Charge prospective crossings before replaying
+// a block, even if hysteresis/clipping would later discard them.
+const EDGE_CROSSING_BYTES = 2048;
+const EDGE_RUN_BYTES = 128;
+function edgeAllowance(spec, view) {
+  if (spec.edges === false) return 0;
+  return spec.edgeBytes ?? Math.min(8 * MiB, view.meta.count * 8 * EDGE_CROSSING_BYTES);
+}
+
+function edgeAccounting(levels, options, allowance) {
+  // Build the real thresholds then request an empty snapshot without replaying any samples.
+  const empty = { ...levels, points: 0, clipped: 0 };
+  const preview = createEdgeAccumulator(empty, options);
+  empty.finite = 0;
+  const limits = preview.result().thresholds;
+  const thresholds = [...Object.values(limits), limits.p50].filter(Number.isFinite);
+  const weights = new Map();
+  for (const threshold of thresholds) weights.set(threshold, (weights.get(threshold) ?? 0) + EDGE_CROSSING_BYTES);
+  const detectors = [...weights];
+  const sides = new Int8Array(detectors.length);
+  let previousFinite = false;
+  return (samples) => {
+    for (const sample of samples) {
+      if (!Number.isFinite(sample)) {
+        sides.fill(0);
+        previousFinite = false;
+        continue;
+      }
+      if (!previousFinite) allowance.used += EDGE_RUN_BYTES;
+      previousFinite = true;
+      for (let i = 0; i < detectors.length; i++) {
+        const [threshold, bytes] = detectors[i];
+        if (sample === threshold) continue;
+        const side = sample > threshold ? 1 : -1;
+        if (sides[i] && sides[i] !== side) allowance.used += bytes;
+        sides[i] = side;
+      }
+    }
+    if (allowance.used > allowance.bytes) throw budgetError(allowance.used, allowance.bytes);
+  };
+}
+
+async function* measure(spec, view, block, context) {
+  const results = [];
+  const useEdges = spec.edges !== false;
+  const allowance = { bytes: edgeAllowance(spec, view), used: 0 };
+  let done = 0;
+  const total = view.meta.count * (useEdges ? 2 : 1);
+  for (const part of view.parts) {
+    const axis = { t0: part.t0, dt: view.dt };
+    if (!part.count) continue;
+    const stats = createMeasurementAccumulator({ step: axis.dt, origin: axis.t0,
+      thd: spec.thd ? { ...spec.thd, sampleCount: part.count } : null });
+    const levels = useEdges ? createLevelAccumulator(spec.levels) : null;
+    for (let first = 0; first < part.count; first += block) {
+      const count = Math.min(block, part.count - first);
+      const data = await pull(view, part, first, count, context);
+      const { values, codes, clipped } = data;
+      const rails = spec.levels?.clipRange;
+      const flagged = clipped === true || clipped?.some?.(Boolean) || (rails &&
+        (codes ?? values).some((value) => value <= rails.min || value >= rails.max));
+      stats.push(values, { clipped: Boolean(flagged) });
+      levels?.push(values, { codes, clipped });
+      done += count;
+      yield { phase: 'levels', done, total };
+    }
+    const levelResult = levels?.result() ?? null;
+    let edges = null;
+    if (levelResult) {
+      const options = { ...spec.edges, ...axis };
+      const accumulator = createEdgeAccumulator(levelResult, options);
+      const account = edgeAccounting(levelResult, options, allowance);
+      for (let first = 0; first < part.count; first += block) {
+        const count = Math.min(block, part.count - first);
+        const data = await pull(view, part, first, count, context);
+        account(data.values);
+        accumulator.push(data.values, data);
+        done += count;
+        yield { phase: 'edges', done, total };
+      }
+      edges = accumulator.result();
+    }
+    results.push({ segment: part.index, first: part.first, measurements: stats.result(),
+      levels: levelResult, edges });
+  }
+  return { segments: results };
+}
+
+function overlap(view, part, others) {
+  if (!part.count || others.some(([, p]) => !p.count)) return trim(part, view.dt, 0, 0);
+  let lo = part.t0;
+  let hi = timeAt(part, view.dt, part.count - 1);
+  for (const [other, p] of others) {
+    lo = Math.max(lo, p.t0);
+    hi = Math.min(hi, timeAt(p, other.dt, p.count - 1));
+  }
+  const start = boundary(part, view.dt, lo);
+  return { ...trim(part, view.dt, start, Math.max(0, boundary(part, view.dt, hi, true) - start)),
+    grid: part, from: start };
+}
+
+function pairs(views, settings) {
+  const [left, right] = views;
+  if (settings.source1Segment != null || settings.source2Segment != null) {
+    return [[left.parts[settings.source1Segment ?? 0], right.parts[settings.source2Segment ?? 0]]];
+  }
+  return left.parts.map((part, i) => [part, right.parts[i]]);
+}
+
+// Read at most one right-hand tile plus its interpolation neighbour at a time, even when
+// the second trace is sampled much faster than the first.
+async function* align(view, part, first, samples, other, target, block, context) {
+  first += part.from ?? 0;
+  part = part.grid ?? part;
+  const right = new Float64Array(samples.length);
+  let at = 0;
+  while (at < right.length) {
+    const t = timeAt(part, view.dt, first + at);
+    const start = boundary(target, other.dt, t, true) - 1;
+    const n = Math.min(block, samples.length) + 1;
+    const length = Math.min(n, target.count - start);
+    const data = await pull(other, target, start, length, context);
+    const end = Math.min(first + samples.length,
+      boundary(part, view.dt, timeAt(target, other.dt, start + length - 1), true));
+    const next = end - first;
+    const aligned = fn.alignChunks(
+      { samples: samples.subarray(at, next), t0: part.t0, first: first + at, dt: view.dt, hUnit: view.hUnit },
+      { samples: data.values, t0: target.t0, first: start, dt: other.dt, hUnit: other.hUnit },
+    );
+    if (aligned.count !== next - at || !aligned.count) throw fail('compute.alignment');
+    right.set(aligned.right, at);
+    at = next;
+    yield;
+  }
+  return right;
+}
+
+function streamOperator(op, settings, dt) {
+  if (op === 'eres') return createEresStream(settings.bits).push;
+  if (op === 'fir' || op === 'iir') {
+    const sections = settings.sections?.length ? settings.sections : [settings];
+    const states = new Array(sections.length).fill(null);
+    return (samples) => {
+      for (const [i, section] of sections.entries()) {
+        const next = fn.filterChunk(samples, section, states[i]);
+        states[i] = next.state;
+        samples = next.values;
+      }
+      return samples;
+    };
+  }
+  if (op !== 'derivative' && op !== 'integral') return null;
+  let state = null;
+  return (samples) => {
+    const next = op === 'derivative' ? fn.derivativeChunk(samples, dt, state)
+      : fn.integralChunk(samples, dt, settings, state);
+    state = next.state;
+    return next.values;
+  };
+}
+
+async function interpolate(view, part, method, factor, first, count, context) {
+  const halo = method === 'linear' ? 1 : method === 'quadratic' ? 2 : 8;
+  const start = Math.max(0, Math.floor(first / factor) - halo);
+  const end = Math.min(part.count, Math.floor((first + count - 1) / factor) + halo + 1);
+  const { values } = await pull(view, part, start, end - start, context);
+  // Retain absolute indices for the prototype's fractional arithmetic at every block size.
+  const samples = new Proxy({ length: part.count }, {
+    get(target, key) { return key === 'length' ? target.length : values[Number(key) - start]; },
+  });
+  return fn.interpolateChunk({ samples, t0: part.t0, dt: view.dt, hUnit: view.hUnit },
+    { method, factor, first, end: first + count }).values;
+}
+
+async function* segmentFc(prepared, block, context) {
+  const { definition: { op }, settings: p, views } = prepared;
+  const [view, other] = views;
+  const selected = op === 'segment' ? [view.parts[p.index]] : view.parts;
+  const groups = other ? pairs(views, p) : selected.map((part) => [part]);
+  for (const [input, target] of groups) {
+    const part = target ? overlap(view, input, [[other, target]]) : input;
+    const start = op === 'integral' && p.start != null ? boundary(part, view.dt, p.start) : 0;
+    if (start === part.count) continue;
+    const stream = streamOperator(op, p, view.dt);
+    if (op === 'interpolate' || op === 'sinx') {
+      const factor = op === 'sinx' ? 10 : p.factor;
+      const method = op === 'sinx' ? 'sinx' : p.method;
+      const total = (part.count - 1) * factor + 1;
+      for (let first = 0; first < total; first += block) {
+        const values = await interpolate(view, part, method, factor, first, Math.min(block, total - first), context);
+        yield { data: { values } };
+      }
+      continue;
+    }
+    for (let first = start; first < part.count; first += block) {
+      const data = await pull(view, part, first, Math.min(block, part.count - first), context);
+      let output;
+      if (stream) output = { values: stream(data.values) };
+      else if (op === 'zoom' || op === 'deskew' || op === 'segment') {
+        output = Object.fromEntries(keysFor(view.format).map((key) => [key, Float64Array.from(data[key])]));
+      } else if (op === 'spack') output = { values: fn.complexMagnitude(data.real, data.imaginary) };
+      else if (op === 'sparse') {
+        output = fn.sparseChunk({ samples: data.values, first, t0: part.t0,
+          dt: view.dt, hUnit: view.hUnit }, p.factor, p.phase);
+      } else {
+        const right = target ? yield* align(view, part, first, data.values, other, target, block, context) : null;
+        output = op === 'phaseShift' ? fn.phaseShift(data.values, right, p.degrees)
+          : { values: fn.pointwise(op, data.values, right, p) };
+      }
+      yield { data: output };
+    }
+  }
+}
+
+async function* sweepFc({ definition: { op }, views: [view], settings }, block, context) {
+  const slices = view.parts.slice(0, settings.mode === 'continuous' ? view.parts.length : settings.sweeps);
+  const part = overlap(view, slices[0], slices.slice(1).map((s) => [view, s]));
+  for (let first = 0; first < part.count; first += block) {
+    const count = Math.min(block, part.count - first);
+    const { values } = await pull(view, part, first, count, context);
+    let state = null;
+    const fold = op === 'average' ? fn.averageSweep : fn.extremaSweep;
+    for (let i = 0; i < slices.length; i++) {
+      const samples = i ? yield* align(view, part, first, values, view, slices[i], block, context) : values;
+      state = fold(samples, settings, state);
+      yield;
+    }
+    const data = op === 'floor' ? { values: state.low } : op === 'roof' ? { values: state.high }
+      : op === 'envelope' ? { low: state.low, high: state.high } : { values: state.values };
+    yield { data };
+  }
+}
+
+async function* emitTiles(data, block) {
+  const entries = Object.entries(data);
+  const count = entries[0][1].length;
+  for (let first = 0; first < count; first += block) {
+    yield { data: Object.fromEntries(entries.map(([key, values]) =>
+      [key, values.subarray(first, first + block)])) };
+  }
+}
+
+async function* reducers({ definition: { op }, views: [view], settings: p }, block, context) {
+  const histogram = op === 'histogram';
+  const stats = !histogram || p.mode === 'measurement';
+  const settings = { ...p, maxEvents: p.maxEvents ?? Infinity };
+  let bins = histogram ? fn.histogramChunk([], settings) : null;
+  const events = op === 'track' ? [] : null;
+  let trend = [];
+  for (const [i, part] of view.parts.entries()) {
+    let measured;
+    for (let first = 0; first < part.count; first += block) {
+      const { values } = await pull(view, part, first, Math.min(block, part.count - first), context);
+      if (stats) measured = fn.measureChunk(values, measured?.state);
+      else bins = fn.histogramChunk(values, settings, bins);
+      yield;
+    }
+    if (!stats) continue;
+    const value = measured?.values[p.measurement] ?? NaN;
+    if (histogram) bins = fn.histogramChunk([value], settings, bins);
+    else if (events) events.push({ time: p.eventTimes[i], value });
+    else {
+      trend.push(value);
+      if (trend.length === block || i === view.parts.length - 1) {
+        yield { data: { values: fn.trendChunk(trend).values } };
+        trend = [];
+      }
+    }
+    yield;
+  }
+  if (histogram) yield* emitTiles({ values: bins.values }, block);
+  if (events) yield* emitTiles({ values: fn.trackChunk(events, p).values }, block);
+}
+
+// An explicit length means an exact-length transform (fc-model.js normalizes recipes the same way);
+// without one, the default policy takes at most one million samples, as the scope does.
+const fftOptions = (p) => {
+  const length = p.length ?? undefined;
+  const lengthMode = length !== undefined && (p.lengthMode === undefined || p.lengthMode === 'scope') ? 'exact' : p.lengthMode;
+  return { ...p, length, lengthMode };
+};
+const fftParts = (op, view, p) => op === 'fft' ? [view.parts[p.segment]]
+  : view.parts.slice(0, p.sweeps ?? view.parts.length);
+
+async function* fftFc({ definition: { op }, views: [view], settings: p }, block, context) {
+  const parts = fftParts(op, view, p);
+  const options = { ...fftOptions(p), unit: view.vUnit };
+  const input = new Float64Array(parts[0].count);
+  let average = null;
+  let done = 0;
+  for (const part of parts) {
+    for (let first = 0; first < part.count; first += block) {
+      const { values } = await pull(view, part, first, Math.min(block, part.count - first), context);
+      input.set(values, first);
+      done += values.length;
+      yield { phase: 'input', done, total: input.length * parts.length };
+    }
+    const result = spectrum(input, view.dt, options);
+    if (op === 'fft') {
+      yield* emitTiles({ values: result.values }, block);
+      return;
+    }
+    average = fn.averageSweep(result.values, { sweeps: parts.length }, average);
+    yield;
+  }
+  yield* emitTiles({ values: average.values }, block);
+}
+
+async function* correlate({ views, settings: p }, block, context) {
+  const [view, other] = views;
+  for (const [input, target] of pairs(views, p)) {
+    const part = overlap(view, input, [[other, target]]);
+    const length = p.length ?? part.count;
+    const total = part.count - length + 1;
+    if (!length || p.start >= total) continue;
+    const left = new Float64Array(length);
+    const right = new Float64Array(part.count);
+    for (let first = 0; first < part.count; first += block) {
+      const { values } = await pull(view, part, first, Math.min(block, part.count - first), context);
+      if (first < length) left.set(values.subarray(0, length - first), first);
+      right.set(yield* align(view, part, first, values, other, target, block, context), first);
+    }
+    for (let start = p.start; start < total; start += block) {
+      yield { data: fn.correlateChunk(left, right, { length, start, end: Math.min(start + block, total) }) };
+    }
+  }
+}
+
+function runFc(prepared, block, context) {
+  const op = prepared.definition.op;
+  if (op === 'fft' || op === 'fftAverage') return fftFc(prepared, block, context);
+  if (op === 'correlate') return correlate(prepared, block, context);
+  if (['floor', 'roof', 'envelope', 'average'].includes(op)) return sweepFc(prepared, block, context);
+  if (['histogram', 'track', 'trend'].includes(op)) return reducers(prepared, block, context);
+  return segmentFc(prepared, block, context);
+}
+
+function reservation(job, prepared, block, stream) {
+  const { views: [view], settings: p } = prepared;
+  // Byte read, raw codes, physical values and clipping flags, plus kernel state and results.
+  const maxCount = Math.min(block, view.meta.count);
+  if (job.kind === 'measure') {
+    const resultBytes = job.spec.edges === false ? 1024 : 8192;
+    return 12 * maxCount + 65536 + resultBytes * view.parts.length + edgeAllowance(job.spec, view);
+  }
+
+  const { definition: { op }, meta, format } = prepared;
+  const width = keysFor(format).length * 8;
+  let bytes = (stream ? 0 : meta.count * width + (Math.ceil(meta.count / block) + meta.segments.length) * 512) + 4096;
+  bytes += (prepared.views.length > 1 || ['floor', 'roof', 'envelope', 'average', 'correlate'].includes(op) ? 96 : 48)
+    * (Math.min(block, Math.max(view.meta.count, meta.count)) + 17);
+  if (op === 'fft' || op === 'fftAverage') {
+    const count = fftParts(op, view, p)[0].count;
+    bytes += spectrumBytes(count, fftOptions(p)) + 8 * count;
+    if (op === 'fftAverage') bytes += 16 * meta.count;
+  }
+  if (op === 'correlate') {
+    let max = 0;
+    for (const [left, right] of pairs(prepared.views, p)) {
+      max = Math.max(max, overlap(view, left, [[prepared.views[1], right]]).count);
+    }
+    bytes += 16 * max;
+  }
+  if (op === 'histogram') bytes += 16 * p.bins;
+  if (op === 'track') bytes += 8 * p.count + 128 * p.eventTimes.length;
+  if (op === 'trend') bytes += 16 * Math.min(block, view.parts.length);
+  if (op === 'fir' || op === 'iir') {
+    for (const section of p.sections?.length ? p.sections : [p]) {
+      bytes += 32 * Math.max(section.b.length, section.a?.length ?? 0);
+    }
+  }
+  return bytes;
+}
+
+async function* fcJob(prepared, block, context) {
+  const { meta, format, definition } = prepared;
+  const fields = keysFor(format);
+  const parts = meta.segments.length ? meta.segments : [{ first: 0, count: meta.count }];
+  let segment = 0;
+  let first = 0;
+  let position = 0;
+  let output;
+  let done = 0;
+  let blockIndex = 0;
+  for await (const update of runFc(prepared, block, context)) {
+    if (!update?.data) {
+      yield update;
+      continue;
+    }
+    const n = update.data[fields[0]].length;
+    let published = false;
+    for (let at = 0; at < n;) {
+      const part = parts[segment];
+      if (!part || part.count === first) throw fail('compute.output-grid', { name: definition.name });
+      output ??= Object.fromEntries(fields.map((key) => [key, new Float64Array(Math.min(block, part.count - first))]));
+      const size = output[fields[0]].length;
+      const take = Math.min(n - at, size - position);
+      for (const key of fields) output[key].set(update.data[key].subarray(at, at + take), position);
+      position += take;
+      at += take;
+      if (position < size) continue;
+      done += size;
+      yield { phase: 'output', done, total: meta.count,
+        block: { index: blockIndex++, first: part.first + first, segment, ...output } };
+      published = true;
+      first += size;
+      position = 0;
+      output = null;
+      if (first === part.count) {
+        segment++;
+        first = 0;
+      }
+    }
+    // Stateful operators can consume a full input block before any output is ready.
+    if (!published) yield;
+  }
+  if (done !== meta.count) throw fail('compute.output-grid', { name: definition.name });
+  return { ...meta, format, name: definition.name };
+}
+
+/** Expose a retained Fc result as an indexed source for readSource. */
+export function sourceFromResult(result) {
+  const { blocks, format } = result;
+  if (!blocks) throw new TypeError('Expected retained Fc blocks');
+  return {
+    ...result,
+    read(first, count) {
+      if (!index(first) || !index(count) || first + count > result.count) throw fail('compute.range');
+      let lo = 0;
+      let hi = blocks.length;
+      while (lo < hi) {
+        const mid = lo + Math.floor((hi - lo) / 2);
+        if (blocks[mid].first <= first) lo = mid + 1;
+        else hi = mid;
+      }
+      const keys = keysFor(format);
+      const output = Object.fromEntries(keys.map((key) => [key, new Float64Array(count)]));
+      for (let i = Math.max(0, lo - 1), written = 0; written < count; i++) {
+        const from = blocks[i];
+        const start = first + written - from.first;
+        const n = Math.min(count - written, from[keys[0]].length - start);
+        for (const key of keys) output[key].set(from[key].subarray(start, start + n), written);
+        written += n;
+      }
+      return output;
+    },
+  };
+}
+
+/** A synchronous shared reservation pool. Tokens can only be released by their owner pool. */
+export function createBudget(limit = DEFAULT_BUDGET) {
+  if (!index(limit)) throw new RangeError('Invalid compute budget');
+  const reserved = new Map();
+  let used = 0;
+  return {
+    get available() { return limit - used; },
+    reserve(bytes) {
+      if (!index(bytes) || bytes > limit - used) throw budgetError(bytes, limit - used);
+      const token = {};
+      reserved.set(token, bytes);
+      used += bytes;
+      return token;
+    },
+    release(token) {
+      if (!reserved.has(token)) return false;
+      used -= reserved.get(token);
+      reserved.delete(token);
+      return true;
+    },
+  };
+}
+
+/**
+ * readSource(name, context) resolves source metadata and a random-access read(first,count,context)
+ * method. It can also return {source,entry,header} for TRC. Ranges use stored sample indices;
+ * a segment in the range makes first relative to that segment. Reads return float arrays or
+ * objects with values, optional codes/clipped, or the two channels of a complex/envelope source.
+ *
+ * Measure spec: {source, range?, thd?, levels?, edges?: options | false, edgeBytes?}.
+ * Fc spec: {definition, definitions?, ranges?}. definitions lists known dependency recipes.
+ * A cache miss can submit a dependency during readSource, before its consumer reserves memory.
+ *
+ * onProgress gets {id,generation,phase,done,total}. An optional submit(job,{onBlock}) sink
+ * receives Fc blocks with id/generation and backpressure. Otherwise Fc results retain blocks.
+ * Completed results belong to the caller, which can use pool tokens for its cache lifetime.
+ */
+export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOCK_SAMPLES,
+  concurrency = 2, onProgress } = {}) {
+  if (typeof readSource !== 'function' || !index(block) || !block || !index(concurrency) || !concurrency) {
+    throw new TypeError('Invalid compute runner options');
+  }
+  const pool = typeof budget === 'number' ? createBudget(budget) : budget;
+  const jobs = new Map();
+  const ready = [];
+  let active = 0;
+  let scheduled = false;
+  let latest = -1;
+  let retired = -1;
+
+  function schedule() {
+    if (scheduled || !ready.length || active >= concurrency) return;
+    scheduled = true;
+    // A macrotask gives the future Worker time to receive new jobs and cancellation messages.
+    setTimeout(() => {
+      scheduled = false;
+      while (ready.length && active < concurrency) {
+        const state = ready.shift();
+        if (!state.finished) void advance(state);
+      }
+    }, 0);
+  }
+
+  function finish(state, error, result) {
+    if (state.finished) return;
+    state.finished = true;
+    jobs.delete(state.job.id);
+    if (error) state.reject(error);
+    else state.resolve({ ...result, id: state.job.id, generation: state.job.generation });
+  }
+
+  async function dispose(state) {
+    if (!state.iterator) return;
+    const iterator = state.iterator;
+    state.iterator = null;
+    try {
+      await iterator.return();
+    } finally {
+      pool.release(state.token);
+    }
+  }
+
+  function abort(state) {
+    state.controller.abort();
+    try {
+      checkAborted(state.controller.signal);
+    } catch (error) {
+      finish(state, error);
+    }
+    if (!state.running) void dispose(state);
+  }
+
+  async function advance(state) {
+    active++;
+    state.running = true;
+    const { job: { id, generation }, signal, onBlock } = state;
+    try {
+      const update = await state.iterator.next();
+      checkAborted(signal);
+      if (update.done) {
+        const result = state.blocks ? { ...update.value, blocks: state.blocks } : update.value;
+        await dispose(state);
+        checkAborted(signal);
+        finish(state, null, result);
+      } else {
+        const { block: output, ...progress } = update.value ?? {};
+        if (output) {
+          if (onBlock) await onBlock({ ...output, id, generation });
+          else state.blocks.push(output);
+          checkAborted(signal);
+        }
+        if (progress.phase) {
+          state.onProgress?.({ id, generation, ...progress });
+          checkAborted(signal);
+        }
+        ready.push(state);
+      }
+    } catch (error) {
+      await dispose(state);
+      finish(state, error);
+    } finally {
+      state.running = false;
+      active--;
+      schedule();
+    }
+  }
+
+  async function admit(state) {
+    const { job, signal, onBlock } = state;
+    const context = { job, signal };
+    try {
+      const prepared = await prepare(job, context, readSource);
+      checkAborted(signal);
+      const bytes = reservation(job, prepared, block, onBlock);
+      if (!index(bytes)) throw budgetError(bytes, pool.available);
+      const token = pool.reserve(bytes);
+      if (token == null || token === false) throw budgetError(bytes, pool.available);
+      state.token = token;
+      state.iterator = job.kind === 'fc' ? fcJob(prepared, block, context)
+        : measure(job.spec, prepared.views[0], block, context);
+      ready.push(state);
+      schedule();
+    } catch (error) {
+      finish(state, error);
+    }
+  }
+
+  const cancel = (id) => {
+    const state = jobs.get(id);
+    if (!state) return false;
+    abort(state);
+    return true;
+  };
+
+  return {
+    reserve: (bytes) => pool.reserve(bytes),
+    release: (token) => pool.release(token),
+    submit(job, options = {}) {
+      const { id, generation, kind, spec } = job ?? {};
+      if (id == null || !index(generation) || !['fc', 'measure'].includes(kind) || !spec ||
+          (spec.edgeBytes !== undefined && !index(spec.edgeBytes))) {
+        return Promise.reject(fail('compute.job'));
+      }
+      if (generation <= retired || generation < latest) {
+        return Promise.reject(Object.assign(new Error('Compute generation is stale'), { name: 'AbortError' }));
+      }
+      if (generation > latest) {
+        latest = generation;
+        for (const state of jobs.values()) {
+          if (state.job.generation < generation) abort(state);
+        }
+      }
+      if (jobs.has(id)) return Promise.reject(fail('compute.duplicate-id', { id }));
+      return new Promise((resolve, reject) => {
+        const controller = createAbort();
+        const state = { job, resolve, reject, controller, signal: controller.signal,
+          onBlock: options.onBlock, onProgress: options.onProgress ?? onProgress,
+          blocks: kind === 'fc' && !options.onBlock ? [] : null };
+        jobs.set(id, state);
+        void admit(state);
+      });
+    },
+    cancel,
+    cancelGeneration(generation) {
+      if (!index(generation)) throw new RangeError('Invalid compute generation');
+      retired = Math.max(retired, generation);
+      for (const state of jobs.values()) {
+        if (state.job.generation <= retired) abort(state);
+      }
+    },
+  };
+}

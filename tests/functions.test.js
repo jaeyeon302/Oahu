@@ -71,6 +71,7 @@ test('Fc aligns unequal lengths, intervals and offsets to Source1', () => {
   assert.equal(aligned.t0, 1);
   assert.equal(aligned.dt, 1);
   assert.equal(aligned.first, 1);
+  assert.equal(aligned.source2Resampled, true);
   samplesEqual(aligned.left, [10, 20]);
   samplesEqual(aligned.right, [15, 25]);
   samplesEqual(pointwise('sum', aligned.left, aligned.right), [25, 45]);
@@ -79,10 +80,14 @@ test('Fc aligns unequal lengths, intervals and offsets to Source1', () => {
 test('Fc alignment includes exact endpoints and handles empty and incompatible grids', () => {
   const a = trace([NaN, 3, 4]);
   const b = trace([7, 8], { t0: 1 });
-  samplesEqual(alignChunks(a, b).left, [3, 4]);
+  const coincident = alignChunks(a, b);
+  samplesEqual(coincident.left, [3, 4]);
+  assert.equal(coincident.source2Resampled, false);
   samplesEqual(alignChunks(a, b, { tStart: 2, tEnd: 2 }).right, [8]);
   assert.equal(alignChunks(a, b, { tStart: 1.1, tEnd: 1.9 }).t0, null);
-  assert.equal(alignChunks(a, trace([9], { t0: 3 })).count, 0);
+  const disjoint = alignChunks(a, trace([9], { t0: 3 }));
+  assert.equal(disjoint.count, 0);
+  assert.equal(disjoint.source2Resampled, false);
   assert.equal(alignChunks(a, trace([])).count, 0);
   assert.throws(() => alignChunks(a, trace([1], { hUnit: 'Hz' })), /horizontal units/);
   assert.throws(() => alignChunks(a, trace([1, 2], { t0: 1e20, dt: 1 })), /distinguishable/);
@@ -114,6 +119,9 @@ test('Fc calculus carries state across chunks and restarts at segment boundaries
   samplesEqual(integralChunk([5], 0.5, {}, i.state).values, [3]);
   samplesEqual(integralChunk([5, 7], 0.5).values, [0, 3]);
   samplesEqual(integralChunk([1, 3, 5], 0.5, { printedFormula: true }).values, [0, 2, 6]);
+  const printed = integralChunk([1, 3], 0.5, { printedFormula: true });
+  samplesEqual(printed.values, [0, 2]);
+  samplesEqual(integralChunk([5], 0.5, { printedFormula: true }, printed.state).values, [6]);
   samplesEqual(integralChunk([1, 3, 5], 0.5, { multiplier: 2, adder: 3 }).values, [0, 3.5, 9]);
   samplesEqual(integralChunk([1, NaN, 3, 5], 0.5).values, [0, NaN, 0, 2]);
 });

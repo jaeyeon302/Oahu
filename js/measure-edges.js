@@ -375,7 +375,7 @@ function overshoot(upper, lower, base, top) {
 }
 
 /**
- * Edge pass. Defaults: HDO profile, mean aggregation, 50% at-level, Duty above 50%.
+ * Edge pass. Defaults: HDO profile, last-event aggregation, 50% at-level, Duty above 50%.
  * A level or hysteresis is {value, unit: 'percent' | 'absolute'}. Hysteresis is the
  * full band width. Supply an absolute width for PACU DIV after converting with the
  * source's vertical units per division. Standard hysteresis defaults to zero except
@@ -393,7 +393,7 @@ function overshoot(upper, lower, base, top) {
  * crossings reports both polarities with interpolated times.
  */
 export function createEdgeAccumulator(levels, {
-  t0 = 0, dt = 1, profile = 'hdo', aggregation = 'mean', dutySide = 'high',
+  t0 = 0, dt = 1, profile = 'hdo', aggregation = 'last', dutySide = 'high',
   hysteresis, atLevel = {},
 } = {}) {
   validateOptions(profile, aggregation, atLevel.slope);

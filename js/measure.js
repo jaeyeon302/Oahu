@@ -1,6 +1,8 @@
 // Measurements of one uniformly sampled segment. Input chunks contain calibrated vertical values
 // within the selected range. The caller owns gate selection, units and segment boundaries.
 
+import { fft, windowWeights } from './fft.js';
+
 class CompensatedSum {
   sum = 0;
   correction = 0;
@@ -42,7 +44,14 @@ function integralValue(normalizedArea, scale, step) {
 
 const TWO_PI = 2 * Math.PI;
 const MIN_CYCLES = 4;
+const LAST_HARMONIC = 10;
 const COHERENCE_TOLERANCE = 1e-3;
+const PEAK_TOLERANCE = 1e-8;
+
+export const I18N = {
+  en: { 'measure.thd.f0-off-peak': 'The spectral peak is more than one bin from the entered fundamental frequency.' },
+  ko: { 'measure.thd.f0-off-peak': '스펙트럼 피크가 입력한 기본파 주파수에서 1빈보다 멀리 떨어져 있습니다.' },
+};
 
 function sinc(x) {
   return x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
@@ -138,44 +147,42 @@ function fitHarmonics(samples, weights, cycles, order, residual = false) {
   return { cosine, sine, error };
 }
 
-function harmonicLimit(cycles, count, requested, guard) {
+function harmonicLimit(cycles, count) {
   let highest = 0;
-  while (highest < requested && 2 * (highest + 1) * cycles <= count - guard) highest++;
+  while (highest < LAST_HARMONIC && 2 * (highest + 1) * cycles < count) highest++;
   return highest;
 }
 
-function refineCycles(samples, weights, entered, requested) {
-  const count = samples.length;
-  const low = Math.max(MIN_CYCLES - 1, entered - 1);
-  const high = Math.min((count - 2) / 2, entered + 1);
-  if (low >= high) return entered;
-  const nominalOrder = harmonicLimit(entered, count, requested, 2);
-  let nominalError;
-  if (nominalOrder) {
-    const fit = fitHarmonics(samples, weights, entered, nominalOrder, true);
-    nominalError = fit?.error;
-    if (nominalError <= 1e-26) return entered;
-  }
-
-  // Locate the fundamental first. Fitting all harmonics jointly in the resulting
-  // bracket keeps their leakage from shifting the estimate of the fundamental.
-  const trials = 8;
-  let best = 0;
-  let amplitude = -Infinity;
-  for (let i = 0; i <= trials; i++) {
-    const cycles = low + (high - low) * i / trials;
-    const fit = fitHarmonics(samples, weights, cycles, 1);
-    if (!fit) continue;
-    const peak = Math.hypot(fit.cosine[1], fit.sine[0]);
-    if (peak > amplitude) {
-      best = i;
-      amplitude = peak;
+function peakBin(samples, weights) {
+  let mean = 0;
+  for (let i = 0; i < samples.length; i++) mean += samples[i] * weights[i];
+  mean *= 2 / samples.length;
+  const { real, imaginary } = fft(samples.map((sample, i) => (sample - mean) * weights[i]));
+  let best = 1;
+  let amplitude = 0;
+  for (let k = 1; k <= samples.length / 2; k++) {
+    const power = real[k] ** 2 + imaginary[k] ** 2;
+    if (power > amplitude) {
+      best = k;
+      amplitude = power;
     }
   }
-  let a = low + (high - low) * Math.max(0, best - 1) / trials;
-  let b = low + (high - low) * Math.min(trials, best + 1) / trials;
-  // Keep the number of fitted terms constant across the refinement bracket.
-  const order = Math.max(1, harmonicLimit(b, count, requested, 2));
+  return best;
+}
+
+function estimateCycles(samples, weights, entered) {
+  const count = samples.length;
+  const peak = peakBin(samples, weights);
+  if (peak === count / 2) return peak;
+  let a = Math.max(0.5, peak - 0.75);
+  let b = Math.min(count / 2 - 0.25, peak + 0.75);
+  if (entered >= a && entered <= b) {
+    const nominal = fitHarmonics(samples, weights, entered, harmonicLimit(entered, count), true);
+    if (nominal?.error <= 1e-26) return entered;
+  }
+
+  // Fit the same terms throughout the bracket to keep the residuals comparable.
+  const order = Math.max(1, harmonicLimit(b, count));
   const error = (cycles) => fitHarmonics(samples, weights, cycles, order, true)?.error ?? Infinity;
   const ratio = (Math.sqrt(5) - 1) / 2;
   let c = b - ratio * (b - a);
@@ -203,21 +210,16 @@ function refineCycles(samples, weights, entered, requested) {
   const fb = error(b);
   const curvature = fa + fb - 2 * fm;
   const vertex = curvature > 0 ? middle + (b - a) * (fa - fb) / (4 * curvature) : fa < fb ? a : b;
-  const refined = Math.max(a, Math.min(b, vertex));
-  // Keep the entered value if the apparent improvement is only rounding noise.
-  return order === nominalOrder && nominalError <= error(refined) * (1 + 1e-12) ? entered : refined;
+  return Number.isFinite(fm) ? Math.max(a, Math.min(b, vertex)) : peak;
 }
 
 class HarmonicFit {
-  constructor(step, { frequency, sampleCount, harmonics = 10, window = 'hann' }) {
+  constructor(step, { frequency, sampleCount, window = 'hann' }) {
     if (!(Number.isFinite(frequency) && frequency > 0)) {
       throw new RangeError('THD frequency must be positive and finite');
     }
     if (!Number.isSafeInteger(sampleCount) || sampleCount < 1) {
       throw new RangeError('THD sampleCount must be a positive safe integer');
-    }
-    if (!Number.isInteger(harmonics) || harmonics < 2 || harmonics > 32) {
-      throw new RangeError('THD harmonics must be an integer from 2 to 32');
     }
     if (window !== 'hann' && window !== 'rectangular') {
       throw new RangeError('THD window must be hann or rectangular');
@@ -225,7 +227,6 @@ class HarmonicFit {
     this.frequency = frequency;
     this.step = step;
     this.sampleCount = sampleCount;
-    this.harmonics = harmonics;
     this.window = window;
     this.chunks = [];
   }
@@ -237,27 +238,20 @@ class HarmonicFit {
 
   result(points, finite, clipped, { first, scale, span }) {
     const entered = (this.frequency * this.step) * this.sampleCount;
-    const guard = this.window === 'hann' ? 2 : 1;
-    const meta = (cycles) => {
-      const highestHarmonic = harmonicLimit(cycles, this.sampleCount, this.harmonics, guard);
-      const droppedOrders = Array.from({ length: this.harmonics - highestHarmonic },
-        (_, i) => highestHarmonic + i + 1).filter((h) => h > 1);
-      const frequencyOffsetBins = Number.isFinite(cycles) ? cycles - entered : null;
-      return {
-        enteredFrequency: this.frequency,
-        frequency: frequencyOffsetBins ? this.frequency * (cycles / entered) : this.frequency,
-        frequencyOffsetBins,
-        frequencyAdjusted: Math.abs(frequencyOffsetBins) > 0.25,
-        coherenceError: Number.isFinite(cycles) ? Math.abs(cycles - Math.round(cycles)) : null,
-        highestHarmonic, droppedOrders, window: this.window,
-      };
+    const highestHarmonic = harmonicLimit(entered, this.sampleCount);
+    const firstDropped = Math.max(2, highestHarmonic + 1);
+    const info = {
+      enteredFrequency: this.frequency, frequency: this.frequency, f0Estimate: null, offsetBins: null,
+      warning: null, highestHarmonic, window: this.window,
+      coherenceError: Number.isFinite(entered) ? Math.abs(entered - Math.round(entered)) : null,
+      droppedOrders: Array.from({ length: LAST_HARMONIC - firstDropped + 1 }, (_, i) => firstDropped + i),
     };
-    const unavailable = (status, cycles = entered) => ({ ...meta(cycles), value: null, status });
+    const unavailable = (status) => ({ ...info, value: null, status });
     if (points !== this.sampleCount) return unavailable('length-mismatch');
     if (clipped) return unavailable('clipped');
     if (finite !== points) return unavailable('partial-data');
     if (!(entered < points / 2)) return unavailable('no-harmonics');
-    if (entered < MIN_CYCLES - 1) return unavailable('too-few-cycles');
+    if (entered < MIN_CYCLES) return unavailable('too-few-cycles');
     if (span === 0) return unavailable('no-fundamental');
 
     const samples = new Float64Array(points);
@@ -265,23 +259,22 @@ class HarmonicFit {
     for (const chunk of this.chunks) {
       for (const sample of chunk) samples[i++] = relativeTo(sample, first, scale) / span;
     }
-    const weights = Float64Array.from(samples, (_, i) => 0.5 - 0.5 * Math.cos(TWO_PI * i / points));
-    // Known higher harmonics still inform the fundamental fit when the caller
-    // requests a smaller set for the THD numerator.
-    const cycles = refineCycles(samples, weights, entered, Math.max(10, this.harmonics));
-    const info = meta(cycles);
-    if (info.highestHarmonic < 2) return unavailable('no-harmonics', cycles);
-    if (cycles < MIN_CYCLES - 1e-9) return unavailable('too-few-cycles', cycles);
+    const weights = windowWeights('hann', points);
+    const estimated = estimateCycles(samples, weights, entered);
+    info.offsetBins = estimated - entered;
+    info.f0Estimate = this.frequency * (estimated / entered);
+    if (Math.abs(info.offsetBins) > 1 + PEAK_TOLERANCE) info.warning = 'f0-off-peak';
+    if (highestHarmonic < 2) return unavailable('no-harmonics');
     if (this.window === 'rectangular' && info.coherenceError > COHERENCE_TOLERANCE) {
-      return unavailable('non-coherent', cycles);
+      return unavailable('non-coherent');
     }
-    const fit = fitHarmonics(samples, this.window === 'hann' ? weights : null, cycles, info.highestHarmonic);
-    if (!fit) return unavailable('ill-conditioned', cycles);
+    const fit = fitHarmonics(samples, this.window === 'hann' ? weights : null, entered, highestHarmonic);
+    if (!fit) return unavailable('ill-conditioned');
     const amplitude = (h) => Math.hypot(fit.cosine[h], fit.sine[h - 1]);
     const fundamental = amplitude(1);
-    if (!(fundamental > 1e-10)) return unavailable('no-fundamental', cycles);
-    const others = Array.from({ length: info.highestHarmonic - 1 }, (_, i) => amplitude(i + 2));
-    return { ...info, value: 100 * Math.hypot(...others) / fundamental, status: 'ok' };
+    if (!(fundamental > 1e-10)) return unavailable('no-fundamental');
+    const others = Array.from({ length: highestHarmonic - 1 }, (_, i) => amplitude(i + 2));
+    return { ...info, value: 100 * Math.hypot(...others) / fundamental, status: info.warning ?? 'ok' };
   }
 }
 
@@ -289,8 +282,9 @@ class HarmonicFit {
  * Stream Float32Array or Float64Array chunks in sample order. Use a new accumulator for every
  * segment. step and origin describe this range's first sample on the horizontal axis.
  * thd is optional, and requires a time-domain input, a known frequency in Hz and the exact
- * sampleCount of the range. THD retains a copy of the samples for frequency refinement and a
- * joint harmonic fit. Periodic Hann is the default. Rectangular requires a coherent record.
+ * sampleCount of the range. THD fits orders 1–10 below Nyquist at the entered frequency.
+ * It retains samples to estimate the spectral peak for reporting. Periodic Hann is the default.
+ * Rectangular requires a coherent record at the entered frequency.
  *
  * push(samples, {clipped}) marks a chunk with known clipping. Non-finite values count as slots
  * in numPoints and break integration, and neither kind of warning allows a THD result.

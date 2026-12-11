@@ -45,6 +45,8 @@ import './fft.test.js';
 import './functions.test.js';
 import './fc-model.test.js';
 import './lss-defs.test.js';
+import './range-decode.test.js';
+import './compute-jobs.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

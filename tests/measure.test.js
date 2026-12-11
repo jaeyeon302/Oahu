@@ -140,13 +140,13 @@ test('measure: THD is the root-sum-square of the harmonics divided by the fundam
   assert.close(thirdHarmonic.result().thd.value, 10, 1e-11);
 });
 
-test('measure: pure sine has zero THD and the harmonic-count limit is applied', () => {
+test('measure: THD includes order ten and ignores order eleven', () => {
   const pure = thdMeter();
   pure.push(tones([[1, 1]]));
   assert.close(pure.result().thd.value, 0, 1e-11);
-  const limited = thdMeter({ harmonics: 2 });
-  limited.push(tones([[1, 1], [3, 0.1]]));
-  assert.close(limited.result().thd.value, 0, 1e-11);
+  const limited = thdMeter({ window: 'rectangular' });
+  limited.push(tones([[1, 1], [10, 0.08], [11, 0.2]]));
+  assert.close(limited.result().thd.value, 8, 1e-11);
 });
 
 test('measure: THD removes a large DC offset and ignores harmonics at or above Nyquist', () => {
@@ -201,14 +201,14 @@ function referenceThd(samples, cycles, highest, hann = true) {
   return 100 * Math.hypot(...coefficients.slice(3)) / Math.hypot(coefficients[1], coefficients[2]);
 }
 
-test('measure: THD refines detuned fundamentals and agrees with independent least squares', () => {
+test('measure: THD fits the entered frequency and reports the detuned peak separately', () => {
   const n = 1301;
   const dt = 0.0001;
   const actualCycles = 13.837;
   const enteredCycles = 13.4;
   const samples = inventedRecord(n, actualCycles, [1, 0.03, 0.04], 5000, 0.0003);
   const acc = createMeasurementAccumulator({ step: dt, thd: {
-    frequency: enteredCycles / (n * dt), sampleCount: n, harmonics: 5,
+    frequency: enteredCycles / (n * dt), sampleCount: n,
   } });
   const first = samples.slice(0, 200);
   acc.push(first);
@@ -217,10 +217,27 @@ test('measure: THD refines detuned fundamentals and agrees with independent leas
   const r = acc.result().thd;
   assert.equal(r.status, 'ok');
   assert.equal(r.enteredFrequency, enteredCycles / (n * dt));
-  assert.equal(r.frequencyAdjusted, true);
-  assert.close(r.frequencyOffsetBins, actualCycles - enteredCycles, 2e-6);
-  assert.close(r.value, referenceThd(samples, r.frequency * (n * dt), 5), 1e-10);
-  assert.close(r.value, 5, 1e-4);
+  assert.equal(r.frequency, enteredCycles / (n * dt));
+  assert.equal(r.warning, null);
+  assert.close(r.offsetBins, actualCycles - enteredCycles, 2e-6);
+  assert.close(r.f0Estimate, actualCycles / (n * dt), 2e-5);
+  assert.close(r.value, referenceThd(samples, enteredCycles, 10), 1e-10);
+});
+
+test('measure: spectral warning begins beyond one bin on either side', () => {
+  const samples = inventedRecord(sampleCount, 16, [1, 0.06]);
+  for (const [frequency, status] of [[14.75, 'f0-off-peak'], [15, 'ok'], [17, 'ok'], [17.25, 'f0-off-peak'],
+    [22.25, 'f0-off-peak']]) {
+    const acc = thdMeter({ frequency });
+    acc.push(samples);
+    const r = acc.result().thd;
+    assert.equal(r.status, status);
+    assert.equal(r.warning, status === 'ok' ? null : status);
+    assert.equal(r.frequency, frequency);
+    assert.close(r.f0Estimate, 16, 1e-8);
+    assert.close(r.offsetBins, 16 - frequency, 1e-8);
+    assert.close(r.value, referenceThd(samples, frequency, 10), 1e-9);
+  }
 });
 
 test('measure: joint fit avoids short-record leakage and rectangular refuses fractional cycles', () => {
@@ -235,33 +252,40 @@ test('measure: joint fit avoids short-record leakage and rectangular refuses fra
     const hann = run('hann');
     assert.equal(hann.status, 'ok');
     assert.close(hann.value, referenceThd(samples, cycles, 10), 1e-10);
-    const rectangular = run('rectangular', Math.round(cycles));
+    const rectangular = run('rectangular');
     assert.equal(rectangular.status, 'non-coherent');
     assert.equal(rectangular.value, null);
-    assert.close(rectangular.coherenceError, Math.abs(cycles - Math.round(cycles)), 1e-8);
+    assert.equal(rectangular.coherenceError, Math.abs(cycles - Math.round(cycles)));
   }
   const samples = inventedRecord(sampleCount, 16, [1, 0.06]);
   const rect = thdMeter({ frequency: 15.6, window: 'rectangular' });
   rect.push(samples);
-  assert.equal(rect.result().thd.status, 'ok');
-  assert.close(rect.result().thd.frequency, 16, 1e-10);
-  assert.close(rect.result().thd.value, referenceThd(samples, 16, 10, false), 1e-10);
-  const short = thdMeter({ frequency: 4 });
-  short.push(inventedRecord(sampleCount, 3.75, [1]));
+  assert.equal(rect.result().thd.status, 'non-coherent');
+  assert.equal(rect.result().thd.frequency, 15.6);
+  assert.close(rect.result().thd.f0Estimate, 16, 1e-10);
+  assert.equal(rect.result().thd.value, null);
+  const coherent = thdMeter({ frequency: 15, window: 'rectangular' });
+  const detuned = inventedRecord(sampleCount, 15.25, [1]);
+  coherent.push(detuned);
+  assert.equal(coherent.result().thd.status, 'ok');
+  assert.equal(coherent.result().thd.coherenceError, 0);
+  assert.close(coherent.result().thd.value, referenceThd(detuned, 15, 10, false), 1e-10);
+  const short = thdMeter({ frequency: 3.75 });
+  short.push(inventedRecord(sampleCount, 4.25, [1]));
   assert.equal(short.result().thd.status, 'too-few-cycles');
 });
 
-test('measure: THD reports dropped harmonics inside the Nyquist guard', () => {
+test('measure: THD retains all orders strictly below Nyquist at the entered frequency', () => {
   const n = 1000;
-  for (const [cycles, highest] of [[166.2, 3], [166.5, 2], [249.9, 1]]) {
-    const samples = inventedRecord(n, cycles, [1, 0.07, 0.02]);
+  for (const [cycles, highest] of [[166.5, 3], [167, 2], [250, 1]]) {
+    const samples = inventedRecord(n, cycles, highest === 3 ? [1, 0.07, 0.02] : [1, 0.07]);
     const acc = createMeasurementAccumulator({ step: 1 / n, thd: {
-      frequency: cycles, sampleCount: n, harmonics: 5,
+      frequency: cycles, sampleCount: n,
     } });
     acc.push(samples);
     const r = acc.result().thd;
     assert.equal(r.highestHarmonic, highest);
-    assert.deepEqual(r.droppedOrders, [2, 3, 4, 5].filter((h) => h > highest));
+    assert.deepEqual(r.droppedOrders, [2, 3, 4, 5, 6, 7, 8, 9, 10].filter((h) => h > highest));
     if (highest === 1) {
       assert.equal(r.status, 'no-harmonics');
       assert.equal(r.value, null);
@@ -271,6 +295,13 @@ test('measure: THD reports dropped harmonics inside the Nyquist guard', () => {
       assert.close(r.value, highest === 2 ? 7 : Math.sqrt(53), 1e-5);
     }
   }
+  const detuned = createMeasurementAccumulator({ step: 1 / n, thd: { frequency: 166.5, sampleCount: n } });
+  detuned.push(inventedRecord(n, 168, [1, 0.07]));
+  const r = detuned.result().thd;
+  assert.equal(r.status, 'f0-off-peak');
+  assert.equal(r.highestHarmonic, 3);
+  assert.deepEqual(r.droppedOrders, [4, 5, 6, 7, 8, 9, 10]);
+  assert.close(r.f0Estimate, 168, 1e-8);
 });
 
 test('measure: THD diagnoses missing fundamental, missing data, short records and clipping', () => {
@@ -301,7 +332,6 @@ test('measure: validates shape, time axis and spectrum options', () => {
   assert.throws(() => createMeasurementAccumulator({ step: 0 }), /step/);
   assert.throws(() => createMeasurementAccumulator({ origin: NaN }), /origin/);
   assert.throws(() => thdMeter({ window: 'triangle' }), /window/);
-  assert.throws(() => thdMeter({ harmonics: 1 }), /harmonics/);
   assert.throws(() => thdMeter({ frequency: NaN }), /frequency/);
   assert.throws(() => thdMeter({ sampleCount: 1.5 }), /sampleCount/);
   assert.throws(() => thdMeter().push([1]), /Float32Array/);

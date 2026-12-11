@@ -10,6 +10,8 @@ import { ERES_MODELS, getEresFilter } from './eres.js';
 import { sameUnit } from './zoom.js';
 import { MAX_ALIAS_LENGTH, MAX_GRID, normalizeColor } from './preset.js';
 import { lineModeOf, lineWidthOf } from './line-style.js';
+import { detachTraceEdits } from './annotate.js';
+import { PANE_AXES } from './panes.js';
 
 const VERSION = 1;
 const MAX_DEFS = 1000;
@@ -63,6 +65,48 @@ const pairing = {
   pairing: choice('verified', 'verified', 'byIndex'),
 };
 const powerOutputs = ['powerSpectrum', 'powerDensity'];
+
+// English label, Korean label and, where needed, an explicit file-name tag.
+const operatorLabels = {
+  sum: ['Sum', '합'], difference: ['Difference', '차'], product: ['Product', '곱'], ratio: ['Ratio', '비율'],
+  absolute: ['Absolute', '절댓값'], invert: ['Invert', '부호 반전'], reciprocal: ['Reciprocal', '역수'],
+  square: ['Square', '제곱'], sqrt: ['Square Root', '제곱근', 'Sqrt'], exp: ['Exp', '지수'],
+  exp10: ['Exp10', '10의 거듭제곱'], ln: ['Ln', '자연로그'], log10: ['Log10', '상용로그'],
+  rescale: ['Rescale', '스케일 조정'], derivative: ['Derivative', '미분'], integral: ['Integral', '적분'],
+  average: ['Average', '평균'], floor: ['Floor', '하한'], roof: ['Roof', '상한'], envelope: ['Envelope', '포락선'],
+  fft: ['FFT', 'FFT'], fftAverage: ['FFT Average', 'FFT 평균', 'FFTAverage'], fir: ['FIR', 'FIR'],
+  iir: ['IIR', 'IIR'], eres: ['ERes', 'ERes'], zoom: ['Zoom', '확대'], deskew: ['Deskew', '시간 보정'],
+  segment: ['Segment', '세그먼트'], sparse: ['Sparse', '샘플 간소화'], interpolate: ['Interpolate', '보간'],
+  sinx: ['Sin(x)/x', 'Sin(x)/x', 'Sinx'], histogram: ['Histogram', '히스토그램'], trend: ['Trend', '추세'],
+  track: ['Track', '트랙'], correlate: ['Correlate', '상관'], phaseShift: ['Phase Shift', '위상 이동', 'PhaseShift'],
+  spack: ['SPACK', 'SPACK'],
+};
+const windowLabels = {
+  rectangular: ['Rectangular', '직사각'], hann: ['Hann', 'Hann'], hamming: ['Hamming', 'Hamming'],
+  flatTop: ['Flat Top', '플랫톱', 'FlatTop'], blackmanHarris: ['Blackman-Harris', 'Blackman-Harris'],
+};
+const outputLabels = {
+  real: ['Real', '실수부'], imaginary: ['Imaginary', '허수부', 'Imag'], magnitude: ['Magnitude', '크기', 'Mag'],
+  phase: ['Phase', '위상'], powerSpectrum: ['Power Spectrum', '전력 스펙트럼', 'Power'],
+  powerDensity: ['Power Spectral Density', '전력 스펙트럼 밀도', 'PSD'],
+};
+const summaryLabels = {
+  unary: ['{operator} {source1}', '{operator} {source1}'],
+  binary: ['{operator} {source1}, {source2}', '{operator} {source1}, {source2}'],
+  infix: ['{source1} {symbol} {source2}', '{source1} {symbol} {source2}'],
+  eres: ['{operator} +{bits} bit (approx.)', '{operator} +{bits} bit (근사)'],
+  fft: ['{operator} {source1} · {window} · {output}', '{operator} {source1} · {window} · {output}'],
+};
+
+export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) => [lang, {
+  ...Object.fromEntries(Object.entries({ op: operatorLabels, window: windowLabels, output: outputLabels,
+    summary: summaryLabels }).flatMap(([group, labels]) => Object.entries(labels).map(([id, label]) =>
+    [`fc.${group}.${id}`, label[i]]))),
+  'fc.session-notebook': ['Function traces were skipped because the session belongs to a different notebook.',
+    '다른 노트북의 세션이므로 함수 트레이스를 복원하지 않았습니다.'][i],
+  'fc.source2-resampled': ['Source 2 was linearly interpolated.', '소스 2를 선형 보간했습니다.'][i],
+}]));
+
 const fftCommon = {
   length: integer(null, 1, 2 ** 30),
   lengthMode: choice('scope', 'scope', 'exact', 'truncate', 'zeroFill'),
@@ -166,6 +210,46 @@ export const FC_OPERATORS = Object.freeze(Object.fromEntries([
   operator('phaseShift', 2, 'pointwise', anyAxis, { ...pairing, degrees: number(0) }, 'complex'),
   operator('spack', 1, 'pointwise', input(['time', 'frequency', 'other'], 'allowed', ['complex'])),
 ].map((op) => [op.id, op])));
+
+const infix = { sum: '+', difference: '−', product: '×', ratio: '÷' };
+const paramOf = (def, op, param) => own(def.params, param) ?? op.params[param].default;
+const isSpectrum = (op) => op.id === 'fft' || op.id === 'fftAverage';
+
+function english(key, vars = {}) {
+  return (I18N.en[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => vars[name] ?? match);
+}
+
+/** Localized processing text for a valid recipe. The caller adds the Fc name where needed. */
+export function fcSummary(def, t = english) {
+  const op = FC_OPERATORS[def.op];
+  const [source1, source2] = def.sources;
+  if (Object.hasOwn(infix, op.id)) return t('fc.summary.infix', { source1, source2, symbol: infix[op.id] });
+  const operator = t(op.nameKey);
+  if (op.id === 'eres') return t('fc.summary.eres', { operator, bits: paramOf(def, op, 'bits') });
+  if (isSpectrum(op)) return t('fc.summary.fft', {
+    operator, source1, window: t('fc.window.' + paramOf(def, op, 'window')),
+    output: t('fc.output.' + paramOf(def, op, 'output')),
+  });
+  return op.arity === 2 ? t('fc.summary.binary', { operator, source1, source2 })
+    : t('fc.summary.unary', { operator, source1 });
+}
+
+const fileTag = ([label, , tag]) => tag ?? label;
+
+/** Filename-safe, locale-independent processing tag for a valid recipe. */
+export function fcExportTitle(def) {
+  const op = FC_OPERATORS[def.op];
+  const tag = fileTag(operatorLabels[op.id]);
+  if (op.id === 'eres') return `${tag}-${String(paramOf(def, op, 'bits')).replace('.', 'p')}bit`;
+  if (isSpectrum(op)) return [tag, fileTag(windowLabels[paramOf(def, op, 'window')]),
+    fileTag(outputLabels[paramOf(def, op, 'output')])].join('-');
+  return tag;
+}
+
+/** Create a separate recipe. The editor can assign it to the channel's Pane. */
+export function eresFc(source, bits, taken) {
+  return { name: nextFcName(taken), op: 'eres', sources: [source], params: { bits, model: ERES_MODELS[0] } };
+}
 
 function copyList(value, minLength, maxLength, copy) {
   if (!Array.isArray(value) || value.length < minLength || value.length > maxLength) return undefined;
@@ -344,6 +428,43 @@ export function dependents(defs, name, zooms) {
   return [...recipes.keys()].filter((child) => child !== name && reached.has(child));
 }
 
+/** Plan one delete/undo transaction. Pane axes use the scope pane-kind map. Measurement slots
+ * are a list of {slot, sources} or a map keyed by slot. Apply trace removals in deleteOrder and
+ * restore in restoreOrder before restoring the cleared references from the caller's state.
+ */
+export function deletePlan(defs, name, { zooms, measureSlots, paneAxes, annotations = [] } = {}) {
+  const recipes = definitions(defs);
+  const aliases = new Map(entries(zooms));
+  const nodes = new Map(recipes);
+  for (const [alias, spec] of aliases) nodes.set(alias, { name: alias, sources: [spec.source] });
+  const derivedRoot = nodes.has(name);
+  if (!derivedRoot) nodes.set(name, { name, sources: [] });
+  const graph = graphOf(nodes, new Map());
+  const removed = ancestors(graph.outgoing, [name]);
+  const restoreOrder = ordered(graph).filter((trace) => removed.has(trace) && (trace !== name || derivedRoot));
+  const slots = Array.isArray(measureSlots) ? measureSlots.map((entry) => [entry.slot, entry]) : entries(measureSlots);
+  const annotationEdits = new Map();
+  for (const trace of removed) {
+    const spec = aliases.get(trace) ?? recipes.get(trace);
+    for (const edit of detachTraceEdits(annotations, trace, spec ?? {})) {
+      if (edit.remove !== undefined) annotationEdits.set(edit.remove, edit);
+      else {
+        const patch = { ...annotationEdits.get(edit.id)?.patch, ...edit.patch };
+        annotationEdits.set(edit.id, { id: edit.id, patch });
+      }
+    }
+  }
+  return {
+    fcNames: restoreOrder.filter((trace) => recipes.has(trace)),
+    zoomNames: restoreOrder.filter((trace) => aliases.has(trace)),
+    deleteOrder: restoreOrder.slice().reverse(), restoreOrder,
+    measureSlots: slots.filter(([, slot]) => slot.sources?.some((source) => removed.has(source))).map(([slot]) => slot),
+    paneAxes: entries(paneAxes).flatMap(([pane, spec]) =>
+      (PANE_AXES[spec.kind] ?? []).filter((axis) => removed.has(spec[axis])).map((axis) => [Number(pane), axis])),
+    annotationEdits: [...annotationEdits.values()],
+  };
+}
+
 // A public grid has a total count and the first surviving segment's t0. A multi-segment
 // grid lists packed offsets {first, count, t0}. Internally retain acquisition identity
 // to verify pairing across chains. A source can supply verified triggerTime per segment.
@@ -370,6 +491,7 @@ function sourceMeta(raw, name) {
   const hUnit = horizontal(raw.hUnit);
   const sourceSegments = raw.segments;
   const parts = Array.isArray(sourceSegments) && sourceSegments.length ? sourceSegments : [{ t0: raw.t0 }];
+  const sequence = parts.length > 1;
   const segments = [];
   let total = 0;
   for (let i = 0; i < parts.length; i++) {
@@ -380,10 +502,16 @@ function sourceMeta(raw, name) {
     total += count;
     segments.push({
       count, t0: part.t0 ?? (parts.length > 1 ? part.triggerOffset : raw.t0) ?? raw.t0,
-      origin: name, index: i, triggerTime: finite(part.triggerTime),
+      origin: name, index: i, triggerTime: finite(part.triggerTime), sequence,
     });
   }
   if (total !== raw.count || !validGrid(raw.dt, segments)) return null;
+  // A missing TRC trigger table can supply zero placeholders. Require a complete,
+  // strictly increasing series before using timestamps to match separate sequence sources.
+  if (sequence && !segments.every((s, i) => Number.isFinite(s.triggerTime) &&
+      (i === 0 || s.triggerTime > segments[i - 1].triggerTime))) {
+    for (const segment of segments) segment.triggerTime = undefined;
+  }
   const domain = raw.domain === 'other' ? 'other' : axisOf(hUnit);
   return { hUnit, vUnit: raw.vUnit, dt: raw.dt, segments, domain, format: raw.format ?? 'real' };
 }
@@ -432,21 +560,43 @@ function requireParam(condition, param) {
   if (!condition) throw new MetadataError('parameter', param);
 }
 
+function exactGridArithmetic(left, dt, leftEnd, right, otherDt, rightEnd) {
+  const magnitude = Math.max(Math.abs(left.t0), Math.abs(right.t0), dt, otherDt, leftEnd * dt, rightEnd * otherDt);
+  const quantum = 2 ** Math.max(-1074, Math.floor(Math.log2(magnitude)) - 52);
+  return [[left, dt, leftEnd], [right, otherDt, rightEnd]].every(([segment, step, end]) => {
+    const origin = segment.t0 / quantum;
+    const interval = step / quantum;
+    const offset = end * interval;
+    return [origin, interval, offset, origin + offset].every(Number.isSafeInteger);
+  });
+}
+
 function alignPair(left, dt, right, otherDt) {
   const aligned = commonGrid(left, dt, [right], otherDt);
   if (!aligned.count) return { ...aligned, resampled: false };
   if (left.t0 === right.t0 && dt === otherDt) return { ...aligned, resampled: false };
-  const exact = (t) => {
+  const exactIndex = (t) => {
     const at = boundary(right, otherDt, t);
-    return at < right.count && sampleAt(right, otherDt, at) === t;
+    return at < right.count && sampleAt(right, otherDt, at) === t ? at : -1;
   };
-  // A single overlap can sit on the grid even when the intervals differ. When
-  // Source1 takes an integer stride on Source2, only check the endpoints.
+  const first = exactIndex(aligned.t0);
+  if (first < 0 || aligned.count === 1) return { ...aligned, resampled: first < 0 };
   const stride = dt / otherDt;
-  const last = sampleAt(left, dt, boundary(left, dt, aligned.t0) + aligned.count - 1);
-  const resampled = !exact(aligned.t0) || (aligned.count > 1 &&
-    (!Number.isInteger(stride) || !exact(last)));
-  return { ...aligned, resampled };
+  if (left.t0 === right.t0 && stride === 2 ** Math.round(Math.log2(stride)) &&
+      stride >= 1 && dt === stride * otherDt) return { ...aligned, resampled: false };
+  const from = boundary(left, dt, aligned.t0);
+  const end = from + aligned.count - 1;
+  const last = exactIndex(sampleAt(left, dt, end));
+  if (last < 0) return { ...aligned, resampled: true };
+  // Coincident endpoints prove that the interior is coincident when positions are
+  // exact multiples of a common binary quantum. For rounded grids check the actual coordinates.
+  if (exactGridArithmetic(left, dt, end, right, otherDt, last)) {
+    return { ...aligned, resampled: (last - first) % (aligned.count - 1) !== 0 };
+  }
+  for (let i = from + 1; i < end; i++) {
+    if (exactIndex(sampleAt(left, dt, i)) < 0) return { ...aligned, resampled: true };
+  }
+  return { ...aligned, resampled: false };
 }
 
 function alignedSegments(a, b, p) {
@@ -461,7 +611,8 @@ function alignedSegments(a, b, p) {
   }
   if (!left.length || !right.length) return [];
   if (left.length !== right.length) throw new MetadataError('pairing');
-  if (left.length > 1 && p.pairing !== 'byIndex' && !left.every((segment, i) => verifiedPair(segment, right[i]))) {
+  const sequence = left.length > 1 || left[0].sequence || right[0].sequence;
+  if (sequence && p.pairing !== 'byIndex' && !left.every((segment, i) => verifiedPair(segment, right[i]))) {
     throw new MetadataError('pairing');
   }
   return left.map((segment, i) => alignPair(segment, a.dt, right[i], b.dt));
@@ -524,7 +675,8 @@ function operationGrid(def, p, a, b) {
     case 'roof':
     case 'envelope': {
       const n = p.mode === 'continuous' ? segments.length : p.sweeps;
-      return { dt, segments: [commonGrid(segments[0], dt, segments.slice(1, n), dt)] };
+      const { count, t0 } = commonGrid(segments[0], dt, segments.slice(1, n), dt);
+      return { dt, segments: [{ count, t0 }] };
     }
     case 'fft': {
       requireParam(!!segments[p.segment], 'segment');
@@ -541,7 +693,7 @@ function operationGrid(def, p, a, b) {
       return { dt, segments: segments.map((s) => ({ ...s, t0: s.t0 + p.seconds })) };
     case 'segment':
       requireParam(!!segments[p.index], 'index');
-      return { dt, segments: [segments[p.index]] };
+      return { dt, segments: [{ ...segments[p.index], sequence: false }] };
     case 'sparse':
       requireParam(p.phase < p.factor, 'phase');
       return { dt: dt * p.factor, segments: segments.map((s) => ({
@@ -573,7 +725,7 @@ function operationGrid(def, p, a, b) {
         requireParam(length <= s.count, 'length');
         requireParam(p.start <= s.count, 'start');
         const count = length ? Math.max(0, s.count - length + 1 - p.start) : 0;
-        return { count, t0: p.start * dt, resampled: s.resampled };
+        return { ...s, count, t0: p.start * dt };
       }) };
     }
     default:
@@ -783,6 +935,7 @@ export function serializeFcs(defs) {
 export function parseFcs(json, ctx) {
   const warnings = [];
   const defs = [];
+  if (ctx?.sameNotebook === false) return { defs, warnings: [issue('session-notebook')] };
   if (json == null) return { defs, warnings };
   if (!record(json)) return { defs, warnings: [issue('session-shape')] };
   const version = own(json, 'version');

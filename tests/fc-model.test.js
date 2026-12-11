@@ -1,6 +1,7 @@
 import { assert, test } from './harness.js';
 import {
-  FC_OPERATORS, dependencyOrder, dependents, isFcName, nextFcName, parseFcs,
+  FC_OPERATORS, I18N, deletePlan, dependencyOrder, dependents, eresFc, fcExportTitle, fcSummary,
+  isFcName, nextFcName, parseFcs,
   resultMeta, serializeFcs, validateFcDefinition, wouldCycle,
 } from '../js/fc-model.js';
 import { createEresStream } from '../js/eres.js';
@@ -88,6 +89,52 @@ test('Fc validation emits field diagnostics with values, independent of the disp
   }), { ok: true, errors: [] }, 'a notebook Fc name is usable as a source');
 });
 
+test('Fc summaries and filename tags cover every operator', () => {
+  const examples = {
+    sum: ['C1 + C2', 'Sum'], difference: ['C1 − C2', 'Difference'], product: ['C1 × C2', 'Product'],
+    ratio: ['C1 ÷ C2', 'Ratio'], absolute: ['Absolute C1', 'Absolute'], invert: ['Invert C1', 'Invert'],
+    reciprocal: ['Reciprocal C1', 'Reciprocal'], square: ['Square C1', 'Square'], sqrt: ['Square Root C1', 'Sqrt'],
+    exp: ['Exp C1', 'Exp'], exp10: ['Exp10 C1', 'Exp10'], ln: ['Ln C1', 'Ln'], log10: ['Log10 C1', 'Log10'],
+    rescale: ['Rescale C1', 'Rescale'], derivative: ['Derivative C1', 'Derivative'], integral: ['Integral C1', 'Integral'],
+    average: ['Average C1', 'Average'], floor: ['Floor C1', 'Floor'], roof: ['Roof C1', 'Roof'],
+    envelope: ['Envelope C1', 'Envelope'], fft: ['FFT C1 · Rectangular · Magnitude', 'FFT-Rectangular-Mag'],
+    fftAverage: ['FFT Average C1 · Rectangular · Power Spectrum', 'FFTAverage-Rectangular-Power'],
+    fir: ['FIR C1', 'FIR'], iir: ['IIR C1', 'IIR'], eres: ['ERes +0.5 bit (approx.)', 'ERes-0p5bit'],
+    zoom: ['Zoom C1', 'Zoom'], deskew: ['Deskew C1', 'Deskew'], segment: ['Segment C1', 'Segment'],
+    sparse: ['Sparse C1', 'Sparse'], interpolate: ['Interpolate C1', 'Interpolate'], sinx: ['Sin(x)/x C1', 'Sinx'],
+    histogram: ['Histogram C1', 'Histogram'], trend: ['Trend C1', 'Trend'], track: ['Track C1', 'Track'],
+    correlate: ['Correlate C1, C2', 'Correlate'], phaseShift: ['Phase Shift C1, C2', 'PhaseShift'], spack: ['SPACK C1', 'SPACK'],
+  };
+  assert.deepEqual(Object.keys(examples), Object.keys(FC_OPERATORS));
+  for (const [id, [summary, title]] of Object.entries(examples)) {
+    const recipe = def(id, ['C1', 'C2'].slice(0, FC_OPERATORS[id].arity));
+    assert.equal(fcSummary(recipe), summary);
+    assert.equal(fcExportTitle(recipe), title);
+  }
+  const ko = (key, vars = {}) => I18N.ko[key].replace(/\{(\w+)\}/g, (_, id) => vars[id]);
+  const fft = unary('fft', 'C1', { window: 'hann' });
+  assert.equal(fcSummary(fft), 'FFT C1 · Hann · Magnitude');
+  assert.equal(fcSummary(fft, ko), 'FFT C1 · Hann · 크기');
+  assert.equal(fcExportTitle(fft), 'FFT-Hann-Mag');
+  assert.equal(fcExportTitle(unary('fftAverage', '../../C1', { window: 'flatTop', output: 'powerDensity' })),
+    'FFTAverage-FlatTop-PSD');
+  assert.equal(fcSummary(unary('eres', 'C1', { bits: 1.5 }), ko), 'ERes +1.5 bit (근사)');
+  assert.equal(fcSummary(unary('rescale', 'C1'), ko), '스케일 조정 C1');
+});
+
+test('Apply ERes creates an independent function trace with the selected bits', () => {
+  const saved = Float64Array.of(2, 6, 10, 14);
+  const traces = { C1: grid(saved.length) };
+  const recipe = eresFc('C1', 0.5, { traces, takenNames: ['fc1'] });
+  assert.deepEqual(recipe, unary('eres', 'C1', { bits: 0.5, model: 'noise-matched-v2' }, 'Fc2'));
+  assert.deepEqual(resultMeta(recipe, { traces }), grid(2, 1, 0.5));
+  assert.deepEqual([...createEresStream(recipe.params.bits, recipe.params.model).push(saved)], [4, 8]);
+  assert.deepEqual([...saved], [2, 6, 10, 14]);
+  const other = eresFc('C1', 1.5, ['Fc2']);
+  assert.equal(fcSummary(other), 'ERes +1.5 bit (approx.)');
+  assert.equal(fcExportTitle(other), 'ERes-1p5bit');
+});
+
 test('Fc binary metadata matches exact endpoint inclusion and trimming on the Source1 grid', () => {
   const traces = { Left: grid(4), Right: grid(2, 2, 0.5, 'A'), Touch: grid(1, 1, 3), Beyond: grid(1, 1, 4) };
   assert.deepEqual(resultMeta(def('product', ['Left', 'Right']), { traces }), binaryGrid(true, 2, 1, 1, 'V·A'));
@@ -103,6 +150,10 @@ test('Fc binary metadata matches exact endpoint inclusion and trimming on the So
   const aligned = { traces: { Coarse: grid(3, 2), Fine: grid(5) } };
   assert.equal(resultMeta(def('sum', ['Coarse', 'Fine']), aligned).source2Resampled, false);
   assert.equal(resultMeta(def('sum', ['Fine', 'Coarse']), aligned).source2Resampled, true);
+  const shifted = { traces: { Left: grid(8, 0.1, 0.1), Right: grid(9, 0.1) } };
+  assert.deepEqual(resultMeta(def('sum', ['Left', 'Right']), shifted), binaryGrid(true, 8, 0.1, 0.1));
+  assert.equal(alignChunks({ samples: new Float64Array(8), t0: 0.1, dt: 0.1 },
+    { samples: new Float64Array(9), t0: 0, dt: 0.1 }).source2Resampled, true);
 });
 
 test('Fc validation and metadata handle a large grid without reading or allocating samples', () => {
@@ -128,6 +179,8 @@ test('Fc sequence alignment verifies acquisition or requires an explicit pairing
   const traces = { Left: sweep(left), Right: sweep(right), Single: grid(4, 1, -3) };
   const compute = (params) => resultMeta(def('sum', ['Left', 'Right'], params), { traces });
   assert.equal(compute({}), null);
+  for (const parts of [left, right]) parts.forEach((s) => { s.triggerTime = 0; });
+  assert.deepEqual(keys(validateFcDefinition(def('sum', ['Left', 'Right']), { traces }).errors), ['fc.pairing']);
   const expected = { ...sweep([part(0, 2, 1), part(2, 2, -3)]), source2Resampled: true };
   assert.deepEqual(compute({ pairing: 'byIndex' }), expected);
   for (const parts of [left, right]) parts.forEach((s, i) => { s.triggerTime = i + 10; });
@@ -139,6 +192,19 @@ test('Fc sequence alignment verifies acquisition or requires an explicit pairing
     binaryGrid(false, 4, 1, -3));
   assert.deepEqual(resultMeta(def('sum', ['Left', 'Left']), { traces }),
     { ...sweep(left.map(({ first, count, t0 }) => part(first, count, t0))), source2Resampled: false });
+});
+
+test('Fc automatic pairing still checks identity when a sequence operation leaves one segment', () => {
+  const traces = {
+    C1: sweep([part(0, 4, 0), part(4, 4, 8)]),
+    C2: sweep([part(0, 4, 0), part(4, 4, 8)]),
+  };
+  const defs = ['C1', 'C2'].map((source, i) => unary('integral', source, { start: 8 }, `Fc${i + 1}`));
+  const recipe = def('sum', ['Fc1', 'Fc2'], {}, 'Fc3');
+  assert.deepEqual(keys(validateFcDefinition(recipe, { traces, defs }).errors), ['fc.pairing']);
+  traces.C1.segments.forEach((segment, i) => { segment.triggerTime = i; });
+  traces.C2.segments.forEach((segment, i) => { segment.triggerTime = i; });
+  assert.deepEqual(resultMeta(recipe, { traces, defs }), binaryGrid(false, 4, 1, 8, 'V·s'));
 });
 
 test('Fc sequence metadata accepts explicit starts and native TRC trigger offsets', () => {
@@ -270,6 +336,50 @@ test('Fc dependencies are stable and follow zoom names in both directions', () =
   const keyFor = (source) => keys(validateFcDefinition(unary('square', source), { ...ctx, zooms: badAliases }).errors);
   assert.deepEqual(keyFor('Zc1'), ['fc.cycle']);
   assert.deepEqual(keyFor('Zc3'), ['fc.source']);
+});
+
+test('Fc deletion plans the transitive Fc and zoom cascade and every shared reference', () => {
+  const defs = [unary('invert', 'Zc2', {}, 'Fc2'), unary('absolute', 'C2', {}, 'Fc3'), unary('rescale', 'Zc1')];
+  const refs = {
+    zooms: { Zc2: { source: 'Fc1' }, Zc1: { source: 'C1' }, Zc9: { source: 'C2' } },
+    measureSlots: [{ slot: 'P1', sources: ['Fc2', 'C2'] }, { slot: 'P2', sources: ['Zc9'] },
+      { slot: 'P3', sources: ['C1'] }],
+    paneAxes: { 0: { kind: 'xy', x: 'Zc2', y: 'Fc3' }, 2: { kind: 'xyz', x: 't', y: 'Fc2', z: 'C1' } },
+    annotations: [
+      { id: 'scope-label-Zc2', kind: 'scopelabel', trace: 'Zc2' },
+      { id: 'scale', kind: 'divlabel', trace: 'Fc1' },
+      { id: 'cross', kind: 'line', from: { space: 'data', pane: 1, trace: 'Fc2', t: 1, v: 2 },
+        to: { space: 'time', pane: 1, window: 'Zc2', t: 4, y: 0.25 } },
+      { id: 'keep', kind: 'scopelabel', trace: 'C2' },
+    ],
+  };
+  const original = JSON.stringify({ defs, refs });
+  assert.deepEqual(deletePlan(defs, 'Zc1', refs), {
+    fcNames: ['Fc1', 'Fc2'], zoomNames: ['Zc1', 'Zc2'],
+    deleteOrder: ['Fc2', 'Zc2', 'Fc1', 'Zc1'], restoreOrder: ['Zc1', 'Fc1', 'Zc2', 'Fc2'],
+    measureSlots: ['P1'], paneAxes: [[0, 'x'], [2, 'y']],
+    annotationEdits: [
+      { id: 'scale', patch: { trace: null } },
+      { remove: 'scope-label-Zc2' },
+      { id: 'cross', patch: {
+        to: { space: 'pane', pane: 1, x: 0.5, y: 0.25 },
+        from: { space: 'pane', pane: 1, x: 0.5, y: 0.5 },
+      } },
+    ],
+  });
+  const stored = deletePlan(defs, 'C1', refs);
+  assert.deepEqual(stored.restoreOrder, ['Zc1', 'Fc1', 'Zc2', 'Fc2']);
+  assert.deepEqual(stored.measureSlots, ['P1', 'P3']);
+  assert.deepEqual(stored.paneAxes, [[0, 'x'], [2, 'y'], [2, 'z']]);
+  assert.equal(JSON.stringify({ defs, refs }), original);
+});
+
+test('Fc session restore skips a different notebook with one warning', () => {
+  const recipe = unary('rescale', 'A', { multiplier: 2 });
+  const session = serializeFcs([recipe]);
+  const expected = { defs: [], warnings: [{ key: 'fc.session-notebook', vars: {} }] };
+  for (const json of [session, {}, null]) assert.deepEqual(parseFcs(json, { ...ctx, sameNotebook: false }), expected);
+  assert.deepEqual(parseFcs(session, { ...ctx, sameNotebook: true }), { defs: [recipe], warnings: [] });
 });
 
 test('Fc sessions keep only usable definitions and propagate drop warnings to their users', () => {

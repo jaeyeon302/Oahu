@@ -203,15 +203,17 @@ export function alignChunks(first, second, { tStart = -Infinity, tEnd = Infinity
   const count = Math.max(0, end - from);
   const left = new Float64Array(count);
   const right = new Float64Array(count);
+  let source2Resampled = false;
   let j = count ? boundary(b, a.time(from), true) - 1 : 0;
   for (let i = 0; i < count; i++) {
     const t = a.time(from + i);
     while (j + 1 < b.n && b.time(j + 1) <= t) j++;
+    if (b.time(j) !== t) source2Resampled = true;
     left[i] = finiteOrGap(a.samples[from + i]);
     right[i] = linearAt(b, j, t);
   }
   return { first: count ? a.first + from : null, count, t0: count ? a.time(from) : null,
-    dt: a.dt, hUnit: a.hUnit, left, right };
+    dt: a.dt, hUnit: a.hUnit, left, right, source2Resampled };
 }
 
 /** Output belongs to the left sample of each pair. Hold the last input for the next chunk. */
