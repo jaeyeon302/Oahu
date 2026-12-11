@@ -26,7 +26,8 @@ export function paneReadBytes(plan) {
     const { start, end, trace } = span;
     const samples = trace.header === null ? Math.min(65536, end - start) : end - start;
     const width = trace.sampleBytes ?? (trace.header?.word ? 2 : 1);
-    return samples * width;
+    // A tiled Fc can hold a packed range and a conversion buffer at once.
+    return samples * width * (trace.header === null ? 2 : 1);
   }));
 }
 

@@ -108,7 +108,8 @@ export function createXYPanes(o) {
     const hit = cache.get(p);
     if (hit?.key === key && hit.dx === dx && hit.dy === dy) {
       if (hit.memory && hit.available === o.budget?.available) return null;
-      if (hit.pair && (!hit.pair.approximate || (isFc && hit.tiles === paneTileKey(hit.plan)))) return hit.pair;
+      const room = !isFc || !o.budget || 48 * (hit.pair?.xs.length ?? 0) <= o.budget.available;
+      if (room && hit.pair && (!hit.pair.approximate || (isFc && hit.tiles === paneTileKey(hit.plan)))) return hit.pair;
     }
     discard(p);
     let held, work;

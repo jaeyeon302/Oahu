@@ -744,8 +744,13 @@ export function createXYZPanes(o) {
     try {
       if (!mixed && !plan.reason && datas.every(Boolean)) {
         if (isFc && w) {
-          admitted = reservePaneSamples(o.budget, (cap) => planAlignedSeries(datas[0], datas.slice(1), w, cap),
+          const admit = () => reservePaneSamples(o.budget, (cap) => planAlignedSeries(datas[0], datas.slice(1), w, cap),
             XYZ_MAX_POINTS, (plan) => retainBytes(plan.count) + Math.max(12 * plan.count, paneReadBytes(plan)), 2);
+          admitted = admit();
+          if (!admitted && view.token) {
+            clearPlot(view);
+            admitted = admit();
+          }
         }
         if (isFc && w && !admitted) status = 'memory';
         else if (!w && kindOf(view.pane).range === 'all') status = 'empty';
