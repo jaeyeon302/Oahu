@@ -49,6 +49,7 @@ import './range-decode.test.js';
 import './compute-jobs.test.js';
 import './float-trace.test.js';
 import './float-plot.test.js';
+import './fc-trace.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

@@ -11,7 +11,7 @@ import { createEresStream } from './eres.js';
 const MiB = 2 ** 20;
 const DEFAULT_BUDGET = 512 * MiB;
 export const BUDGET_KEY = 'compute.memory-budget';
-const keysFor = (format) => format === 'complex' ? ['real', 'imaginary']
+export const keysFor = (format) => format === 'complex' ? ['real', 'imaginary']
   : format === 'envelope' ? ['low', 'high'] : ['values'];
 const index = (n) => Number.isSafeInteger(n) && n >= 0;
 const step = (n) => Number.isFinite(n) && n > 0;
@@ -19,7 +19,7 @@ const timeAt = (part, dt, i) => part.t0 + i * dt;
 const fail = (key, vars = {}) => Object.assign(new Error(key), { key, vars });
 const budgetError = (bytes, available) => fail(BUDGET_KEY, { bytes, available });
 
-function boundary(part, dt, time, after = false) {
+export function boundary(part, dt, time, after = false) {
   let lo = 0;
   let hi = part.count;
   while (lo < hi) {
@@ -100,7 +100,7 @@ function sourceView(raw, range = {}) {
     meta: { count: total, dt, hUnit, vUnit, format, segments } };
 }
 
-async function pull(view, part, first, count, context) {
+export async function pull(view, part, first, count, context) {
   checkAborted(context.signal);
   const raw = await view.input.read(part.first + first, count, context);
   checkAborted(context.signal);
@@ -139,7 +139,7 @@ function graph(definition, definitions) {
   return { recipes, ordered };
 }
 
-async function prepare(job, context, readSource) {
+export async function prepare(job, context, readSource) {
   const { spec } = job;
   const open = async (name, range, dependencies) => {
     checkAborted(context.signal);
@@ -246,7 +246,7 @@ async function* measure(spec, view, block, context, account) {
   return { segments: results, ...(useEdges && results.length > 1 && { parameters: sequenceEdgeStatistics(results) }) };
 }
 
-function overlap(view, part, others) {
+export function overlap(view, part, others) {
   if (!part.count || others.some(([, p]) => !p.count)) return trim(part, view.dt, 0, 0);
   let lo = part.t0;
   let hi = timeAt(part, view.dt, part.count - 1);
@@ -259,7 +259,7 @@ function overlap(view, part, others) {
     grid: part, from: start };
 }
 
-function pairs(views, settings) {
+export function pairs(views, settings) {
   const [left, right] = views;
   if (settings.source1Segment != null || settings.source2Segment != null) {
     return [[left.parts[settings.source1Segment ?? 0], right.parts[settings.source2Segment ?? 0]]];
@@ -319,7 +319,7 @@ function streamOperator(op, settings, dt) {
   };
 }
 
-async function interpolate(view, part, method, factor, first, count, context) {
+export async function interpolate(view, part, method, factor, first, count, context) {
   const halo = method === 'linear' ? 1 : method === 'quadratic' ? 2 : 8;
   const start = Math.max(0, Math.floor(first / factor) - halo);
   const end = Math.min(part.count, Math.floor((first + count - 1) / factor) + halo + 1);
@@ -480,7 +480,7 @@ async function* correlate({ views, settings: p }, block, context) {
   }
 }
 
-function runFc(prepared, block, context) {
+export function runFc(prepared, block, context) {
   const op = prepared.definition.op;
   if (op === 'fft' || op === 'fftAverage') return fftFc(prepared, block, context);
   if (op === 'correlate') return correlate(prepared, block, context);
@@ -489,7 +489,7 @@ function runFc(prepared, block, context) {
   return segmentFc(prepared, block, context);
 }
 
-function reservation(job, prepared, block, stream) {
+export function reservation(job, prepared, block, stream) {
   const { views: [view], settings: p } = prepared;
   // Byte read, raw codes, physical values and clipping flags, plus kernel state and results.
   const maxCount = Math.min(block, view.meta.count);

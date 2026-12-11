@@ -18,10 +18,12 @@
 //   dies, every load rejects with an error whose `worker` is true, at once.
 
 import { pairType, PyramidBuilder, pyramidBytes } from './lod.js';
+import { checkAborted, decodeCodes } from './range-decode.js';
 import { computedSegmentTable, OverlayBuilder, overlayBytes, overlayLayout, overlayPyramid, segmentTable } from './segments.js';
 import { parseTrcHeader } from './trc.js';
 
-const TILE = 1 << 20;
+export const TRACE_TILE_SAMPLES = 1 << 20;
+const TILE = TRACE_TILE_SAMPLES;
 const HEAD_BYTES = 1 << 16; // as trace.worker.js: the header of most traces
 const MiB = 2 ** 20;
 /** Highest lowest-kept pyramid level a trace drops to (level 3: 1/512 of the samples). */
@@ -70,16 +72,17 @@ export function createLoadQueue(limit) {
  * MAX_KEEP_FROM) while the pyramid would not fit; raw codes are kept only when they fit as well.
  * `overlay`: bytes of a sequence trace's overlay (segments.js overlayBytes), kept whatever
  * keepFrom is and reserved with the pyramid.
+ * `pyramidSize`: callers with a fixed pyramid shape can supply its exact byte count.
  * @returns {{keepFrom:number, keepRaw:boolean, pyramid:number, raw:number, overBudget:boolean}}
  *          pyramid (with the overlay) and raw: bytes to reserve; overBudget: the pyramid alone
  *          does not fit
  */
-export function planLoad(size, used, budget, sampleBytes = 1, overlay = 0) {
+export function planLoad(size, used, budget, sampleBytes = 1, overlay = 0, pyramidSize = pyramidBytes) {
   const count = Math.floor(size / sampleBytes);
   const valueBytes = Math.max(2, sampleBytes);
   let keepFrom = size > 256 * MiB ? 2 : 1;
-  while (keepFrom < MAX_KEEP_FROM && used + overlay + pyramidBytes(count, keepFrom, undefined, valueBytes) > budget) keepFrom++;
-  const pyramid = pyramidBytes(count, keepFrom, undefined, valueBytes) + overlay;
+  while (keepFrom < MAX_KEEP_FROM && used + overlay + pyramidSize(count, keepFrom, undefined, valueBytes) > budget) keepFrom++;
+  const pyramid = pyramidSize(count, keepFrom, undefined, valueBytes) + overlay;
   const keepRaw = used + pyramid + size <= budget;
   return { keepFrom, keepRaw, pyramid, raw: keepRaw ? size : 0, overBudget: used + pyramid > budget };
 }
@@ -322,6 +325,23 @@ export class TraceStore {
       rawRange(start, end, o) {
         if (raw) return raw.subarray(start, end);
         return store._tileRange(name, entry, h, start, end, o?.fetch !== false);
+      },
+      // Compute jobs need awaitable reads of exact source ranges, without driving view updates.
+      async readRawRange(start, end, { signal } = {}) {
+        checkAborted(signal);
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > h.count) {
+          throw new RangeError('Trace range is outside the record');
+        }
+        if (raw) return raw.subarray(start, end);
+        if (start === end) return h.word ? new Int16Array(0) : new Int8Array(0);
+        const cached = store._tileRange(name, entry, h, start, end, false);
+        if (cached) return cached;
+        const width = h.word ? 2 : 1;
+        const a = entry.offset + h.dataStart + start * width;
+        const bytes = new Uint8Array(await store.file.slice(a, a + (end - start) * width).arrayBuffer());
+        checkAborted(signal);
+        if (bytes.length !== (end - start) * width) throw new Error('Short trace read');
+        return decodeCodes(bytes, h);
       },
     };
   }
