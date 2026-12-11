@@ -5,7 +5,9 @@
 // Pair two finished edge results with measureEdgePair(). Times are seconds relative to trigger.
 
 const BIN_COUNT = 256;
-const CENTER_BIN = BIN_COUNT / 2;
+const FINE_BINS = 4096;
+const MODE_RADIUS = 10;
+export const LEVEL_ACCUMULATOR_BYTES = 4 * 8 * FINE_BINS + 32 * 1024;
 
 function checkChunk(samples, { clipped = false, codes } = {}) {
   if (!(samples instanceof Float32Array || samples instanceof Float64Array)) {
@@ -34,11 +36,14 @@ function weightedMean(a, b, fraction) {
   return fraction <= 0.5 ? a + difference * fraction : b - difference * (1 - fraction);
 }
 
-function binCoordinate(sample, origin, width) {
+function histogramWidth(min, max) {
+  const halfSpan = max / 2 - min / 2;
+  return Math.max(Number.MIN_VALUE, 2 ** (Math.ceil(Math.log2(halfSpan)) - 10));
+}
+
+function scaledDifference(sample, origin, width) {
   const difference = sample - origin;
-  return Number.isFinite(difference)
-    ? Math.floor(difference / width)
-    : Math.floor(sample / width - origin / width);
+  return Number.isFinite(difference) ? difference / width : sample / width - origin / width;
 }
 
 function addToBin(counts, centers, index, count, center) {
@@ -50,7 +55,7 @@ function addToBin(counts, centers, index, count, center) {
 function peakCentroid(counts, centers, peak) {
   let count = 0;
   let center = 0;
-  for (let i = Math.max(0, peak - 2); i <= Math.min(counts.length - 1, peak + 2); i++) {
+  for (let i = Math.max(0, peak - MODE_RADIUS); i <= Math.min(counts.length - 1, peak + MODE_RADIUS); i++) {
     if (!counts[i]) continue;
     center = count ? weightedMean(center, centers[i], counts[i] / (count + counts[i])) : centers[i];
     count += counts[i];
@@ -59,14 +64,22 @@ function peakCentroid(counts, centers, peak) {
 }
 
 function findModes(counts, centers, finite) {
+  const density = new Float64Array(BIN_COUNT);
+  for (let i = 0; i < BIN_COUNT; i++) {
+    for (let j = Math.max(0, i - MODE_RADIUS); j <= Math.min(BIN_COUNT - 1, i + MODE_RADIUS); j++) {
+      const distance = (j - i) / (MODE_RADIUS + 1);
+      density[i] += counts[j] * (1 - distance * distance) ** 2;
+    }
+  }
   const peaks = [];
-  for (let i = 0; i < counts.length;) {
+  for (let i = 0; i < BIN_COUNT;) {
     const left = i++;
-    while (i < counts.length && counts[i] === counts[left]) i++;
-    const height = counts[left];
-    if (height > (counts[left - 1] ?? 0) && height > (counts[i] ?? 0)) {
-      const { count, center } = peakCentroid(counts, centers, left);
-      if (count >= finite * 0.05) peaks.push({ bin: left, height, count, center });
+    while (i < BIN_COUNT && density[i] === density[left]) i++;
+    const height = density[left];
+    if (height > (density[left - 1] ?? 0) && height > (density[i] ?? 0)) {
+      const bin = Math.floor((left + i - 1) / 2);
+      const { count, center } = peakCentroid(counts, centers, bin);
+      if (count >= finite * 0.01) peaks.push({ bin, height, count, center });
     }
   }
   peaks.sort((a, b) => b.height - a.height || a.bin - b.bin);
@@ -75,13 +88,13 @@ function findModes(counts, centers, finite) {
       const a = peaks[i];
       const b = peaks[j];
       const [lower, upper] = a.bin < b.bin ? [a, b] : [b, a];
-      if (upper.bin - lower.bin < 8) continue;
-      // A pair of isolated bins on a sparsely sampled continuous wave is common.
-      // Require the two neighborhoods together to account for a substantial mode mass.
-      if (lower.count + upper.count < finite / 3) continue;
-      const valleyLimit = Math.min(lower.height, upper.height) / 2;
-      for (let k = lower.bin + 1; k < upper.bin; k++) {
-        if (counts[k] <= valleyLimit) return { base: lower.center, top: upper.center };
+      if (upper.bin - lower.bin <= 2 * MODE_RADIUS || lower.count + upper.count < finite * 0.15) continue;
+      // A broad valley separates states even when a sparsely sampled ramp has empty bins.
+      const third = Math.floor((upper.bin - lower.bin) / 3);
+      let valley = 0;
+      for (let k = 0; k < third; k++) valley += density[lower.bin + third + k];
+      if (valley < third * Math.min(lower.height, upper.height) / 5) {
+        return { base: lower.center, top: upper.center };
       }
     }
   }
@@ -89,10 +102,8 @@ function findModes(counts, centers, finite) {
 }
 
 /**
- * Histogram pass (HDO pp. 55–56, WaveSurfer pp. 64, 66). The adaptive, power-of-two bins
- * are centered on the first finite sample. Doubling their width merges adjacent bins and
- * preserves their counts and centroids. Memory is fixed even when a later sample extends
- * the range. See REPORT.md for the mode test and the Min/Max fallback.
+ * Fine bins use a dyadic grid independent of the sample order. Rebin over the
+ * observed range at result time before smoothing and locating the two modes.
  *
  * push(samples, {clipped, codes}): clipped is a boolean for the entire chunk or an array
  * of per-sample flags. clipRange gives inclusive rails of verified clipping in raw code
@@ -104,16 +115,58 @@ export function createLevelAccumulator({ clipRange = null } = {}) {
       && clipRange.min < clipRange.max)) {
     throw new RangeError('clipRange must have finite min and max rails in increasing order');
   }
-  const counts = new Float64Array(BIN_COUNT);
-  const centers = new Float64Array(BIN_COUNT);
+  let counts = new Float64Array(FINE_BINS);
+  let centers = new Float64Array(FINE_BINS);
   let width = 0;
   let min = Infinity;
   let max = -Infinity;
-  let origin;
+  let origin = 0;
   let points = 0;
   let finite = 0;
   let clipped = 0;
   const range = clipRange ? { min: clipRange.min, max: clipRange.max } : null;
+  const slot = (coordinate) => coordinate & (FINE_BINS - 1);
+
+  function resize(nextWidth, previousMin, previousMax) {
+    // A grid boundary near the data keeps indices precise even at a large DC offset.
+    const reference = width ? origin : previousMin;
+    const nextOrigin = reference - reference % nextWidth;
+    if (width) {
+      const nextCounts = new Float64Array(FINE_BINS);
+      const nextCenters = new Float64Array(FINE_BINS);
+      const start = Math.floor(scaledDifference(previousMin, origin, width));
+      const end = Math.floor(scaledDifference(previousMax, origin, width));
+      const shift = scaledDifference(origin, nextOrigin, nextWidth);
+      for (let bin = start; bin <= end; bin++) {
+        const i = slot(bin);
+        if (!counts[i]) continue;
+        const destination = slot(Math.floor(shift + bin * (width / nextWidth)));
+        addToBin(nextCounts, nextCenters, destination, counts[i], centers[i]);
+      }
+      counts = nextCounts;
+      centers = nextCenters;
+    } else {
+      addToBin(counts, centers, slot(Math.floor(scaledDifference(reference, nextOrigin, nextWidth))),
+        finite - 1, reference);
+    }
+    width = nextWidth;
+    origin = nextOrigin;
+  }
+
+  function modesOverRange() {
+    const rebinned = new Float64Array(BIN_COUNT);
+    const centroids = new Float64Array(BIN_COUNT);
+    const lo = scaledDifference(min, origin, width);
+    const hi = scaledDifference(max, origin, width);
+    for (let bin = Math.floor(lo); bin <= Math.floor(hi); bin++) {
+      const i = slot(bin);
+      if (!counts[i]) continue;
+      const coordinate = Math.floor(BIN_COUNT * ((bin + 0.5 - lo) / (hi - lo)));
+      const destination = Math.max(0, Math.min(BIN_COUNT - 1, coordinate));
+      addToBin(rebinned, centroids, destination, counts[i], centers[i]);
+    }
+    return findModes(rebinned, centroids, finite);
+  }
 
   return {
     push(samples, options = {}) {
@@ -123,40 +176,23 @@ export function createLevelAccumulator({ clipRange = null } = {}) {
         const sample = samples[i];
         if (isClipped(sample, i, options, range)) clipped++;
         if (!Number.isFinite(sample)) continue;
-        if (finite++ === 0) origin = sample;
-        min = Math.min(min, sample);
-        max = Math.max(max, sample);
-        if (!width && sample !== origin) {
-          const distance = Math.abs(sample / CENTER_BIN - origin / CENTER_BIN);
-          width = Math.max(Number.MIN_VALUE, 2 ** Math.ceil(Math.log2(distance)));
-        }
-        let coordinate = width ? binCoordinate(sample, origin, width) : 0;
-        while (coordinate < -CENTER_BIN || coordinate >= CENTER_BIN) {
-          width *= 2;
-          // Read from the center outward, so each destination has already been read.
-          for (let offset = 0; offset < CENTER_BIN; offset += 2) {
-            const negative = CENTER_BIN - offset - 2;
-            const positive = CENTER_BIN + offset;
-            for (const index of [negative, positive]) {
-              const destination = CENTER_BIN + (index - CENTER_BIN) / 2;
-              const count = counts[index];
-              const nextCount = counts[index + 1];
-              centers[destination] = count && nextCount
-                ? weightedMean(centers[index], centers[index + 1], nextCount / (count + nextCount))
-                : centers[count ? index : index + 1];
-              counts[destination] = count + nextCount;
-            }
+        finite++;
+        if (sample < min || sample > max) {
+          const previousMin = min;
+          const previousMax = max;
+          min = Math.min(min, sample);
+          max = Math.max(max, sample);
+          if (min < max) {
+            const nextWidth = histogramWidth(min, max);
+            if (nextWidth > width) resize(nextWidth, previousMin, previousMax);
           }
-          counts.fill(0, 0, CENTER_BIN / 2);
-          counts.fill(0, CENTER_BIN + CENTER_BIN / 2);
-          coordinate = binCoordinate(sample, origin, width);
         }
-        addToBin(counts, centers, CENTER_BIN + coordinate, 1, sample);
+        if (width) addToBin(counts, centers, slot(Math.floor(scaledDifference(sample, origin, width))), 1, sample);
       }
     },
 
     result() {
-      const modes = finite && min < max ? findModes(counts, centers, finite) : null;
+      const modes = width ? modesOverRange() : null;
       const base = finite ? (modes?.base ?? min) : null;
       const top = finite ? (modes?.top ?? max) : null;
       const span = finite ? top - base : null;
@@ -207,7 +243,15 @@ function fractionBetween(level, a, b) {
 // A crossing candidate retains its interpolated center time while awaiting confirmation.
 // Contacts at the exact level retain the first contact index until the exit side is known.
 class CrossingDetector {
-  edges = [];
+  closed = null;
+  previousEdge = null;
+  olderEdge = null;
+  firstRising = null;
+  firstFalling = null;
+  firstValid = null;
+  valid = 0;
+  selectedCount = 0;
+  listeners = [];
   previous = null;
   previousClipped = false;
   contact = null;
@@ -225,6 +269,7 @@ class CrossingDetector {
   }
 
   push(sample, index, clipped, run) {
+    this.closed = null;
     const { level, previous, previousClipped } = this;
     if (sample === level) {
       if (previous !== null && this.contact === null) {
@@ -249,7 +294,7 @@ class CrossingDetector {
       }
     }
     if (side === 'high' ? sample >= this.high : sample <= this.low) {
-      if (this.candidate) this.edges.push(this.candidate);
+      if (this.candidate) this.close(this.candidate);
       this.candidate = null;
       this.armed = side;
     }
@@ -257,105 +302,136 @@ class CrossingDetector {
     this.previousClipped = clipped;
     this.contact = null;
   }
-}
 
-function durationEvent(a, b, axis, value = (b.index - a.index) * axis.dt) {
-  return { value, start: axis.time(a.index), end: axis.time(b.index) };
+  close(edge) {
+    this.closed = edge;
+    if (edge.valid) {
+      this.valid++;
+      this.firstValid ??= edge;
+      if (edge.slope === 'rising') this.firstRising ??= edge;
+      else this.firstFalling ??= edge;
+    }
+    for (const listener of this.listeners) listener(edge, this.previousEdge, this.olderEdge);
+    this.olderEdge = this.previousEdge;
+    this.previousEdge = edge;
+  }
+
+  status(otherwise) {
+    return this.valid > 1 ? otherwise : this.valid ? 'one-edge' : 'no-edges';
+  }
 }
 
 function consecutive(a, b) {
-  return a.valid && b.valid && a.run === b.run && a.slope !== b.slope && a.index < b.index;
+  return a?.valid && b.valid && a.run === b.run && a.slope !== b.slope && a.index < b.index;
 }
 
-function pulseEvents(edges, axis, slope) {
-  const events = [];
-  for (let i = 1; i < edges.length; i++) {
-    const a = edges[i - 1];
-    const b = edges[i];
-    if ((!slope || a.slope === slope) && consecutive(a, b)) events.push(durationEvent(a, b, axis));
+// Include array slots, result snapshots and headroom above the retained object sizes.
+const EVENT_BYTES = 112;
+const CROSSING_BYTES = 88;
+const RANGE_BYTES = 88;
+
+class EventMetric {
+  count = 0;
+  last = null;
+  mean = null;
+  scale = 0;
+  variance = 0;
+  min = Infinity;
+  max = -Infinity;
+  overflow = false;
+
+  constructor(retain, account) {
+    this.events = retain ? [] : null;
+    this.account = account;
   }
-  return events;
-}
 
-function cycleEvents(edges, axis, slope, dutySide) {
-  const periods = [];
-  const duties = [];
-  for (let i = 2; i < edges.length; i++) {
-    const a = edges[i - 2];
-    const middle = edges[i - 1];
-    const b = edges[i];
-    if (a.slope !== slope || !consecutive(a, middle) || !consecutive(middle, b)) continue;
-    periods.push(durationEvent(a, b, axis));
-    if (!dutySide) continue;
-    const highFirst = a.slope === 'rising';
-    const firstPart = highFirst === (dutySide === 'high');
-    const width = firstPart ? middle.index - a.index : b.index - middle.index;
-    duties.push(durationEvent(a, b, axis, 100 * (width / (b.index - a.index))));
-  }
-  return { periods, duties };
-}
-
-function transitionEvents(lower, upper, axis) {
-  const rises = [];
-  const falls = [];
-  let riseStart = null;
-  let fallStart = null;
-  let i = 0;
-  let j = 0;
-  while (i < lower.length || j < upper.length) {
-    const low = j === upper.length || (i < lower.length
-      && (lower[i].index < upper[j].index
-        || (lower[i].index === upper[j].index && lower[i].slope === 'rising')));
-    const edge = low ? lower[i++] : upper[j++];
-    if (low) {
-      if (edge.slope === 'rising') {
-        riseStart = edge.valid ? edge : null;
-      } else {
-        riseStart = null;
-        if (fallStart && edge.run === fallStart.run && edge.valid && edge.index > fallStart.index) {
-          falls.push(durationEvent(fallStart, edge, axis));
-        }
-        fallStart = null;
-      }
-    } else if (edge.slope === 'falling') {
-      fallStart = edge.valid ? edge : null;
-    } else {
-      fallStart = null;
-      if (riseStart && edge.run === riseStart.run && edge.valid && edge.index > riseStart.index) {
-        rises.push(durationEvent(riseStart, edge, axis));
-      }
-      riseStart = null;
+  add(value, start, end) {
+    if (!Number.isFinite(value)) {
+      this.overflow = true;
+      return;
     }
+    if (this.events) {
+      this.account(EVENT_BYTES);
+      this.events.push({ value, start, end });
+    }
+    this.merge({ count: 1, min: value, max: value, mean: value, last: value, sdev: 0 });
   }
-  return { rises, falls };
-}
 
-function firstSlope(edges) {
-  return edges.find((edge) => edge.valid)?.slope;
-}
+  merge({ count, min, max, mean, last, sdev }) {
+    if (!count) return;
+    const scale = Math.max(this.scale, Math.abs(min), Math.abs(max));
+    const fraction = count / (this.count + count);
+    if (scale) {
+      const delta = scaledDifference(mean, this.mean ?? mean, scale);
+      this.variance = (1 - fraction) * (this.variance * (this.scale / scale) ** 2 + fraction * delta ** 2)
+        + fraction * (sdev / scale) ** 2;
+    }
+    this.scale = scale;
+    this.count += count;
+    this.mean = this.count === count ? mean : weightedMean(this.mean, mean, fraction);
+    this.last = last;
+    this.min = Math.min(this.min, min);
+    this.max = Math.max(this.max, max);
+  }
 
-function edgeStatus(edges, otherwise) {
-  let count = 0;
-  for (const edge of edges) if (edge.valid && ++count === 2) return otherwise;
-  return count ? 'one-edge' : 'no-edges';
+  result(aggregation, status, warning) {
+    const { last, mean, count, min, max } = this;
+    return {
+      value: aggregation === 'last' ? last : mean, mean, last, count,
+      min: count ? min : null, max: count ? max : null,
+      sdev: count ? this.scale * Math.min(1, Math.sqrt(this.variance)) : null,
+      events: this.events ? this.events.slice() : [],
+      status: warning ?? (this.overflow ? 'numeric-overflow' : count ? 'ok' : status),
+    };
+  }
 }
 
 function metric(events, aggregation, status, warning) {
-  let mean = null;
-  let last = null;
-  let overflow = false;
-  let valid = events;
-  if (events.some((event) => !Number.isFinite(event.value))) {
-    overflow = true;
-    valid = events.filter((event) => Number.isFinite(event.value));
+  const accumulator = new EventMetric(false);
+  for (const { value } of events) accumulator.add(value);
+  const result = accumulator.result(aggregation, status, warning);
+  result.events = accumulator.overflow ? events.filter(({ value }) => Number.isFinite(value)) : events;
+  return result;
+}
+
+function transitionTracker(lower, upper, rise, fall) {
+  if (!(lower.level < upper.level)) return () => {};
+  let riseStart = null;
+  let fallStart = null;
+
+  function low(edge) {
+    if (edge.slope === 'rising') riseStart = edge.valid ? edge : null;
+    else {
+      riseStart = null;
+      if (completes(fallStart, edge)) fall(fallStart, edge);
+      fallStart = null;
+    }
   }
-  for (let i = 0; i < valid.length; i++) {
-    last = valid[i].value;
-    mean = i ? weightedMean(mean, last, 1 / (i + 1)) : last;
+
+  function high(edge) {
+    if (edge.slope === 'falling') fallStart = edge.valid ? edge : null;
+    else {
+      fallStart = null;
+      if (completes(riseStart, edge)) rise(riseStart, edge);
+      riseStart = null;
+    }
   }
-  return {
-    value: aggregation === 'last' ? last : mean, mean, last, events: valid,
-    status: warning ?? (overflow ? 'numeric-overflow' : valid.length ? 'ok' : status),
+
+  function completes(start, end) {
+    return start?.valid && end.valid && start.run === end.run && start.index < end.index;
+  }
+
+  return () => {
+    const a = lower.closed;
+    const b = upper.closed;
+    if (!a && !b) return;
+    if (!b || (a && (a.index < b.index || (a.index === b.index && a.slope === 'rising')))) {
+      low(a);
+      if (b) high(b);
+    } else {
+      high(b);
+      if (a) low(a);
+    }
   };
 }
 
@@ -387,14 +463,15 @@ function overshoot(upper, lower, base, top) {
  * slope, Edge@level counts rising edges, and Half period uses both starting slopes.
  * Rise/Fall use their fixed 10/90 and 20/80 boundaries with zero hysteresis.
  *
- * result().parameters contains {value, mean, last, events, status} for every parameter.
+ * Every parameter reports its value, statistics, status and optional events.
+ * Set retainEvents to false for a table that only needs statistics.
  * Only complete events are returned. Count and level measurements have one gate-wide
  * event per acquisition. thresholds reports the calibrated crossing levels, and
  * crossings reports both polarities with interpolated times.
  */
 export function createEdgeAccumulator(levels, {
   t0 = 0, dt = 1, profile = 'hdo', aggregation = 'last', dutySide = 'high',
-  hysteresis, atLevel = {},
+  hysteresis, atLevel = {}, retainEvents = true, account = () => {},
 } = {}) {
   validateOptions(profile, aggregation, atLevel.slope);
   if (!Number.isFinite(t0) || !Number.isFinite(dt) || dt <= 0) {
@@ -402,7 +479,6 @@ export function createEdgeAccumulator(levels, {
   }
   if (dutySide !== 'high' && dutySide !== 'low') throw new RangeError('dutySide must be high or low');
   const time = (index) => t0 + index * dt;
-  const axis = { dt, time };
   const gateEnd = time(Math.max(0, levels.points - 1));
   if (!Number.isFinite(gateEnd)) throw new RangeError('segment end time must be finite');
 
@@ -425,6 +501,91 @@ export function createEdgeAccumulator(levels, {
   const low20 = detector(percent(20));
   const high80 = detector(percent(80));
   const high90 = detector(percent(90));
+  const makeMetric = () => new EventMetric(retainEvents, account);
+  const duration = (metric) => (a, b, value = (b.index - a.index) * dt) => {
+    metric.add(value, time(a.index), time(b.index));
+  };
+  const periods = makeMetric();
+  const frequencies = makeMetric();
+  const duties = makeMetric();
+  const widths = makeMetric();
+  const negativeWidths = makeMetric();
+  const customPeriods = makeMetric();
+  const customFrequencies = makeMetric();
+  const customDuties = makeMetric();
+  const customWidths = makeMetric();
+  const halfPeriods = makeMetric();
+  const rises = makeMetric();
+  const falls = makeMetric();
+  const rises20To80 = makeMetric();
+  const falls80To20 = makeMetric();
+  const reference = makeMetric();
+  const outer = transitionTracker(low10, high90, duration(rises), duration(falls));
+  const inner = transitionTracker(low20, high80, duration(rises20To80), duration(falls80To20));
+
+  // HDO uses the first valid crossing's slope. WaveSurfer starts rising.
+  const opening = (detector) => profile === 'wavesurfer' ? 'rising' : detector.firstValid?.slope;
+  const customOpening = () => atLevelSlope ?? opening(custom);
+  const customDutySide = atLevelSlope === undefined ? dutySide : atLevelSlope === 'rising' ? 'high' : 'low';
+  const dutyFor = (a, middle, b, side) => {
+    const firstPart = (a.slope === 'rising') === (side === 'high');
+    return 100 * ((firstPart ? middle.index - a.index : b.index - middle.index) / (b.index - a.index));
+  };
+  const addPeriod = duration(periods);
+  const addFrequency = duration(frequencies);
+  const addReference = duration(reference);
+  standard.listeners.push((b, middle, a) => {
+    if (!middle || !consecutive(a, middle) || !consecutive(middle, b)) return;
+    const slope = opening(standard);
+    if (a.slope === slope) {
+      const value = (b.index - a.index) * dt;
+      addPeriod(a, b, value);
+      addFrequency(a, b, 1 / value);
+    } else if (retainEvents && a.slope === 'rising') addReference(a, b);
+  });
+
+  const addWidth = duration(widths);
+  const addNegativeWidth = duration(negativeWidths);
+  const addDuty = duration(duties);
+  pulse.listeners.push((b, middle, a) => {
+    if (!consecutive(middle, b)) return;
+    const slope = opening(pulse);
+    if (middle.slope === slope) addWidth(middle, b);
+    if (middle.slope === 'falling') addNegativeWidth(middle, b);
+    if (a?.slope === slope && consecutive(a, middle)) addDuty(a, b, dutyFor(a, middle, b, dutySide));
+  });
+
+  const addHalfPeriod = duration(halfPeriods);
+  const addCustomWidth = duration(customWidths);
+  const addCustomPeriod = duration(customPeriods);
+  const addCustomFrequency = duration(customFrequencies);
+  const addCustomDuty = duration(customDuties);
+  custom.listeners.push((b, middle, a) => {
+    if (b.valid && b.slope === (atLevelSlope ?? 'rising')) custom.selectedCount++;
+    if (!consecutive(middle, b)) return;
+    const slope = customOpening();
+    if (!atLevelSlope || middle.slope === atLevelSlope) addHalfPeriod(middle, b);
+    if (middle.slope === slope) addCustomWidth(middle, b);
+    if (a?.slope !== slope || !consecutive(a, middle)) return;
+    const value = (b.index - a.index) * dt;
+    addCustomPeriod(a, b, value);
+    addCustomFrequency(a, b, 1 / value);
+    addCustomDuty(a, b, dutyFor(a, middle, b, customDutySide));
+  });
+
+  function crossings(detector) {
+    const events = [];
+    if (retainEvents) {
+      detector.listeners.push((edge) => {
+        if (!edge.valid) return;
+        account(CROSSING_BYTES);
+        events.push({ time: time(edge.index), slope: edge.slope });
+      });
+    }
+    return events;
+  }
+  const standardCrossings = crossings(standard);
+  const customCrossings = crossings(custom);
   const coverage = [];
   let points = 0;
   let finite = 0;
@@ -443,7 +604,10 @@ export function createEdgeAccumulator(levels, {
         if (flagged) clipped++;
         if (!Number.isFinite(sample)) {
           if (runStart !== null) {
-            if (index - runStart >= 2) coverage.push({ start: time(runStart), end: time(index - 1) });
+            if (retainEvents && index - runStart >= 2) {
+              account(RANGE_BYTES);
+              coverage.push({ start: time(runStart), end: time(index - 1) });
+            }
             runStart = null;
             run++;
             for (const entry of detectors) entry.gap();
@@ -453,6 +617,8 @@ export function createEdgeAccumulator(levels, {
         finite++;
         runStart ??= index;
         for (const entry of detectors) entry.push(sample, index, flagged, run);
+        outer();
+        inner();
       }
     },
 
@@ -460,86 +626,82 @@ export function createEdgeAccumulator(levels, {
       if (points !== levels.points || finite !== levels.finite || clipped !== levels.clipped) {
         throw new RangeError('edge replay must match the level pass');
       }
-      // HDO pp. 51–53 use the first crossing's slope; WaveSurfer pp. 65–66 start rising.
-      const opening = (edges) => profile === 'wavesurfer' ? 'rising' : firstSlope(edges);
-      const standardOpening = opening(standard.edges);
-      const { periods, duties: standardDuties } = cycleEvents(standard.edges, axis, standardOpening,
-        pulse === standard ? dutySide : undefined);
-      const duties = pulse === standard ? standardDuties
-        : cycleEvents(pulse.edges, axis, opening(pulse.edges), dutySide).duties;
-      const customOpening = atLevelSlope ?? opening(custom.edges);
-      const customDutySide = atLevelSlope === undefined ? dutySide : atLevelSlope === 'rising' ? 'high' : 'low';
-      const customCycles = cycleEvents(custom.edges, axis, customOpening, customDutySide);
-      const riseFall = (a, b) => a.level < b.level
-        ? transitionEvents(a.edges, b.edges, axis)
-        : { rises: [], falls: [] };
-      const outer = riseFall(low10, high90);
-      const inner = riseFall(low20, high80);
       const flat = levels.method === 'flat';
       const warning = !finite ? 'no-data' : levels.flags.find((flag) => flag !== 'numeric-overflow');
-      const result = (events, status = 'no-edges') => metric(events, aggregation, flat ? 'flat' : status, warning);
-      const gate = (value) => value === null ? [] : [{ value, start: t0, end: gateEnd }];
-      const levelResult = (value) => result(gate(value), 'numeric-overflow');
-      const trigger = (edges, slope) => {
-        const first = edges.find((edge) => edge.valid && (!slope || slope === edge.slope));
-        if (!first) return result([]);
-        const value = time(first.index);
-        return result([{ value, start: Math.min(0, value), end: Math.max(0, value) }]);
-      };
-      const reciprocal = (events) => events.map((event) => ({ ...event, value: 1 / event.value }));
-      const cycleStatus = (edges) => edgeStatus(edges, 'too-few-cycles');
-      const widthStatus = (edges) => edgeStatus(edges, 'no-pulses');
-      const count = (value, emptyStatus) => {
-        const entry = result(finite ? gate(value) : [], emptyStatus);
-        if (!warning && value === 0) entry.status = flat ? 'flat' : emptyStatus;
+      const result = (metric, status = 'no-edges') => metric.result(aggregation, flat ? 'flat' : status, warning);
+      const gate = (value, status = 'no-edges', emptyCount = false) => {
+        // Gate events and the final range have fixed size in the runner's base reservation.
+        const metric = new EventMetric(retainEvents, () => {});
+        if (value !== null) metric.add(value, t0, gateEnd);
+        const entry = result(metric, status);
+        if (!warning && emptyCount && value === 0) entry.status = flat ? 'flat' : status;
         return entry;
       };
-      const edgeCount = custom.edges.reduce((total, edge) =>
-        total + Number(edge.valid && edge.slope === (atLevelSlope ?? 'rising')), 0);
+      const trigger = (detector, slope) => {
+        const first = slope === 'rising' ? detector.firstRising
+          : slope === 'falling' ? detector.firstFalling : detector.firstValid;
+        const metric = new EventMetric(retainEvents, () => {});
+        if (first) {
+          const value = time(first.index);
+          metric.add(value, Math.min(0, value), Math.max(0, value));
+        }
+        return result(metric);
+      };
+      const cycleStatus = (detector) => detector.status('too-few-cycles');
+      const widthStatus = (detector) => detector.status('no-pulses');
       const { min, max, base, top } = levels;
       const ranges = coverage.slice();
-      if (runStart !== null && points - runStart >= 2) {
+      if (retainEvents && runStart !== null && points - runStart >= 2) {
         ranges.push({ start: time(runStart), end: gateEnd });
       }
-      const publicCrossings = (edges) => edges.filter((edge) => edge.valid)
-        .map((edge) => ({ time: time(edge.index), slope: edge.slope }));
+      const period = result(periods, cycleStatus(standard));
       return {
         profile, aggregation, atLevelSlope, levels, coverage: ranges,
         thresholds: {
           p10: low10.level, p20: low20.level, p50: standard.level,
           p80: high80.level, p90: high90.level, atLevel: custom.level,
         },
-        crossings: { standard: publicCrossings(standard.edges), atLevel: publicCrossings(custom.edges) },
-        referencePeriods: standardOpening === 'rising' ? periods
-          : cycleEvents(standard.edges, axis, 'rising').periods,
+        crossings: { standard: standardCrossings.slice(), atLevel: customCrossings.slice() },
+        referencePeriods: opening(standard) === 'rising' ? period.events : reference.events?.slice() ?? [],
         parameters: {
-          base: levelResult(base),
-          top: levelResult(top),
-          amplitude: levelResult(levels.amplitude),
-          rise: result(outer.rises, 'incomplete-transition'),
-          fall: result(outer.falls, 'incomplete-transition'),
-          rise20To80: result(inner.rises, 'incomplete-transition'),
-          fall80To20: result(inner.falls, 'incomplete-transition'),
-          period: result(periods, cycleStatus(standard.edges)),
-          frequency: result(reciprocal(periods), cycleStatus(standard.edges)),
-          halfPeriod: result(pulseEvents(custom.edges, axis, atLevelSlope), widthStatus(custom.edges)),
-          width: result(pulseEvents(pulse.edges, axis, opening(pulse.edges)), widthStatus(pulse.edges)),
-          widthN: result(pulseEvents(pulse.edges, axis, 'falling'), widthStatus(pulse.edges)),
-          duty: result(duties, cycleStatus(pulse.edges)),
-          overshootPlus: result(top > base ? gate(overshoot(max, top, base, top)) : []),
-          overshootMinus: result(top > base ? gate(overshoot(base, min, base, top)) : []),
-          delay: trigger(standard.edges),
-          timeAtLevel: trigger(custom.edges, atLevelSlope),
-          edgeAtLevel: count(edgeCount, 'no-edges'),
-          cycles: count(periods.length, cycleStatus(standard.edges)),
-          periodAtLevel: result(customCycles.periods, cycleStatus(custom.edges)),
-          freqAtLevel: result(reciprocal(customCycles.periods), cycleStatus(custom.edges)),
-          dutyAtLevel: result(customCycles.duties, cycleStatus(custom.edges)),
-          widthAtLevel: result(pulseEvents(custom.edges, axis, customOpening), widthStatus(custom.edges)),
+          base: gate(base, 'numeric-overflow'),
+          top: gate(top, 'numeric-overflow'),
+          amplitude: gate(levels.amplitude, 'numeric-overflow'),
+          rise: result(rises, 'incomplete-transition'),
+          fall: result(falls, 'incomplete-transition'),
+          rise20To80: result(rises20To80, 'incomplete-transition'),
+          fall80To20: result(falls80To20, 'incomplete-transition'),
+          period,
+          frequency: result(frequencies, cycleStatus(standard)),
+          halfPeriod: result(halfPeriods, widthStatus(custom)),
+          width: result(widths, widthStatus(pulse)),
+          widthN: result(negativeWidths, widthStatus(pulse)),
+          duty: result(duties, cycleStatus(pulse)),
+          overshootPlus: gate(top > base ? overshoot(max, top, base, top) : null),
+          overshootMinus: gate(top > base ? overshoot(base, min, base, top) : null),
+          delay: trigger(standard),
+          timeAtLevel: trigger(custom, atLevelSlope),
+          edgeAtLevel: gate(finite ? custom.selectedCount : null, 'no-edges', true),
+          cycles: gate(finite ? periods.count : null, cycleStatus(standard), true),
+          periodAtLevel: result(customPeriods, cycleStatus(custom)),
+          freqAtLevel: result(customFrequencies, cycleStatus(custom)),
+          dutyAtLevel: result(customDuties, cycleStatus(custom)),
+          widthAtLevel: result(customWidths, widthStatus(custom)),
         },
       };
     },
   };
+}
+
+export function sequenceEdgeStatistics(segments) {
+  const last = segments.at(-1)?.edges?.parameters;
+  if (!last) return null;
+  return Object.fromEntries(Object.entries(last).map(([name, entry]) => {
+    const metric = new EventMetric(false);
+    for (const { edges } of segments) metric.merge(edges.parameters[name]);
+    const stats = metric.result('last', entry.status);
+    return [name, { ...stats, value: entry.last, last: entry.last, status: entry.status }];
+  }));
 }
 
 function commonCoverage(first, second) {

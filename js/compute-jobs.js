@@ -1,10 +1,11 @@
 // DOM-free compute jobs. The caller supplies source access and owns completed results.
 import { BLOCK_SAMPLES, blockPlan, checkAborted, createAbort, readBlocks } from './range-decode.js';
-import { createMeasurementAccumulator } from './measure.js';
-import { createEdgeAccumulator, createLevelAccumulator } from './measure-edges.js';
+import { createMeasurementAccumulator, thdBytes } from './measure.js';
+import { createEdgeAccumulator, createLevelAccumulator, LEVEL_ACCUMULATOR_BYTES,
+  sequenceEdgeStatistics } from './measure-edges.js';
 import { FC_OPERATORS, dependencyOrder, resultMeta, validateFcDefinition } from './fc-model.js';
 import * as fn from './functions.js';
-import { spectrum, spectrumBytes } from './fft.js';
+import { spectrum } from './fft.js';
 import { createEresStream } from './eres.js';
 
 const MiB = 2 ** 20;
@@ -186,53 +187,26 @@ async function prepare(job, context, readSource) {
   return { views, definition, operator, settings, format, meta: resultMeta(recipe, { traces }) };
 }
 
-// The prototype returns event objects for each crossing and complete cycle. Bound their
-// growth separately from the sample blocks. Charge prospective crossings before replaying
-// a block, even if hysteresis/clipping would later discard them.
-const EDGE_CROSSING_BYTES = 2048;
-const EDGE_RUN_BYTES = 128;
-function edgeAllowance(spec, view) {
-  if (spec.edges === false) return 0;
-  return spec.edgeBytes ?? Math.min(8 * MiB, view.meta.count * 8 * EDGE_CROSSING_BYTES);
-}
-
-function edgeAccounting(levels, options, allowance) {
-  // Build the real thresholds then request an empty snapshot without replaying any samples.
-  const empty = { ...levels, points: 0, clipped: 0 };
-  const preview = createEdgeAccumulator(empty, options);
-  empty.finite = 0;
-  const limits = preview.result().thresholds;
-  const thresholds = [...Object.values(limits), limits.p50].filter(Number.isFinite);
-  const weights = new Map();
-  for (const threshold of thresholds) weights.set(threshold, (weights.get(threshold) ?? 0) + EDGE_CROSSING_BYTES);
-  const detectors = [...weights];
-  const sides = new Int8Array(detectors.length);
-  let previousFinite = false;
-  return (samples) => {
-    for (const sample of samples) {
-      if (!Number.isFinite(sample)) {
-        sides.fill(0);
-        previousFinite = false;
-        continue;
-      }
-      if (!previousFinite) allowance.used += EDGE_RUN_BYTES;
-      previousFinite = true;
-      for (let i = 0; i < detectors.length; i++) {
-        const [threshold, bytes] = detectors[i];
-        if (sample === threshold) continue;
-        const side = sample > threshold ? 1 : -1;
-        if (sides[i] && sides[i] !== side) allowance.used += bytes;
-        sides[i] = side;
-      }
-    }
-    if (allowance.used > allowance.bytes) throw budgetError(allowance.used, allowance.bytes);
+function eventReservation(pool, reserve, limit = Infinity) {
+  let used = 0;
+  let reserved = 0;
+  return (bytes) => {
+    used += bytes;
+    if (used > limit) throw budgetError(used, limit);
+    if (used <= reserved) return;
+    const available = pool.available;
+    const minimum = used - reserved;
+    if (minimum > available) throw budgetError(minimum, available);
+    const growth = Math.max(minimum, Math.min(64 * 1024, limit - reserved, available));
+    reserve(growth);
+    reserved += growth;
   };
 }
 
-async function* measure(spec, view, block, context) {
+async function* measure(spec, view, block, context, account) {
   const results = [];
   const useEdges = spec.edges !== false;
-  const allowance = { bytes: edgeAllowance(spec, view), used: 0 };
+  const retainEvents = spec.edges?.retainEvents ?? (spec.edgeBytes !== undefined);
   let done = 0;
   const total = view.meta.count * (useEdges ? 2 : 1);
   for (const part of view.parts) {
@@ -256,13 +230,10 @@ async function* measure(spec, view, block, context) {
     const levelResult = levels?.result() ?? null;
     let edges = null;
     if (levelResult) {
-      const options = { ...spec.edges, ...axis };
-      const accumulator = createEdgeAccumulator(levelResult, options);
-      const account = edgeAccounting(levelResult, options, allowance);
+      const accumulator = createEdgeAccumulator(levelResult, { ...spec.edges, ...axis, retainEvents, account });
       for (let first = 0; first < part.count; first += block) {
         const count = Math.min(block, part.count - first);
         const data = await pull(view, part, first, count, context);
-        account(data.values);
         accumulator.push(data.values, data);
         done += count;
         yield { phase: 'edges', done, total };
@@ -272,7 +243,7 @@ async function* measure(spec, view, block, context) {
     results.push({ segment: part.index, first: part.first, measurements: stats.result(),
       levels: levelResult, edges });
   }
-  return { segments: results };
+  return { segments: results, ...(useEdges && results.length > 1 && { parameters: sequenceEdgeStatistics(results) }) };
 }
 
 function overlap(view, part, others) {
@@ -325,7 +296,7 @@ async function* align(view, part, first, samples, other, target, block, context)
 }
 
 function streamOperator(op, settings, dt) {
-  if (op === 'eres') return createEresStream(settings.bits).push;
+  if (op === 'eres') return createEresStream(settings.bits, settings.model).push;
   if (op === 'fir' || op === 'iir') {
     const sections = settings.sections?.length ? settings.sections : [settings];
     const states = new Array(sections.length).fill(null);
@@ -461,28 +432,22 @@ async function* reducers({ definition: { op }, views: [view], settings: p }, blo
   if (events) yield* emitTiles({ values: fn.trackChunk(events, p).values }, block);
 }
 
-// An explicit length means an exact-length transform (fc-model.js normalizes recipes the same way);
-// without one, the default policy takes at most one million samples, as the scope does.
-const fftOptions = (p) => {
-  const length = p.length ?? undefined;
-  const lengthMode = length !== undefined && (p.lengthMode === undefined || p.lengthMode === 'scope') ? 'exact' : p.lengthMode;
-  return { ...p, length, lengthMode };
-};
 const fftParts = (op, view, p) => op === 'fft' ? [view.parts[p.segment]]
   : view.parts.slice(0, p.sweeps ?? view.parts.length);
 
-async function* fftFc({ definition: { op }, views: [view], settings: p }, block, context) {
+async function* fftFc({ definition: { op }, views: [view], settings: p, meta }, block, context) {
   const parts = fftParts(op, view, p);
-  const options = { ...fftOptions(p), unit: view.vUnit };
-  const input = new Float64Array(parts[0].count);
+  const { used, length } = meta.fft;
+  const options = { ...p, length, lengthMode: 'exact', unit: view.vUnit };
+  const input = new Float64Array(used);
   let average = null;
   let done = 0;
   for (const part of parts) {
-    for (let first = 0; first < part.count; first += block) {
-      const { values } = await pull(view, part, first, Math.min(block, part.count - first), context);
+    for (let first = 0; first < used; first += block) {
+      const { values } = await pull(view, part, first, Math.min(block, used - first), context);
       input.set(values, first);
       done += values.length;
-      yield { phase: 'input', done, total: input.length * parts.length };
+      yield { phase: 'input', done, total: used * parts.length };
     }
     const result = spectrum(input, view.dt, options);
     if (op === 'fft') {
@@ -530,19 +495,20 @@ function reservation(job, prepared, block, stream) {
   const maxCount = Math.min(block, view.meta.count);
   if (job.kind === 'measure') {
     const resultBytes = job.spec.edges === false ? 1024 : 8192;
-    return 12 * maxCount + 65536 + resultBytes * view.parts.length + edgeAllowance(job.spec, view);
+    const levelBytes = job.spec.edges === false ? 0 : LEVEL_ACCUMULATOR_BYTES;
+    const thd = job.spec.thd;
+    const fitBytes = thd ? view.parts.reduce((max, { count }) =>
+      Math.max(max, thdBytes(count, thd.frequency, view.dt)), 0) : 0;
+    return 12 * maxCount + 65536 + resultBytes * view.parts.length + levelBytes + fitBytes;
   }
 
   const { definition: { op }, meta, format } = prepared;
   const width = keysFor(format).length * 8;
   let bytes = (stream ? 0 : meta.count * width + (Math.ceil(meta.count / block) + meta.segments.length) * 512) + 4096;
   bytes += (prepared.views.length > 1 || ['floor', 'roof', 'envelope', 'average', 'correlate'].includes(op) ? 96 : 48)
-    * (Math.min(block, Math.max(view.meta.count, meta.count)) + 17);
-  if (op === 'fft' || op === 'fftAverage') {
-    const count = fftParts(op, view, p)[0].count;
-    bytes += spectrumBytes(count, fftOptions(p)) + 8 * count;
-    if (op === 'fftAverage') bytes += 16 * meta.count;
-  }
+    * (Math.min(block, Math.max(meta.fft?.used ?? view.meta.count, meta.count)) + 17);
+  bytes += meta.fft?.bytes ?? 0;
+  if (op === 'fftAverage') bytes += 16 * meta.count;
   if (op === 'correlate') {
     let max = 0;
     for (const [left, right] of pairs(prepared.views, p)) {
@@ -551,7 +517,8 @@ function reservation(job, prepared, block, stream) {
     bytes += 16 * max;
   }
   if (op === 'histogram') bytes += 16 * p.bins;
-  if (op === 'track') bytes += 8 * p.count + 128 * p.eventTimes.length;
+  // Track has one retained scalar event per supplied time.
+  if (op === 'track') bytes += 8 * p.count + 96 * p.eventTimes.length;
   if (op === 'trend') bytes += 16 * Math.min(block, view.parts.length);
   if (op === 'fir' || op === 'iir') {
     for (const section of p.sections?.length ? p.sections : [p]) {
@@ -666,6 +633,8 @@ export function createBudget(limit = DEFAULT_BUDGET) {
  * objects with values, optional codes/clipped, or the two channels of a complex/envelope source.
  *
  * Measure spec: {source, range?, thd?, levels?, edges?: options | false, edgeBytes?}.
+ * Set edges.retainEvents for consumers of event lists, including two-source measurements.
+ * An explicit edgeBytes also requests event retention and limits its memory.
  * Fc spec: {definition, definitions?, ranges?}. definitions lists known dependency recipes.
  * A cache miss can submit a dependency during readSource, before its consumer reserves memory.
  *
@@ -714,7 +683,7 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
     try {
       await iterator.return();
     } finally {
-      pool.release(state.token);
+      for (const token of state.tokens) pool.release(token);
     }
   }
 
@@ -771,11 +740,14 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
       checkAborted(signal);
       const bytes = reservation(job, prepared, block, onBlock);
       if (!index(bytes)) throw budgetError(bytes, pool.available);
-      const token = pool.reserve(bytes);
-      if (token == null || token === false) throw budgetError(bytes, pool.available);
-      state.token = token;
+      const reserve = (amount) => {
+        const token = pool.reserve(amount);
+        if (token == null || token === false) throw budgetError(amount, pool.available);
+        state.tokens.push(token);
+      };
+      reserve(bytes);
       state.iterator = job.kind === 'fc' ? fcJob(prepared, block, context)
-        : measure(job.spec, prepared.views[0], block, context);
+        : measure(job.spec, prepared.views[0], block, context, eventReservation(pool, reserve, job.spec.edgeBytes));
       ready.push(state);
       schedule();
     } catch (error) {
@@ -812,7 +784,7 @@ export function createRunner({ readSource, budget = DEFAULT_BUDGET, block = BLOC
       return new Promise((resolve, reject) => {
         const controller = createAbort();
         const state = { job, resolve, reject, controller, signal: controller.signal,
-          onBlock: options.onBlock, onProgress: options.onProgress ?? onProgress,
+          onBlock: options.onBlock, onProgress: options.onProgress ?? onProgress, tokens: [],
           blocks: kind === 'fc' && !options.onBlock ? [] : null };
         jobs.set(id, state);
         void admit(state);

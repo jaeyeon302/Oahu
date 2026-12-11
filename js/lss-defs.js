@@ -256,7 +256,8 @@ function rawOf(fields) {
 
 /** The parsed notebook model selects the edge rules. HDO is the fallback. */
 export function profileForModel(lss) {
-  return typeof lss?.model === 'string' && /\bwave[\s-]*surfer/i.test(lss.model) ? 'wavesurfer' : 'hdo';
+  return typeof lss?.model === 'string' && /(?:^\s*WS\d|\bwave[\s-]*surfer)/i.test(lss.model)
+    ? 'wavesurfer' : 'hdo';
 }
 
 /** Saved channel flags have no verified mapping to acquisition ERes settings. */

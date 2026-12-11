@@ -304,6 +304,42 @@ test('measure: THD retains all orders strictly below Nyquist at the entered freq
   assert.close(r.f0Estimate, 168, 1e-8);
 });
 
+test('measure: THD excludes rounded and unobservable Nyquist orders', () => {
+  const n = 1000;
+  const sample = (frequency, dt, noise = 0) => {
+    const acc = createMeasurementAccumulator({ step: dt, thd: { frequency, sampleCount: n } });
+    acc.push(inventedRecord(n, (frequency * dt) * n, [1, 0.05], 0, noise));
+    return acc.result().thd;
+  };
+  const dt = 0.000004;
+  for (const [frequency, order] of [[25000, 5], [12500, 10]]) {
+    assert.ok(2 * order * ((frequency * dt) * n) < n);
+    const r = sample(frequency, dt);
+    assert.equal(r.status, 'ok');
+    assert.equal(r.highestHarmonic, order - 1);
+    assert.close(r.value, 5, 1e-12);
+  }
+  const r = sample((n / 2 - 0.001) / 10, 1 / n, 0.0001);
+  assert.equal(r.warning, 'harmonic-unobservable');
+  assert.equal(r.highestHarmonic, 9);
+  assert.deepEqual(r.droppedOrders, [10]);
+  assert.close(r.value, 5, 0.0002);
+});
+
+test('measure: THD keeps warnings in full-record bins when the peak excerpt is capped', () => {
+  const n = 150_001;
+  const actual = 1000.25;
+  const samples = inventedRecord(n, actual, [1, 0.05]);
+  for (const [frequency, status] of [[actual, 'ok'], [actual + 1.001, 'f0-off-peak']]) {
+    const acc = createMeasurementAccumulator({ step: 1 / n, thd: { frequency, sampleCount: n } });
+    for (let start = 0; start < n; start += 6353) acc.push(samples.subarray(start, start + 6353));
+    const { thd } = acc.result();
+    assert.equal(thd.status, status);
+    assert.close(thd.offsetBins, actual - frequency, 1e-8);
+    if (frequency === actual) assert.close(thd.value, 5, 1e-10);
+  }
+});
+
 test('measure: THD diagnoses missing fundamental, missing data, short records and clipping', () => {
   const noFundamental = thdMeter();
   noFundamental.push(tones([[2, 1]]));

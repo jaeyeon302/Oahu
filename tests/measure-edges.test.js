@@ -153,6 +153,56 @@ test('a dense triangle uses the Min/Max fallback', () => {
   assert.equal(result.parameters.overshootMinus.value, 0);
 });
 
+test('histogram modes remain stable with noise, rotations and chunk splits', () => {
+  let seed = 12345;
+  const random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) + 0.5) / 2 ** 32;
+  const count = 40_000;
+  for (const sigma of [0.05, 0.10, 0.15]) {
+    const samples = Float64Array.from({ length: count }, (_, i) =>
+      Number(i % 1000 < 500) + sigma * Math.sqrt(-2 * Math.log(random())) * Math.cos(2 * Math.PI * random()));
+    const first = createLevelAccumulator();
+    first.push(samples);
+    const levels = first.result();
+    assert.equal(levels.method, 'bimodal');
+    assert.ok(Math.abs(levels.top - 1) < 0.05);
+    assert.ok(Math.abs(levels.base) < 0.05);
+    for (const offset of [1, 17, 421, 497, 501, 777, count - 1]) {
+      const rotated = createLevelAccumulator();
+      for (let i = offset; i < count; i += 791) rotated.push(samples.subarray(i, Math.min(i + 791, count)));
+      rotated.push(samples.subarray(0, offset));
+      const result = rotated.result();
+      assert.equal(result.method, 'bimodal');
+      assert.close(result.top, levels.top);
+      assert.close(result.base, levels.base);
+    }
+  }
+
+  const ramp = Float64Array.from({ length: 8192 }, (_, i) => (i % 1024) / 1023);
+  const { levels } = analyze(ramp, { retainEvents: false });
+  assert.equal(levels.method, 'min-max');
+  assert.equal(levels.top, 1);
+  assert.equal(levels.base, 0);
+});
+
+test('ringing cannot replace a low-duty pulse plateau', () => {
+  for (const high of [30, 40, 50, 100, 200]) {
+    const samples = Float64Array.from({ length: 6000 }, (_, i) => {
+      const at = i % 1000;
+      if (at < 5) return at / 5;
+      if (at < 5 + high) {
+        const k = at - 5;
+        return 1 + 0.15 * Math.exp(-k / 6) * Math.cos(k * 0.8);
+      }
+      return at < 10 + high ? 1 - (at - 5 - high) / 5 : 0;
+    });
+    const result = analyze(samples, { retainEvents: false },
+      { chunks: [517, 909, 3179, 6000], replay: [6, 1005, 5003, 6000] });
+    assert.equal(result.levels.method, 'bimodal');
+    assert.ok(Math.abs(result.levels.top - 1) < 0.02);
+    assert.ok(Math.abs(result.parameters.overshootPlus.value - 15) < 1);
+  }
+});
+
 test('sines recover period, frequency and signed phase on different sample grids', () => {
   const sine = (count, samplesPerPeriod, shift) => Float64Array.from({ length: count }, (_, i) => {
     const index = (i + shift) % samplesPerPeriod;

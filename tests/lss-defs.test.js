@@ -10,6 +10,17 @@ const emptyMeasure = {
   gate: { start: null, stop: null }, levels: { pct: null, pct2: null }, slots: [],
 };
 
+test('compact model identifiers in Setup.lss select the measurement profile', () => {
+  for (const model of ['WS4104HD', 'ws4024hd', 'WS3024Z', 'WaveSurfer 4104HD']) {
+    const parsed = parseLss(decodeText(buildLss({ model })));
+    assert.equal(parsed.model, model);
+    assert.equal(profileForModel(parsed), 'wavesurfer');
+  }
+  for (const model of ['WR8108HD', 'HDO4104A', 'WScope', 'FutureScope']) {
+    assert.equal(profileForModel(parseLss(decodeText(buildLss({ model })))), 'hdo');
+  }
+});
+
 test('LSS model selects edge rules, and saved channel ERes remains unknown', () => {
   const notebook = (model) => parseLss(`' LECROY,${model},SYNTHETIC,0.0
     XStreamDSO.Acquisition.C1.View = True : XStreamDSO.Acquisition.C1.NoiseFilter = "Off"

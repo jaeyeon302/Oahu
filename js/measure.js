@@ -1,7 +1,7 @@
 // Measurements of one uniformly sampled segment. Input chunks contain calibrated vertical values
 // within the selected range. The caller owns gate selection, units and segment boundaries.
 
-import { fft, windowWeights } from './fft.js';
+import { fft, spectrumPlan, windowWeights } from './fft.js';
 
 class CompensatedSum {
   sum = 0;
@@ -47,10 +47,32 @@ const MIN_CYCLES = 4;
 const LAST_HARMONIC = 10;
 const COHERENCE_TOLERANCE = 1e-3;
 const PEAK_TOLERANCE = 1e-8;
+const PEAK_SAMPLES = 2 ** 17;
+const NYQUIST_TOLERANCE = 8 * Number.EPSILON;
+const MIN_HARMONIC_ENERGY = 1e-4;
+
+function peakGeometry(count, cycles) {
+  const stride = cycles * PEAK_SAMPLES < 8 * count ? Math.ceil(count / PEAK_SAMPLES) : 1;
+  return { stride, length: Math.min(PEAK_SAMPLES, Math.ceil(count / stride)) };
+}
+
+export function thdBytes(sampleCount, frequency, step) {
+  const cycles = (frequency * step) * sampleCount;
+  if (cycles < MIN_CYCLES || !(cycles < sampleCount / 2)) return 0;
+  const { length } = peakGeometry(sampleCount, cycles);
+  // Raw, normalized and tapered input, plus the Hann/FFT work and small fit state.
+  return 24 * length + spectrumPlan(length, { length }).bytes + 16 * 1024;
+}
 
 export const I18N = {
-  en: { 'measure.thd.f0-off-peak': 'The spectral peak is more than one bin from the entered fundamental frequency.' },
-  ko: { 'measure.thd.f0-off-peak': '스펙트럼 피크가 입력한 기본파 주파수에서 1빈보다 멀리 떨어져 있습니다.' },
+  en: {
+    'measure.thd.f0-off-peak': 'The spectral peak is more than one bin from the entered fundamental frequency.',
+    'measure.thd.harmonic-unobservable': 'A harmonic is too close to Nyquist to measure reliably.',
+  },
+  ko: {
+    'measure.thd.f0-off-peak': '스펙트럼 피크가 입력한 기본파 주파수에서 1빈보다 멀리 떨어져 있습니다.',
+    'measure.thd.harmonic-unobservable': '나이퀴스트 주파수에 너무 가까운 고조파는 정확히 측정할 수 없습니다.',
+  },
 };
 
 function sinc(x) {
@@ -92,6 +114,16 @@ function solvePositiveSystem(rhs, entry) {
   return x;
 }
 
+function harmonicMoments(count, cycles, order, hann) {
+  return Float64Array.from({ length: 2 * order + 1 }, (_, h) => cosineSum(cycles * h, count, hann));
+}
+
+function solveHarmonics(re, im, moments) {
+  const cosine = solvePositiveSystem(re, (i, j) => (moments[i - j] + moments[i + j]) / 2);
+  const sine = solvePositiveSystem(im, (i, j) => (moments[i - j] - moments[i + j + 2]) / 2);
+  return cosine && sine ? { cosine, sine } : null;
+}
+
 // Weighted least squares with a DC term. Centering the time grid makes cosine and
 // sine orthogonal to one another even for a fractional number of cycles.
 function fitHarmonics(samples, weights, cycles, order, residual = false) {
@@ -118,13 +150,10 @@ function fitHarmonics(samples, weights, cycles, order, residual = false) {
       cos = next;
     }
   }
-  const moments = Float64Array.from({ length: 2 * order + 1 },
-    (_, h) => cosineSum(cycles * h, count, hann));
-  const cosine = solvePositiveSystem(re.map((v) => v * normalization),
-    (i, j) => (moments[i - j] + moments[i + j]) / 2);
-  const sine = solvePositiveSystem(im.map((v) => v * normalization),
-    (i, j) => (moments[i - j] - moments[i + j + 2]) / 2);
-  if (!cosine || !sine) return null;
+  const fit = solveHarmonics(re.map((v) => v * normalization), im.map((v) => v * normalization),
+    harmonicMoments(count, cycles, order, hann));
+  if (!fit) return null;
+  const { cosine, sine } = fit;
   let error = 0;
   if (residual) {
     for (let i = 0; i < count; i++) {
@@ -149,7 +178,7 @@ function fitHarmonics(samples, weights, cycles, order, residual = false) {
 
 function harmonicLimit(cycles, count) {
   let highest = 0;
-  while (highest < LAST_HARMONIC && 2 * (highest + 1) * cycles < count) highest++;
+  while (highest < LAST_HARMONIC && 2 * (highest + 1) * cycles < count * (1 - NYQUIST_TOLERANCE)) highest++;
   return highest;
 }
 
@@ -225,27 +254,88 @@ class HarmonicFit {
       throw new RangeError('THD window must be hann or rectangular');
     }
     this.frequency = frequency;
-    this.step = step;
     this.sampleCount = sampleCount;
     this.window = window;
-    this.chunks = [];
+    this.cycles = (frequency * step) * sampleCount;
+    this.hann = window === 'hann';
+    this.center = (sampleCount - (this.hann ? 0 : 1)) / 2;
+    this.angle = TWO_PI * (this.cycles / sampleCount);
+    this.order = harmonicLimit(this.cycles, sampleCount);
+    this.scale = 0;
+    this.first = null;
+    this.invalid = false;
+    if (this.cycles < MIN_CYCLES || !(this.cycles < sampleCount / 2)) return;
+
+    this.moments = harmonicMoments(sampleCount, this.cycles, this.order, this.hann);
+    this.re = Array.from({ length: this.order + 1 }, () => new CompensatedSum());
+    this.im = Array.from({ length: this.order }, () => new CompensatedSum());
+
+    // Use a centered excerpt for the peak. Very slow tones need a longer time span.
+    const { stride, length } = peakGeometry(sampleCount, this.cycles);
+    this.peakStride = stride;
+    this.peakStart = Math.floor((sampleCount - 1 - (length - 1) * stride) / 2);
+    this.peakEnd = this.peakStart + (length - 1) * stride;
+    this.peakSamples = new Float64Array(length);
   }
 
-  push(samples, from) {
-    const length = Math.min(samples.length, this.sampleCount - from);
-    if (length > 0) this.chunks.push(samples.slice(0, length));
+  push(samples, from, clipped) {
+    if (clipped || from + samples.length > this.sampleCount) this.invalid = true;
+    if (this.invalid || !this.re) return;
+    for (let i = 0; i < samples.length; i++) {
+      const sample = samples[i];
+      if (!Number.isFinite(sample)) {
+        this.invalid = true;
+        return;
+      }
+      const index = from + i;
+      if (index >= this.peakStart && index <= this.peakEnd && (index - this.peakStart) % this.peakStride === 0) {
+        this.peakSamples[(index - this.peakStart) / this.peakStride] = sample;
+      }
+
+      this.first ??= sample;
+      const difference = sample - this.first;
+      const magnitude = Number.isFinite(difference) ? Math.abs(difference)
+        : Math.max(Math.abs(sample), Math.abs(this.first));
+      if (magnitude > this.scale) {
+        const ratio = this.scale / magnitude;
+        for (const sum of this.re) sum.scale(ratio);
+        for (const sum of this.im) sum.scale(ratio);
+        this.scale = magnitude;
+      }
+      if (!magnitude) continue;
+      const weight = this.hann ? 0.5 - 0.5 * Math.cos(TWO_PI * index / this.sampleCount) : 1;
+      const value = relativeTo(sample, this.first, this.scale) * weight;
+      const phase = (index - this.center) * this.angle;
+      const c = Math.cos(phase);
+      const s = Math.sin(phase);
+      this.re[0].add(value);
+      let cos = c;
+      let sin = s;
+      for (let h = 0; h < this.order; h++) {
+        this.re[h + 1].add(value * cos);
+        this.im[h].add(value * sin);
+        const next = cos * c - sin * s;
+        sin = sin * c + cos * s;
+        cos = next;
+      }
+    }
   }
 
   result(points, finite, clipped, { first, scale, span }) {
-    const entered = (this.frequency * this.step) * this.sampleCount;
-    const highestHarmonic = harmonicLimit(entered, this.sampleCount);
-    const firstDropped = Math.max(2, highestHarmonic + 1);
+    const entered = this.cycles;
+    let highestHarmonic = this.order;
     const info = {
       enteredFrequency: this.frequency, frequency: this.frequency, f0Estimate: null, offsetBins: null,
       warning: null, highestHarmonic, window: this.window,
       coherenceError: Number.isFinite(entered) ? Math.abs(entered - Math.round(entered)) : null,
-      droppedOrders: Array.from({ length: LAST_HARMONIC - firstDropped + 1 }, (_, i) => firstDropped + i),
+      droppedOrders: [],
     };
+    function updateOrder(order) {
+      info.highestHarmonic = order;
+      const firstDropped = Math.max(2, order + 1);
+      info.droppedOrders = Array.from({ length: LAST_HARMONIC - firstDropped + 1 }, (_, i) => firstDropped + i);
+    }
+    updateOrder(highestHarmonic);
     const unavailable = (status) => ({ ...info, value: null, status });
     if (points !== this.sampleCount) return unavailable('length-mismatch');
     if (clipped) return unavailable('clipped');
@@ -254,13 +344,9 @@ class HarmonicFit {
     if (entered < MIN_CYCLES) return unavailable('too-few-cycles');
     if (span === 0) return unavailable('no-fundamental');
 
-    const samples = new Float64Array(points);
-    let i = 0;
-    for (const chunk of this.chunks) {
-      for (const sample of chunk) samples[i++] = relativeTo(sample, first, scale) / span;
-    }
-    const weights = windowWeights('hann', points);
-    const estimated = estimateCycles(samples, weights, entered);
+    const samples = this.peakSamples.map((sample) => relativeTo(sample, first, scale) / span);
+    const fraction = this.peakStride * (samples.length / points);
+    const estimated = estimateCycles(samples, windowWeights('hann', samples.length), entered * fraction) / fraction;
     info.offsetBins = estimated - entered;
     info.f0Estimate = this.frequency * (estimated / entered);
     if (Math.abs(info.offsetBins) > 1 + PEAK_TOLERANCE) info.warning = 'f0-off-peak';
@@ -268,8 +354,28 @@ class HarmonicFit {
     if (this.window === 'rectangular' && info.coherenceError > COHERENCE_TOLERANCE) {
       return unavailable('non-coherent');
     }
-    const fit = fitHarmonics(samples, this.window === 'hann' ? weights : null, entered, highestHarmonic);
-    if (!fit) return unavailable('ill-conditioned');
+
+    // One quadrature collapses near Nyquist. Exclude that order before it amplifies noise.
+    const { moments } = this;
+    while (highestHarmonic >= 2 &&
+           (moments[0] - Math.abs(moments[2 * highestHarmonic])) / 2 < MIN_HARMONIC_ENERGY) {
+      highestHarmonic--;
+    }
+    const normalization = (this.scale / scale) / span * (this.hann ? 2 : 1) / points;
+    const re = Float64Array.from(this.re, (sum) => sum.value() * normalization);
+    const im = Float64Array.from(this.im, (sum) => sum.value() * normalization);
+    let fit;
+    while (highestHarmonic >= 2) {
+      fit = solveHarmonics(re.subarray(0, highestHarmonic + 1), im.subarray(0, highestHarmonic), moments);
+      if (fit) break;
+      highestHarmonic--;
+    }
+    if (highestHarmonic !== this.order) {
+      updateOrder(highestHarmonic);
+      info.warnings = [info.warning, 'harmonic-unobservable'].filter(Boolean);
+      info.warning ??= 'harmonic-unobservable';
+    }
+    if (!fit) return unavailable('no-harmonics');
     const amplitude = (h) => Math.hypot(fit.cosine[h], fit.sine[h - 1]);
     const fundamental = amplitude(1);
     if (!(fundamental > 1e-10)) return unavailable('no-fundamental');
@@ -283,7 +389,7 @@ class HarmonicFit {
  * segment. step and origin describe this range's first sample on the horizontal axis.
  * thd is optional, and requires a time-domain input, a known frequency in Hz and the exact
  * sampleCount of the range. THD fits orders 1–10 below Nyquist at the entered frequency.
- * It retains samples to estimate the spectral peak for reporting. Periodic Hann is the default.
+ * It retains a bounded excerpt for the peak diagnostic. Periodic Hann is the default.
  * Rectangular requires a coherent record at the entered frequency.
  *
  * push(samples, {clipped}) marks a chunk with known clipping. Non-finite values count as slots
@@ -321,7 +427,7 @@ export function createMeasurementAccumulator({ step = 1, origin = 0, thd = null 
         throw new RangeError('sample count exceeds safe integer range');
       }
       if (samples.length && options.clipped) clipped = true;
-      harmonicFit?.push(samples, points);
+      harmonicFit?.push(samples, points, options.clipped);
       for (let i = 0; i < samples.length; i++) {
         const index = points++;
         const sample = samples[i];

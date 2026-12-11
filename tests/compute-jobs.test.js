@@ -3,9 +3,10 @@ import { buildTrc } from './fixtures.js';
 import { fromBytes } from '../js/lnb.js';
 import { parseTrcHeader } from '../js/trc.js';
 import { BUDGET_KEY, createBudget, createRunner, sourceFromResult } from '../js/compute-jobs.js';
-import { createMeasurementAccumulator } from '../js/measure.js';
-import { createEdgeAccumulator, createLevelAccumulator } from '../js/measure-edges.js';
+import { createMeasurementAccumulator, thdBytes } from '../js/measure.js';
+import { createEdgeAccumulator, createLevelAccumulator, measureEdgePair } from '../js/measure-edges.js';
 import { createEresStream } from '../js/eres.js';
+import { parseFcs, resultMeta } from '../js/fc-model.js';
 import { spectrum, spectrumBytes } from '../js/fft.js';
 import * as fn from '../js/functions.js';
 
@@ -48,7 +49,7 @@ test('TRC measurement runs both passes on the valid gate and agrees with direct 
   desc.setInt32(128, 32, true);
   const header = parseTrcHeader(trc, trc.length);
   const levels = { clipRange: { min: -128, max: 127 } };
-  const edges = { profile: 'wavesurfer', aggregation: 'last' };
+  const edges = { profile: 'wavesurfer', aggregation: 'last', retainEvents: true };
   const thd = { frequency: 0.3, harmonics: 4, window: 'rectangular' };
   const codes = Int8Array.from(raw.slice(43, 68));
   const values = Float64Array.from(codes, (x) => header.gain * x - header.offset);
@@ -101,6 +102,17 @@ test('pointwise, causal streams and interpolation are independent of block size'
       });
     }
   }
+});
+
+test('legacy ERES sessions use the Gaussian model across block boundaries', async () => {
+  const values = Float64Array.from({ length: 61 }, (_, i) => i === 17 ? 1 : 0);
+  const trace = source(values);
+  const [recipe] = parseFcs({
+    version: 1, defs: [definition('eres', ['C1'], { bits: 2 })],
+  }, { traces: { C1: trace } }).defs;
+  assert.equal(recipe.params.model, 'gaussian-v1');
+  const runner = createRunner({ readSource: () => trace, block: 11 });
+  exact(flatten(await runner.submit(fcJob(recipe))), createEresStream(2, recipe.params.model).push(values));
 });
 
 test('binary jobs align different sample grids and keep second-source reads bounded', async () => {
@@ -321,6 +333,147 @@ test('an edge-heavy measurement stops at its specified event allowance', async (
   const runner = createRunner({ budget, block: 16, readSource: () => source(samples) });
   await failure(runner.submit(measureJob('P1', 'C1', { edgeBytes: 1024 })), 'key', BUDGET_KEY);
   assert.equal(budget.available, 4 * 2 ** 20);
+});
+
+test('measurement summaries agree with retained events and combine sequence statistics', async () => {
+  const values = [
+    ...range(40, (i) => Number(i % 6 >= 3)),
+    ...range(40, (i) => Number(i % 10 >= 4)),
+  ];
+  values[12] = NaN;
+  const trace = source(values, { segments: [
+    { first: 0, count: 40, t0: 0 }, { first: 40, count: 40, t0: 0 },
+  ] });
+  const runner = createRunner({ readSource: () => trace, block: 7 });
+  const summary = await runner.submit(measureJob('summary', 'C1'));
+  const detail = await runner.submit(measureJob('detail', 'C1', { edges: { retainEvents: true } }));
+  for (const [i, segment] of summary.segments.entries()) {
+    const retained = detail.segments[i].edges;
+    assert.ok(retained.crossings.standard.length);
+    assert.equal(segment.edges.crossings.standard.length, 0);
+    for (const [name, { events, ...entry }] of Object.entries(retained.parameters)) {
+      const { events: omitted, ...actual } = segment.edges.parameters[name];
+      assert.equal(omitted.length, 0);
+      assert.equal(entry.count, events.length);
+      assert.deepEqual(actual, entry);
+    }
+  }
+  const period = summary.parameters.period;
+  const events = detail.segments.flatMap(({ edges }) => edges.parameters.period.events.map(({ value }) => value));
+  const mean = events.reduce((sum, value) => sum + value, 0) / events.length;
+  assert.equal(period.value, 10);
+  assert.equal(period.last, 10);
+  assert.equal(period.count, events.length);
+  assert.equal(period.min, 6);
+  assert.equal(period.max, 10);
+  assert.close(period.mean, mean);
+  assert.close(period.sdev, Math.sqrt(events.reduce((sum, value) => sum + (value - mean) ** 2, 0) / events.length));
+  const [first, second] = detail.segments.map(({ edges }) => edges);
+  assert.ok(measureEdgePair(first, second).phase.events.length);
+});
+
+test('a default measurement streams 100,000 cycles with a small shared reservation', async () => {
+  const cycles = 100_000;
+  const count = cycles * 8;
+  const budget = createBudget(512 * 1024);
+  const runner = createRunner({ budget, block: 8192, readSource: () => ({
+    count, dt: 0.125, read: (first, length) =>
+      Float64Array.from({ length }, (_, i) => Number((first + i) % 8 >= 4)),
+  }) });
+  const { segments: [{ edges }] } = await runner.submit(measureJob('P1', 'C1'));
+  assert.equal(edges.parameters.period.count, cycles - 1);
+  assert.equal(edges.parameters.period.value, 1);
+  assert.equal(edges.parameters.period.mean, 1);
+  assert.equal(edges.parameters.period.events.length, 0);
+  assert.equal(budget.available, 512 * 1024);
+});
+
+test('edge event reservations grow beyond 8 MiB and release on success and budget failure', async () => {
+  const count = 8000 * 8;
+  const limit = 20 * 2 ** 20;
+  const budget = createBudget(limit);
+  let peak = 0;
+  const runner = createRunner({ budget, block: 4096, readSource: () => ({
+    count, dt: 1, read: (first, length) =>
+      Float64Array.from({ length }, (_, i) => Number((first + i) % 8 >= 4)),
+  }), onProgress() { peak = Math.max(peak, limit - budget.available); } });
+  const job = measureJob('P1', 'C1', { edges: { retainEvents: true } });
+  const { segments: [{ edges }] } = await runner.submit(job);
+  assert.equal(edges.parameters.period.events.length, 7999);
+  assert.ok(peak > 8 * 2 ** 20);
+  assert.equal(budget.available, limit);
+
+  const held = runner.reserve(16 * 2 ** 20);
+  const error = await failure(runner.submit(job), 'key', BUDGET_KEY);
+  assert.ok(error.vars.available < error.vars.bytes);
+  assert.equal(budget.available, 4 * 2 ** 20);
+  assert.ok(runner.release(held));
+});
+
+test('FFT input reads and reservations follow the model for long traces and sequences', async () => {
+  const count = 100_000_000;
+  const reads = [0, 0];
+  const trace = { count: 2 * count, dt: 1 / 4096, hUnit: 's', vUnit: 'V',
+    segments: [{ count, t0: 0 }, { count, t0: 0 }],
+    read(first, length) {
+      const segment = Math.floor(first / count);
+      assert.equal(first, segment * count + reads[segment]);
+      reads[segment] += length;
+      return new Float64Array(length).fill(segment + 1);
+    },
+  };
+  const short = 4096;
+  for (const [op, params, limit, expectedReads] of [
+    ['fft', {}, 128 * 2 ** 20, [1_000_000, 0]],
+    ['fft', { length: short, segment: 1 }, 2 ** 20, [0, short]],
+    ['fftAverage', { length: short }, 2 ** 20, [short, short]],
+  ]) {
+    reads.fill(0);
+    const recipe = definition(op, ['C1'], params);
+    const fft = resultMeta(recipe, { traces: { C1: trace } }).fft;
+    const budget = createBudget(limit);
+    let reserved = 0;
+    let dc;
+    const result = await createRunner({ budget, block: 4096, readSource: () => trace }).submit(fcJob(recipe), {
+      onProgress(update) {
+        if (update.phase === 'input') reserved = limit - budget.available;
+      },
+      onBlock({ first, values }) { if (first === 0) dc = values[0]; },
+    });
+    assert.deepEqual(reads, expectedReads);
+    assert.deepEqual(result.fft, fft);
+    assert.ok(reserved >= fft.bytes);
+    assert.equal(budget.available, limit);
+    assert.close(dc, op === 'fftAverage' ? 2.5 / 50 : params.segment === 1 ? 2 : 1);
+  }
+});
+
+test('THD reserves bounded workspace separately from the read block', async () => {
+  const count = 750_000;
+  const dt = 1 / 1024;
+  const frequency = 32;
+  const block = 8192;
+  const fitBytes = thdBytes(count, frequency, dt);
+  assert.equal(fitBytes, thdBytes(16_000_000, frequency, dt));
+  let reads = 0;
+  const trace = { count, dt, read(first, length) {
+    reads++;
+    return Float64Array.from({ length }, (_, i) => {
+      const phase = Math.PI * ((first + i) % 32) / 16;
+      return Math.sin(phase) + 0.05 * Math.sin(2 * phase);
+    });
+  } };
+  const spec = { edges: false, thd: { frequency } };
+  const small = createRunner({ budget: fitBytes - 1, block, readSource: () => trace });
+  await failure(small.submit(measureJob('THD', 'C1', spec)), 'key', BUDGET_KEY);
+  assert.equal(reads, 0);
+  const limit = fitBytes + 512 * 1024;
+  const budget = createBudget(limit);
+  const runner = createRunner({ budget, block, readSource: () => trace });
+  const { segments: [{ measurements }] } = await runner.submit(measureJob('THD', 'C1', spec));
+  assert.equal(measurements.thd.status, 'ok');
+  assert.close(measurements.thd.value, 5, 1e-9);
+  assert.equal(budget.available, limit);
 });
 
 test('Fc sink receives transferable blocks with backpressure under a bounded budget', async () => {
