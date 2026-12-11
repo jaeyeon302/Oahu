@@ -858,7 +858,7 @@ async function openJson(file) {
     const kept = match === 'match' ? [] : scope.annotations.list();
     scope.annotations.load(match === 'match' && !fcRestore.skipped.size && !fcRestore.wrongAxis.size ? v.value.annotations
       : { ...incoming.serialize(), items: mergeSessionAnnotations(kept, incoming.list(), traces, own,
-        (n) => fcRestore.skipped.has(n) || fcRestore.wrongAxis.has(n) || moved(n)) });
+        (n) => fcRestore.skipped.has(n) || fcRestore.wrongAxis.has(n) || moved(n), fcRestore) });
   }
   // Restore measurements after their sources and the annotations.
   scope.measure.load(v.value.measure ?? null, { slots: match !== 'different' });

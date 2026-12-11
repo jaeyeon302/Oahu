@@ -731,17 +731,34 @@ test('FFT Average folds linear power and reports monotonic progress through all 
 
 test('FFT ignores samples beyond the chosen prefix and identifies a gap in the selected segment', async () => {
   let gap = 8;
+  let invalid = NaN;
   const runner = createRunner({ block: 2, readSource: () => {
     const raw = [0, 0, 0, 0, 0, 0, 1, 0, -1, 8];
-    raw[gap] = NaN;
+    raw[gap] = invalid;
     return source(raw, { dt: 0.25, segments: [{ count: 5, t0: 0 }, { count: 5, t0: 1 }] });
   } });
   const job = fcJob(definition('fft', ['C1'], { segment: 1, length: 3 }));
   const result = await runner.submit(job);
   assert.equal(result.count, 2);
   gap = 7;
-  const error = await failure(runner.submit(job), 'key', 'fc.fft-gap');
-  assert.equal(error.vars.segment, 2);
+  for (invalid of [NaN, Infinity, -Infinity]) {
+    const error = await failure(runner.submit(job), 'key', 'fc.fft-gap');
+    assert.equal(error.vars.segment, 2);
+  }
+});
+
+test('FFT recipes use stored segments even when a compute range is supplied', async () => {
+  const samples = [0, 1, 0, -1, 0, 2, 0, -2, 0, 3, 0, -3];
+  const segments = [0, -2, 1].map((t0) => ({ count: 4, t0 }));
+  const runner = createRunner({ readSource: (_, { range }) => {
+    assert.equal(range, undefined);
+    return source(samples, { dt: 0.25, segments });
+  } });
+  const ranges = [{ segment: 0, first: 0, count: 1 }];
+  const fft = await runner.submit(fcJob(definition('fft', ['C1'], { segment: 2 }), { ranges }));
+  assert.close(flatten(fft)[1], 3);
+  const average = await runner.submit(fcJob(definition('fftAverage', ['C1']), { ranges }));
+  assert.close(flatten(average)[1], (1 + 4 + 9) / 300);
 });
 
 test('FFT runner can cancel in the transform before publishing a single bin', async () => {

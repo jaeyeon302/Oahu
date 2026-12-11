@@ -28,6 +28,8 @@ export const fftLabels = {
     '샘플이 1,000,000개를 넘는 레코드의 FFT 결과는 장비와 다를 수 있습니다.'],
   fftPositive: ['Enter a positive impedance in Ω.', '0보다 큰 임피던스를 Ω 단위로 입력하세요.'],
   fftChoice: ['Choose an option from the list.', '목록에서 항목을 고르세요.'],
+  fftSequence: ['Choose a real source with a time axis and at least two saved segments.',
+    '시간 축과 저장된 세그먼트가 두 개 이상인 실수 소스를 선택하세요.'],
 };
 
 const choices = { scope: 'fftScope', exact: 'fftFull', truncate: 'fftTruncate',

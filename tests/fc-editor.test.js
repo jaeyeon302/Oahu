@@ -4,6 +4,7 @@ import { FC_EDITOR_OPS, I18N, defaultSources, editorSources, eresEditorFields, i
   readCoefficients, readParams, sameRecipe, streamEditorInfo } from '../js/fc-editor.js';
 import { I18N as DETAIL } from '../js/eres-detail.js';
 import { defaultSavedSweepCount } from '../js/fc-stream-editor.js';
+import { fftEditorNotices, fftPreview } from '../js/fc-fft-editor.js';
 import { I18N as LSS } from '../js/lss-defs.js';
 import { FORBIDDEN_KO_TERMS } from '../tools/i18n-lint.js';
 
@@ -232,4 +233,30 @@ test('FFT editor round-trips custom length, one-based segment, window, output, D
   const issue = issueText({ key: 'fc.parameter', vars: { name: 'Fc1', param: 'length' } }, def, info, t('en'));
   assert.equal(issue.field, 'length');
   assert.ok(issue.text.includes('FFT points'));
+});
+
+test('FFT source errors and preview placeholders are localized in English and Korean', () => {
+  const def = { name: 'Fc1', ...recipe('fftAverage', ['F1']) };
+  const issue = { key: 'fc.domain', vars: { name: 'Fc1', source: 'F1' } };
+  const en = issueText(issue, def, { hUnit: 'Hz', segments1: 3 }, t('en'));
+  const ko = issueText(issue, def, { hUnit: 'Hz', segments1: 3 }, t('ko'));
+  assert.equal(en.text, 'Choose a real source with a time axis and at least two saved segments.');
+  assert.equal(en.field, 'source1');
+  assert.equal(ko.field, 'source1');
+  assert.ok(ko.text.includes('시간 축') && ko.text.includes('세그먼트'));
+  assert.equal(issueText({ key: 'fc.empty', vars: { name: 'Fc1' } }, recipe('fft'), {}, t('en')).field, 'source1');
+  const meta = { count: 500_001, fft: { used: 1_000_000, length: 1_000_000, bytes: 103_108_872, capped: true } };
+  const preview = fftPreview(def, meta, 1024);
+  assert.equal(preview.issue.key, 'fc.memory');
+  for (const lang of ['en', 'ko']) {
+    const translate = t(lang);
+    const notes = fftEditorNotices(def, meta, preview, translate);
+    assert.equal(notes.length, 3);
+    assert.ok(notes[0].includes((1_000_000).toLocaleString()));
+    assert.ok(notes[0].includes('MiB'));
+    assert.ok(notes[1].includes((1_000_000).toLocaleString()));
+    assert.equal(notes[2], translate('fcEditor.fftCompare'));
+    assert.ok(translate('fc.fft-gap', { segment: 3 }).includes('3'));
+    assert.ok(translate('fc.session-axis', { name: 'Fc1' }).includes('Fc1'));
+  }
 });

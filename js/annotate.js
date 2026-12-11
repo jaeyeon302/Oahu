@@ -746,14 +746,19 @@ export function followTraces(item, panes) {
  *        another unit (default: none)
  * @returns {Object[]}
  */
-export function mergeSessionAnnotations(current, incoming, traces, keepFor = traces, unitMoved = () => false) {
+export function mergeSessionAnnotations(current, incoming, traces, keepFor = traces, unitMoved = () => false,
+  { skipped, wrongAxis } = {}) {
   const names = new Set(traces);
   const keep = new Set(keepFor);
   const onFile = anchor => !isObject(anchor) ||
     (anchor.space === 'data' ? names.has(anchor.trace) && !unitMoved(anchor.trace)
       : anchor.space !== 'time' || !isString(anchor.window) || !unitMoved(anchor.window));
   const items = incoming.filter(item => (item.kind === 'scopelabel' ? names.has(item.trace)
-    : ['at', 'from', 'to'].every(key => onFile(item[key]))));
+    : ['at', 'from', 'to'].every(key => onFile(item[key])))).map((item) => {
+    if (item.kind === 'divlabel' && skipped?.has(item.trace)) return { ...item, trace: null };
+    if (item.kind === 'scopelabel' && wrongAxis?.has(item.trace)) return { ...item, t: null };
+    return item;
+  });
   const covered = new Set(items.filter(item => item.kind === 'scopelabel').map(item => item.trace));
   const ids = new Set(items.map(item => item.id));
   const kept = current.filter(item => item.kind === 'scopelabel' && keep.has(item.trace) && !covered.has(item.trace))

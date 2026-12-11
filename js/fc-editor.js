@@ -222,9 +222,11 @@ export function issueText(issue, def, info, t) {
   const message = (key, vars, field = null) => ({ text: t(key, vars), field });
   const [source1, source2] = def.sources;
   if (key === 'fc.fft-segments') return message(key, vars, 'sweeps');
+  if (key === 'fc.domain' && def.op === 'fftAverage') return message('fcEditor.fftSequence', {}, 'source1');
   if (key === 'fc.domain' && (isFftFc(def.op) || isStreamFc(def.op))) {
-    return message(isSweepFc(def.op) || def.op === 'fftAverage' ? 'fcEditor.stream.needSequence' : 'fcEditor.stream.needTime', {}, 'source1');
+    return message(isSweepFc(def.op) ? 'fcEditor.stream.needSequence' : 'fcEditor.stream.needTime', {}, 'source1');
   }
+  if (key === 'fc.empty' && isFftFc(def.op)) return message(key, vars, 'source1');
   if (key === 'fcEditor.stream.short') return message(key, vars, 'source1');
   if (key === 'fcEditor.stream.noStart') return message(key, vars, 'start');
   if (key === 'fc.domain' && def.op === 'segment' && segments1 < 2) {
