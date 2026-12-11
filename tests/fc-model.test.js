@@ -557,3 +557,35 @@ test('Fc fuzz: 6000 seeded JSON values, prototype safety, and canonical session 
   });
   assert.ok(accepted > 1000 && warned > 3000 && branches > 1000);
 });
+
+test('FFT Scope is capped and may need more work than an adjacent full radix-2 transform', () => {
+  const count = 1_048_576;
+  const context = { traces: { C1: { count, dt: 0.25, t0: 0, hUnit: 's', vUnit: 'V' } } };
+  const small = resultMeta(unary('fft', 'C1'), context);
+  const full = resultMeta(unary('fft', 'C1', { lengthMode: 'exact' }), context);
+  assert.equal(small.count, 500_001);
+  assert.equal(small.fft.bytes, 103_108_872);
+  assert.equal(spectrumBytes(count), 95_108_872);
+  assert.equal(full.fft.used, count);
+  assert.equal(full.fft.length, count);
+  assert.ok(full.fft.bytes < small.fft.bytes);
+});
+
+test('FFT rejects invalid format, impossible grids, impedance and sweep selections', () => {
+  const trace = { count: 10, dt: 1, t0: 0, hUnit: 's', vUnit: 'V' };
+  const check = (params, like = {}, op = 'fft') =>
+    validateFcDefinition(unary(op, 'C1', params), { traces: { C1: { ...trace, ...like } } }).errors[0];
+  for (const impedance of [0, -1, NaN, Infinity]) assert.equal(check({ impedance }).vars.param, 'impedance');
+  assert.equal(check({ length: 8, lengthMode: 'scope' }).vars.param, 'length');
+  assert.equal(check({ segment: 1 }).vars.param, 'segment');
+  assert.equal(check({}, { format: 'complex' }).key, 'fc.domain');
+  assert.equal(check({}, { format: 'envelope' }).key, 'fc.domain');
+  assert.equal(check({}, { dt: Number.MIN_VALUE }).key, 'fc.grid');
+  assert.equal(check({ sweeps: 1 }, {}, 'fftAverage').key, 'fc.domain');
+  const sequence = { segments: [{ count: 5, t0: 0 }, { count: 5, t0: 4 }] };
+  assert.equal(check({ sweeps: 3 }, sequence, 'fftAverage').vars.param, 'sweeps');
+  const result = resultMeta(unary('fft', 'C1', { lengthMode: 'truncate' }),
+    { traces: { C1: { ...trace, count: 5 } } });
+  assert.equal(result.fft.used, 4);
+  assert.equal(result.fft.length, 4);
+});

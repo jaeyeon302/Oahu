@@ -315,8 +315,7 @@ test('FFT cancellation while collecting the input publishes no spectral blocks',
   const cancelled = runner.submit(job, {
     onProgress(update) {
       assert.equal(update.phase, 'input');
-      assert.equal(update.total, 200);
-      if (update.done === 50) runner.cancel(update.id);
+      if (reads === 2) runner.cancel(update.id);
     },
     onBlock() { throw new Error('unexpected spectrum block'); },
   });
@@ -559,4 +558,55 @@ test('100 million synthetic TRC samples stream through both measurement passes (
       `${mib(peakReserved)} MiB reserved, ${mib(before.arrayBuffers)} → ${mib(peakBuffers)} MiB sampled ArrayBuffers, ` +
       `${mib(before.rss)} → ${mib(peakRss)} MiB sampled RSS`);
   }
+});
+
+test('FFT Average folds linear power and reports monotonic progress through all three phases', async () => {
+  const trace = source([0, 1, 0, -1, 0, 3, 0, -3], { dt: 0.25,
+    segments: [{ first: 0, count: 4, t0: 20 }, { first: 4, count: 4, t0: -2 }] });
+  const reads = [];
+  const runner = createRunner({ block: 2, readSource: () => ({
+    ...trace, read(first, count) { reads.push([first, count]); return trace.read(first, count); },
+  }) });
+  const progress = [];
+  const avg = await runner.submit(fcJob(definition('fftAverage', ['C1'])), {
+    onProgress(update) { progress.push(update); },
+  });
+  assert.deepEqual(reads, [[0, 2], [2, 2], [4, 2], [6, 2]]);
+  assert.close(flatten(avg)[1], 0.05, 1e-12);
+  assert.equal(avg.dt, 1);
+  assert.equal(avg.t0, 0);
+  assert.deepEqual([...new Set(progress.map(({ phase }) => phase))], ['input', 'transform', 'output']);
+  const fractions = progress.map(({ done, total }) => done / total);
+  assert.ok(fractions.every((value, i) => i === 0 || value >= fractions[i - 1]));
+  assert.equal(fractions.at(-1), 1);
+  const first = await runner.submit(fcJob(definition('fftAverage', ['C1'], { sweeps: 1 })));
+  assert.close(flatten(first)[1], 0.01, 1e-12);
+});
+
+test('FFT ignores samples beyond the chosen prefix and identifies a gap in the selected segment', async () => {
+  let gap = 8;
+  const runner = createRunner({ block: 2, readSource: () => {
+    const raw = [0, 0, 0, 0, 0, 0, 1, 0, -1, 8];
+    raw[gap] = NaN;
+    return source(raw, { dt: 0.25, segments: [{ count: 5, t0: 0 }, { count: 5, t0: 1 }] });
+  } });
+  const job = fcJob(definition('fft', ['C1'], { segment: 1, length: 3 }));
+  const result = await runner.submit(job);
+  assert.equal(result.count, 2);
+  gap = 7;
+  const error = await failure(runner.submit(job), 'key', 'fc.fft-gap');
+  assert.equal(error.vars.segment, 2);
+});
+
+test('FFT runner can cancel in the transform before publishing a single bin', async () => {
+  const budget = createBudget(2 ** 20);
+  const runner = createRunner({ budget, readSource: () => source(range(131, (i) => i % 9)) });
+  const job = fcJob(definition('fft', ['C1']));
+  const result = runner.submit(job, {
+    onProgress(update) { if (update.phase === 'transform') runner.cancel(update.id); },
+    onBlock() { throw new Error('unexpected spectrum block'); },
+  });
+  await failure(result, 'name', 'AbortError');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(budget.available, 2 ** 20);
 });

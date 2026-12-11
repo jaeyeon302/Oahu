@@ -1,5 +1,5 @@
 // Function editor. Field parsing and validation hints are independent of the DOM.
-import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary, isStreamFc, isSweepFc } from './fc-model.js';
+import { FC_OPERATORS, I18N as MODEL_I18N, dependents, fcSummary, isFftFc, isStreamFc, isSweepFc } from './fc-model.js';
 import { FC_EDITOR_OPS, fcStatusText } from './fc-scope.js';
 import { resultUnit, sameUnits } from './functions.js';
 import { mountPopover, parseNumber, parseTime, showError } from './trace-editor.js';
@@ -8,11 +8,14 @@ import { ERES_MODELS, getEresFilter } from './eres.js';
 import { defaultSavedSweepCount, readStreamParams, sectionMax, streamEditorInfo, streamLabels,
   streamParamFields } from './fc-stream-editor.js';
 
+import { fftEditorNotices, fftFieldLabel, fftLabels, fftParamFields, fftPreview, readFftParams } from './fc-fft-editor.js';
+
 export { FC_EDITOR_OPS, sameRecipe } from './fc-scope.js';
 export { readCoefficients, streamEditorInfo } from './fc-stream-editor.js';
 
 const labels = {
   ...streamLabels,
+  ...fftLabels,
   newTitle: ['New function trace {name}', '새 함수 트레이스 {name}'],
   editTitle: ['Function {name}', '{name} 함수'],
   operator: ['Operator', '연산'],
@@ -68,8 +71,6 @@ const labels = {
   pairingHint: ['Pick one segment from each sequence, or pair equal-length sequences by segment number.',
     '각 시퀀스에서 세그먼트를 하나씩 고르거나, 개수가 같은 시퀀스의 세그먼트를 번호대로 짝지으세요.'],
   empty: ['{name} would have no samples because the sources do not overlap.', '{name}: 두 소스의 범위가 겹치지 않아 샘플이 없습니다.'],
-  axisChange: ['This change would give {name} another horizontal unit ({from} → {to}). Make a new function trace instead.',
-    '이 변경으로 {name}의 가로축 단위가 바뀝니다({from} → {to}). 새 함수 트레이스를 만드세요.'],
   breaksDependent: ['{dependent} uses {name} and would stop working. {reason}', '{dependent}에서 {name}을 사용하므로 이 변경을 적용할 수 없습니다. {reason}'],
   timePane: ['Choose a time Pane for the function trace.', '함수 트레이스를 표시할 시간 Pane을 선택하세요.'],
   cancelled: ['{name} was cancelled.', '{name} 계산을 취소했습니다.'],
@@ -129,6 +130,7 @@ export function eresEditorFields(def, t, source = {}) {
 export function paramFields(op, def, info = {}) {
   const { segments1 = 1, segments2 = 1, sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit = '' } = info;
   const params = def.params ?? {};
+  if (isFftFc(op)) return fftParamFields(op, params, info);
   if (isStreamFc(op)) return streamParamFields(op, params, info);
   const fields = [];
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
@@ -157,7 +159,8 @@ export function paramFields(op, def, info = {}) {
 }
 
 export function readParams(op, values, { segments1 = 1, segments2 = 1,
-  sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = {}) {
+  sequence1 = segments1 > 1, sequence2 = segments2 > 1, unit } = {}) {
+  if (isFftFc(op)) return readFftParams(op, values, { segments1, unit });
   if (isStreamFc(op)) return readStreamParams(op, values);
   const params = {};
   for (const [key, schema] of Object.entries(FC_OPERATORS[op].params)) {
@@ -213,8 +216,9 @@ export function issueText(issue, def, info, t) {
     sequence1 = segments1 > 1, sequence2 = segments2 > 1 } = info;
   const message = (key, vars, field = null) => ({ text: t(key, vars), field });
   const [source1, source2] = def.sources;
-  if (key === 'fc.domain' && isStreamFc(def.op)) {
-    return message(isSweepFc(def.op) ? 'fcEditor.stream.needSequence' : 'fcEditor.stream.needTime', {}, 'source1');
+  if (key === 'fc.fft-segments') return message(key, vars, 'sweeps');
+  if (key === 'fc.domain' && (isFftFc(def.op) || isStreamFc(def.op))) {
+    return message(isSweepFc(def.op) || def.op === 'fftAverage' ? 'fcEditor.stream.needSequence' : 'fcEditor.stream.needTime', {}, 'source1');
   }
   if (key === 'fcEditor.stream.short') return message(key, vars, 'source1');
   if (key === 'fcEditor.stream.noStart') return message(key, vars, 'start');
@@ -241,6 +245,10 @@ export function issueText(issue, def, info, t) {
   }
   if (key === 'fc.parameter') {
     const param = vars.param;
+    if (isFftFc(def.op)) {
+      const field = param === 'length' && def.params?.length == null ? 'lengthMode' : param;
+      return message(key, { ...vars, param: t(fftFieldLabel(field)) }, field);
+    }
     if (def.op === 'iir' && ['a', 'b', 'sections'].includes(param)) {
       return message('fcEditor.stream.denominator', {}, param === 'sections' ? 'layout' : param);
     }
@@ -478,10 +486,13 @@ export function openFunctionEditor(o) {
     }
     if (isStreamFc(op)) for (const [key, row] of rows) if (row.read) savedFields.set(key, row.read());
     const eres = op === 'eres';
+    const fft = isFftFc(op);
     for (const item of first.select.options) {
-      const { hUnit, format } = eres ? o.info(item.value) ?? {} : {};
-      item.disabled = !availableSources.has(item.value) ||
-        (eres && ((hUnit != null && !sameUnit(hUnit, 's')) || (format != null && format !== 'real')));
+      const info = eres || fft ? o.info(item.value) : null;
+      const incompatible = info && ((info.hUnit != null && !sameUnit(info.hUnit, 's')) ||
+        (info.format != null && info.format !== 'real') ||
+        (op === 'fftAverage' && info.count != null && (info.segments?.length ?? 0) < 2));
+      item.disabled = !availableSources.has(item.value) || (incompatible && (!fft || !item.selected));
     }
     if (!o.edit && first.select.selectedOptions[0]?.disabled) {
       first.select.value = [...first.select.options].find((item) => !item.disabled)?.value ?? '';
@@ -521,7 +532,10 @@ export function openFunctionEditor(o) {
     } else {
       const mode = savedFields.get('mode') ?? shown.mode;
       const params = isSweepFc(op) && mode !== (draft.mode ?? 'summed') ? { ...shown, mode, sweeps: undefined } : shown;
-      drawFields(paramFields(op, { params }, { ...info, layout: savedFields.get('layout'), sectionCount, newSweepCount }));
+      const lengthChoice = rows.get('lengthMode')?.read();
+      const outputChoice = rows.get('output')?.read();
+      drawFields(paramFields(op, { params }, { ...info, layout: savedFields.get('layout'), sectionCount,
+        newSweepCount, lengthChoice, outputChoice }));
     }
     apply.textContent = t(o.edit || eres ? 'trace.apply' : 'fcEditor.create');
     const parsed = readParams(op, { ...readFields(), sectionCount }, info);
@@ -529,7 +543,11 @@ export function openFunctionEditor(o) {
     const validated = o.check(def);
     const sweepGridKnown = validated.meta || validated.issues[0]?.key === 'fcEditor.stream.noOverlap';
     const stream = isStreamFc(op) ? streamEditorInfo(def, sweepGridKnown ? a : { hUnit: a?.hUnit }) : null;
-    help.textContent = stream?.notices.map(({ key, vars }) => t(key, vars)).join(' ') ?? '';
+    const preview = fft && parsed.params ? fftPreview({ ...def, name: o.name }, validated.meta, o.workAvailable?.()) : null;
+    const notices = preview ? fftEditorNotices(def, validated.meta, preview, t)
+      : stream?.notices.map(({ key, vars }) => t(key, vars)) ?? [];
+    if (preview?.issue) notices.push(fcStatusText(preview.issue, t));
+    help.textContent = notices.join(' ');
     help.hidden = !help.textContent;
     const problem = validated.loading ? null : (parsed.params ? validated.issues[0] ?? stream?.fieldError : parsed);
     const issue = problem ? issueText(problem, def, info, t) : null;

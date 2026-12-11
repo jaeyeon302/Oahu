@@ -1,12 +1,13 @@
 // Function trace validation, reservations and compute lifecycle. The scope owns display state.
-import { dependencyOrder, dependents, FC_OPERATORS, inspectFcDefinition, isFcName, isStreamFc, isSweepFc, nextFcName } from './fc-model.js';
+import { dependencyOrder, dependents, FC_OPERATORS, fftLengthMode, inspectFcDefinition, isFcName, isFftFc, isStreamFc, isSweepFc, nextFcName } from './fc-model.js';
 import { createFcTrace } from './fc-trace.js';
 import { traceMeta } from './fc-range.js';
 import { BUDGET_KEY } from './compute-jobs.js';
 import { createAbort, checkAborted } from './range-decode.js';
 import { defaultColor, generatedColor } from './colors.js';
 import { formatBytes } from './export-dialog.js';
-import { sameUnit } from './zoom.js';
+import { detachTraceEdits, followTraces } from './annotate.js';
+import { hasOwnAxis, sameUnit, sameWindow } from './zoom.js';
 import { FC_WORKER_ERROR } from './fc-compute-client.js';
 
 export const FC_EDITOR_OPS = [
@@ -17,6 +18,7 @@ export const FC_EDITOR_OPS = [
   { group: 'calculus', ops: ['derivative', 'integral'] },
   { group: 'filters', ops: ['eres', 'fir', 'iir'] },
   { group: 'savedSegments', ops: ['average', 'envelope'] },
+  { group: 'frequency', ops: ['fft', 'fftAverage'] },
 ];
 const editorOps = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
 const issue = (key, vars = {}) => ({ key, vars });
@@ -82,6 +84,50 @@ export function createFcAnnouncements(t, render) {
   };
 }
 
+/** Stage recipe metadata and the affected display fields as one history command. */
+export function planFcAxisEdit(def, changes, host) {
+  const before = { def: host.recipe, families: [], annotations: new Map() };
+  const after = { def, families: [], annotations: new Map() };
+  const axes = new Set();
+  for (const { name, old, meta } of changes) {
+    const axisChanges = old && !sameUnit(old.hUnit, meta.hUnit);
+    const frameChanges = old && old.vUnit !== meta.vUnit;
+    const record = fcRecordWindow(meta);
+    const previous = host.recordOf(name);
+    const displays = host.familyOf(name).map((member) => [member, host.displayOf(member)]);
+    before.families.push({ name, meta: old, record: previous, unit: old?.hUnit, claim: host.claimOf(name), displays });
+    const next = displays.map(([member, { window, home, frame }]) => {
+      if (axisChanges) {
+        axes.add(member);
+        window = home = hasOwnAxis(meta.hUnit) ? record : null;
+      } else if (hasOwnAxis(meta.hUnit) && (!home || sameWindow(home, previous))) {
+        home = record;
+      }
+      return [member, { window, home, frame: frameChanges ? null : frame }];
+    });
+    after.families.push({ name, meta, record, unit: meta.hUnit, displays: next, resetFrame: frameChanges });
+  }
+
+  if (!axes.size) return { before, after };
+  const panes = new Map(host.panes().map((pane) => [pane.index, pane]));
+  const changedAnchors = (item) => new Set([item.at, item.from, item.to]
+    .map((point) => point?.space === 'data' ? point.trace : point?.window).filter((name) => axes.has(name)));
+  const views = new Map();
+  for (const item of host.annotations()) {
+    const names = changedAnchors(item);
+    if (!names.size) continue;
+    let placed = followTraces(item, panes);
+    for (const name of names) {
+      if (!views.has(name)) views.set(name, host.anchorViewOf(name, axes));
+      const [edit] = detachTraceEdits([placed], name, views.get(name));
+      if (edit?.patch) placed = { ...placed, ...edit.patch };
+    }
+    before.annotations.set(item.id, item);
+    after.annotations.set(item.id, placed);
+  }
+  return { before, after };
+}
+
 function runError(error, name) {
   if (error?.key === BUDGET_KEY) return { ...issue('fc.memory', {
     name, need: error.vars.bytes, available: error.vars.available,
@@ -114,25 +160,31 @@ export function createFcRuns(host) {
   const runs = new Map();
   let revision = 0;
 
-  function start(name, def = host.defs()[name], { onPlanned } = {}) {
-    drop(name);
+  function start(name, def = host.defs()[name], { onPlanned, replacement } = {}) {
     const ctl = createAbort();
     const run = { ctl, revision: ++revision, busy: true, result: null, error: null, reserved: false };
-    runs.set(name, run);
+    if (!replacement) {
+      drop(name);
+      runs.set(name, run);
+    }
+    const signal = replacement?.signal;
+    const cancelAdmission = () => ctl.abort();
+    signal?.addEventListener?.('abort', cancelAdmission);
+    if (signal?.aborted) cancelAdmission();
     const current = () => runs.get(name) === run;
     let resolvePlanned;
     const planned = new Promise((resolve) => { resolvePlanned = resolve; });
     const done = Promise.resolve().then(async () => {
       if (!def) return null;
       checkAborted(ctl.signal);
-      host.onProgress(name, 0);
+      if (current()) host.onProgress(name, 0);
       const sources = new Map();
       const roots = new Map();
       for (const source of def.sources) {
         if (sources.has(source)) continue;
         const root = fcSource(source, host.zooms());
         const computed = Object.hasOwn(host.defs(), root);
-        const value = computed ? await ensure(root) : await host.sourceData(root);
+        const value = computed ? await ensure(root) : await readBase(root, def.op);
         checkAborted(ctl.signal);
         if (!value) {
           if (computed) run.blockedOn = root;
@@ -142,16 +194,32 @@ export function createFcRuns(host) {
         roots.set(source, { root, computed });
         sources.set(source, value);
       }
+      const checkSources = () => {
+        for (const [source, { root, computed }] of roots) {
+          if (fcSource(source, host.zooms()) !== root ||
+              (computed && runs.get(root)?.result !== sources.get(source))) {
+            throw issue('fc.source', { name, source });
+          }
+        }
+      };
       const result = await createFcTrace(def, sources, {
         budget: host.pool, workBudget: host.workBudget, signal: ctl.signal, tiled: true,
         computeClient: host.computeClient, revision: run.revision,
+        replacement: replacement && {
+          credit() {
+            checkSources();
+            const affected = replacement.check();
+            return affected.reduce((sum, n) => sum + (runs.get(n)?.result?.releasableBytes ?? 0), 0);
+          },
+          release: () => invalidate(name),
+        },
         onPlanned: (plan) => {
-          for (const [source, { root, computed }] of roots) {
-            if (fcSource(source, host.zooms()) !== root ||
-                (computed && runs.get(root)?.result !== sources.get(source))) {
-              throw issue('fc.source', { name, source });
-            }
-          }
+          if (replacement) replacement.commit(() => {
+            signal?.removeEventListener?.('abort', cancelAdmission);
+            runs.set(name, run);
+            host.onProgress(name, 0);
+          });
+          else checkSources();
           run.reserved = true;
           onPlanned?.(plan);
           resolvePlanned(plan);
@@ -160,40 +228,56 @@ export function createFcRuns(host) {
         onTileWorkReleased: host.onWorkReleased,
         onStorageReleased: host.onReleased,
         onUpdate: () => { if (current()) host.onUpdate?.(); },
+        onTileReady: () => {
+          if (!current()) return;
+          if (isFftFc(def.op) && run.tileError?.key === 'fc.memory') {
+            run.tileError = null;
+            host.onTileError?.(name, { key: 'fc.ready', vars: { name } });
+          }
+        },
         onReadError(error) {
           if (!current()) return;
-          if (def.op === 'eres' || isStreamFc(def.op)) {
+          if (isFftFc(def.op) || def.op === 'eres' || isStreamFc(def.op)) {
             run.tileError = error?.key === FC_WORKER_ERROR
-              ? issue(FC_WORKER_ERROR, { name }) : issue('fc.read-result', { name });
+              ? issue(FC_WORKER_ERROR, { name }) : error?.key === BUDGET_KEY && isFftFc(def.op)
+                ? runError(error, name) : issue('fc.read-result', { name });
             host.onTileError?.(name, run.tileError);
           }
           if (error?.key !== FC_WORKER_ERROR && error?.key !== BUDGET_KEY) host.onReadError?.(error);
           host.onUpdate?.();
         },
       });
+      if (result.code) throw issue(result.code, { name, need: result.need, available: result.available });
       if (!current()) {
         result.dispose?.();
         return null;
       }
-      if (result.code) throw issue(result.code, { name, need: result.need, available: result.available });
       run.result = result;
       run.busy = false;
       host.onDone(name, result);
       return result;
     }).catch((error) => {
-      if (!current() || error?.name === 'AbortError') return null;
+      if ((!replacement && !current()) || error?.name === 'AbortError') return null;
       run.error = runError(error, name);
       run.busy = false;
-      host.onFail(name, run.error);
+      if (current()) host.onFail(name, run.error);
       return null;
     }).finally(() => {
       run.busy = false;
+      signal?.removeEventListener?.('abort', cancelAdmission);
       resolvePlanned(null);
       if (run.reserved && (!current() || (!run.result && run.error?.key !== 'fc.memory'))) host.onReleased?.();
       else if (run.result && current()) host.onWorkReleased?.();
     });
     run.done = done;
-    return { planned, done, cancel: () => { if (current()) drop(name); } };
+    return { planned, done, error: () => run.error, cancel: () => { if (current()) drop(name); } };
+  }
+
+  const readBase = (name, op) => (isFftFc(op) && host.fftSourceData ? host.fftSourceData : host.sourceData)(name);
+
+  async function admitEdit(def, replacement) {
+    const run = start(def.name, def, { replacement });
+    if (!await run.planned) throw run.error() ?? issue('fcEditor.cancelled', { name: def.name });
   }
 
   function ensure(name) {
@@ -207,6 +291,13 @@ export function createFcRuns(host) {
     run.ctl.abort();
     host.onDetach(name);
     run.result?.dispose();
+  }
+
+  function invalidate(name) {
+    const children = orderedFcDependents(host.defs(), name, host.zooms());
+    for (const child of [...children].reverse()) drop(child);
+    drop(name);
+    return children;
   }
 
   function retryMemory({ workOnly = false } = {}) {
@@ -246,7 +337,8 @@ export function createFcRuns(host) {
   }
 
   return {
-    start, ensure, drop, retryMemory,
+    start, ensure, drop, retryMemory, admitEdit,
+    workAvailable: () => host.workBudget.available,
     result: (name) => runs.get(name)?.result ?? null,
     error: (name) => {
       const run = runs.get(name);
@@ -272,12 +364,7 @@ export function createFcRuns(host) {
       } else return false;
       return true;
     },
-    invalidate(name) {
-      const children = orderedFcDependents(host.defs(), name, host.zooms());
-      for (const child of [...children].reverse()) drop(child);
-      drop(name);
-      return children;
-    },
+    invalidate,
     dispose() {
       const ordered = dependencyOrder(host.defs(), host.zooms()).map((def) => def.name);
       for (const name of [...ordered.reverse(), ...runs.keys()]) drop(name);
@@ -291,6 +378,7 @@ const equalSection = (a, b) => equalList(a.a, b.a, Object.is) && equalList(a.b, 
 export function sameRecipe(a, b) {
   return a.op === b.op && a.sources.length === b.sources.length && a.sources.every((s, i) => s === b.sources[i]) &&
     Object.entries(FC_OPERATORS[a.op].params).every(([key, { default: value, type }]) => {
+      if (key === 'lengthMode') return fftLengthMode(a.params) === fftLengthMode(b.params);
       const left = a.params?.[key] ?? value;
       const right = b.params?.[key] ?? value;
       if (type === 'numbers') return equalList(left, right, Object.is);
@@ -329,6 +417,7 @@ export function freezeRecipe(def) {
       : type === 'sections' ? Object.freeze(raw.map(({ a, b }) =>
         Object.freeze({ b: Object.freeze([...b]), a: Object.freeze([...a]) }))) : raw;
   }
+  if (isFftFc(def.op)) params.lengthMode = fftLengthMode(def.params);
   return Object.freeze({ name: def.name, op: def.op, sources: Object.freeze([...def.sources]),
     params: Object.freeze(params) });
 }
@@ -341,9 +430,18 @@ export function createFcCommands(host, runs) {
   const cancelled = (name) => issue('fcEditor.cancelled', { name });
   const refuse = (problem) => ({ issue: problem, text: fcStatusText(problem, host.t) });
 
+  const fftSources = new Map();
+  const sourceMeta = (name) => {
+    const source = host.state.data[name] ?? fftSources.get(name);
+    return source ? cachedTraceMeta(source) : null;
+  };
+
   function context() {
-    const { fc: defs, zoom: zooms, data } = host.state;
-    const traces = Object.fromEntries(host.baseNames.filter((n) => data[n]).map((n) => [n, cachedTraceMeta(data[n])]));
+    const { fc: defs, zoom: zooms } = host.state;
+    const traces = Object.fromEntries(host.baseNames.flatMap((n) => {
+      const meta = sourceMeta(n);
+      return meta ? [[n, meta]] : [];
+    }));
     return { defs, zooms, traces, takenNames: host.takenNames() };
   }
 
@@ -373,10 +471,14 @@ export function createFcCommands(host, runs) {
       if (Object.hasOwn(defs, root)) stack.push(...defs[root].sources);
       else if (host.baseNames.includes(root)) roots.add(root);
     }
-    const unread = [...roots].find((n) => failed[n]);
+    const fft = isFftFc(def.op) && host.fftSourceData;
+    const unread = [...roots].find((n) => fft ? !data[n] && fftSources.get(n) === null : failed[n]);
     if (unread) return output([issue('fc.source-read', { name, source: unread })]);
-    const loadingNames = [...roots].filter((n) => !data[n]);
-    if (loadingNames.length) return { ...output([]), loadingNames, loading: Promise.all(loadingNames.map(host.sourceData)) };
+    const loadingNames = [...roots].filter((n) => !data[n] && !(fft && fftSources.has(n)));
+    if (loadingNames.length) {
+      const read = fft ? async (n) => { fftSources.set(n, await host.fftSourceData(n)); } : host.sourceData;
+      return { ...output([]), loadingNames, loading: Promise.all(loadingNames.map(read)) };
+    }
 
     const ctx = context();
     const { meta, errors } = describe(def, ctx);
@@ -396,10 +498,7 @@ export function createFcCommands(host, runs) {
       if (failure) return output([issue('fcEditor.breaksDependent', {
         name, dependent: n, reason: fcStatusText(failure, host.t),
       })]);
-      if (old && !sameUnit(old.hUnit, info.meta.hUnit)) {
-        return output([issue('fcEditor.axisChange', { name: n, from: old.hUnit, to: info.meta.hUnit })]);
-      }
-      changes.push({ name: n, resetFrame: old && old.vUnit !== info.meta.vUnit });
+      changes.push({ name: n, old, meta: info.meta });
     }
     return output([], meta, changes);
   }
@@ -470,12 +569,33 @@ export function createFcCommands(host, runs) {
       if (!active()) return refuse(cancelled(name));
       if (checked.issues.length) return refuse(checked.issues[0]);
       const def = freezeRecipe({ ...recipe, name });
-      if (!sameRecipe(before, def)) host.commitEdit(def, checked.changes);
+      if (sameRecipe(before, def)) return { ok: true };
+      if (isFftFc(def.op) || isFftFc(before.op)) {
+        const graph = checked.changes.map(({ name }) => host.state.fc[name]);
+        try {
+          await runs.admitEdit(def, {
+            signal,
+            check() {
+              if (!active()) throw cancelled(name);
+              checked = check(def, name);
+              if (checked.issues.length) throw checked.issues[0];
+              if (checked.loading || graph.length !== checked.changes.length ||
+                  checked.changes.some(({ name }, i) => host.state.fc[name] !== graph[i])) throw cancelled(name);
+              return checked.changes.map(({ name }) => name);
+            },
+            commit: (install) => host.commitEdit(def, checked.changes, install),
+          });
+          return { ok: true };
+        } catch (error) {
+          return refuse(active() ? runError(error, name) : cancelled(name));
+        }
+      }
+      host.commitEdit(def, checked.changes);
       return { ok: true };
     } finally {
       if (edits.get(name) === request) edits.delete(name);
     }
   }
 
-  return { check, describe, create, edit, cancel, cancelEdit: (name) => edits.delete(name), nextName };
+  return { check, describe, sourceMeta, create, edit, cancel, cancelEdit: (name) => edits.delete(name), nextName };
 }

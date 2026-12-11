@@ -2,11 +2,12 @@ import { assert, test } from './harness.js';
 import { createBudget } from '../js/compute-jobs.js';
 import { defaultColor, generatedColor } from '../js/colors.js';
 import { createHistory } from '../js/history.js';
-import { createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor, fcRecordWindow, fcStatusText,
+import { createFcAnnouncements, createFcCommands, createFcRuns, defaultFunctionOperator, fcColor, fcRecordWindow, fcStatusText, planFcAxisEdit,
   sortFcNames } from '../js/fc-scope.js';
 import { deletePlan, I18N, validateFcDefinition } from '../js/fc-model.js';
 import { traceMeta } from '../js/fc-range.js';
 import { createAbort } from '../js/range-decode.js';
+import { createAnnotations } from '../js/annotate.js';
 import { FC_WORKER_ERROR } from '../js/fc-compute-client.js';
 
 const def = (op = 'absolute', sources = ['C1'], params = {}, name = 'Fc1') => ({ name, op, sources, params });
@@ -24,7 +25,7 @@ function source(samples, options = {}) {
 }
 
 function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source([10, 20, 30, 40]) },
-  pool = createBudget(), workBudget = createBudget(), read = (n) => inputs[n], computeClient, onReleased } = {}) {
+  pool = createBudget(), workBudget = createBudget(), read = (n) => inputs[n], computeClient, onReleased, fftSourceData, editDisplay } = {}) {
   const log = [];
   const state = { fc: defs ? { ...defs } : { Fc1: def('sum', ['C1', 'C2']) }, zoom: { ...zooms },
     data: {}, failed: {} };
@@ -36,7 +37,7 @@ function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source
     return value;
   };
   const runs = createFcRuns({
-    defs: () => state.fc, zooms: () => state.zoom, sourceData, pool, workBudget, computeClient, onReleased,
+    defs: () => state.fc, zooms: () => state.zoom, sourceData, fftSourceData, pool, workBudget, computeClient, onReleased,
     onProgress: (n, progress) => log.push(['progress', n, progress]),
     onDone: (n) => log.push(['done', n]),
     onFail: (n) => log.push(['failed', n]),
@@ -44,8 +45,9 @@ function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source
     onTileError: (n) => log.push(['tile error', n]),
   });
   const history = createHistory();
+  editDisplay?.init(history);
   const commands = createFcCommands({
-    state, sourceData, baseNames: Object.keys(inputs), t: translate, disposed: () => false,
+    state, sourceData, fftSourceData, baseNames: Object.keys(inputs), t: translate, disposed: () => false,
     takenNames: () => [...Object.keys(inputs), ...Object.keys(state.fc), ...Object.keys(state.zoom), 'fC2'],
     meta: (n) => commands.describe(state.fc[n]).meta,
     commitCreate(recipe) {
@@ -55,16 +57,23 @@ function rig({ defs, zooms = {}, inputs = { C1: source([1, 2, 3, 4]), C2: source
         undo() { commands.cancelEdit(name); runs.drop(name); delete state.fc[name]; },
       });
     },
-    commitEdit(recipe) {
+    commitEdit(recipe, changes, install) {
       const { name } = recipe;
-      const before = state.fc[name];
-      const apply = (next) => {
+      const snapshots = editDisplay ? planFcAxisEdit(recipe, changes, { ...editDisplay.host, recipe: state.fc[name] })
+        : { before: { def: state.fc[name] }, after: { def: recipe } };
+      const apply = (next, initial) => {
         commands.cancelEdit(name);
-        const children = runs.invalidate(name);
-        state.fc[name] = next;
+        const children = initial ? changes.slice(1).map(({ name }) => name) : runs.invalidate(name);
+        state.fc[name] = next.def;
+        editDisplay?.apply(next);
+        initial?.();
         for (const n of [name, ...children]) void runs.ensure(n);
       };
-      history.perform({ redo: () => apply(recipe), undo: () => apply(before) });
+      history.perform({ redo() {
+        const initial = install;
+        install = null;
+        apply(snapshots.after, initial);
+      }, undo: () => apply(snapshots.before) });
     },
   }, runs);
   return { state, runs, commands, log, history };
@@ -427,7 +436,7 @@ test('ERes create and edit use one history step and restore dependent grids', as
   runs.dispose();
 });
 
-test('Fc commands reject empty or horizontal-unit-changing recipes and release cancelled names', async () => {
+test('Fc commands reject empty recipes, allow axis changes and release cancelled names', async () => {
   const held = deferred();
   const inputs = { C1: source([1]), C2: source([2], { t0: 10 }), F1: source([3], { hUnit: 'Hz' }) };
   const { commands, state, history, runs } = rig({ defs: {}, inputs,
@@ -443,7 +452,10 @@ test('Fc commands reject empty or horizontal-unit-changing recipes and release c
   assert.equal((await commands.create(def('sparse', ['C1'], { factor: 2, phase: 1 }))).issue.key, 'fc.empty');
   assert.equal(history.canUndo(), false);
   assert.deepEqual(await commands.create(def()), { name: 'Fc1' });
-  assert.equal((await commands.edit('Fc1', def('absolute', ['F1']))).issue.key, 'fcEditor.axisChange');
+  assert.deepEqual(await commands.edit('Fc1', def('absolute', ['F1'])), { ok: true });
+  assert.equal((await runs.ensure('Fc1')).meta.hUnit, 'Hz');
+  history.undo();
+  assert.equal((await runs.ensure('Fc1')).meta.hUnit, 's');
   history.undo();
   assert.deepEqual(Object.keys(state.fc), []);
   history.redo();
@@ -627,4 +639,151 @@ test('B5 a failed admitted pass wakes runs blocked by its reservations', async (
     assert.ok(await runs.ensure('Fc2'));
     runs.dispose();
   }
+});
+
+test('FFT axis edit restores Fc and Zc windows, frames and anchors in one undo step', async () => {
+  const frame = { center: 0, perDiv: 1 };
+  const window = { tStart: -1, tEnd: 3 };
+  const home = { tStart: 0, tEnd: 1 };
+  const whole = { tStart: 0, tEnd: 3 };
+  const display = { Fc1: { window, home: null, frame }, Zc1: { window, home, frame } };
+  const items = [
+    { id: 'arrow', kind: 'arrow', color: '#FFFFFF', from: { space: 'data', pane: 0, trace: 'Fc1', t: 1, v: 2 },
+      to: { space: 'time', pane: 0, window: 'Zc1', t: 2, y: 0.75 } },
+    { id: 'label', kind: 'scopelabel', color: '#FFFFFF', pane: 0, trace: 'Fc1', text: 'Tone', t: null,
+      at: { space: 'pane', pane: 0, x: 0.4, y: 0.6 } },
+    { id: 'division', kind: 'divlabel', axis: 'x', color: '#FFFFFF', pane: 0, trace: 'Zc1', text: null,
+      at: { space: 'pane', pane: 0, x: 0.4, y: 0.6 } },
+    { id: 'other', kind: 'arrow', heads: 'none', color: '#FFFFFF', from: { space: 'pane', pane: 0, x: 0, y: 0 },
+      to: { space: 'pane', pane: 0, x: 1, y: 1 } },
+  ];
+  let annotations;
+  let currentRecord = { tStart: 0, tEnd: 1 };
+  const editDisplay = {
+    init(history) { annotations = createAnnotations(items, { history }); },
+    host: {
+      familyOf: () => ['Fc1', 'Zc1'], displayOf: (n) => display[n], recordOf: () => currentRecord,
+      claimOf: () => undefined, panes: () => [{ index: 0, traces: { Fc1: {}, Zc1: {} } }],
+      annotations: () => annotations.list(), anchorViewOf: (n) => display[n],
+    },
+    apply(next) {
+      currentRecord = next.families[0].record;
+      Object.assign(display, Object.fromEntries(next.families[0].displays));
+      annotations.replace(annotations.list().map((item) => next.annotations.get(item.id) ?? item));
+    },
+  };
+  const { commands, history, runs } = rig({
+    defs: { Fc1: def('absolute') }, zooms: { Zc1: { source: 'Fc1' } }, editDisplay,
+    inputs: { C1: source([0, 2, 0, -2], { dt: 0.25 }) },
+  });
+  await runs.ensure('Fc1');
+  const original = annotations.list();
+  assert.deepEqual(await commands.edit('Fc1', def('fft', ['C1'], { output: 'powerSpectrum' })), { ok: true });
+  assert.deepEqual(display, {
+    Fc1: { window: whole, home: whole, frame: null }, Zc1: { window: whole, home: whole, frame: null },
+  });
+  const arrow = annotations.get('arrow');
+  assert.deepEqual(arrow.from, { space: 'pane', pane: 0, x: 0.5, y: 0.25 });
+  assert.deepEqual(arrow.to, { space: 'pane', pane: 0, x: 0.75, y: 0.75 });
+  assert.deepEqual(annotations.list().slice(1), original.slice(1));
+  assert.equal((await runs.ensure('Fc1')).trace.vUnit, 'W');
+  assert.ok(history.undo());
+  assert.deepEqual(display.Zc1, { window, home, frame });
+  assert.deepEqual(annotations.list(), original);
+  assert.equal(history.canUndo(), false);
+  assert.ok(history.redo());
+  assert.equal((await runs.ensure('Fc1')).trace.hUnit, 'Hz');
+  assert.deepEqual(annotations.get('arrow'), arrow);
+  assert.deepEqual(await commands.edit('Fc1', def('absolute')), { ok: true });
+  assert.deepEqual(display.Zc1, { window: null, home: null, frame: null });
+  runs.dispose();
+});
+
+test('FFT edit refuses a time-only dependent before mutating the parent', async () => {
+  const { commands, history, runs } = rig({ defs: {
+    Fc1: def('absolute'), Fc2: def('derivative', ['Fc1'], {}, 'Fc2'),
+  } });
+  const original = await runs.ensure('Fc2');
+  const revision = runs.revision('Fc1');
+  assert.equal((await commands.edit('Fc1', def('fft'))).issue.key, 'fcEditor.breaksDependent');
+  assert.equal(runs.revision('Fc1'), revision);
+  assert.equal(runs.result('Fc2'), original);
+  assert.equal(history.canUndo(), false);
+  runs.dispose();
+});
+
+test('FFT create refuses retained and work shortages before reading saved samples', async () => {
+  const inputs = { C1: source([0, 2, 0, -2]) };
+  for (const [pool, workBudget] of [[createBudget(8), createBudget()], [createBudget(), createBudget(8)]]) {
+    let sampleReads = 0;
+    const { commands, history, state } = rig({ defs: {}, inputs, pool, workBudget, read: () => {
+      throw new Error('FFT requested the display source');
+    }, fftSourceData: () => ({ ...inputs.C1, rawRange() { sampleReads++; return null; } }) });
+    assert.equal((await commands.create(def('fft'))).issue.key, 'fc.memory');
+    assert.equal(sampleReads, 0);
+    assert.deepEqual(Object.keys(state.fc), []);
+    assert.equal(history.canUndo(), false);
+  }
+});
+
+test('FFT edit preflights memory against replaced storage and keeps the live result on refusal', async () => {
+  const pool = createBudget(120);
+  const workBudget = createBudget(20_000);
+  const { commands, history, runs } = rig({ pool, workBudget, defs: { Fc1: def('absolute') } });
+  const original = await runs.ensure('Fc1');
+  const revision = runs.revision('Fc1');
+  const work = workBudget.reserve(workBudget.available - 1);
+  assert.equal((await commands.edit('Fc1', def('fft'))).issue.key, 'fc.memory');
+  assert.equal(runs.result('Fc1'), original);
+  assert.equal(runs.revision('Fc1'), revision);
+  assert.equal(history.canUndo(), false);
+  workBudget.release(work);
+  const otherStorage = pool.reserve(pool.available);
+  assert.deepEqual(await commands.edit('Fc1', def('fft')), { ok: true });
+  assert.equal((await runs.ensure('Fc1')).trace.hUnit, 'Hz');
+  pool.release(otherStorage);
+  runs.dispose();
+});
+
+test('Superseding an FFT edit still awaiting admission preserves the newer command', async () => {
+  const held = deferred();
+  const entered = deferred();
+  const inputs = { C1: source([0, 2, 0, -2]), C2: source([1, 2, 3, 4]) };
+  const { commands, state, runs, history } = rig({ inputs, defs: { Fc1: def('absolute') },
+    fftSourceData: async () => {
+      entered.resolve();
+      return held.promise;
+    } });
+  await runs.ensure('Fc1');
+  const edit = commands.edit('Fc1', def('fft'));
+  await entered.promise;
+  assert.deepEqual(await commands.edit('Fc1', def('invert', ['C2'])), { ok: true });
+  held.resolve(inputs.C1);
+  assert.equal((await edit).issue.key, 'fcEditor.cancelled');
+  assert.equal(state.fc.Fc1.op, 'invert');
+  assert.ok(history.undo());
+  assert.equal(history.canUndo(), false);
+  runs.dispose();
+});
+
+test('An admitted FFT edit holds work and storage when history listeners run', async () => {
+  const workBudget = createBudget(20_000);
+  const pool = createBudget(120);
+  const { commands, history, runs } = rig({ pool, workBudget, defs: { Fc1: def('absolute') } });
+  await runs.ensure('Fc1');
+  let work, storage;
+  const unsubscribe = history.subscribe(() => {
+    work = workBudget.reserve(workBudget.available);
+    storage = pool.reserve(pool.available);
+  });
+  assert.deepEqual(await commands.edit('Fc1', def('fft')), { ok: true });
+  unsubscribe();
+  const result = await runs.ensure('Fc1');
+  assert.equal(result.trace.hUnit, 'Hz');
+  assert.ok(pool.available === 0);
+  workBudget.release(work);
+  pool.release(storage);
+  runs.dispose();
+  assert.equal(pool.available, 120);
+  assert.equal(workBudget.available, 20_000);
 });

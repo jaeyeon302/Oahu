@@ -77,7 +77,7 @@ import { dependencyOrder, isFcName, MAX_FC_DEFS, parseFcs, serializeFcs } from '
 import {
   parsePreset, reassignPanes, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_FONT_RANGE, DECIMATION_NOTE, decimationNoteOf,
 } from './layout.js';
-import { isZoomName, canOwnWindow, zoomNumber, sameWindow } from './zoom.js';
+import { isZoomName, canOwnWindow, zoomNumber, sameUnit, sameWindow } from './zoom.js';
 import {
   DEFAULT_LINE_WIDTH, DEFAULT_LINE_MODE, LINE_WIDTH_RANGE, LINE_MODES, lineWidthOf, lineModeOf,
 } from './line-style.js';
@@ -762,9 +762,8 @@ export function sessionFromState(state, o = {}) {
     if (w) windows[n] = windowCopy(w);
   }
   const lineModes = real(state.lineMode);
-  // The units known (strings; scope.units() gives no other) of the file's traces.
-  const unitsKnown = Object.fromEntries(Object.entries(real(isObject(o.units) ? o.units : {}))
-    .filter(([, u]) => typeof u === 'string'));
+  const unitsKnown = Object.fromEntries(Object.entries(isObject(o.units) ? o.units : {})
+    .filter(([n, u]) => typeof u === 'string' && (!isOwn(n) || Object.hasOwn(state.fc ?? {}, n))).sort(byRank));
   // The pane a trace goes back to in a larger layout, when it is not the one it is on now.
   const chosenOf = (n) => {
     const p = isObject(o.chosen) && Object.hasOwn(o.chosen, n) ? o.chosen[n] : null;
@@ -860,8 +859,21 @@ export async function prepareSessionFcs(session, state, { match, readMeta, opera
     }
     for (const n of roots) traces.set(n, await readMeta(n));
   }
+  const meta = new Map();
   const parsed = parseFcs(session.fcs, { traces, zooms, takenNames: real,
-    sameNotebook: match === 'match' || !candidates.length }, { requireStreamSamples: true });
+    sameNotebook: match === 'match' || !candidates.length }, {
+    requireStreamSamples: true, onMeta: (name, info) => meta.set(name, info),
+  });
+  const wrongAxis = new Set();
+  const checkWindowUnit = (spec, root) => {
+    const units = session.units ?? {};
+    const claims = [units[root], units[spec.name]];
+    if (!claims.some((unit) => typeof unit === 'string' && !sameUnit(unit, meta.get(root)?.hUnit))) return spec;
+    const { window, home, follow, ...display } = spec;
+    if (window || home) parsed.warnings.push({ key: 'fc.session-axis', vars: { name: spec.name } });
+    wrongAxis.add(spec.name);
+    return display;
+  };
   const defs = [];
   const restored = new Set();
   const unavailable = new Set();
@@ -872,25 +884,25 @@ export async function prepareSessionFcs(session, state, { match, readMeta, opera
         : { key: 'fc.session-operator', vars: { name: def.name } });
       unavailable.add(def.name);
     } else {
-      defs.push(def);
+      defs.push(checkWindowUnit(def, def.name));
       restored.add(def.name);
     }
   }
   const derived = new Set(restored);
   const skipped = new Set([...recorded].filter((name) => !restored.has(name)));
-  const allowedZooms = (session.zooms ?? []).filter((z) => {
+  const allowedZooms = (session.zooms ?? []).flatMap((z) => {
     const root = zoomRoot(z.name, zooms);
     if (restored.has(root)) {
       derived.add(z.name);
-      return true;
+      return [checkWindowUnit(z, root)];
     }
-    if (real.has(root) && !skipped.has(root)) return true;
+    if (real.has(root) && !skipped.has(root)) return [z];
     skipped.add(z.name);
-    return false;
+    return [];
   });
   const order = dependencyOrder([...defs, ...allowedZooms.map((z) => ({ name: z.name, sources: [z.source] }))])
     .map(({ name }) => name);
-  return { defs, warnings: parsed.warnings, zooms: allowedZooms, order, skipped, derived };
+  return { defs, warnings: parsed.warnings, zooms: allowedZooms, order, skipped, derived, meta, wrongAxis };
 }
 
 function zoomRoot(name, zooms) {
@@ -974,6 +986,7 @@ export function applySession(session, state, { fcRestore } = {}) {
   };
   if (fcRestore) {
     patch.fcs = fcRestore.defs;
+    patch.fcMeta = fcRestore.meta;
     patch.restoreOrder = fcRestore.order;
   }
   if (session.aliases) patch.alias = { ...kept(state.alias), ...inFile(session.aliases) };

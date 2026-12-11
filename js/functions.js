@@ -181,7 +181,7 @@ function boundary(ax, t, afterEqual = false) {
   return lo;
 }
 
-function linear(a, b, f) {
+export function linear(a, b, f) {
   return Number.isFinite(a) && Number.isFinite(b) ? finiteOrGap((1 - f) * a + f * b) : NaN;
 }
 

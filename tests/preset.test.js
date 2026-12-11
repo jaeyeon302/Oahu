@@ -1278,9 +1278,10 @@ test('preset and session notebook maps omit live functions while preserving real
   assert.equal(applyPreset(remembered, state).lineWidth.Fc1, 3);
 
   const session = sessionFromState(state, { units: { Fc1: 'Hz', Fc2: 's' } });
-  for (const map of ['aliases', 'colors', 'frames', 'paneOf', 'visible', 'lineWidths', 'lineModes', 'windows', 'units']) {
+  for (const map of ['aliases', 'colors', 'frames', 'paneOf', 'visible', 'lineWidths', 'lineModes', 'windows']) {
     assert.equal(Object.hasOwn(session[map] ?? {}, 'Fc1'), false, map);
   }
+  assert.deepEqual(session.units, { Fc1: 'Hz', Fc2: 's' });
   assert.equal(session.colors.Fc2, '#223344');
   assert.equal(session.zooms[0].source, 'Fc1');
   for (const zooms of [session.zooms, null]) {
@@ -1478,4 +1479,53 @@ test('B5 session restore skips empty stream recipes and their dependents', async
   assert.deepEqual(restored.order, ['Fc3', 'Zc2']);
   assert.deepEqual([...restored.skipped].sort(), ['Fc1', 'Fc2', 'Zc1']);
   assert.deepEqual(restored.warnings.map(({ key }) => key), ['fc.empty', 'fc.source']);
+});
+
+test('FFT session restores canonical settings and Hz homes and filters incompatible units or notebooks', async () => {
+  const state = scopeState();
+  const exact = { window: 'hann', output: 'powerDensity', lengthMode: 'exact', length: 8, suppressDC: true,
+    impedance: 100, segment: 1 };
+  state.fc = {
+    Fc1: { name: 'Fc1', op: 'fft', sources: ['C1'], params: exact },
+    Fc2: { name: 'Fc2', op: 'fftAverage', sources: ['C1'], params: { sweeps: 1 } },
+  };
+  state.zoom = { Zc1: { source: 'Fc1' } };
+  state.window = { Fc1: { tStart: 1, tEnd: 2 }, Zc1: { tStart: 1, tEnd: 1.5 } };
+  state.homeWindow = { Fc1: { tStart: 0, tEnd: 2.5 }, Zc1: { tStart: 1, tEnd: 1.5 } };
+  state.alias = { Fc1: 'Tone detail' };
+  Object.assign(state.color, { Fc1: '#112233', Fc2: '#445566', Zc1: '#112233' });
+  state.data.Fc1 = { values: new Float64Array(5) };
+  const saved = sessionFromState(state, { units: { Fc1: 'Hz', Fc2: 'Hz' } });
+  const session = validateSession(roundTrip(saved)).value;
+  const readMeta = () => ({ count: 8, dt: 0.25, t0: 0, hUnit: 's', vUnit: 'V',
+    segments: [{ first: 0, count: 4, t0: 0 }, { first: 4, count: 4, t0: 1 }] });
+  const notebook = scopeState();
+  const matching = await prepareSessionFcs(session, notebook, { match: 'match', readMeta });
+  const patch = applySession(session, notebook, { fcRestore: matching });
+  assert.deepEqual(matching.warnings, []);
+  assert.deepEqual(matching.order, ['Fc1', 'Fc2', 'Zc1']);
+  assert.deepEqual(patch.fcs[0].params, { length: 8, lengthMode: 'exact', window: 'hann',
+    suppressDC: true, impedance: 100, segment: 1, output: 'powerDensity' });
+  assert.equal(patch.fcs[1].params.lengthMode, 'scope');
+  assert.deepEqual(patch.fcs[0].window, state.window.Fc1);
+  assert.deepEqual(patch.fcs[0].home, state.homeWindow.Fc1);
+  assert.deepEqual(patch.zooms[0].home, state.homeWindow.Zc1);
+  assert.equal(patch.zooms[0].source, 'Fc1');
+  assert.equal(patch.fcs[0].alias, state.alias.Fc1);
+  assert.equal(patch.fcMeta.get('Fc1').hUnit, 'Hz');
+  assert.equal(patch.fcs[0].values, undefined);
+  assert.equal(presetFromState(state).traces.Fc1, undefined);
+  const legacy = roundTrip(session);
+  delete legacy.fcs.defs[1].params.lengthMode;
+  assert.equal((await prepareSessionFcs(legacy, notebook, { match: 'match', readMeta })).defs[1].params.lengthMode, 'exact');
+  const wrong = { ...session, units: { ...session.units, Fc1: 's' } };
+  const incompatible = await prepareSessionFcs(wrong, notebook, { match: 'match', readMeta });
+  assert.deepEqual([...incompatible.wrongAxis], ['Fc1', 'Zc1']);
+  assert.equal(incompatible.defs[0].home, undefined);
+  assert.equal(incompatible.zooms[0].window, undefined);
+  const other = await prepareSessionFcs(session, notebook, { match: 'different', readMeta });
+  assert.deepEqual([...other.skipped].sort(), ['Fc1', 'Fc2', 'Zc1']);
+  const otherPatch = applySession(session, notebook, { fcRestore: other });
+  assert.deepEqual(otherPatch.fcs, []);
+  assert.deepEqual(otherPatch.zooms, []);
 });

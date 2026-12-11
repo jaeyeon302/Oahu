@@ -260,7 +260,7 @@ test('Fc pyramids agree with brute-force min/max including NaNs and discarded ra
   }
 });
 
-test('Fc non-local outputs stay resident and use the existing kernels', async () => {
+test('Fc non-local outputs use the existing kernels and FFT replays tiles', async () => {
   const raw = Float64Array.from({ length: 96 }, (_, i) => Math.sin(i / 5));
   const C1 = synthetic(raw, { sizes: [32, 32, 32], times: [0, 0, 0] });
   const cases = [
@@ -272,18 +272,20 @@ test('Fc non-local outputs stay resident and use the existing kernels', async ()
   for (const [op, params, sources] of cases) {
     const def = definition(op, params, sources);
     const result = await createFcTrace(def, { C1 }, { tileSize: 9, block: 5 });
-    assert.equal(result.computeTile, null);
-    assert.equal(result.plan.cache, 0);
+    const fft = op === 'fft' || op === 'fftAverage';
+    assert.equal(Boolean(result.computeTile), fft);
+    assert.equal(result.plan.cache > 0, fft);
     const reference = await runner.submit({ id: def.name, generation: 1, kind: 'fc', spec: { definition: def } });
     for (const [key, trace] of Object.entries(result.channels)) {
-      assert.equal(trace.resident, true);
+      assert.equal(trace.resident, !fft);
       const expected = reference.blocks.flatMap((b) => [...b[key]]);
-      const actual = trace.rawRange(0, trace.count);
+      const actual = await trace.readRawRange(0, trace.count);
       assert.equal(actual.length, expected.length);
       for (let i = 0; i < expected.length; i++) assert.equal(actual[i], expected[i], `${op} sample ${i}`);
     }
     const rejected = await createFcTrace(def, { C1 }, { budget: 1, tileSize: 9 });
     assert.equal(rejected.code, 'fc.memory');
+    result.dispose();
   }
 });
 

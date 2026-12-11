@@ -22,6 +22,12 @@ import { checkAborted, decodeCodes } from './range-decode.js';
 import { computedSegmentTable, OverlayBuilder, overlayBytes, overlayLayout, overlayPyramid, segmentTable } from './segments.js';
 import { parseTrcHeader } from './trc.js';
 
+function checkRange(count, start, end) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > count) {
+    throw new RangeError('Trace range is outside the record');
+  }
+}
+
 export const TRACE_TILE_SAMPLES = 1 << 20;
 const TILE = TRACE_TILE_SAMPLES;
 const HEAD_BYTES = 1 << 16; // as trace.worker.js: the header of most traces
@@ -297,6 +303,26 @@ export class TraceStore {
     }
   }
 
+  /** A recipe can read saved samples without loading the source for display. */
+  rangeSource(entry, header) {
+    return {
+      ...header, header, segments: segmentTable(header),
+      rawRange: () => null,
+      readRawRange: (start, end, { signal } = {}) => this._readCodes(entry, header, start, end, signal),
+    };
+  }
+
+  async _readCodes(entry, h, start, end, signal) {
+    checkAborted(signal);
+    checkRange(h.count, start, end);
+    const width = h.word ? 2 : 1;
+    const a = entry.offset + h.dataStart + start * width;
+    const bytes = new Uint8Array(await this.file.slice(a, a + (end - start) * width).arrayBuffer());
+    checkAborted(signal);
+    if (bytes.length !== (end - start) * width) throw new Error('Short trace read');
+    return decodeCodes(bytes, h);
+  }
+
   _traceData(name, entry, h, pyramid, raw, segments = null, overlay = null) {
     const store = this;
     return {
@@ -332,20 +358,13 @@ export class TraceStore {
       // Compute jobs need awaitable reads of exact source ranges, without driving view updates.
       async readRawRange(start, end, { signal } = {}) {
         checkAborted(signal);
-        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > h.count) {
-          throw new RangeError('Trace range is outside the record');
-        }
+        checkRange(h.count, start, end);
         if (raw) return raw.subarray(start, end);
         if (start === end) return h.word ? new Int16Array(0) : new Int8Array(0);
         // Cached tiles keep their LRU order: these reads must not change what the view keeps.
         const cached = store._tileRange(name, entry, h, start, end, false, false);
         if (cached) return cached;
-        const width = h.word ? 2 : 1;
-        const a = entry.offset + h.dataStart + start * width;
-        const bytes = new Uint8Array(await store.file.slice(a, a + (end - start) * width).arrayBuffer());
-        checkAborted(signal);
-        if (bytes.length !== (end - start) * width) throw new Error('Short trace read');
-        return decodeCodes(bytes, h);
+        return store._readCodes(entry, h, start, end, signal);
       },
     };
   }

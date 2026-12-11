@@ -1,5 +1,5 @@
 import { assert, test } from './harness.js';
-import { fft, spectrum, spectrumBytes, spectrumPlan, windowWeights } from '../js/fft.js';
+import { fft, prepareSpectrum, spectrum, spectrumBytes, spectrumPlan, spectrumWorkspace, windowWeights } from '../js/fft.js';
 import { complexMagnitude } from '../js/functions.js';
 
 function samplesEqual(actual, expected) {
@@ -194,4 +194,41 @@ test('Fc FFT truncation, explicit lengths, budget estimates and invalid options'
   assert.throws(() => spectrum([1], 0), /interval/);
   assert.throws(() => spectrum([1], 1, { length: 3, lengthMode: 'truncate' }), /explicit length/);
   assert.throws(() => spectrum([1], 1, { output: 'powerSpectrum', impedance: 0 }), /impedance/);
+});
+
+test('FFT split bin spans match the synchronous spectrum across outputs and windows', async () => {
+  const samples = Float64Array.of(0, 2, 0, -2, 1);
+  const windows = ['rectangular', 'hann', 'hamming', 'blackmanHarris', 'flatTop'];
+  const outputs = ['real', 'imaginary', 'magnitude', 'phase', 'powerSpectrum', 'powerDensity'];
+  for (const window of windows) for (const output of outputs) for (const length of [1, 4, 5, 8]) {
+    const options = { length, window, output, suppressDC: true };
+    const workspace = spectrumWorkspace(samples.length, 0.25, options);
+    for (const scale of [1, -2]) {
+      const sweep = samples.map((sample) => sample * scale);
+      const expected = spectrum(sweep, 0.25, options);
+      for await (const _ of prepareSpectrum(workspace,
+        (first, count) => Promise.resolve(sweep.subarray(first, first + count)), { block: 2 })) { /* consume steps */ }
+      const actual = [...workspace.readBins(0, 1), ...workspace.readBins(1, workspace.count)];
+      assert.equal(workspace.dt, expected.dt);
+      assert.equal(actual.length, expected.values.length);
+      actual.forEach((value, k) => assert.close(value, expected.values[k], 1e-12));
+    }
+  }
+});
+
+test('FFT miniature voltage tone has the expected Hz grid and one-sided scales', () => {
+  const samples = [0, 2, 0, -2];
+  const outputs = { magnitude: [0, 2, 0], real: [0, 0, 0], imaginary: [0, -2, 0],
+    phase: [0, -90, 0], powerSpectrum: [0, 0.04, 0], powerDensity: [0, 0.04, 0] };
+  for (const [output, expected] of Object.entries(outputs)) {
+    const result = spectrum(samples, 0.25, { output });
+    assert.equal(result.t0, 0);
+    assert.equal(result.dt, 1);
+    assert.equal(result.hUnit, 'Hz');
+    result.values.forEach((value, i) => assert.close(value, expected[i], 1e-12));
+  }
+  assert.close(spectrum(samples, 0.25, { output: 'powerSpectrum', impedance: 100 }).values[1], 0.02, 1e-12);
+  const suppressed = spectrum([2, 2, 2, 2], 0.25, { suppressDC: true });
+  assert.deepEqual([...suppressed.values], [0, 0, 0]);
+  assert.equal(suppressed.dt, 1);
 });
