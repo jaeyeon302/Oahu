@@ -38,6 +38,13 @@ import './open-files.test.js';
 import './parser-messages.test.js';
 import './trace-store.test.js';
 import './pane-font.test.js';
+import './measure.test.js';
+import './measure-edges.test.js';
+import './eres.test.js';
+import './fft.test.js';
+import './functions.test.js';
+import './fc-model.test.js';
+import './lss-defs.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];
