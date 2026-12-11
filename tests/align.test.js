@@ -3,7 +3,7 @@ import { buildTrc } from './fixtures.js';
 import { parseTrc, parseTrcHeader, timeAt } from '../js/trc.js';
 import { buildPyramid } from '../js/lod.js';
 import { timeSpan, overlapWindow, alignedSeries, xyPairs } from '../js/align.js';
-import { drawXY, xyCaption, I18N } from '../js/xyview.js';
+import { drawXY, axisLegendLines, xyCaption, I18N } from '../js/xyview.js';
 
 /**
  * Synthetic TraceData: raw code of record index i is code(i), generated on demand (like a
@@ -361,8 +361,19 @@ test('xyview: non-finite points break the line into separate draw calls', () => 
   assert.deepEqual(r.calls.map(divs), [[[0, 0], [1, 1]], [[2, 2]], [[4, 1]]]);
 });
 
-test('xyview: caption and I18N keys', () => {
+test('xyview: legend lines per axis and I18N keys', () => {
   const t = (key, vars) => I18N.en[key].replace(/\{(\w+)\}/g, (_, k) => vars[k]);
+  assert.deepEqual(axisLegendLines(t, [
+    { axis: 'x', name: 'C1', perDiv: 0.5, unit: 'V', color: '#00DBDB' },
+    { axis: 'y', name: '$i_{a}$', perDiv: 2, unit: 'A', color: '#FF0000' },
+  ]), [
+    { text: 'X C1', tail: ' 500\u202fmV/div', color: '#00DBDB', math: true },
+    { text: 'Y $i_{a}$', tail: ' 2\u202fA/div', color: '#FF0000', math: true },
+  ]);
+  // 3D axes: no scale (the plot has its own ticks)
+  assert.deepEqual(axisLegendLines(t, [{ axis: 'z', name: 'Time', color: '#212121' }]),
+    [{ text: 'Z Time', tail: '', color: '#212121', math: true }]);
+  // Both on one line, where a line each does not fit (a short pane).
   assert.equal(xyCaption(t, { name: 'C1', perDiv: 0.5, unit: 'V' }, { name: 'C2', perDiv: 2, unit: 'A' }), 'X C1 500\u202fmV/div · Y C2 2\u202fA/div');
   assert.deepEqual(Object.keys(I18N.ko).sort(), Object.keys(I18N.en).sort());
 });

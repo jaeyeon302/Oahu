@@ -20,6 +20,9 @@ import { axisKind } from './zoom.js';
 
 export const I18N = {
   en: {
+    // A legend line per axis: "X <signal name>", then its scale (" 500 mV/div") after it.
+    'xy.axis': '{axis} {name}',
+    // The legend's one line for the axes where a line per axis does not fit (a short pane).
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': 'Approximate: raw samples not loaded',
     'xy.noOverlap': 'No common time range',
@@ -32,6 +35,8 @@ export const I18N = {
     'xy.slot': '{axis}: {name}',
     'xy.slotEmpty': '{axis}: drop a trace here',
     'xy.readout': 'X {x} · Y {y} · {axis} {t}',
+    // The read-out in a pane too narrow for it on one line: one value per line.
+    'xy.readoutLines': 'X {x}\nY {y}\n{axis} {t}',
     'pane.type': 'Pane type',
     'pane.kind.yt': 'Time',
     'pane.kind.xy': 'XY',
@@ -44,6 +49,7 @@ export const I18N = {
     'pane.typesTitle': 'Pane types',
   },
   ko: {
+    'xy.axis': '{axis} {name}',
     'xy.caption': 'X {x} {xDiv} · Y {y} {yDiv}',
     'xy.approximate': '근삿값: 원시 샘플을 아직 읽지 않음',
     'xy.noOverlap': '겹치는 시간 구간 없음',
@@ -56,6 +62,7 @@ export const I18N = {
     'xy.slot': '{axis}: {name}',
     'xy.slotEmpty': '{axis}: 트레이스를 놓으세요',
     'xy.readout': 'X {x} · Y {y} · {axis} {t}',
+    'xy.readoutLines': 'X {x}\nY {y}\n{axis} {t}',
     'pane.type': 'Pane 종류',
     'pane.kind.yt': '시간',
     'pane.kind.xy': 'XY',
@@ -204,7 +211,8 @@ function drawDots(renderer, rect, pair, n, frameX, frameY, color, dots) {
 }
 
 /**
- * Caption under an XY pane, e.g. "X C1 500 mV/div · Y C2 2 A/div".
+ * The axes of an XY pane on one line, e.g. "X C1 500 mV/div · Y C2 2 A/div": its legend where a
+ * line per axis (axisLegendLines) does not fit.
  * @param {(key:string, vars?:Object) => string} t  i18n lookup (I18N keys of this module)
  * @param {{name:string, perDiv:number, unit:string}} x
  * @param {{name:string, perDiv:number, unit:string}} y
@@ -226,6 +234,40 @@ export function horizontalAxisName(t, unit, { symbol = false } = {}) {
   const kind = axisKind(unit);
   if (symbol && kind !== 'horizontal') return kind === 'time' ? 't' : 'f';
   return t(kind === 'time' ? 'xyz.time' : kind === 'frequency' ? 'xyz.frequency' : 'xyz.horizontal');
+}
+
+/**
+ * Legend lines of an XY or 3D pane's axes, one per axis in its trace's colour: "X <name>" with its
+ * scale (" 500 mV/div") as the line's tail when it has one (XY; a 3D pane's axes have their own
+ * ticks), so that a narrow pane cuts the name with "…" and keeps the scale (scope.js drawLine).
+ * @param {(key:string, vars?:Object) => string} t  i18n lookup (I18N keys of this module)
+ * @param {{axis:string, name:string, color:string, perDiv?:number, unit?:string}[]} axes
+ * @returns {{text:string, tail:string, color:string, math:boolean}[]}  math: the name may hold $..$
+ */
+export function axisLegendLines(t, axes) {
+  return axes.map((a) => ({
+    text: t('xy.axis', { axis: a.axis.toUpperCase(), name: a.name }),
+    tail: a.perDiv > 0 ? ` ${formatPerDiv(a.perDiv, a.unit ?? '')}` : '',
+    color: a.color,
+    math: true,
+  }));
+}
+
+/**
+ * Where the read-out box (w x h) of the point (px, py) goes in an XY pane: right of and above the
+ * point, left of it when the pane has no room on the right, below it when there is none above,
+ * and moved back inside the pane as far as its size allows (left and top edges first).
+ * @param {{x:number, y:number, w:number, h:number}} rect   the pane
+ * @returns {{x:number, y:number}}
+ */
+export function readoutBox(rect, px, py, w, h) {
+  let x = px + 8;
+  if (x + w > rect.x + rect.w) x = px - 8 - w;
+  x = Math.max(rect.x, Math.min(x, rect.x + rect.w - w));
+  let y = py - h - 6;
+  if (y < rect.y) y = py + 6;
+  y = Math.max(rect.y, Math.min(y, rect.y + rect.h - h));
+  return { x, y };
 }
 
 /**

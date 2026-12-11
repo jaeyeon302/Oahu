@@ -3,7 +3,7 @@
 // samples (align.js xyPairs: equal time axes pair sample for sample, otherwise Y is interpolated at
 // X's instants inside the range both records cover), draws them on the shared renderer
 // (xyview.js drawXY, in the Y trace's colour, on the 10 x 8 grid the scope draws first), gives the
-// legend its lines (time/div, the xyCaption, the approximate / no-overlap notes), draws the axis
+// legend its lines (time/div, a line per axis, the approximate / no-overlap notes), draws the axis
 // slots descriptors are dropped on and the read-out of the point under the pointer, and builds the
 // "Pane type" section of the legend settings.
 //
@@ -26,7 +26,7 @@
 // an axis gives its first segment only (align.js), and the legend says so.
 
 import { xyPairs } from './align.js';
-import { drawXY, xyCaption, firstSegmentNote, horizontalAxisName } from './xyview.js';
+import { drawXY, axisLegendLines, xyCaption, readoutBox, firstSegmentNote, horizontalAxisName } from './xyview.js';
 import { formatPerDiv } from './view.js';
 import { axisNames, horizontalUnit, sameAxis } from './zoom.js';
 import { UNIT_SPACE } from './format.js';
@@ -126,10 +126,12 @@ export function createXYPanes(o) {
   }
 
   /**
-   * Legend lines of an XY pane: [{text, color, math}] (math: may hold $..$). The X window's
-   * time/div, the caption in the Y colour, and a note when the pairs are approximate or empty.
+   * Legend lines of an XY pane: [{text, color, math, tail?}] (math: may hold $..$). The X window's
+   * time/div, "X <name> <scale>/div" and "Y ..." each in its trace's colour (`compact`: both on one
+   * line in the Y colour, where a line each does not fit), and a note when the pairs are
+   * approximate or empty.
    */
-  function legend(p) {
+  function legend(p, compact = false) {
     const { x, y } = axes(p);
     if (!x || !y) return [{ text: o.t('xy.unassigned'), color: MUTED, math: false }];
     const lines = [];
@@ -138,15 +140,15 @@ export function createXYPanes(o) {
     if (w) lines.push({ text: formatPerDiv((w.tEnd - w.tStart) / 10, horizontalUnit(o.unitOf?.(x))), color: '#212121', math: false });
     const fx = state.frame[x], fy = state.frame[y];
     if (fx && fy) {
-      const unit = (n) => o.traceData(n)?.vUnit || '';
       // Two traces with one signal name each show their trace name too, as in a time legend.
       const shown = axisNames([x, y], o.displayName, o.isZoom);
-      lines.push({
-        text: xyCaption(o.t, { name: shown.get(x), perDiv: fx.perDiv, unit: unit(x) },
-          { name: shown.get(y), perDiv: fy.perDiv, unit: unit(y) }),
-        color: state.color[y] ?? '#212121',
-        math: true,
+      const axis = (a, n, f) => ({
+        axis: a, name: shown.get(n), perDiv: f.perDiv, unit: o.traceData(n)?.vUnit || '',
+        color: state.color[n] ?? '#212121',
       });
+      const ax = [axis('x', x, fx), axis('y', y, fy)];
+      if (compact) lines.push({ text: xyCaption(o.t, ...ax), color: ax[1].color, math: true });
+      else lines.push(...axisLegendLines(o.t, ax));
     }
     const note = (text) => lines.push({ text, color: MUTED, math: false });
     const failed = [x, y].find((n) => gate.failed(p, kindOf(p), n, Boolean(o.traceData(n)), progressOf(n) !== undefined));
@@ -230,18 +232,23 @@ export function createXYPanes(o) {
     ctx.arc(px, py, 3.5, 0, 2 * Math.PI);
     ctx.stroke();
     const unit = (n) => o.traceData(n)?.vUnit || '';
-    const text = o.t('xy.readout', {
+    const values = {
       x: formatValue(pair.xs[i], unit(x), UNIT_SPACE), y: formatValue(pair.ys[i], unit(y), UNIT_SPACE),
       // X's horizontal axis: t, or f for an FFT (in Hz).
       axis: horizontalAxisName(o.t, o.unitOf?.(x), { symbol: true }),
       t: formatValue(pair.t[i], horizontalUnit(o.unitOf?.(x)), UNIT_SPACE),
-    });
-    ctx.font = o.font(Math.min(size, 12));
-    const w = ctx.measureText(text).width + 8;
-    const h = Math.min(size, 12) + 8;
-    let bx = px + 8, by = py - h - 6;
-    if (bx + w > rect.x + rect.w) bx = px - 8 - w;
-    if (by < rect.y) by = py + 6;
+    };
+    const fs = Math.min(size, 12);
+    ctx.font = o.font(fs);
+    // One line, or in a pane too narrow for it one value per line (each cut to the pane at most).
+    const one = o.t('xy.readout', values);
+    const lines = ctx.measureText(one).width + 8 <= rect.w ? [one]
+      : o.t('xy.readoutLines', values).split('\n').map((line) => fit(line, rect.w - 8));
+    const w = Math.max(...lines.map((line) => ctx.measureText(line).width)) + 8;
+    const step = fs + 3;
+    const h = lines.length * step + 5;
+    // Beside the point, inside the pane (left of it at the right edge).
+    const { x: bx, y: by } = readoutBox(rect, px, py, w, h);
     ctx.globalAlpha = 0.85;
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(bx, by, w, h);
@@ -250,7 +257,7 @@ export function createXYPanes(o) {
     ctx.strokeRect(bx + 0.5, by + 0.5, w - 1, h - 1);
     ctx.fillStyle = '#212121';
     ctx.textBaseline = 'middle';
-    ctx.fillText(text, bx + 4, by + h / 2);
+    lines.forEach((line, k) => ctx.fillText(line, bx + 4, by + 2.5 + (k + 0.5) * step));
   }
 
   /**

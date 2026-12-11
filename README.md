@@ -39,11 +39,11 @@ parts, missing trigger times) appear at the top of the notebook.
 
 - **Layout** (Scope tab toolbar) switches between the scope's original grid (for example
   "Original (Quattro)") and 1 × 1, 1 × 2, 1 × 3, 1 × 4 (side by side), 2 × 1, 3 × 1, 4 × 1, 8 × 1,
-  2 × 2, 2 × 3, 4 × 2 and 4 × 4 (rows × columns). Traces on panes that disappear gather in the last pane. A later layout that
-  has their panes again, or Original, puts every trace back in its own pane: where the notebook,
-  you (a drag or the editor's **Pane**), an LNB session or a zoom put it. A grid that is not
-  one of these (an LNB session or display preset can bring one, for example 4 × 3) shows as one
-  more choice.
+  2 × 2, 2 × 3, 4 × 2 and 4 × 4 (rows × columns). Traces on panes that disappear gather in the
+  last pane. A later layout that has their panes again, or Original, puts every trace back in its
+  own pane: where the notebook, you (a drag or the editor's **Pane**), an LNB session or a zoom
+  put it. A grid that is not one of these (an LNB session or display preset can bring one, for
+  example 4 × 3) shows as one more choice.
 - To move a trace to another pane, drag its box in the descriptor strip onto that pane (a Time
   pane; an XY or 3D pane takes a box only on an axis slot), or choose the **Pane** in its editor.
 - **Pane type**: a pane shows time traces (**Time**, the default), Y against X (**XY**) or a 3D
@@ -86,13 +86,15 @@ as the window allows; a map that does not fit scrolls inside it.
 - **XY**: Y against X, in the Y trace's color, on the X trace's scale across the 10 divisions and
   the Y trace's across the 8. It shows the time window of the X trace (its own, or the timebase
   window), where both records have samples; Y is interpolated at X's sample times. The legend
-  shows the time/div and `X <name> <scale> · Y <name> <scale>`, with a note when the plot is
-  approximate (raw samples not read yet), when the traces have no common time range, or when it
-  is decimated (above 262,144 points, 1 in n X samples). Traces with different horizontal units
-  (a time trace and an FFT in Hz) have no common range: nothing is plotted and the note says
-  **No common horizontal range**. Point at the curve to read the X, Y and
-  time (an FFT: frequency) of the nearest point. The curve has the Y trace's line width, and is drawn as dots when the
-  Y trace is set to **Dots** or **Draw dots instead of a line** (in the same settings) is on.
+  shows the time/div, then `X <name> <scale>/div` and `Y <name> <scale>/div`, one line each in its
+  trace's color (in a pane too short for them, both on one line in the Y trace's color), with a
+  note when the plot is approximate (raw samples not read yet), when the traces have no common
+  time range, or when it is decimated (above 262,144 points, 1 in n X samples). Traces with
+  different horizontal units (a time trace and an FFT in Hz) have no common range: nothing is
+  plotted and the note says **No common horizontal range**. Point at the curve to read the X, Y
+  and time (an FFT: frequency) of the nearest point (a value per line in a pane too narrow for one
+  line). The curve has the Y trace's line width, and is drawn as dots when the Y trace is set to
+  **Dots** or **Draw dots instead of a line** (in the same settings) is on.
 - In an XY pane the wheel, pans and double-click change the X trace's horizontal window (time; an
   FFT's frequency), not the X axis: its own, or the timebase window when X follows it (which moves
   the time panes that follow it too).
@@ -103,22 +105,33 @@ as the window allows; a map that does not fit scrolls inside it.
   As in XY panes, traces with different horizontal units have no common range. When the first
   trace is an FFT, **Time** is its frequency: the legend says **Frequency** and the axis `f`.
   After a wheel turn or pan in the time panes, the 3D line follows once the window stops changing.
+  The legend shows the time/div and `X <name>`, `Y <name>` and `Z <name>`, each in its trace's
+  color; where they do not fit (a short pane) or would leave the plot much less room,
+  `X <name> · Y <name> · Z <name>` on one line in the line's color. In a narrow or small pane, an
+  axis title that does not fit beside its tick labels ends with "…" and keeps its unit, and is
+  moved inside the plot, along its axis, or turned to run along a steep axis, clear of the other
+  labels (tick labels between an axis's end values make way for it; it is left out only where
+  there is no room at all). In the read-out a long name ends with "…" and keeps its value; in a
+  very small pane the values go side by side, without the point's number when they do not fit
+  with it.
 - In a 3D pane, drag to rotate, use the wheel or a middle-drag to zoom, right-drag or
   `Shift`/`Ctrl`/`⌘`+drag to pan, and double-click to go back to the isometric view (touch: one
   finger rotates, two fingers zoom and pan, a double-tap goes back). This works anywhere in the
-  pane; off the plot, the wheel zooms about its middle. These move only the 3D view, not the time
-  window; with a drawing tool, the wheel still acts on the 3D view, and so does a double-click,
-  except with the **Text** tool (there it starts a text).
+  pane (on the buttons, the wheel only: a press there is a click); off the plot, the wheel zooms
+  about its middle. These move only the 3D view, not the time window; with a drawing tool, the
+  wheel still acts on the 3D view, and so does a double-click, except with the **Text** tool
+  (there it starts a text).
   Point at the line to read the values of the nearest point. The buttons at its top, beside the
   legend (in a narrow pane, one **View ▾** menu holds them): **XY**, **XZ**, **YZ** and **ISO**
   views, **Perspective** (off: orthographic), **Dots**, **1:1** (the same scale on all three
   axes, when they share a unit) and **All** (instead of the time window, the whole time range
-  that all its traces cover; of a sequence trace, its first segment). Until you move it, each
-  view is framed so that the axis labels fit, again when the pane changes size. In a very small
-  pane the labels that do not fit are left out.
+  that all its traces cover; of a sequence trace, its first segment). Until you move it (a click
+  alone does not, even while a view button turns it), each view is framed so that the axis labels
+  fit, again when the pane changes size. In a very small pane the tick labels that do not fit are
+  left out.
 - In XY and 3D panes the legend and the 3D buttons have room of their own beside the plot, so they
-  never cover it: a strip above the plot (below it for a legend in a bottom corner), or in a wide,
-  low pane a column at its side.
+  never cover it or each other: a strip above the plot (below it for a legend in a bottom corner),
+  or in a wide, low pane a column at its side.
 - Of a sequence (segmented) trace, XY and 3D panes use the first segment only; the legend says so.
 - 3D panes use three.js, which is loaded the first time a 3D pane opens.
 - Pane types stay with their panes when the layout changes; a pane that disappears gets its type
@@ -284,7 +297,7 @@ focus; they follow the physical key, so they also work with a Korean input sourc
 | Line | `L` | `Shift` for 45° steps. |
 | Rectangle | `R` | |
 | Circle | `C` | `Shift` for a round one. |
-| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; one undo step). |
+| Text | `T` | Text with math (`$…$`) and Korean input. Double-click a text to edit it; `Enter` starts a new line, `Shift`/`Ctrl`/`⌘`+`Enter` finishes, `Esc` cancels. A click outside also finishes; while the Text tool is on, it starts a new text there (`Esc` discards an empty one). A finished text that would cross the bottom or right edge of its pane moves up or left to fit, and so does one made bigger from its properties bar, or by a wider pane font (**Display ▾ ▸ Font**: a text that fit before; one undo step). A text wider than the room to its pane's right edge wraps there at word boundaries, on screen and in the image; the text is not changed, so a wider pane (another layout) shows it as before. One wider than its pane stays where it is and moves left only as far as its longest word needs. |
 
 - An annotation selected with the Select tool shows a properties bar: color (swatches or a custom
   color) for all; line width for arrows, lines, rectangles and circles; arrow heads (none,
@@ -310,7 +323,8 @@ focus; they follow the physical key, so they also work with a Korean input sourc
   editable labels. When the scope saved a position for a label (`LabelsPosition`), it points at its
   trace with a leader line that ends in a dot at both ends; other labels are stacked at the top left
   of their pane. A box around a label is off unless turned on (trace editor, or the label's
-  properties bar).
+  properties bar). A label wider than its pane wraps at word boundaries; when a pane is too narrow
+  for a further column of stacked labels, they go on over its legend rather than over each other.
 - Division labels saved by older versions still load; double-click one to edit it. No tool makes them.
 - **Keyboard**: with the **Select** tool, `Tab` reaches the annotations as one stop. The arrow keys
   select one and go to the next or previous one in view (its properties bar shows), `Enter` or

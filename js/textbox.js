@@ -100,7 +100,7 @@ export function makeTextBox(fields) {
   const {
     id, x, y, text = DEFAULTS.text, width = DEFAULTS.width,
     fontSize = DEFAULTS.fontSize, fontFamily = DEFAULTS.fontFamily, color = DEFAULTS.color,
-    background = DEFAULTS.background, border = DEFAULTS.border, padding = DEFAULTS.padding,
+    background = DEFAULTS.background, border = DEFAULTS.border, padding = DEFAULTS.padding, maxWidth = 0,
   } = fields;
   if (typeof id !== 'string' || id.length === 0) throw new TypeError('id must be a non-empty string');
   if (typeof text !== 'string') throw new TypeError('text must be a string');
@@ -119,16 +119,27 @@ export function makeTextBox(fields) {
   validateNumber('width', width, 0);
   validateNumber('fontSize', fontSize, 6, 96);
   validateNumber('padding', padding, 0);
-  return { id, text, x, y, width, fontSize, fontFamily, color, background, border, padding };
+  validateNumber('maxWidth', maxWidth, 0);
+  const box = { id, text, x, y, width, fontSize, fontFamily, color, background, border, padding };
+  // Where it is shown, not saved: the most it may take with border and padding (CSS px; 0: no
+  // limit). A box wider than that wraps to it at word boundaries (its pane's right edge).
+  return maxWidth > 0 ? { ...box, maxWidth } : box;
+}
+
+/** Saved form of a box (without where it is shown: maxWidth). */
+function saved(box) {
+  const fields = makeTextBox(box);
+  delete fields.maxWidth;
+  return fields;
 }
 
 export function serialize(box) {
-  return { schema: SCHEMA, ...makeTextBox(box) };
+  return { schema: SCHEMA, ...saved(box) };
 }
 
 export function deserialize(obj) {
   if (obj?.schema !== SCHEMA) throw new Error('Unsupported text box schema');
-  return makeTextBox(obj);
+  return saved(obj);
 }
 
 export function parseMath(text) {
@@ -601,10 +612,11 @@ function measureBox(ctx, box, segments, math) {
   }
 
   try {
-    const lines = layoutLines(segments, box.width, (type, value) => (
-      type === 'text' ? ctx.measureText(value).width : getMetrics(type, value).width
-    ));
-    const width = (box.width || lines.reduce((w, line) => Math.max(w, line.width), 0)) + 2 * edge;
+    const measureRun = (type, value) => (type === 'text' ? ctx.measureText(value).width : getMetrics(type, value).width);
+    // Wrapped to maxWidth with the sizes it is drawn at: its formulas typeset once they are ready.
+    const layoutWidth = fitWidth(segments, box.width, box.maxWidth, edge, measureRun);
+    const lines = layoutLines(segments, layoutWidth, measureRun);
+    const width = (layoutWidth || lines.reduce((w, line) => Math.max(w, line.width), 0)) + 2 * edge;
     let y = edge;
     let left = 0;
     let right = width;
@@ -645,7 +657,7 @@ function measureBox(ctx, box, segments, math) {
       }
       y += height;
     }
-    return { width, height: y + edge, left, right, placements };
+    return { width, height: y + edge, left, right, placements, wrapped: layoutWidth !== box.width };
   } finally {
     ctx.restore();
   }
@@ -688,6 +700,7 @@ function paint(ctx, box, geometry, x, y, scale) {
  * Size (CSS px) of a text box as drawn, measured at once with `ctx` (a 2D context): its formulas
  * as their raw "$..$" text (they are usually that wide or narrower once typeset). A stacked formula
  * (a fraction, a root) is taller than its raw text, so `formulas` says when to leave room for it.
+ * With `box.maxWidth`, wrapped to it like the box shown (as wide as its longest word at the least).
  * @returns {{width:number, height:number, formulas:boolean}}
  */
 export function measureTextBox(ctx, box) {
@@ -695,6 +708,28 @@ export function measureTextBox(ctx, box) {
   const segments = parseMath(snapshot.text);
   const { width, height } = measureBox(ctx, snapshot, segments, new Map());
   return { width, height, formulas: segments.some(segment => segment.type !== 'text') };
+}
+
+/**
+ * Width (CSS px, without border and padding) to lay `segments` out at in a box `width` wide (0: as
+ * wide as its lines) that may take at most `maxWidth` px with its border and padding (`edge` px a
+ * side; 0: no limit): its own when that fits (half a pixel over still fits: a box moved to end at
+ * the edge, rounding in its anchor), else wrapped at word boundaries (layoutLines) and as wide as
+ * its widest line then. A word (or formula) wider than that is not split: the box is as wide as
+ * it, and its pane cuts what does not fit. `measure(type, value)`: a run's width.
+ */
+function fitWidth(segments, width, maxWidth, edge, measure) {
+  if (!(maxWidth > 0)) return width;
+  const widest = lines => lines.reduce((w, line) => Math.max(w, line.width), 0);
+  if ((width || widest(layoutLines(segments, 0, measure))) + 2 * edge <= maxWidth + 0.5) return width;
+  let word = 0;
+  for (const { type, value } of segments) {
+    if (type !== 'text') word = Math.max(word, measure(type, value));
+    else for (const [token] of value.matchAll(/\S+/g)) word = Math.max(word, measure('text', token));
+  }
+  const limit = Math.max(maxWidth - 2 * edge, word, 1);
+  // As wide as the widest wrapped line: the same lines again, a border that hugs them.
+  return Math.min(limit, Math.ceil(widest(layoutLines(segments, limit, measure))));
 }
 
 export async function renderToCanvas(ctx, box, scale = 1) {
@@ -720,6 +755,7 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
   let destroyed = false;
   let revision = 0;
   let contentWidth = 0;
+  let wrapped = false; // last drawn wrapped to its maxWidth: the editor wraps at the same width
 
   element.style.position = 'absolute';
   canvas.style.position = 'absolute';
@@ -734,6 +770,7 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
     const { width, height, left, right } = geometry;
     const borderAndPadding = current.padding + borderWidth(current);
     contentWidth = width - 2 * borderAndPadding;
+    wrapped = geometry.wrapped;
     element.style.width = `${width}px`;
     element.style.height = `${height}px`;
     canvas.width = Math.max(1, Math.ceil((right - left) * scale));
@@ -784,16 +821,17 @@ export function createTextBox(container, box, { t = key => I18N.en[key] ?? key, 
 
   function styleEditor() {
     const inset = 2 * (current.padding + borderWidth(current));
-    const width = (current.width || Math.max(120, contentWidth)) + inset;
+    const wrapAt = current.width || (wrapped ? contentWidth : 0);
+    const width = (wrapAt || Math.max(120, contentWidth)) + inset;
     Object.assign(editor.style, {
       boxSizing: 'border-box', display: 'block', width: `${width}px`, font: font(current),
       lineHeight: String(LINE_HEIGHT), padding: `${current.padding}px`, margin: '0', borderRadius: '0',
       border: borderWidth(current) ? `1px solid ${current.border}` : 'none',
       color: current.color, background: current.background,
       resize: 'none', overflowY: 'hidden', wordBreak: 'keep-all', overflowWrap: 'anywhere',
-      whiteSpace: current.width ? 'pre-wrap' : 'pre',
+      whiteSpace: wrapAt ? 'pre-wrap' : 'pre',
     });
-    editor.wrap = current.width ? 'soft' : 'off';
+    editor.wrap = wrapAt ? 'soft' : 'off';
     editor.placeholder = t('textbox.placeholder');
     editor.setAttribute('aria-label', editor.placeholder);
     element.style.width = `${width}px`;

@@ -473,26 +473,37 @@ export function stackLabels(items, panes, size) {
     let x = rect.x + STACK_X * rect.w;
     let y = top;
     let column = 0; // width of the widest label in the current column
+    const stacked = []; // the labels stacked in this pane so far
     for (const item of labels) {
       const bounds = size(item)?.bounds;
       if (!bounds) continue;
       const { w, h } = bounds;
       let blocker = null;
+      let avoid = taken;
       for (let guard = 0; guard < 64; guard++) {
         if (y > top && y + h > rect.y + rect.h) {
           // No room below: a further column, right of this one's labels (or, while it has none,
-          // right of what was in the way).
-          x = column ? x + column + STACK_GAP : Math.max(x + STACK_GAP, blocker ? blocker.x + blocker.w + STACK_GAP : -Infinity);
+          // right of what was in the way), when the label fits there. Else (a narrow pane: it
+          // would be drawn back over this column) this column again from the top, over the legend
+          // and the labels placed by hand but clear of the stacked ones; when it is full, below
+          // them (moved up into the pane as far as it needs).
+          const next = column ? x + column + STACK_GAP : Math.max(x + STACK_GAP, blocker ? blocker.x + blocker.w + STACK_GAP : -Infinity);
+          if (next + w <= rect.x + rect.w) {
+            x = next;
+            column = 0;
+          } else if (avoid !== stacked) {
+            avoid = stacked;
+          } else break;
           y = top;
-          column = 0;
           blocker = null;
         }
-        const hit = taken.find(other => overlaps({ x, y, w, h }, other));
+        const hit = avoid.find(other => overlaps({ x, y, w, h }, other));
         if (!hit) break;
         blocker = hit;
         y = hit.y + hit.h + STACK_GAP;
       }
       taken.push({ x, y, w, h });
+      stacked.push({ x, y, w, h });
       column = Math.max(column, w);
       placed.set(item, {
         ...item,

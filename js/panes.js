@@ -384,15 +384,16 @@ export const SIDE_GAIN = 1.25;
 
 /**
  * Where the legend of an XY or 3D pane may go (CSS px; layout.js legendLayout lays it out in a
- * corner of this rect): the pane, so that the legend keeps all its lines (its caption and notes;
+ * corner of this rect): the pane, so that the legend keeps all its lines (its axes and notes;
  * the plot area leaves it out, plotArea), without `reserve` px at the top on the side opposite the
- * legend's corner when the legend is at the top (a 3D pane's view menu, xyzpane.js).
+ * legend's corner when the legend is at the top, or (`high`) in a bottom corner but reaching up
+ * to the top of a short pane (a 3D pane's view menu, xyzpane.js).
  * @param {{x:number, y:number, w:number, h:number}} rect   the pane
  * @param {string} corner   'tl' | 'tr' | 'bl' | 'br'
- * @param {{reserve?:number}} [o]
+ * @param {{reserve?:number, high?:boolean}} [o]
  */
-export function legendRoom(rect, corner, { reserve = 0 } = {}) {
-  const top = corner !== 'bl' && corner !== 'br';
+export function legendRoom(rect, corner, { reserve = 0, high = false } = {}) {
+  const top = high || (corner !== 'bl' && corner !== 'br');
   const cut = top ? Math.max(0, Math.min(reserve, rect.w - 1)) : 0;
   return { x: corner === 'tl' ? rect.x : rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h };
 }

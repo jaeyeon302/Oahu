@@ -7,6 +7,7 @@ import {
   extentOf,
   fitViewHeight,
   formatSI,
+  readoutFit,
   readoutLayout,
   shiftInto,
   formatTick,
@@ -194,4 +195,30 @@ test('plot3d: the read-out goes into columns when its lines do not fit the view 
   // Too low for one line: one row, side by side.
   assert.deepEqual(readoutLayout(widths, 12), { rows: 1, cols: 4, colWidths: widths, w: 360 + 36, h: 15 });
   assert.deepEqual(readoutLayout([30], 200), { rows: 1, cols: 1, colWidths: [30], w: 30, h: 15 });
+});
+
+test('plot3d: the read-out of a small view keeps every value whole and inside it', () => {
+  const measure = (text) => 6 * Array.from(text).length;
+  const series = (label, value) => ({ label, make: (l) => `${l} = ${value}` });
+  const items = ['#12345', 't = -2.481 ms', series('Motor phase U', '-2.109 V'), series('Motor phase V', '438 mV')];
+  // Tall and wide: one column, whole.
+  const roomy = readoutFit(items, 300, 120, measure);
+  assert.deepEqual([roomy.layout.cols, roomy.pad], [1, 5]);
+  assert.equal(roomy.lines[2], 'Motor phase U = -2.109 V');
+  // 222 x 41 (4 x 4 at 150 %): one row of four would be 426 px; with less padding two rows fit,
+  // and the names are cut so that two columns fit the 208 px inside the box.
+  const small = readoutFit(items, 222, 41, measure);
+  assert.equal(small.pad, 2);
+  assert.equal(small.layout.rows, 2);
+  assert.ok(small.layout.w <= 222 - 14, JSON.stringify(small));
+  assert.ok(small.layout.h + 2 * small.pad <= 41 - 2);
+  assert.deepEqual(small.lines.slice(0, 2), ['#12345', 't = -2.481 ms']);
+  for (const [i, value] of [[2, '-2.109 V'], [3, '438 mV']]) {
+    assert.ok(small.lines[i].endsWith(`… = ${value}`), small.lines[i]);
+  }
+  // Narrower still: without the point's number, every value still whole.
+  const narrow = readoutFit(items, 118, 61, measure);
+  assert.ok(narrow.layout.w <= 118 - 14, JSON.stringify(narrow));
+  assert.equal(narrow.lines.length, 3);
+  assert.ok(narrow.lines[0] === 't = -2.481 ms' && narrow.lines[1].endsWith('= -2.109 V') && narrow.lines[2].endsWith('= 438 mV'), JSON.stringify(narrow.lines));
 });

@@ -427,6 +427,10 @@ test('panes: an XY or 3D legend may take the whole pane, leaving the menu room a
   assert.deepEqual(legendRoom(r, 'tl', { reserve: 80 }), { x: 10, y: 20, w: 520, h: 300 });
   // At the bottom the menu is not beside it: the whole width.
   assert.deepEqual(legendRoom(r, 'br', { reserve: 80 }), r);
+  // At the bottom of a short pane but reaching up to the menu's row (high): as at the top, the menu
+  // being at the top left (the right for a legend at the top left only).
+  assert.deepEqual(legendRoom(r, 'bl', { reserve: 80, high: true }), { x: 90, y: 20, w: 520, h: 300 });
+  assert.deepEqual(legendRoom(r, 'br', { reserve: 80, high: true }), { x: 90, y: 20, w: 520, h: 300 });
   // A reserve wider than the pane leaves 1 px.
   assert.equal(legendRoom({ x: 0, y: 0, w: 50, h: 40 }, 'tr', { reserve: 80 }).w, 1);
 });

@@ -94,6 +94,15 @@ test('xyz: the toolbar goes at the top, beside the legend when its row fits ther
   assert.equal(toolbarPlace(r, bottom, sizes, 'tl').compact, false);
   assert.equal(toolbarPlace(r, null, sizes, 'tl').compact, false);
   assert.equal(toolbarPlace({ ...r, w: 250 }, null, sizes, 'tl').compact, true, 'a narrow pane');
+  // A short pane (8 x 1, 974 x 48) with its legend at the bottom left, reaching up to the
+  // toolbar's row: beside it (scope.js leaves the view menu its room there, legendRoom high).
+  const low = { x: 25, y: 122, w: 974, h: 48 };
+  const bl = { x: 25 + 4 + 50 + 12 + 4, y: 128, w: 240, h: 38 };
+  const at = toolbarPlace(low, bl, sizes, 'tl');
+  assert.equal(at.compact, true);
+  assert.ok(at.x + at.w <= bl.x, JSON.stringify([at, bl]));
+  // Lower in a taller pane it is not in the way: the whole row.
+  assert.equal(toolbarPlace(r, { x: 14, y: 300, w: 600, h: 38 }, sizes, 'tl').compact, false);
 });
 
 test('xyz: data: a helix from sine, cosine and a ramp; other time bases are interpolated', () => {

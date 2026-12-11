@@ -182,6 +182,113 @@ export function formatSI(value, unit, digits = 4) {
   return withUnit(number, suffix); // narrow gap between number and unit (format.js)
 }
 
+/**
+ * `make(label)` no wider than `max` px (`measure(text)`: its width): the label is cut (by code
+ * points) and ended with "…" so that the rest of the text, an axis title's unit or a read-out's
+ * value, stays whole. The text with the whole label when it fits; with "…" alone at the least.
+ */
+export function shortenLabel(measure, make, label, max) {
+  const whole = make(label);
+  if (measure(whole) <= max) return whole;
+  const chars = Array.from(label);
+  let lo = 0;
+  let hi = chars.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (measure(make(`${chars.slice(0, mid).join('')}…`)) <= max) lo = mid;
+    else hi = mid - 1;
+  }
+  return make(`${chars.slice(0, lo).join('')}…`);
+}
+
+/**
+ * Centre of a text `textWidth` px wide and `textHeight` px high wanted at (x, y), moved as little
+ * as needed to lie `margin` px inside a w x h canvas (centred across it when it is wider or
+ * higher than the room).
+ */
+export function insideCanvas(x, y, textWidth, textHeight, w, h, margin = 2) {
+  const along = (v, size, room) => (size > room - 2 * margin ? room / 2
+    : Math.min(room - margin - size / 2, Math.max(margin + size / 2, v)));
+  return { x: along(x, textWidth, w), y: along(y, textHeight, h) };
+}
+
+/** True when boxes a and b ([x0, y0, x1, y1]) overlap. */
+const overlap = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+
+/**
+ * Centre and box of an axis title `text` outside the tick labels of an axis (its middle at (x, y),
+ * `tickExtent` px of labels along its outward normal (nx, ny)); `rotated`: turned to run along a
+ * steep axis. `measure(text)`: its width.
+ * @returns {{x:number, y:number, box:number[]}}
+ */
+export function axisTitleSpot({ text, measure, x, y, nx, ny, tickExtent }, rotated = false) {
+  const tw = measure(text);
+  const [across, down] = rotated ? [11, tw] : [tw, 11];
+  const spacing = 14 + 2 * tickExtent + (Math.abs(nx) * across + Math.abs(ny) * down) / 2;
+  const cx = x + spacing * nx, cy = y + spacing * ny;
+  const [hw, hh] = rotated ? [6, tw / 2] : [tw / 2, 6];
+  return { x: cx, y: cy, box: [cx - hw, cy - hh, cx + hw, cy + hh] };
+}
+
+/** Px between the spots placeAxisTitle tries along an axis, and how far past its end they go. */
+const SLIDE_STEP = 4;
+const SLIDE_BEYOND = 20;
+
+/**
+ * An axis title that does not fit whole outside its tick labels in a w x h canvas (a narrow or
+ * small view, whose 3D box fills it): the spot keeping the most of its label, shortened with "…"
+ * (the unit kept), 2 px inside the canvas and clear of `taken` (boxes of tick labels and titles
+ * already drawn, [x0, y0, x1, y1]). First outside its tick labels as usual; else moved inside the
+ * canvas; else slid along its axis (`along`: half the axis's length on screen), at most
+ * SLIDE_BEYOND px past where the title would no longer reach the axis's end, the nearest spot
+ * first; else, beside a steep axis, turned to run along it. `make(label)`: the title.
+ * @returns {{text:string, x:number, y:number, rotated:boolean, box:number[]}|null}  null: no room
+ */
+export function placeAxisTitle({ label, make, measure, x, y, nx, ny, tickExtent, w, h, taken, along = 0 }) {
+  const chars = Array.from(label);
+  const textOf = (n) => (n >= chars.length ? make(label) : make(`${chars.slice(0, n).join('')}…`));
+  const inside = (b) => b[0] >= 2 && b[2] <= w - 2 && b[1] >= 2 && b[3] <= h - 2;
+  // A few px apart from what is there: "F2 [V]" and "C4 [V]" must not read as one title.
+  const clear = (b) => inside(b) && !taken.some((t) => overlap([b[0] - 4, b[1] - 1, b[2] + 4, b[3] + 1], t));
+  const axis = { measure, x, y, nx, ny, tickExtent };
+  // At (x, y) moved `slide` px along the axis (ny, -nx), then inside the canvas.
+  const moved = (text, rotated, slide = 0) => {
+    const s = axisTitleSpot({ ...axis, x: x + slide * ny, y: y - slide * nx, text }, rotated);
+    const [bw, bh] = [s.box[2] - s.box[0], s.box[3] - s.box[1]];
+    const c = insideCanvas(s.x, s.y, bw, bh, w, h);
+    return { x: c.x, y: c.y, box: [c.x - bw / 2, c.y - bh / 2, c.x + bw / 2, c.y + bh / 2] };
+  };
+  const slides = (text) => {
+    const most = along + measure(text) / 2 + SLIDE_BEYOND;
+    const out = [];
+    for (let d = SLIDE_STEP; d <= most; d += SLIDE_STEP) out.push(d, -d);
+    return out;
+  };
+  const ways = [
+    { rotated: false, spots: (text) => [axisTitleSpot({ ...axis, text })] },
+    { rotated: false, spots: (text) => [moved(text, false)] },
+    ...(along > 0 ? [{ rotated: false, spots: (text) => slides(text).map((d) => moved(text, false, d)) }] : []),
+    ...(Math.abs(nx) > Math.abs(ny) ? [{ rotated: true, spots: (text) => [moved(text, true)] }] : []),
+  ];
+  let best = null;
+  for (const way of ways) {
+    const find = (n) => way.spots(textOf(n)).find((spot) => clear(spot.box));
+    // The most characters of the label that fit (-1: not even "…").
+    let lo = -1;
+    let hi = chars.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (find(mid)) lo = mid;
+      else hi = mid - 1;
+    }
+    if (lo >= 0 && (!best || lo > best.n)) {
+      const text = textOf(lo);
+      best = { n: lo, text, rotated: way.rotated, ...find(lo) };
+    }
+  }
+  return best && { text: best.text, x: best.x, y: best.y, rotated: best.rotated, box: best.box };
+}
+
 export function nearestPoint(screen, count, px, py, maxDist) {
   let best = -1;
   let distance = maxDist * maxDist;
@@ -286,6 +393,44 @@ export function readoutLayout(widths, height, { lineHeight = 15, pad = 5, gap = 
   const rows = Math.ceil(n / cols);
   const colWidths = Array.from({ length: cols }, (_, c) => Math.max(0, ...widths.slice(c * rows, (c + 1) * rows)));
   return { rows, cols, colWidths, w: colWidths.reduce((a, b) => a + b, 0) + gap * (cols - 1), h: rows * lineHeight };
+}
+
+/**
+ * The hovered point's read-out in a view `width` x `height` px (pure): its lines in columns
+ * (readoutLayout) inside the view, every value whole. `items`: a line's text, or {label, make} for
+ * one whose label (a signal name) may be cut with "…" (shortenLabel: `make(label)` keeps the
+ * value). Whole when they fit (a name at most as wide as the view); else with less padding when
+ * that gives them a further row; else with the names cut as little as needed; else, when even that
+ * is too wide, without the first item (the point's index). `measure(text)`: its width.
+ * @returns {{lines:string[], layout:ReturnType<typeof readoutLayout>, pad:number}}
+ */
+export function readoutFit(items, width, height, measure, { lineHeight = 15, gap = 12 } = {}) {
+  const room = width - 14; // inside the box: 1 px from the view's edges, 6 px padding
+  const at = (list, max, pad) => {
+    const lines = list.map((it) => (typeof it === 'string' ? it : shortenLabel(measure, it.make, it.label, max)));
+    return { lines, pad, layout: readoutLayout(lines.map(measure), height - 2, { lineHeight, pad, gap }) };
+  };
+  const fits = (r) => r.layout.w <= room;
+  const best = (list) => {
+    let r = at(list, room, 5);
+    if (fits(r)) return r;
+    const tight = at(list, room, 2);
+    if (tight.layout.rows > r.layout.rows) r = tight;
+    if (fits(r)) return r;
+    // The widest names (px) that let it fit.
+    let lo = 0;
+    let hi = room;
+    for (let k = 0; k < 12 && hi - lo > 0.5; k++) {
+      const mid = (lo + hi) / 2;
+      if (fits(at(list, mid, r.pad))) lo = mid;
+      else hi = mid;
+    }
+    return at(list, lo, r.pad);
+  };
+  const r = best(items);
+  if (fits(r) || items.length < 2) return r;
+  const fewer = best(items.slice(1));
+  return fits(fewer) ? fewer : r;
 }
 
 function validateData(data) {
@@ -449,6 +594,7 @@ export async function createPlot3D({
   // again by render(). Whatever measures or draws label text sets this one.
   const labelFont = () => `${FONT_SIZE}px ${fontFamily()}`;
   let FONT = labelFont();
+  let labelCache = null; // {key, axes, layout}: drawLabels' last labelLayout
   const visible = canvas.getContext('2d', { alpha: false });
   if (!visible) throw new Error('The plot canvas must provide a 2D context.');
   const baseCanvas = doc.createElement('canvas');
@@ -604,12 +750,15 @@ export async function createPlot3D({
     damping = false;
     controls.addEventListener('start', () => {
       gesture = true;
-      cancelTransition();
       queueState();
     });
     controls.addEventListener('change', () => {
-      // The user moved the camera (a press alone does not): it stays where they leave it.
-      if (gesture) framing = null;
+      // The user moved the camera (a press alone does not, nor a click during a view's animation,
+      // which goes on): it stays where they leave it.
+      if (gesture) {
+        cancelTransition();
+        framing = null;
+      }
       damping = true;
       stateChanged();
       render();
@@ -936,7 +1085,9 @@ export async function createPlot3D({
       if (!candidates.length) continue;
       const { start, a, b, x, y } = candidates[0];
       const length = Math.hypot(b.x - a.x, b.y - a.y);
-      if (length < 20) continue;
+      // An axis seen (almost) end on has no labels: shorter than 20 px (in a small view, than a
+      // quarter of its height or width where that is less).
+      if (length < Math.min(20, Math.min(w, h) / 4)) continue;
       let nx = (a.y - b.y) / length;
       let ny = (b.x - a.x) / length;
       if (nx * (x - center.x) + ny * (y - center.y) < 0) {
@@ -958,28 +1109,61 @@ export async function createPlot3D({
         marks.push([tick.x, tick.y, tick.x + 4 * nx, tick.y + 4 * ny]);
         mine.push({ text: label, x: tick.x + (8 + half) * nx, y: tick.y + (8 + half) * ny, w: width });
       }
-      ticks.push(...mine.splice(0, 1), ...mine.splice(-1, 1), ...mine);
+      // (Its end ticks first, marked: a title moved into the view keeps clear of them if it can.)
+      ticks.push(...[...mine.splice(0, 1), ...mine.splice(-1, 1)].map((t) => ({ ...t, end: true })), ...mine);
       const unit = info.displayUnit;
-      const title = translate(unit ? 'axisUnit' : 'axis', { label: info.label, unit });
-      const titleWidth = measure(title);
-      const titleHalf = (Math.abs(nx) * titleWidth + Math.abs(ny) * 11) / 2;
-      const spacing = 14 + 2 * tickExtent + titleHalf;
-      titles.push({ text: title, x: x + spacing * nx, y: y + spacing * ny, w: titleWidth });
+      // Its title outside the tick labels (axisTitleSpot); placeAxisTitle finds it another spot
+      // where that is not in the view.
+      const make = (label) => translate(unit ? 'axisUnit' : 'axis', { label, unit });
+      const text = make(info.label);
+      const spot = axisTitleSpot({ text, measure, x, y, nx, ny, tickExtent });
+      titles.push({ text, x: spot.x, y: spot.y, w: measure(text), axis: { label: info.label, make, x, y, nx, ny, tickExtent, along: length / 2 } });
     }
     // Boxes of the texts laid out so far, LABEL_GAP px wider on each side: two axes whose end ticks
     // meet at a box corner label it once (their labels would print over each other, e.g. "6" and
     // "6" as "66"), and the tick labels of an axis do not run together ("-4-2024"). An axis's end
     // ticks go first: they show its range when the others do not all fit.
     const taken = [];
+    const boxOf = (t) => (t.rotated
+      ? [t.x - LABEL_TEXT / 2, t.y - t.w / 2 - LABEL_GAP, t.x + LABEL_TEXT / 2, t.y + t.w / 2 + LABEL_GAP]
+      : [t.x - t.w / 2 - LABEL_GAP, t.y - LABEL_TEXT / 2, t.x + t.w / 2 + LABEL_GAP, t.y + LABEL_TEXT / 2]);
+    const shown = (t) => {
+      const [across, down] = t.rotated ? [LABEL_LINE, t.w] : [t.w, LABEL_LINE];
+      return !inside || (t.x - across / 2 >= 0 && t.x + across / 2 <= w && t.y - down / 2 >= 0 && t.y + down / 2 <= h);
+    };
     const place = (t) => {
-      const box = [t.x - t.w / 2 - LABEL_GAP, t.y - LABEL_TEXT / 2, t.x + t.w / 2 + LABEL_GAP, t.y + LABEL_TEXT / 2];
-      if (taken.some((q) => box[0] < q[2] && box[2] > q[0] && box[1] < q[3] && box[3] > q[1])) return false;
-      if (inside && (t.x - t.w / 2 < 0 || t.x + t.w / 2 > w || t.y - LABEL_LINE / 2 < 0 || t.y + LABEL_LINE / 2 > h)) return false;
+      const box = boxOf(t);
+      if (taken.some((q) => overlap(box, q)) || !shown(t)) return false;
       taken.push(box);
       texts.push(t);
       return true;
     };
-    const labeled = titles.filter(place).length;
+    const later = titles.filter((t) => !place(t));
+    let labeled = titles.length - later.length;
+    if (inside) {
+      // A title that does not fit there (a small or narrow view, whose 3D box fills it): shortened
+      // with "…" (its unit kept), moved inside the view, slid along its axis or turned along a
+      // steep one, clear of the titles placed (placeAxisTitle). Clear of the tick labels when it
+      // is whole so; else the inner tick labels in its way make room for more of it (the axes'
+      // end ticks, their range, stay); else, when there is no room for it at all, they all do.
+      const tickBoxes = ticks.filter(shown).map(boxOf);
+      const ends = ticks.filter((t) => t.end && shown(t)).map(boxOf);
+      const size = (spot) => (spot ? Array.from(spot.text).length : -1);
+      for (const { axis } of later) {
+        const at = (keep) => placeAxisTitle({ ...axis, measure, w, h, taken: [...taken, ...keep] });
+        let spot = at(tickBoxes);
+        if (spot?.text !== axis.make(axis.label)) {
+          const more = at(ends);
+          if (size(more) > size(spot)) spot = more;
+        }
+        spot ??= at([]);
+        if (!spot) continue;
+        const t = { text: spot.text, x: spot.x, y: spot.y, w: measure(spot.text), rotated: spot.rotated };
+        taken.push(boxOf(t));
+        texts.push(t);
+        labeled++;
+      }
+    }
     ticks.forEach(place);
     return { marks, texts, axes: labeled };
   }
@@ -993,7 +1177,18 @@ export async function createPlot3D({
       context.fillText(translate('title', { title: data.title }), 8, 8, Math.max(1, w - 16));
     }
     if (!axes) return;
-    const { marks, texts } = labelLayout(w, h, camera, (text) => context.measureText(text).width, { inside: true });
+    // Laid out again when the view, its size, the data or the font changed (not for the pointer's
+    // redraws: the read-out).
+    const key = [w, h, FONT, ...camera.projectionMatrix.elements, ...camera.matrixWorld.elements].join(',');
+    if (labelCache?.key !== key || labelCache.axes !== axes) {
+      const widths = new Map();
+      const measure = (text) => {
+        if (!widths.has(text)) widths.set(text, context.measureText(text).width);
+        return widths.get(text);
+      };
+      labelCache = { key, axes, layout: labelLayout(w, h, camera, measure, { inside: true }) };
+    }
+    const { marks, texts } = labelCache.layout;
     context.strokeStyle = EDGE_COLOR;
     context.lineWidth = 1;
     context.beginPath();
@@ -1004,7 +1199,18 @@ export async function createPlot3D({
     context.stroke();
     context.textAlign = 'center';
     context.textBaseline = 'middle';
-    for (const text of texts) context.fillText(text.text, text.x, text.y);
+    for (const text of texts) {
+      if (!text.rotated) {
+        context.fillText(text.text, text.x, text.y);
+        continue;
+      }
+      // A title turned to run along a steep axis (placeAxisTitle), read from the bottom up.
+      context.save();
+      context.translate(text.x, text.y);
+      context.rotate(-Math.PI / 2);
+      context.fillText(text.text, 0, 0);
+      context.restore();
+    }
   }
 
   function clearHover() {
@@ -1061,20 +1267,22 @@ export async function createPlot3D({
     visible.strokeStyle = WHITE;
     visible.stroke();
 
-    const lines = [
+    const items = [
       translate('point', { index: info.index }),
       translate('time', { value: formatSI(info.t, 's') }),
     ];
     axes.forEach((axis, i) => {
       if (axis.kind === 'series') {
-        lines.push(translate('series', { label: axis.label, value: formatSI(info[AXES[i]], axis.unit) }));
+        const value = formatSI(info[AXES[i]], axis.unit);
+        items.push({ label: axis.label, make: (label) => translate('series', { label, value }) });
       }
     });
-    // In a short view its lines go side by side (readoutLayout), each line kept whole.
-    const box = readoutLayout(lines.map((line) => visible.measureText(line).width), height - 2);
+    // In a short view its lines go side by side (readoutLayout); in a narrow or small one a long
+    // signal name is cut ("…") so that every value stays whole and unsqueezed (readoutFit).
+    const { lines, layout: box, pad } = readoutFit(items, width, height, (text) => visible.measureText(text).width);
     const boxWidth = Math.min(width - 2, 12 + box.w);
-    const boxHeight = Math.min(height - 2, box.h + 10);
-    if (boxWidth <= 12 || boxHeight <= 10) return;
+    const boxHeight = Math.min(height - 2, box.h + 2 * pad);
+    if (boxWidth <= 12 || boxHeight <= 2 * pad) return;
     const left = Math.min(width - boxWidth - 1, Math.max(1, pointer.x + 12));
     const top = Math.min(height - boxHeight - 1, Math.max(1, pointer.y + 12));
     visible.fillStyle = WHITE;
@@ -1088,7 +1296,7 @@ export async function createPlot3D({
     let column = left + 6;
     box.colWidths.forEach((colWidth, c) => {
       lines.slice(c * box.rows, (c + 1) * box.rows).forEach((line, i) => {
-        visible.fillText(line, column, top + 5 + (i + 0.5) * 15, Math.max(1, left + boxWidth - 6 - column));
+        visible.fillText(line, column, top + pad + (i + 0.5) * 15, Math.max(1, left + boxWidth - 6 - column));
       });
       column += colWidth + 12;
     });
@@ -1187,6 +1395,7 @@ export async function createPlot3D({
 
   function render() {
     FONT = labelFont();
+    labelCache = null; // (its texts may have changed: the language)
     sceneDirty = true;
     scheduleFrame();
   }
@@ -1303,7 +1512,6 @@ export async function createPlot3D({
   canvas.addEventListener('wheel', aim, { ...listenerOptions, passive: true, capture: true });
   canvas.addEventListener('pointerdown', aim, { ...listenerOptions, capture: true });
   canvas.addEventListener('pointerdown', (event) => {
-    cancelTransition();
     if (event.pointerType !== 'touch') return;
     pointer = null;
     overlayDirty = true;

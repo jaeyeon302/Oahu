@@ -1138,11 +1138,17 @@ export function createScopeView(container, o) {
     const size = legendSize();
     const lineHeight = lineHeightOf(size);
     ctx.font = legendFont(size);
-    // An XY or 3D pane (no time traces): its time/div, caption and notes from xypane.js / xyzpane.js.
-    const special = xy.isXY(p) ? xy.legend(p) : xyz.isXYZ(p) ? xyz.legend(p) : null;
-    const lines = special ? special.map((l) => ({
-      color: l.color, runs: l.math ? labelRuns(l.text, l.color, dpr, size) : [{ type: 'text', value: l.text }],
-    })) : [];
+    // An XY or 3D pane (no time traces): its time/div, a line per axis (with its scale as the tail,
+    // kept whole like a trace's) and notes from xypane.js / xyzpane.js.
+    const specialLines = (compact) => {
+      const special = xy.isXY(p) ? xy.legend(p, compact) : xyz.isXYZ(p) ? xyz.legend(p, compact) : null;
+      return special?.map((l) => ({
+        color: l.color, runs: l.math ? labelRuns(l.text, l.color, dpr, size) : [{ type: 'text', value: l.text }],
+        tail: l.tail ?? '',
+      }));
+    };
+    const special = specialLines(false);
+    let lines = special ?? [];
     let own = {};
     if (!special) {
       // Each trace's window (own or global) in its horizontal unit (an FFT: Hz): one line when they
@@ -1172,14 +1178,32 @@ export function createScopeView(container, o) {
       const tail = [trace === null ? '' : `(${trace})`, value].filter(Boolean).join(' ');
       lines.push({ color: state.color[n], runs: labelRuns(label, state.color[n], dpr, size), tail: tail ? ` ${tail}` : '' });
     });
-    const widths = lines.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0));
-    // An XY or 3D pane's plot keeps clear of its legend (panes.js plotArea), which keeps all its
-    // lines; at the top it leaves room for a 3D pane's view menu (xyzpane.js).
-    const room = special ? legendRoom(r, cornerOf(p), { reserve: xyz.isXYZ(p) ? xyz.menuRoom() : 0 }) : r;
-    const box = legendLayout(room, widths, {
+    const layoutIn = (room, items) => legendLayout(room, items.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0)), {
       arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
       gap: size, ellipsisWidth: ctx.measureText('…').width,
     });
+    // An XY or 3D pane's plot keeps clear of its legend (panes.js plotArea), which keeps all its
+    // lines; at the top it leaves room for a 3D pane's view menu (xyzpane.js), and so does one at
+    // the bottom that reaches up there (a short pane).
+    const reserve = xyz.isXYZ(p) ? xyz.menuRoom() : 0;
+    const layoutOf = (items) => {
+      if (!special) return layoutIn(r, items);
+      const box = layoutIn(legendRoom(r, cornerOf(p), { reserve }), items);
+      const high = Boolean(reserve > 0 && cornerOf(p)[0] === 'b' && box && box.y < r.y + xyz.menuBand());
+      return high ? layoutIn(legendRoom(r, cornerOf(p), { reserve, high }), items) : box;
+    };
+    let box = layoutOf(lines);
+    // The axes on one line, where a line per axis does not fit: in a short pane (the lines would
+    // end in "…") or, in a 3D pane, where they would take much of the room of its plot, which
+    // keeps clear of the legend (xyzpane.js legendFits).
+    if (special && box && (box.more || xyz.isXYZ(p))) {
+      const compact = specialLines(true);
+      const other = layoutOf(compact);
+      if (other && (box.more ? !other.more : other.h < box.h && xyz.legendFits(p, r, box, other) === false)) {
+        lines = compact;
+        box = other;
+      }
+    }
     legendBounds[p] = box && { x: box.x, y: box.y, w: box.w, h: box.h };
     if (!box) return;
     ctx.save();
@@ -2343,12 +2367,13 @@ export function createScopeView(container, o) {
   async function prepareLegends(scale) {
     const jobs = [];
     const size = state.legendFontSize;
-    // Time panes: each visible trace's name in its colour; XY panes: X and Y names in the Y colour.
+    // Time panes: each visible trace's name in its colour; XY and 3D panes: each axis's trace in its
+    // own, and in the colour of their one-line axes (XY: the Y colour; 3D: the trajectory's).
     const shown = names.filter((n) => state.visible[n] && state.paneOf[n] >= 0).map((n) => [n, state.color[n]]);
     for (let p = 0; p < state.grid.rows * state.grid.cols; p++) {
       const { x, y } = xy.isXY(p) ? xy.axes(p) : {};
-      if (x && y) shown.push([x, state.color[y]], [y, state.color[y]]);
-      shown.push(...xyz.legendNames(p));  // 3D: its traces in the trajectory's colour
+      if (x && y) shown.push([x, state.color[x] ?? '#212121'], [y, state.color[y] ?? '#212121'], [x, state.color[y] ?? '#212121']);
+      shown.push(...xyz.legendNames(p));
     }
     for (const [n, color] of shown) {
       for (const seg of parseMath(displayName(n))) {

@@ -4,8 +4,8 @@ import {
 } from './annotate.js';
 import { withUnit } from './format.js';
 import {
-  createTextBox, deserialize, fontLoadWatcher, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, makeTextBox,
-  measureTextBox, parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
+  createTextBox, deserialize, fontLoadWatcher, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, layoutLines,
+  makeTextBox, measureTextBox, parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
 } from './textbox.js';
 
 export const I18N = {
@@ -223,6 +223,33 @@ function labelRuns(text, math, formula, exPx) {
   });
 }
 
+/**
+ * A label's runs (labelRuns, each with its width) in lines no wider than `room` px, wrapped at word
+ * boundaries (textbox.js layoutLines): text split at spaces, formulas kept whole. A word wider than
+ * the room is not split (its line is wider; the pane cuts it). `measureText(text)`: its width.
+ * @returns {{runs: Object[], width: number}[]}  runs with x from the line's start
+ */
+export function wrapLabel(runs, room, measureText) {
+  const math = [];
+  const segments = runs.map(run => {
+    if (run.type !== 'math') return { type: 'text', value: run.value };
+    math.push(run);
+    return { type: 'inline', value: String(math.length - 1) };
+  });
+  const measure = (type, value) => (type === 'text' ? measureText(value) : math[Number(value)].width);
+  let word = 0;
+  for (const { type, value } of segments) {
+    if (type !== 'text') word = Math.max(word, measure(type, value));
+    else for (const [token] of value.matchAll(/\S+/g)) word = Math.max(word, measureText(token));
+  }
+  return layoutLines(segments, Math.max(room, word, 1), measure).map(line => ({
+    width: line.width,
+    runs: line.runs.map(run => (run.type === 'text'
+      ? { type: 'text', value: run.value, x: run.x, width: run.width }
+      : { ...math[Number(run.value)], x: run.x })),
+  }));
+}
+
 /** Geometry of `item` with its labels measured in CSS font family `family` (the layer's describe). */
 function describeIn(family, item, panes, measure, valueAt, typeset) {
   if (item.from) {
@@ -271,15 +298,11 @@ function describeIn(family, item, panes, measure, valueAt, typeset) {
   // Box and leader follow the rendered size: text widths, and the formulas' boxes.
   const k = fontSize / DEFAULT_FONT_SIZE;
   let width = 0;
-  let above = 0;
-  let below = 0;
   let inkAbove = 0; // the text's own extent around the baseline (leader end of an unboxed label)
   let inkBelow = 0;
   const runs = typeset(text, scope, font).map(run => {
     const placed = { ...run, x: width };
     if (run.type === 'math') {
-      above = Math.max(above, run.height - run.depth);
-      below = Math.max(below, run.depth);
       inkAbove = Math.max(inkAbove, run.height - run.depth);
       inkBelow = Math.max(inkBelow, run.depth);
     } else {
@@ -293,17 +316,34 @@ function describeIn(family, item, panes, measure, valueAt, typeset) {
     width += placed.width;
     return placed;
   });
-  const base = Math.max(16 * k, above + 2 * k);
-  const w = Math.ceil(width) + 2 * pad;
-  const h = Math.ceil(Math.max(22 * k, base + below + 2 * k));
   const { rect } = pane;
+  // A label wider than its pane wraps at word boundaries to the pane's width (on screen and in the
+  // PNG). Its first line is placed as a one-line label; each further one 19 px lower (at 14 px).
+  const lines = width + 2 * pad > rect.w
+    ? wrapLabel(runs, rect.w - 2 * pad, value => measure.measureText(value).width) : [{ runs, width }];
+  let base = 0;
+  let bottom = 0;
+  let top = 0;
+  const placedRuns = [];
+  lines.forEach((line, index) => {
+    const math = line.runs.filter(run => run.type === 'math');
+    const lineBase = top + Math.max(16 * k, Math.max(0, ...math.map(run => run.height - run.depth)) + 2 * k);
+    if (index === 0) base = lineBase;
+    bottom = Math.max(top + 22 * k, lineBase + Math.max(0, ...math.map(run => run.depth)) + 2 * k);
+    top = bottom - 3 * k;
+    for (const run of line.runs) placedRuns.push(index ? { ...run, dy: lineBase - base } : run);
+  });
+  const lastDy = placedRuns.at(-1)?.dy ?? 0;
+  width = Math.max(...lines.map(line => line.width));
+  const w = Math.ceil(width) + 2 * pad;
+  const h = Math.ceil(bottom);
   const bounds = {
     x: clamp(at.x, rect.x, Math.max(rect.x, rect.x + rect.w - w)),
     y: clamp(at.y, rect.y, Math.max(rect.y, rect.y + rect.h - h)),
     w, h,
   };
   const label = {
-    text, runs, x: bounds.x + pad, y: bounds.y + base,
+    text, runs: placedRuns, x: bounds.x + pad, y: bounds.y + base,
     color: item.color, bounds, font,
   };
   const paths = [];
@@ -320,7 +360,7 @@ function describeIn(family, item, panes, measure, valueAt, typeset) {
         // The leader meets the box, or (no box) the text with a small gap around it.
         const gap = 2;
         const target = boxed ? bounds : {
-          x: label.x - gap, y: label.y - inkAbove - gap, w: width + 2 * gap, h: inkAbove + inkBelow + 2 * gap,
+          x: label.x - gap, y: label.y - inkAbove - gap, w: width + 2 * gap, h: lastDy + inkAbove + inkBelow + 2 * gap,
         };
         const leader = leaderLine(point, target, WIDTH);
         if (leader) {
@@ -920,7 +960,7 @@ export function createAnnotationLayer(container, {
           // The formula's own SVG, nested at its rendered size (MathJax paints with currentColor).
           const node = run.svg.cloneNode(true);
           for (const [key, value] of Object.entries({
-            x: x + run.x, y: y - (run.height - run.depth), width: run.width, height: run.height,
+            x: x + run.x, y: y + (run.dy ?? 0) - (run.height - run.depth), width: run.width, height: run.height,
             'aria-hidden': 'true', focusable: 'false', 'pointer-events': 'none',
           })) node.setAttribute(key, value);
           node.style.verticalAlign = '';
@@ -929,7 +969,7 @@ export function createAnnotationLayer(container, {
           continue;
         }
         if (!run.value) continue;
-        const node = svgElement('text', { x: x + run.x, y, fill: color, 'pointer-events': 'none' });
+        const node = svgElement('text', { x: x + run.x, y: y + (run.dy ?? 0), fill: color, 'pointer-events': 'none' });
         node.style.font = font;
         node.style.whiteSpace = 'pre';
         node.textContent = run.value;
@@ -974,7 +1014,11 @@ export function createAnnotationLayer(container, {
 
   function showText(item, { at, frames: [pane] }, order) {
     const { x, y, w, h } = pane.rect;
-    const box = { ...deserialize(item.box), x: at.x - x, y: at.y - y, fontFamily: fontFamily() };
+    // Wider than the room to its pane's right edge: wrapped there (textbox.js maxWidth), as shown
+    // only (the item keeps its text and width, so a wider pane shows it on one line again).
+    const box = {
+      ...deserialize(item.box), x: at.x - x, y: at.y - y, fontFamily: fontFamily(), maxWidth: Math.max(1, x + w - at.x),
+    };
     let entry = textViews.get(item.id);
     if (entry && box.id !== entry.editor.box.id) {
       removeTextView(item.id);
@@ -1048,45 +1092,53 @@ export function createAnnotationLayer(container, {
   /**
    * A text box moved up and left as far as it needs to fit in its pane (moveItem: not past the
    * pane's top or left edge): the pane clips it, on screen and in the PNG, so a text typed near the
-   * bottom or right edge would lose its last lines or characters. The item itself when it fits.
+   * bottom or right edge would lose its last lines or characters. Left as far as its lines need
+   * when the pane is wide enough for them; one wider than its pane stays where it is and wraps at
+   * the pane's right edge (showText), moving left only as far as its longest word needs (so an
+   * edit or a new colour does not move a text that wraps to fit). Its wrapped height is what has
+   * to fit below. The item itself when it fits.
    */
   function fitText(item) {
     const panes = paneMap();
-    const bounds = textBounds(item, panes);
-    if (!bounds) return item;
-    const { pane, at, width, height } = bounds;
-    const { x, y, w, h } = pane.rect;
-    const dx = Math.max(x - at.x, Math.min(0, x + w - (at.x + width)));
-    const dy = Math.max(y - at.y, Math.min(0, y + h - (at.y + height)));
+    const shift = textShift(item, panes);
+    if (!shift) return item;
+    const { dx, dy } = shift;
     return dx < 0 || dy < 0 ? moveItem(item, Math.min(0, dx), Math.min(0, dy), panes) : item;
   }
 
-  /** Where text `item` is drawn (its pane, top-left) and its size in font `family`; null when not drawn. */
-  function textBounds(item, panes, family = fontFamily()) {
+  /**
+   * How far text `item` must move to fit in its pane in font `family` (fitText): dx < 0 left,
+   * dy < 0 up; dx or dy > 0 when it starts past the pane's left or top edge. null: not drawn.
+   */
+  function textShift(item, panes, family = fontFamily()) {
     const pane = panes.get(item.at?.pane);
     const at = pane && anchorToPoint(item.at, pane);
     if (!at) return null;
     const box = { ...deserialize(item.box), fontFamily: family };
-    const size = measureTextBox(measure, box);
+    const { x, y, w, h } = pane.rect;
+    const whole = measureTextBox(measure, box).width;
+    const need = whole <= w ? whole : measureTextBox(measure, { ...box, maxWidth: 1 }).width; // its longest word
+    const dx = Math.max(x - at.x, Math.min(0, x + w - (at.x + need)));
+    const size = measureTextBox(measure, { ...box, maxWidth: Math.max(1, x + w - (at.x + dx)) });
     // Room for stacked formulas, which typeset taller than their raw text.
     const height = size.height + (size.formulas ? Math.ceil(0.5 * (box.fontSize ?? DEFAULT_FONT_SIZE)) : 0);
-    return { pane, at, width: size.width, height };
+    const dy = Math.max(y - at.y, Math.min(0, y + h - (at.y + height)));
+    return { dx, dy };
   }
 
   /**
    * The pane font changed from `previous` (a CSS font family) to fontFamily(): each text that fit
-   * in its pane in the old font and reaches past its right or bottom edge in the new one (a wider
-   * font) moves to fit, as fitText does when a text is typed or made bigger, all in one undo step.
-   * A text that did not fit before (put partly past the edge, or out of view) stays where it is.
+   * in its pane in the old font (wrapped at its right edge where it is wider than the pane) and
+   * reaches past its right or bottom edge in the new one (a wider font) moves to fit, as fitText
+   * does when a text is typed or made bigger, all in one undo step. A text that did not fit before
+   * (put partly past the edge, or out of view) stays where it is.
    */
   function refitTexts(previous) {
     if (disposed || previous === fontFamily()) return;
     const panes = paneMap();
     const fits = (item, family) => {
-      const bounds = textBounds(item, panes, family);
-      if (!bounds) return false;
-      const { at, width, height, pane: { rect: { x, y, w, h } } } = bounds;
-      return at.x >= x - 0.5 && at.y >= y - 0.5 && at.x + width <= x + w + 0.5 && at.y + height <= y + h + 0.5;
+      const shift = textShift(item, panes, family);
+      return Boolean(shift) && Math.abs(shift.dx) <= 0.5 && Math.abs(shift.dy) <= 0.5;
     };
     let changed = false;
     const next = annotations.list().map((item) => {
@@ -1667,7 +1719,9 @@ export function createAnnotationLayer(container, {
         }
         const clip = new view.Path2D(geometry.frames.map(frame => rectPath(frame.rect)).join(' '));
         if (item.kind === 'text') {
-          textBoxes.push({ box: { ...deserialize(item.box), ...geometry.at, fontFamily: fontFamily() }, clip });
+          const { x, w } = geometry.frames[0].rect;
+          const box = { ...deserialize(item.box), ...geometry.at, fontFamily: fontFamily() };
+          textBoxes.push({ box: { ...box, maxWidth: Math.max(1, x + w - box.x) }, clip }); // wrapped as showText
           continue;
         }
         ctx.save();
@@ -1698,9 +1752,10 @@ export function createAnnotationLayer(container, {
             ctx.fillStyle = color;
             for (const run of runs) {
               const image = images.get(run);
-              if (image) ctx.drawImage(image, x + run.x, y - (run.height - run.depth), run.width, run.height);
-              else if (run.type === 'math') ctx.fillText(rawMath({ type: 'inline', value: run.tex }), x + run.x, y);
-              else ctx.fillText(run.value, x + run.x, y);
+              const base = y + (run.dy ?? 0);
+              if (image) ctx.drawImage(image, x + run.x, base - (run.height - run.depth), run.width, run.height);
+              else if (run.type === 'math') ctx.fillText(rawMath({ type: 'inline', value: run.tex }), x + run.x, base);
+              else ctx.fillText(run.value, x + run.x, base);
             }
           }
         } finally {

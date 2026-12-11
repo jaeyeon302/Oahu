@@ -32,6 +32,7 @@ import './color-picker.test.js';
 import './trace-copy.test.js';
 import './line-style.test.js';
 import './panes.test.js';
+import './narrow-panes.test.js';
 import './xyzpane.test.js';
 import './open-files.test.js';
 import './parser-messages.test.js';
