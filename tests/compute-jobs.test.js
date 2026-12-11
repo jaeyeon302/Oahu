@@ -454,7 +454,8 @@ test('THD reserves bounded workspace separately from the read block', async () =
   const frequency = 32;
   const block = 8192;
   const fitBytes = thdBytes(count, frequency, dt);
-  assert.equal(fitBytes, thdBytes(16_000_000, frequency, dt));
+  // Only the whole-record peak scan grows with the record, by about 0.01 byte per sample.
+  assert.ok(thdBytes(16_000_000, frequency, dt) - fitBytes < 0.02 * 16_000_000);
   let reads = 0;
   const trace = { count, dt, read(first, length) {
     reads++;

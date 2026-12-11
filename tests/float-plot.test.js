@@ -1,7 +1,7 @@
 import { assert, test } from './harness.js';
 import { createPlotRenderer, floatRawGeometry, packTraceAttributes } from '../js/plot.js';
 
-test('plot attributes: x is float32, ADC codes are signed 16-bit, float values are clip space in float32', () => {
+test('plot attributes: x is float32, ADC codes are signed 16-bit, float values are float32 relative to the centre', () => {
   const xs = new Float32Array([-0.125, 0.5, 1.25, 2]);
   const bytes = (array) => [...new Uint8Array(array.buffer, array.byteOffset, array.byteLength)];
   for (const raw of [new Int8Array([-128, 34, 127]), new Int16Array([-32768, 260, 32767])]) {
@@ -11,7 +11,7 @@ test('plot attributes: x is float32, ADC codes are signed 16-bit, float values a
     assert.ok(attrs.y instanceof Int16Array);
     assert.deepEqual(bytes(attrs.y.subarray(0, 3)), bytes(Int16Array.from(raw)));
   }
-  // Floats: (gain*v - offset - center) / (4*perDiv), computed in double, stored as float32.
+  // Floats: gain*v - offset - center, computed in double, stored as float32 (half span 1 here).
   const scale = { gain: 1, offset: 0, center: 40000, perDiv: 0.25 };
   const g = floatRawGeometry(xs, new Float64Array([39999.875, 40000.5, 40000.2501]), 3, scale, { mode: 'dots', width: 1 });
   assert.ok(g.x instanceof Float32Array && g.y instanceof Float32Array);
@@ -57,7 +57,7 @@ test('float raw rendering: one upload; segments, run ends and lone samples never
   plot.resize(2);
   calls.length = 0;
   const rect = { x: 0, y: 0, w: 80, h: 60 };
-  const scale = { gain: 1, offset: 0, center: 0, perDiv: 1 };   // clip y = v / 4
+  const scale = { gain: 1, offset: 0, center: 0, perDiv: 1 };   // vertex y = v, the shader divides by 4
   const xs = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
   const raw = new Float64Array([NaN, 0.125, NaN, -0.5, -0.25, 0.5, NaN, NaN]);
   plot.drawRaw(rect, xs, raw, 8, scale, []);
@@ -65,11 +65,12 @@ test('float raw rendering: one upload; segments, run ends and lone samples never
   assert.deepEqual(calls.filter(([kind]) => kind === 'draw'),
     [['draw', 'LINES', 0, 4], ['draw', 'POINTS', 5, 1], ['draw', 'POINTS', 4, 1]]);
   assert.deepEqual(calls.filter(([kind, name]) => kind === 'uniform' && name === 'u_pointSize').map(([, , v]) => v), [2, 1]);
-  assert.deepEqual(uploads(calls), [[0.375, 0.5, 0.5, 0.625, 0.625, 0.125], [-0.125, -0.0625, -0.0625, 0.125, 0.125, 0.03125]]);
+  assert.deepEqual(uploads(calls), [[0.375, 0.5, 0.5, 0.625, 0.625, 0.125], [-0.5, -0.25, -0.25, 0.5, 0.5, 0.125]]);
   assert.ok(calls.some(([kind, attr, , type]) => kind === 'pointer' && attr === 'a_raw' && type === 'FLOAT'));
-  // Clip-space vertices: the shader gets gain 1, offset 0, centre 0, half span 1.
+  // Vertices relative to the centre: the shader gets gain 1, offset 0, centre 0 and divides by the
+  // pane's half span (4*perDiv) as it does for codes.
   assert.deepEqual(calls.filter(([kind, name]) => kind === 'uniform' && /^u_(gain|offset|center|halfSpan)$/.test(name)),
-    [['uniform', 'u_gain', 1], ['uniform', 'u_offset', 0], ['uniform', 'u_center', 0], ['uniform', 'u_halfSpan', 1]]);
+    [['uniform', 'u_gain', 1], ['uniform', 'u_offset', 0], ['uniform', 'u_center', 0], ['uniform', 'u_halfSpan', 4]]);
 
   calls.length = 0;
   plot.drawRaw(rect, xs, raw, 8, scale, [], { mode: 'line', width: 3 });
@@ -85,7 +86,7 @@ test('float raw rendering: one upload; segments, run ends and lone samples never
   plot.drawRaw(rect, xs, raw, 8, scale, [], { mode: 'dots', width: 1 });
   assert.deepEqual(calls.filter(([kind]) => kind === 'instances'), [['instances', 'TRIANGLE_STRIP', 0, 4, 4]]);
   assert.deepEqual(uploads(calls), [[0.125, 0.125, 0.375, 0.375, 0.5, 0.5, 0.625, 0.625],
-    [0.03125, 0.03125, -0.125, -0.125, -0.0625, -0.0625, 0.125, 0.125]]);
+    [0.125, 0.125, -0.5, -0.5, -0.25, -0.25, 0.5, 0.5]]);
 
   calls.length = 0;
   plot.drawRaw(rect, xs, new Int16Array([-32000, 31000]), 2, scale, []);
@@ -102,7 +103,7 @@ test('float envelope rendering: joined zig-zag like the code path, a 1 px point 
   // Column 0 alone (column 1 is empty); columns 2 and 3 joined; column 2 has no extent.
   assert.deepEqual(calls.filter(([kind]) => kind === 'draw'), [['draw', 'LINES', 0, 6], ['draw', 'POINTS', 6, 2]]);
   assert.deepEqual(uploads(calls), [[0.125, 0.125, 0.625, 0.875, 0.875, 0.875, 0.125, 0.875],
-    [-0.28125, -0.0625, 0.03125, 0.0625, 0.0625, 0.375, -0.0625, 0.375]]);
+    [-1.125, -0.25, 0.125, 0.25, 0.25, 1.5, -0.25, 1.5]]);
 
   // Column 2 has no data at its last block: no join to column 3.
   calls.length = 0;

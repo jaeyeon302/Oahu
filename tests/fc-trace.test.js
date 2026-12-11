@@ -339,8 +339,8 @@ const settle = async (n = 50) => { for (let i = 0; i < n; i++) await null; };
 test('Fc tile LRU deduplicates requests, refreshes hits and bounds cache bytes', async () => {
   const raw = Float32Array.from({ length: 29 }, (_, i) => i);
   const meta = { count: raw.length, dt: 1, t0: 0 };
-  // Three tiles of 20 bytes: two for the view, one for awaited reads.
-  const plan = { keepFrom: 1, keepRaw: false, tileSize: 5, cache: 60 };
+  // Two tiles of 20 bytes for the view.
+  const plan = { keepFrom: 1, keepRaw: false, tileSize: 5, cache: 40 };
   const calls = [];
   let updates = 0;
   const builder = createComputedTraceBuilder(meta, plan, { ArrayType: Float32Array,
@@ -377,7 +377,15 @@ test('Fc tile LRU deduplicates requests, refreshes hits and bounds cache bytes',
   assert.deepEqual([...trace.rawTiles.cache.keys()], [0, 2]);
   assert.equal(updates, 3);
   sameBits(await trace.readRawRange(26, 28), raw.subarray(26, 28));
-  assert.equal(calls.length, 7, 'the tile read last is kept for the next read');
+  assert.equal(calls.length, 8, 'no room left by the view: not kept');
+  // A read session (hold) keeps the tiles it used last, whatever the view holds.
+  const hold = new Map();
+  sameBits(await trace.readRawRange(22, 27, { hold }), raw.subarray(22, 27));
+  sameBits(await trace.readRawRange(20, 29, { hold }), raw.subarray(20, 29));
+  sameBits(await trace.readRawRange(10, 12, { hold }), raw.subarray(10, 12));
+  assert.deepEqual(calls.slice(8), [4, 5]);
+  assert.deepEqual([...trace.rawTiles.cache.keys()], [0, 2]);
+  assert.equal(updates, 3);
 });
 
 test('Fc tile cancellation suppresses delivery and a read error is reported once without retry', async () => {

@@ -79,16 +79,26 @@ export function headerVerticalFrame(d) {
 export function topLevelFrame(d) {
   const top = d.pyramid.levels[d.pyramid.levelCount];
   if (d.header === null) {
-    // Every finite min or max is a sample value; ±Infinity is left out (plot.js draws it at the
-    // pane's edge), so one such sample does not take the frame with it.
+    // The finite samples' extremes (lod.js `finite`); ±Infinity is left out (plot.js draws it at
+    // the pane's edge), so one such sample does not take the frame with it. A pyramid without
+    // `finite`: the finite entries of its top level.
     let mn = Infinity, mx = -Infinity;
-    for (let i = 0; i < top.length; i++) {
-      const v = top[i];
-      if (!Number.isFinite(v)) continue;
-      if (v < mn) mn = v;
-      if (v > mx) mx = v;
+    if (d.pyramid.finite) [mn, mx] = d.pyramid.finite;
+    else {
+      for (let i = 0; i < top.length; i++) {
+        const v = top[i];
+        if (!Number.isFinite(v)) continue;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
     }
-    return mn <= mx ? autoVerticalFrame(d.gain, d.offset, mn, mx) : autoVerticalFrame(1, 0, 0, 0);
+    if (!(mn <= mx)) return autoVerticalFrame(1, 0, 0, 0);
+    const frame = autoVerticalFrame(d.gain, d.offset, mn, mx);
+    // Float64 extremes whose sum or span passes Number.MAX_VALUE: the centre from halves; every
+    // span that wide (over MAX_VALUE / 1.1) has niceStep's step 5e307.
+    if (!Number.isFinite(frame.center)) frame.center = (d.gain * mn - d.offset) / 2 + (d.gain * mx - d.offset) / 2;
+    if (frame.perDiv === Infinity) frame.perDiv = 5e307;
+    return frame;
   }
   let mn = 32767, mx = -32768;
   for (let i = 0; i < top.length; i += 2) {

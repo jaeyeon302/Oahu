@@ -63,7 +63,8 @@ export function thdBytes(sampleCount, frequency, step) {
   if (cycles < MIN_FIT_CYCLES || !(cycles < sampleCount / 2)) return 0;
   const { length } = peakGeometry(sampleCount, cycles);
   // Raw, normalized and tapered input, plus the Hann/FFT work and small fit state.
-  return 24 * length + spectrumPlan(length, { length }).bytes + 16 * 1024;
+  return 24 * length + spectrumPlan(length, { length }).bytes + 16 * 1024
+    + (nearGeometry(sampleCount, cycles)?.bytes ?? 0);
 }
 
 export const I18N = {
@@ -246,33 +247,68 @@ function estimateCycles(samples, weights, entered) {
   return Number.isFinite(fm) ? Math.max(a, Math.min(b, vertex)) : peak;
 }
 
-// Hann-weighted fit of DC plus one tone within LOCAL_SPAN bins of the entered frequency, at the
-// resolution of the whole record. Blocks keep moments in their own time offset; each finished
-// block is shifted into Taylor coefficients of the frequency offset, so memory stays constant.
-// Harmonics are not in this fit: below about three cycles, strong harmonics move it by up to
-// a tenth of a bin (20% second harmonic at 1.5 cycles).
+// Full-record spectrum within `span` bins of the entered frequency, for a contiguous excerpt
+// shorter than the record: it resolves only length/count of a record bin, so a stronger tone
+// can hide in its main lobe behind a weaker one at f0. Scored as a Hann-weighted fit of DC plus
+// one tone. 1024-sample blocks keep moments in their own time offset; each finished block is
+// shifted into the moments of its segment, about the segment centre. A segment spans at most
+// 2/span of the record, so the Taylor series in the frequency offset converges over the scan.
+// The scan has no harmonics: they lie at least 8 excerpt bins away (stride 1 needs 8 cycles
+// per excerpt), beyond the span. Memory is about 0.01 B per sample.
 const LOCAL_SPAN = 2;
 const LOCAL_BLOCK = 1024;
 const BLOCK_ORDER = 6;
 const SPAN_ORDER = 40;
-const BINOMIAL = Array.from({ length: SPAN_ORDER + 1 }, (_, m) => {
+const TERMS = SPAN_ORDER + 1;
+const BINOMIAL = Array.from({ length: TERMS }, (_, m) => {
   const row = new Float64Array(BLOCK_ORDER + 1);
   for (let k = 0; k <= Math.min(m, BLOCK_ORDER); k++) row[k] = k ? row[k - 1] * (m - k + 1) / k : 1;
   return row;
 });
+const INVERSE_FACTORIAL = new Float64Array(TERMS);
+for (let m = 0, value = 1; m < TERMS; value /= ++m) INVERSE_FACTORIAL[m] = value;
+// Candidates within this share of the strongest coarse-scan energy are refined.
+const NEAR_CANDIDATE = 0.8;
 
-class LocalSpectrum {
-  constructor(count, cycles) {
+function powerOfTwoAtLeast(value) {
+  let size = 1;
+  while (size < value) size *= 2;
+  return size;
+}
+
+function nearGeometry(count, cycles) {
+  const { stride, length } = peakGeometry(count, cycles);
+  if (stride > 1 || length >= count) return null;
+  // A peak farther than two excerpt bins (plus the local span) is resolved by the excerpt.
+  const reach = 2 * count / length + LOCAL_SPAN;
+  const span = reach + LOCAL_SPAN;
+  const blocks = Math.ceil(count / LOCAL_BLOCK);
+  const perSegment = Math.max(1, Math.floor(blocks / Math.ceil(span / 2)));
+  const segments = Math.ceil(blocks / perSegment);
+  const width = perSegment * LOCAL_BLOCK;
+  // The coarse scan steps count/(width*size) <= 1/2 bin.
+  const size = powerOfTwoAtLeast(Math.max(segments, 2 * count / width));
+  const half = Math.floor(span * width * size / count);
+  const bytes = 8 * (2 * TERMS + 1) * segments + 32 * size + 32 * (2 * half + 1) + 1024;
+  return { reach, span, width, segments, size, half, bytes };
+}
+
+class NearSpectrum {
+  constructor(count, cycles, geometry) {
+    Object.assign(this, geometry);
     this.count = count;
     this.cycles = cycles;
+    this.unit = 0;
     this.dc = 0;
     this.end = 0;
     this.middle = 0;
     this.blockRe = new Float64Array(BLOCK_ORDER + 1);
     this.blockIm = new Float64Array(BLOCK_ORDER + 1);
-    this.re = new Float64Array(SPAN_ORDER + 1);
-    this.im = new Float64Array(SPAN_ORDER + 1);
-    this.powers = new Float64Array(SPAN_ORDER + 1);
+    this.re = new Float64Array(this.segments * TERMS);
+    this.im = new Float64Array(this.segments * TERMS);
+    // The running scale each segment's sums were last updated in.
+    this.units = new Float64Array(this.segments);
+    this.powers = new Float64Array(TERMS);
   }
 
   // value is Hann-weighted; c and s give the entered tone's phase at time (index - count/2)/count.
@@ -283,7 +319,7 @@ class LocalSpectrum {
       this.end = start + LOCAL_BLOCK;
       this.middle = start + (LOCAL_BLOCK - 1) / 2;
     }
-    const offset = (index - this.middle) / this.count;
+    const offset = (index - this.middle) / this.width;
     const re = value * c;
     const im = value * s;
     this.dc += value;
@@ -295,98 +331,173 @@ class LocalSpectrum {
     }
   }
 
-  scale(ratio) {
+  // The running scale grew. Finished segments are brought to it lazily.
+  rescale(scale) {
+    const ratio = this.unit / scale;
     this.dc *= ratio;
-    for (const sums of [this.blockRe, this.blockIm, this.re, this.im]) {
+    for (const sums of [this.blockRe, this.blockIm]) {
       for (let i = 0; i < sums.length; i++) sums[i] *= ratio;
     }
+    this.unit = scale;
+  }
+
+  current(segment) {
+    const unit = this.units[segment];
+    if (unit === this.unit) return;
+    const ratio = unit / this.unit;
+    for (let i = segment * TERMS; i < (segment + 1) * TERMS; i++) {
+      this.re[i] *= ratio;
+      this.im[i] *= ratio;
+    }
+    this.units[segment] = this.unit;
   }
 
   flush() {
-    const { powers, blockRe, blockIm } = this;
-    const time = (this.middle - this.count / 2) / this.count;
+    const { powers, blockRe, blockIm, width } = this;
+    const segment = Math.floor(this.middle / width);
+    this.current(segment);
+    const time = (this.middle - (segment * width + (width - 1) / 2)) / width;
     powers[0] = 1;
-    for (let j = 1; j <= SPAN_ORDER; j++) powers[j] = powers[j - 1] * time;
-    for (let m = 0; m <= SPAN_ORDER; m++) {
+    for (let j = 1; j < TERMS; j++) powers[j] = powers[j - 1] * time;
+    const base = segment * TERMS;
+    for (let m = 0; m < TERMS; m++) {
       for (let k = 0; k <= Math.min(m, BLOCK_ORDER); k++) {
         const weight = BINOMIAL[m][k] * powers[m - k];
-        this.re[m] += weight * blockRe[k];
-        this.im[m] += weight * blockIm[k];
+        this.re[base + m] += weight * blockRe[k];
+        this.im[base + m] += weight * blockIm[k];
       }
     }
     blockRe.fill(0);
     blockIm.fill(0);
   }
 
-  // Weighted least squares for DC plus a tone `offset` bins from the entered frequency.
-  fit(offset, terms) {
-    const cycles = this.cycles + offset;
-    if (!(cycles >= 0.5 && cycles <= this.count / 2 - 0.25)) return null;
-    const y = TWO_PI * offset;
-    let re = terms.re[SPAN_ORDER];
-    let im = terms.im[SPAN_ORDER];
-    for (let m = SPAN_ORDER - 1; m >= 0; m--) {
-      const next = terms.re[m] - im * y;
-      im = terms.im[m] + re * y;
-      re = next;
-    }
-    const n = 2 / this.count;
-    const rhs = [this.dc * n, re * n, im * n];
-    const fit = solveHarmonics(rhs.slice(0, 2), rhs.slice(2), harmonicMoments(this.count, cycles, 1, true));
-    if (!fit) return null;
-    const { cosine: [a0, a1], sine: [b1] } = fit;
-    return { energy: a0 * rhs[0] + a1 * rhs[1] + b1 * rhs[2], amplitude: Math.hypot(a1, b1) };
+  // Phase of a segment centre, relative to the record centre, at `offset` bins.
+  phase(segment, offset) {
+    return TWO_PI * offset * ((segment * this.width + (this.width - 1) / 2 - this.count / 2) / this.count);
   }
 
-  // Strongest tone within the span: {offset, amplitude, interior}, or null.
+  // Tone energy of the weighted least-squares fit of DC plus a tone `offset` bins from f0, given
+  // the record's Hann-weighted sums at that offset; null outside the usable band.
+  energy(offset, re, im) {
+    const cycles = this.cycles + offset;
+    if (!(cycles >= 0.5 && cycles <= this.count / 2 - 0.25)) return null;
+    const n = 2 / this.count;
+    const rhs = [this.dc * n, re * n, im * n];
+    const moments = harmonicMoments(this.count, cycles, 1, true);
+    const fit = solveHarmonics(rhs.slice(0, 2), rhs.slice(2), moments);
+    if (!fit) return null;
+    const { cosine: [a0, a1], sine: [b1] } = fit;
+    // Less the energy of DC alone, so the scan compares tones.
+    return a0 * rhs[0] + a1 * rhs[1] + b1 * rhs[2] - rhs[0] ** 2 / moments[0];
+  }
+
+  at(offset) {
+    const y = TWO_PI * offset * (this.width / this.count);
+    let sumRe = 0;
+    let sumIm = 0;
+    for (let segment = 0; segment < this.segments; segment++) {
+      const base = segment * TERMS;
+      let re = this.re[base + SPAN_ORDER] * INVERSE_FACTORIAL[SPAN_ORDER];
+      let im = this.im[base + SPAN_ORDER] * INVERSE_FACTORIAL[SPAN_ORDER];
+      for (let m = SPAN_ORDER - 1; m >= 0; m--) {
+        const next = this.re[base + m] * INVERSE_FACTORIAL[m] - im * y;
+        im = this.im[base + m] * INVERSE_FACTORIAL[m] + re * y;
+        re = next;
+      }
+      const phase = this.phase(segment, offset);
+      const c = Math.cos(phase);
+      const s = Math.sin(phase);
+      sumRe += re * c - im * s;
+      sumIm += re * s + im * c;
+    }
+    return this.energy(offset, sumRe, sumIm) ?? -Infinity;
+  }
+
+  // Energies on a grid of `step` bins over the span: the grid spacing makes the segment phases
+  // the roots of unity of one FFT per Taylor order.
+  scan() {
+    const { segments, size, half, width, count } = this;
+    const step = count / (width * size);
+    const total = 2 * half + 1;
+    const sumRe = new Float64Array(total);
+    const sumIm = new Float64Array(total);
+    const power = new Float64Array(total).fill(1);
+    const inputRe = new Float64Array(size);
+    const inputIm = new Float64Array(size);
+    for (let m = 0; m < TERMS; m++) {
+      for (let segment = 0; segment < segments; segment++) {
+        inputRe[segment] = this.re[segment * TERMS + m] * INVERSE_FACTORIAL[m];
+        inputIm[segment] = this.im[segment * TERMS + m] * INVERSE_FACTORIAL[m];
+      }
+      const { real, imaginary } = fft(inputRe, inputIm);
+      for (let j = 0; j < total; j++) {
+        const k = j - half;
+        if (m) power[j] *= TWO_PI * k / size;
+        // fft() uses e^(-i...): index -k gives the sum with e^(+2*pi*i*k*s/size).
+        const index = ((-k % size) + size) % size;
+        const re = real[index] * power[j];
+        const im = imaginary[index] * power[j];
+        // Times i^m.
+        if (m % 4 === 0) { sumRe[j] += re; sumIm[j] += im; }
+        else if (m % 4 === 1) { sumRe[j] -= im; sumIm[j] += re; }
+        else if (m % 4 === 2) { sumRe[j] -= re; sumIm[j] -= im; }
+        else { sumRe[j] += im; sumIm[j] -= re; }
+      }
+    }
+    const energies = new Float64Array(total);
+    for (let j = 0; j < total; j++) {
+      const offset = (j - half) * step;
+      const phase = this.phase(0, offset);
+      const c = Math.cos(phase);
+      const s = Math.sin(phase);
+      energies[j] = this.energy(offset, sumRe[j] * c - sumIm[j] * s, sumRe[j] * s + sumIm[j] * c) ?? -Infinity;
+    }
+    return { step, energies };
+  }
+
+  refine(offset, step) {
+    // Golden section, then two parabola vertices: E is flat at the top.
+    const ratio = (Math.sqrt(5) - 1) / 2;
+    let a = offset - step;
+    let b = offset + step;
+    for (let i = 0; i < 18; i++) {
+      const c = b - ratio * (b - a);
+      const d = a + ratio * (b - a);
+      if (this.at(c) >= this.at(d)) b = d;
+      else a = c;
+    }
+    let vertex = (a + b) / 2;
+    for (const delta of [2e-4, 1e-4]) {
+      const left = this.at(vertex - delta);
+      const middle = this.at(vertex);
+      const right = this.at(vertex + delta);
+      const curvature = left + right - 2 * middle;
+      if (curvature < 0 && Number.isFinite(curvature)) {
+        vertex += Math.max(-delta, Math.min(delta, delta * (left - right) / (2 * curvature)));
+      }
+    }
+    return vertex;
+  }
+
+  // Strongest tone within the span: {offset, interior}, or null.
   peak() {
     this.flush();
-    let factorial = 1;
-    const terms = { re: new Float64Array(SPAN_ORDER + 1), im: new Float64Array(SPAN_ORDER + 1) };
-    for (let m = 0; m <= SPAN_ORDER; m++) {
-      if (m) factorial *= m;
-      terms.re[m] = this.re[m] / factorial;
-      terms.im[m] = this.im[m] / factorial;
+    for (let segment = 0; segment < this.segments; segment++) this.current(segment);
+    const { step, energies } = this.scan();
+    const top = energies.reduce((a, b) => Math.max(a, b), -Infinity);
+    if (!(top > 0)) return null;
+    let best = null;
+    for (let j = 0; j < energies.length; j++) {
+      const value = energies[j];
+      if (!(value >= NEAR_CANDIDATE * top && value >= (energies[j - 1] ?? -Infinity)
+          && value >= (energies[j + 1] ?? -Infinity))) continue;
+      const interior = j > 0 && j < energies.length - 1;
+      const coarse = (j - this.half) * step;
+      const offset = interior ? this.refine(coarse, step) : coarse;
+      const energy = this.at(offset);
+      if (!best || energy > best.energy) best = { offset, energy, interior };
     }
-    const energy = (offset) => this.fit(offset, terms)?.energy ?? -Infinity;
-    const step = 1 / 16;
-    const last = 2 * LOCAL_SPAN / step;
-    let best = -1;
-    let bestEnergy = -Infinity;
-    for (let i = 0; i <= last; i++) {
-      const value = energy(i * step - LOCAL_SPAN);
-      if (value > bestEnergy) {
-        best = i;
-        bestEnergy = value;
-      }
-    }
-    if (best < 0) return null;
-    let offset = best * step - LOCAL_SPAN;
-    const interior = best > 0 && best < last;
-    if (interior) {
-      // Golden section, then two parabola vertices: E is flat at the top.
-      const ratio = (Math.sqrt(5) - 1) / 2;
-      let a = offset - step;
-      let b = offset + step;
-      for (let i = 0; i < 12; i++) {
-        const c = b - ratio * (b - a);
-        const d = a + ratio * (b - a);
-        if (energy(c) >= energy(d)) b = d;
-        else a = c;
-      }
-      offset = (a + b) / 2;
-      for (const delta of [2e-4, 1e-4]) {
-        const left = energy(offset - delta);
-        const middle = energy(offset);
-        const right = energy(offset + delta);
-        const curvature = left + right - 2 * middle;
-        if (curvature < 0 && Number.isFinite(curvature)) {
-          offset += Math.max(-delta, Math.min(delta, delta * (left - right) / (2 * curvature)));
-        }
-      }
-    }
-    const fit = this.fit(offset, terms);
-    return fit ? { offset, amplitude: fit.amplitude, interior } : null;
+    return best && { offset: best.offset, interior: best.interior };
   }
 }
 
@@ -424,15 +535,17 @@ class HarmonicFit {
     this.peakStart = Math.floor((sampleCount - 1 - (length - 1) * stride) / 2);
     this.peakEnd = this.peakStart + (length - 1) * stride;
     this.peakSamples = new Float64Array(length);
-    // A capped or strided excerpt cannot resolve one bin of the record. Check near f0 exactly.
-    if (stride > 1 || length < sampleCount) this.local = new LocalSpectrum(sampleCount, this.cycles);
+    // A strided excerpt spans the record. A shorter contiguous one cannot resolve one bin of the
+    // record: scan the record's spectrum near f0 too.
+    const near = nearGeometry(sampleCount, this.cycles);
+    if (near) this.near = new NearSpectrum(sampleCount, this.cycles, near);
   }
 
   push(samples, from, clipped) {
     if (clipped || from + samples.length > this.sampleCount) this.invalid = true;
     if (this.invalid || !this.re) return;
-    const { local } = this;
-    // The local spectrum uses Hann weights and phases centered at sampleCount/2.
+    const { near } = this;
+    // The near spectrum uses Hann weights and phases centered at sampleCount/2.
     const shiftCos = this.hann ? 1 : Math.cos(this.angle / 2);
     const shiftSin = this.hann ? 0 : Math.sin(this.angle / 2);
     for (let i = 0; i < samples.length; i++) {
@@ -454,18 +567,18 @@ class HarmonicFit {
         const ratio = this.scale / magnitude;
         for (const sum of this.re) sum.scale(ratio);
         for (const sum of this.im) sum.scale(ratio);
-        local?.scale(ratio);
+        near?.rescale(magnitude);
         this.scale = magnitude;
       }
       if (!magnitude) continue;
-      const hann = this.hann || local ? 0.5 - 0.5 * Math.cos(TWO_PI * index / this.sampleCount) : 1;
+      const hann = this.hann || near ? 0.5 - 0.5 * Math.cos(TWO_PI * index / this.sampleCount) : 1;
       const relative = relativeTo(sample, this.first, this.scale);
       const value = this.hann ? relative * hann : relative;
       const phase = (index - this.center) * this.angle;
       const c = Math.cos(phase);
       const s = Math.sin(phase);
-      if (local) {
-        local.add(index, relative * hann, c * shiftCos + s * shiftSin, s * shiftCos - c * shiftSin);
+      if (near) {
+        near.add(index, relative * hann, c * shiftCos + s * shiftSin, s * shiftCos - c * shiftSin);
       }
       this.re[0].add(value);
       let cos = c;
@@ -488,17 +601,16 @@ class HarmonicFit {
     const fraction = this.peakStride * (samples.length / this.sampleCount);
     const coarse = estimateCycles(samples, weights, entered * fraction);
     const offset = coarse / fraction - entered;
-    const local = this.local?.peak();
-    if (!local) return offset;
-    // The excerpt finds the strongest tone. The local spectrum refines it if it is the same tone.
-    const excerpt = fitHarmonics(samples, weights, coarse, 1);
-    const strongest = excerpt ? Math.hypot(excerpt.cosine[1], excerpt.sine[0]) : 0;
-    const amplitude = local.amplitude * (this.scale / scale) / span;
-    const same = amplitude >= 0.1 * strongest && Math.abs(offset - local.offset) <= 2 / fraction + LOCAL_SPAN;
-    if (same && local.interior) return local.offset;
-    // Otherwise the peak lies beyond the span. Report the coarse offset, or the span edge as a bound.
-    if (Math.abs(offset) > LOCAL_SPAN && !(same && offset * local.offset < 0)) return offset;
-    return local.offset < 0 ? -LOCAL_SPAN : LOCAL_SPAN;
+    const near = this.near;
+    if (!near || Math.abs(offset) > near.reach) return offset;
+    const peak = near.peak();
+    if (!peak) return offset;
+    // The strongest energy at the edge of the scan: the peak lies beyond it. Report the edge.
+    if (!peak.interior) return Math.sign(peak.offset) * near.span;
+    // An excerpt over half the record or more resolves two bins and fits the harmonics too: keep
+    // its estimate when the record finds the same tone.
+    if (fraction >= 0.5 && Math.abs(peak.offset - offset) <= 0.5) return offset;
+    return peak.offset;
   }
 
   result(points, finite, clipped, { first, scale, span }) {

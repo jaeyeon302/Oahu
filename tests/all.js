@@ -51,8 +51,10 @@ import './compute-jobs.test.js';
 import './float-trace.test.js';
 import './float-plot.test.js';
 import './float-render.test.js';
+import './float-render-edge.test.js';
 import './fc-trace.test.js';
 import './fc-storage.test.js';
+import './fc-cache.test.js';
 
 const inBrowser = typeof window !== 'undefined';
 const lines = [];

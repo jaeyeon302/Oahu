@@ -247,9 +247,12 @@ export class TraceStore {
       return this._header(entry, name).then((h) => {
         if (this.failed) throw this.failed;
         const sampleBytes = h.word ? 2 : 1;
-        // A sequence trace's overlay is kept too (as the worker builds it).
+        // A sequence trace's overlay is kept too (as the worker builds it). A start of ±Infinity
+        // makes its length infinite: that overlay holds no pairs (OverlayBuilder), so nothing is
+        // reserved for it and the totals stay finite.
         const table = h.segmentCount > 1 ? segmentTable(h) : null;
-        const overlay = table ? overlayBytes(overlayLayout(table, h.dt)) : 0;
+        const layoutBytes = table ? overlayBytes(overlayLayout(table, h.dt)) : 0;
+        const overlay = Number.isFinite(layoutBytes) ? layoutBytes : 0;
         plan = planLoad(h.count * sampleBytes, this.rawUsed + this.pyramidUsed, this.rawBudget, sampleBytes, overlay);
         const { keepRaw, keepFrom } = plan;
         this.rawUsed += plan.raw;

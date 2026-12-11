@@ -65,26 +65,49 @@ function peakCentroid(counts, centers, peak) {
 
 // Top and Base must dominate the histogram. Beyond the pair, only lighter structure near a level
 // (overshoot, ringing, noise codes) may remain. Coherent sampling or few ADC codes give a comb of
-// narrow peaks: such a comb between the levels must hold less than the smaller level.
+// narrow peaks between the levels. Such a comb must hold less than the smaller level, or each
+// level must outweigh every tooth of it by TOOTH_RATIO: a few-code pulse puts its plateau in one
+// code, while equal comb teeth look heavier at a level only where several merge into one peak.
 const NEAR_LEVEL = 0.3;
 const FAR_PEAK = 0.4;
 const COMB_PEAK = 0.25;
 const COMB_MASS = 0.8;
+const TOOTH_RATIO = 1.5;
+
+function sharpest(counts, bin) {
+  let most = 0;
+  for (let i = Math.max(0, bin - MODE_RADIUS); i <= Math.min(counts.length - 1, bin + MODE_RADIUS); i++) {
+    most = Math.max(most, counts[i]);
+  }
+  return most;
+}
 
 function dominates(peaks, counts, lower, upper) {
   const reach = NEAR_LEVEL * (upper.bin - lower.bin);
   const height = Math.min(lower.height, upper.height);
   let comb = 0;
+  let tooth = 0;
   for (const peak of peaks) {
-    if (peak.bin > lower.bin + reach && peak.bin < upper.bin - reach) comb = Math.max(comb, peak.height);
+    if (peak.bin > lower.bin + reach && peak.bin < upper.bin - reach) {
+      comb = Math.max(comb, peak.height);
+      tooth = Math.max(tooth, peak.count);
+    }
     if (peak.bin >= lower.bin && peak.bin <= upper.bin) continue;
     const level = peak.bin < lower.bin ? lower : upper;
     if (peak.height >= (Math.abs(peak.bin - level.bin) <= reach ? level.height : FAR_PEAK * height)) return false;
   }
   if (comb < COMB_PEAK * height) return true;
   let between = 0;
-  for (let i = Math.floor(lower.bin + reach) + 1; i < upper.bin - reach; i++) between += counts[i];
-  return between < COMB_MASS * Math.min(lower.count, upper.count);
+  let spike = 0;
+  for (let i = Math.floor(lower.bin + reach) + 1; i < upper.bin - reach; i++) {
+    between += counts[i];
+    spike = Math.max(spike, counts[i]);
+  }
+  const level = Math.min(lower.count, upper.count);
+  if (between < COMB_MASS * level) return true;
+  // Compare like with like: peak sums, then single bins.
+  return level >= TOOTH_RATIO * tooth
+    && Math.min(sharpest(counts, lower.bin), sharpest(counts, upper.bin)) >= TOOTH_RATIO * spike;
 }
 
 function findModes(counts, centers, finite) {

@@ -58,6 +58,8 @@ export class PyramidBuilder {
     const ArrayType = o.ArrayType ?? Int16Array;
     this.emptyMin = ArrayType === Int16Array ? 32767 : Infinity;
     this.emptyMax = ArrayType === Int16Array ? -32768 : -Infinity;
+    // Floats: [min, max] of the finite samples (±Infinity left out; scope.js topLevelFrame).
+    this.finite = ArrayType === Int16Array ? null : [Infinity, -Infinity];
     this.levels = [];       // levels[k] = typed array of pairs (undefined when not kept), k >= 1
     this.cursor = [];       // next pair index per level
     this.acc = [];          // running [min, max, filled] per level
@@ -74,13 +76,31 @@ export class PyramidBuilder {
     const f = this.factor;
     const a1 = this.acc[1];
     let mn = a1[0], mx = a1[1], filled = a1[2];
-    for (let i = 0; i < samples.length; i++) {
-      const v = samples[i];
-      if (v < mn) mn = v;
-      if (v > mx) mx = v;
-      if (++filled === f) {
-        this._emit(1, mn, mx);
-        mn = this.emptyMin; mx = this.emptyMax; filled = 0;
+    const fin = this.finite;
+    if (fin) {
+      // Floats: the same, also keeping the finite extremes.
+      let lo = fin[0], hi = fin[1];
+      for (let i = 0; i < samples.length; i++) {
+        const v = samples[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        if (v < lo && v !== -Infinity) lo = v;
+        if (v > hi && v !== Infinity) hi = v;
+        if (++filled === f) {
+          this._emit(1, mn, mx);
+          mn = this.emptyMin; mx = this.emptyMax; filled = 0;
+        }
+      }
+      fin[0] = lo; fin[1] = hi;
+    } else {
+      for (let i = 0; i < samples.length; i++) {
+        const v = samples[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        if (++filled === f) {
+          this._emit(1, mn, mx);
+          mn = this.emptyMin; mx = this.emptyMax; filled = 0;
+        }
       }
     }
     a1[0] = mn; a1[1] = mx; a1[2] = filled;
@@ -126,9 +146,11 @@ export class PyramidBuilder {
     }
   }
 
-  /** The finished pyramid. */
+  /** The finished pyramid; floats also get `finite`: [min, max] of the finite samples (min > max: none). */
   result() {
-    return { count: this.count, factor: this.factor, keepFrom: this.keepFrom, levelCount: this.levelCount, levels: this.levels };
+    const r = { count: this.count, factor: this.factor, keepFrom: this.keepFrom, levelCount: this.levelCount, levels: this.levels };
+    if (this.finite) r.finite = [this.finite[0], this.finite[1]];
+    return r;
   }
 }
 

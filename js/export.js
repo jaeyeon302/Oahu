@@ -314,12 +314,14 @@ function* writeDat(rows, settings, read, trace) {
 
 async function* writeDatAsync(rows, settings, trace) {
   const sink = chunker(settings.linesPerChunk);
-  // Reads end on tile edges, so each tile of a tiled Fc is computed once.
+  // Reads end on tile edges, in one read session (`hold`, fc-trace.js): each tile of a tiled Fc
+  // is computed once, also when it holds many segments.
   const step = trace.rawTiles?.size ?? DAT_BLOCK;
+  const hold = new Map();
   for (const row of rows) {
     for (let at = row.index, end = row.index + row.count; at < end;) {
       const stop = Math.min(end, (Math.floor(at / step) + 1) * step);
-      yield* datLines(await trace.readRawRange(at, stop), row, settings, trace, sink);
+      yield* datLines(await trace.readRawRange(at, stop, { hold }), row, settings, trace, sink);
       at = stop;
     }
   }

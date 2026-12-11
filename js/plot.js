@@ -3,10 +3,10 @@
 // One canvas covers every pane; each pane is drawn with gl.viewport + gl.scissor (one WebGL
 // context for the whole app avoids the browser's per-page context limit and makes PNG export a
 // single capture). ADC codes are uploaded as Int16 and the vertex shader applies gain/offset and
-// the pane's vertical scale; float samples are mapped to the pane on the CPU in double precision
-// and uploaded as Float32 (floatClip). The CPU draws at most two samples per pixel column (min/max
-// envelope from the LOD pyramid, see lod.js) or raw samples when zoomed in, so the per-frame cost
-// depends on the pane width, never on the record length.
+// the pane's vertical scale; float samples are taken relative to the pane's centre on the CPU in
+// double precision and uploaded as Float32 (floatVertex). The CPU draws at most two samples per
+// pixel column (min/max envelope from the LOD pyramid, see lod.js) or raw samples when zoomed in,
+// so the per-frame cost depends on the pane width, never on the record length.
 //
 // Coordinates: pane rectangles are in CSS pixels relative to the canvas; x positions handed to
 // the draw calls are normalised to [0, 1] across the pane (computed in double precision on the
@@ -39,37 +39,65 @@ export function packTraceAttributes(xs, codes, count, out = traceAttributes(coun
   return out;
 }
 
-// Float traces (physical values, NaN = gap). The CPU maps each value to the pane's clip space in
-// double precision (floatClip) before the float32 upload, so a small variation on a large level
-// keeps its place; the shaders then get gain 1, offset 0, centre 0 and a half span of 1. The
-// geometry is one upload and at most three draws however many gaps there are: segment pairs
-// (GL.LINES, or one quad each), then one-device-pixel points that keep a stroke shorter than a
-// pixel visible, then points for samples with no finite neighbour.
+// Float traces (physical values, NaN = gap). The CPU takes each value relative to the pane's
+// centre in double precision (floatVertex) before the float32 upload, so a small variation on a
+// large level keeps its place; the shaders then get gain 1, offset 0, centre 0 and divide by the
+// pane's half span as they do for codes (a float value equal to a code's gets the same float32
+// division, so its dot lights the same device pixels). The geometry is one upload and at most
+// three draws however many gaps there are: segment pairs (GL.LINES, or one quad each), then
+// one-device-pixel points that keep a stroke shorter than a pixel visible, then points for
+// samples with no finite neighbour.
 
-/** Clip-space bound (half pane heights) for values far off the pane, ±Infinity included. */
+/** Bound (half pane heights) for values far off the pane, ±Infinity included. */
 const FLOAT_CLIP_LIMIT = 1e6;
-/** Uniforms for vertices already in clip space. */
-const CLIP_SCALE = { gain: 1, offset: 0, center: 0, perDiv: 0.25 };
 
 /**
- * Value -> clip space of the pane: (gain*v - offset - center) / (4*perDiv), in double precision,
- * clamped to ±FLOAT_CLIP_LIMIT (keeps the quad shader's pixel maths finite). NaN stays NaN.
+ * Value -> float vertex: (gain*v - offset - center) / unit in double precision, clamped to
+ * ±FLOAT_CLIP_LIMIT half spans (keeps the quad shader's pixel maths finite); NaN stays NaN. The
+ * shader divides it by `half` = 4*perDiv/unit. unit is 1 unless 4*perDiv is outside 2^±60: then
+ * a power of two near perDiv (exact scaling) keeps both finite in float32, also past
+ * Number.MAX_VALUE. A perDiv that is not positive and finite gives clip space (half 1).
  * @param {{gain:number, offset:number, center:number, perDiv:number}} scale
- * @returns {(v: number) => number}
+ * @returns {{map: (v: number) => number, half: number}}
  */
-export function floatClip(scale) {
-  const { gain, offset, center } = scale;
-  const half = 4 * scale.perDiv;
-  return (v) => {
-    const y = (gain * v - offset - center) / half;
-    return y > FLOAT_CLIP_LIMIT ? FLOAT_CLIP_LIMIT : y < -FLOAT_CLIP_LIMIT ? -FLOAT_CLIP_LIMIT : y;
+export function floatVertex(scale) {
+  const { gain, offset, center, perDiv } = scale;
+  let unit = 1, half = 4 * perDiv;
+  if (!(half >= 2 ** -60 && half <= 2 ** 60)) {
+    if (perDiv > 0 && perDiv < Infinity) {
+      unit = 2 ** Math.min(1023, Math.floor(Math.log2(perDiv)));   // log2 may round up
+      if (unit > perDiv) unit /= 2;
+      half = 4 * (perDiv / unit);
+    } else {
+      unit = half;
+      half = 1;
+    }
+  }
+  const limit = FLOAT_CLIP_LIMIT * half;
+  return {
+    half,
+    map(v) {
+      let y = (gain * v - offset - center) / unit;
+      // Overflow of a finite value's distance: the same with every term / 4 (exact).
+      if ((y === Infinity || y === -Infinity) && v - v === 0) y = (gain * (v / 4) - offset / 4 - center / 4) / (unit / 4);
+      return y > limit ? limit : y < -limit ? -limit : y;
+    },
   };
 }
 
-/** Scratch for float geometry: room for `size` vertices, up to `points` of them points (kept apart until packed). */
+/** Value -> clip space of the pane (floatVertex / half). */
+export function floatClip(scale) {
+  const { map, half } = floatVertex(scale);
+  return (v) => map(v) / half;
+}
+
+/**
+ * Scratch for float geometry: room for `size` vertices, up to `points` of them points (kept apart
+ * until packed); `half`: the shader's half span for its y (floatVertex).
+ */
 export function floatGeometry(size, points = size) {
   return { x: new Float32Array(size), y: new Float32Array(size), px: new Float32Array(points), py: new Float32Array(points),
-    segments: 0, ends: 0, singles: 0 };
+    segments: 0, ends: 0, singles: 0, half: 1 };
 }
 
 /** Put the points after the segment pairs: [segments | ends | singles] in g.x / g.y. */
@@ -92,7 +120,8 @@ function packPoints(g, n, ends, singles) {
  * a lone sample, or each sample for dots, is a pair of two equal ends (a square).
  */
 export function floatRawGeometry(xs, samples, count, scale, style = null, g = floatGeometry(2 * count, count)) {
-  const clip = floatClip(scale);
+  const { map: vertex, half } = floatVertex(scale);
+  g.half = half;
   const dots = style?.mode === 'dots', thin = hairline(style);
   const { x, y, px, py } = g;
   const cap = px.length;
@@ -104,7 +133,7 @@ export function floatRawGeometry(xs, samples, count, scale, style = null, g = fl
     run = 0;
   };
   for (let i = 0; i < count; i++) {
-    const v = clip(samples[i]);
+    const v = vertex(samples[i]);
     if (v !== v) { close(); continue; }
     if (run && !dots) { x[n] = lastX; y[n++] = lastY; x[n] = xs[i]; y[n++] = v; }
     lastX = xs[i]; lastY = v; run++;
@@ -125,7 +154,8 @@ export function floatRawGeometry(xs, samples, count, scale, style = null, g = fl
  */
 export function floatEnvelopeGeometry(env, columns, x0, x1, scale, style = null, edges = null,
   g = floatGeometry(4 * columns + columns, columns)) {
-  const clip = floatClip(scale);
+  const { map: vertex, half } = floatVertex(scale);
+  g.half = half;
   const dots = style?.mode === 'dots', thin = hairline(style);
   const dx = (x1 - x0) / columns;
   const { x, y, px, py } = g;
@@ -135,7 +165,7 @@ export function floatEnvelopeGeometry(env, columns, x0, x1, scale, style = null,
     open = false;
   };
   for (let c = 0; c < columns; c++) {
-    const a = clip(env[2 * c]), b = clip(env[2 * c + 1]);
+    const a = vertex(env[2 * c]), b = vertex(env[2 * c + 1]);
     if (!(env[2 * c] <= env[2 * c + 1]) || a !== a || b !== b) { close(); continue; }
     const at = x0 + (c + 0.5) * dx;
     if (dots) { x[n] = at; y[n++] = a; x[n] = at; y[n++] = b; continue; }
@@ -508,11 +538,13 @@ export function createPlotRenderer(canvas, opts = {}) {
     const { segments: n, ends, singles } = g;
     if (!(n + ends + singles)) return;
     upload(g, n + ends + singles);
+    // Vertices relative to the centre: the shaders divide by the half span (4*perDiv), as for codes.
+    const scale = { gain: 1, offset: 0, center: 0, perDiv: g.half / 4 };
     if (!hairline(style)) {
-      if (n) drawQuads(n / 2, 2, 1, CLIP_SCALE, color, style, true);
+      if (n) drawQuads(n / 2, 2, 1, scale, color, style, true);
       return;
     }
-    setTraceUniforms(CLIP_SCALE, color);
+    setTraceUniforms(scale, color);
     bindThin(true);
     if (n) gl.drawArrays(gl.LINES, 0, n);
     if (singles) gl.drawArrays(gl.POINTS, n + ends, singles);
