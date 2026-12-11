@@ -828,7 +828,7 @@ async function openJson(file) {
     const kept = match === 'match' ? [] : scope.annotations.list();
     scope.annotations.load(match === 'match' && !fcRestore.skipped.size && !fcRestore.wrongAxis.size ? v.value.annotations
       : { ...incoming.serialize(), items: mergeSessionAnnotations(kept, incoming.list(), traces, own,
-        (n) => fcRestore.skipped.has(n) || fcRestore.wrongAxis.has(n) || moved(n)) });
+        (n) => fcRestore.skipped.has(n) || fcRestore.wrongAxis.has(n) || moved(n), fcRestore) });
   }
   scope.history.clear(); // a restored session starts a new undo timeline
   loadedSession = match === 'match' ? v.value : null;

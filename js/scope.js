@@ -1176,7 +1176,7 @@ export function createScopeView(container, o) {
     const e = entryOf[name];
     const available = Math.max(0, Math.min(e.size, o.doc.source.size - e.offset));
     return readTrcHeader((length) => o.doc.source.read(e.offset, Math.min(length, available)),
-      available, { name });
+      available, { name, headerOnly: true });
   }
 
   // ---- rendering ----------------------------------------------------------------------------

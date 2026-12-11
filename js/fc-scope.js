@@ -99,8 +99,10 @@ export function planFcAxisEdit(def, changes, host) {
     const next = displays.map(([member, { window, home, frame }]) => {
       if (axisChanges) {
         axes.add(member);
-        window = home = hasOwnAxis(meta.hUnit) ? record : null;
-      } else if (hasOwnAxis(meta.hUnit) && (!home || sameWindow(home, previous))) {
+        window = hasOwnAxis(meta.hUnit) ? record : null;
+        // A Zc without an explicit zoom-area home uses the current whole record.
+        home = member === name ? window : null;
+      } else if (member === name && hasOwnAxis(meta.hUnit) && (!home || sameWindow(home, previous))) {
         home = record;
       }
       return [member, { window, home, frame: frameChanges ? null : frame }];
@@ -114,6 +116,11 @@ export function planFcAxisEdit(def, changes, host) {
     .map((point) => point?.space === 'data' ? point.trace : point?.window).filter((name) => axes.has(name)));
   const views = new Map();
   for (const item of host.annotations()) {
+    if (item.kind === 'scopelabel' && item.t !== null && axes.has(item.trace)) {
+      before.annotations.set(item.id, item);
+      after.annotations.set(item.id, { ...item, t: null });
+      continue;
+    }
     const names = changedAnchors(item);
     if (!names.size) continue;
     let placed = followTraces(item, panes);
@@ -257,7 +264,7 @@ export function createFcRuns(host) {
       host.onDone(name, result);
       return result;
     }).catch((error) => {
-      if ((!replacement && !current()) || error?.name === 'AbortError') return null;
+      if ((!current() && (!replacement || run.reserved)) || error?.name === 'AbortError') return null;
       run.error = runError(error, name);
       run.busy = false;
       if (current()) host.onFail(name, run.error);

@@ -51,3 +51,19 @@ test('trc header: readTrcHeader reads the first bytes, then more while the heade
   // Not a trace: the parser's error.
   await assert.rejects(() => readTrcHeader(async (n) => new Uint8Array(n), 4000), /not found/);
 });
+
+test('Metadata-only reads stop before waveform data even with a late descriptor and trigger times', async () => {
+  const fixture = buildTrc({ raw: [1, 2, 3, 4], segments: 2, trigTimes: [[0, 0], [1, -1]] });
+  for (const prefix of [0, 400]) {
+    const bytes = new Uint8Array(prefix + fixture.length);
+    bytes.set(fixture, prefix);
+    const reads = [];
+    const header = await readTrcHeader((length) => {
+      reads.push(length);
+      return bytes.subarray(0, length);
+    }, bytes.length, { headerOnly: true });
+    assert.equal(header.count, 4);
+    assert.equal(header.segments[1].triggerOffset, -1);
+    assert.equal(Math.max(...reads), header.dataStart);
+  }
+});

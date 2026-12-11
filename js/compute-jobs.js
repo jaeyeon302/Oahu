@@ -164,13 +164,14 @@ export async function prepare(job, context, readSource) {
     throw fail('fc.arity', { name: definition.name, expected: operator.arity });
   }
   const dependencies = graph(definition, spec.definitions);
+  const ranges = isFftFc(definition.op) ? undefined : spec.ranges;
   const views = [];
   for (const [i, name] of definition.sources.entries()) {
-    views.push(await open(name, spec.ranges?.[i], dependencies));
+    views.push(await open(name, ranges?.[i], dependencies));
   }
   // Distinct gates on the same trace still need their own metadata.
   const aliases = definition.sources.map((name, i) =>
-    i && name === definition.sources[0] && (spec.ranges?.[0] || spec.ranges?.[1])
+    i && name === definition.sources[0] && (ranges?.[0] || ranges?.[1])
       ? (name === 'Source2' ? 'Source1' : 'Source2') : name);
   const recipe = { ...definition, sources: aliases };
   const distinctGates = aliases.some((name, i) => name !== definition.sources[i]);

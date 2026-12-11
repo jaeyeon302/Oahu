@@ -251,35 +251,81 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
    * while it runs and aborted only when every caller's signal is. `run(signal, active)` computes
    * in the queue; active() throws once the computation is aborted.
    */
-  function share(requests, index, signal, run) {
+  function share(requests, index, signal, run, view = false) {
     let request = requests.get(index);
     if (!request || request.controller.signal.aborted) {
       const controller = createAbort();
       const consumers = new Set();
       const cancelIfUnused = () => {
-        for (const consumer of consumers) if (!consumer.signal?.aborted) return;
+        for (const consumer of consumers) if (!consumer.cancelled && !consumer.signal?.aborted) return;
         controller.abort();
       };
       const active = () => {
         cancelIfUnused();
         checkAborted(controller.signal);
       };
+      const wantsView = () => [...consumers].some(({ view, signal, cancelled }) => view && !cancelled && !signal?.aborted);
       const promise = queue.run(() => {
         active();
-        return run(controller.signal, active);
+        return run(controller.signal, active, wantsView);
       }).finally(() => {
         if (requests.get(index) === request) requests.delete(index);
       });
       request = { controller, consumers, cancelIfUnused, promise };
       requests.set(index, request);
     }
-    const consumer = { signal };
+    const consumer = { signal, view };
     request.consumers.add(consumer);
     signal?.addEventListener?.('abort', request.cancelIfUnused);
     return request.promise.finally(() => {
       signal?.removeEventListener?.('abort', request.cancelIfUnused);
       request.consumers.delete(consumer);
     });
+  }
+
+  function rememberRead(index, tile) {
+    const size = bytesOf(tile);
+    read = bytes + size <= budget ? { index, tile, size } : null;
+  }
+
+  function reportTileError(index, error) {
+    failed.set(index, error);
+    if (!reported) {
+      reported = true;
+      onReadError(error);
+    }
+  }
+
+  // A view can join a detail read even when all retained slots are occupied.
+  function fftTile(index, signal, workPool, view) {
+    return share(pending, index, signal, async (aborted, active, wantsView) => {
+      let published = false;
+      const publish = (tile) => {
+        active();
+        if (disposed) return tile;
+        published = wantsView();
+        if (published && !cache.has(index)) {
+          if (read?.index === index) read = null;
+          insert(index, tile);
+        } else if (!published && !cache.has(index)) rememberRead(index, tile);
+        return tile;
+      };
+      try {
+        const ready = inMemory(index);
+        const tile = ready ? publish(ready)
+          : await computeTile(index, aborted, workPool, (output) => publish(checked(index, output)));
+        if (published && !disposed) {
+          failed.delete(index);
+          onTileReady?.();
+          onUpdate();
+        }
+        return tile;
+      } catch (error) {
+        active();
+        if (wantsView() && error?.name !== 'AbortError') reportTileError(index, error);
+        throw error;
+      }
+    }, view);
   }
 
   // A view request: the tile goes into the LRU and onUpdate fires; a failure is kept and reported once.
@@ -290,6 +336,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
       failed.delete(index);
       reported = false;
     }
+    if (availableWork) return fftTile(index, signal, undefined, true);
     return share(pending, index, signal, async (aborted, active) => {
       const publish = (tile) => {
         active();
@@ -304,11 +351,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
       } catch (error) {
         active();
         if (error?.name !== 'AbortError' && (reportBudgetError || error?.key !== BUDGET_KEY)) {
-          failed.set(index, error);
-          if (!reported) {
-            reported = true;
-            onReadError(error);
-          }
+          reportTileError(index, error);
         }
         throw error;
       }
@@ -358,17 +401,17 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
   async function readTile(index, signal, hold, workPool) {
     const kept = hold?.get(info)?.find((item) => item.index === index);
     if (kept) return kept.tile;
-    const tile = inMemory(index) ?? await share(reading, index, signal, async (aborted, active) => {
+    const load = () => availableWork ? fftTile(index, signal, workPool, false) : share(reading, index, signal, async (aborted, active) => {
       const ready = inMemory(index); // computed while this read waited
       if (ready) return ready;
       return computeTile(index, aborted, workPool, (output) => {
         const tile = checked(index, output);
         active();
-        const size = bytesOf(tile);
-        if (!disposed) read = bytes + size <= budget ? { index, tile, size } : null;
+        if (!disposed) rememberRead(index, tile);
         return tile;
       });
     });
+    const tile = inMemory(index) ?? await load();
     checkAborted(signal);
     if (hold) {
       const others = (hold.get(info) ?? []).filter((item) => item.index !== index);
@@ -397,6 +440,13 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
   }
 
   function cancelPending() {
+    if (availableWork && !disposed) {
+      for (const { consumers, cancelIfUnused } of pending.values()) {
+        for (const consumer of consumers) if (consumer.view) consumer.cancelled = true;
+        cancelIfUnused();
+      }
+      return;
+    }
     for (const { controller } of pending.values()) controller.abort();
     pending.clear();
   }
@@ -672,14 +722,18 @@ export async function createFcTrace(definition, sources, {
       poolCaches.set(budget, caches);
     }
     const builders = fields.map((key) => channelBuilder(meta, plan, ArrayType, range.gain, range.offset, tiles, key));
+    let complete;
     for await (const { first, data, done, total, phase } of backend.firstPass(checkpoints, signal, sourcePool())) {
       if (data) for (const [i, key] of fields.entries()) builders[i].push(data[key], first);
-      if (fft) onProgress?.(done, total, phase);
-      else onProgress?.(first + data[fields[0]].length, meta.count);
+      if (fft) {
+        if (done === total) complete = [done, total, phase];
+        else onProgress?.(done, total, phase);
+      } else onProgress?.(first + data[fields[0]].length, meta.count);
     }
     checkAborted(signal);
     const channels = Object.fromEntries(fields.map((key, i) => [key, builders[i].finish()]));
     if (tiles) for (const trace of Object.values(channels)) trace.fcTileWorkBytes = tileWorkBytes;
+    if (complete) onProgress?.(...complete);
     return { trace: channels[fields[0]], channels, format, meta: { ...meta, format }, plan, computeTile,
       needsRebuild: backend.needsRebuild,
       get releasableBytes() {

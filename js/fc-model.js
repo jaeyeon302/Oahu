@@ -139,7 +139,7 @@ const issueLabels = {
   'session-axis': ['{name}: saved windows use a different horizontal unit.', '{name}: 저장된 창의 가로축 단위가 다릅니다.'],
   'fft-capped': ['FFT used the first {used} samples per segment.', 'FFT에 세그먼트마다 처음 {used}개 샘플을 사용했습니다.'],
   'fft-gap': ['FFT found a non-finite sample in segment {segment}.', 'FFT 입력 세그먼트 {segment}에 유한하지 않은 샘플이 있습니다.'],
-  'fft-segments': ['{name}: FFT averaging needs segments of equal length.', '{name}: FFT 평균에는 길이가 같은 세그먼트가 필요합니다.'],
+  'fft-segments': ['FFT Average needs selected segments of equal length.', 'FFT 평균에는 길이가 같은 세그먼트가 필요합니다.'],
   'session-display': ['{name}: a saved display setting was ignored ({field}).', '{name}: 저장된 표시 설정을 무시했습니다({field}).'],
   'session-operator': ['{name}: This operator is unavailable in the function editor.',
     '{name}: 함수 편집기에서 이 연산을 사용할 수 없습니다.'],
@@ -1011,6 +1011,7 @@ function publicMeta(meta, provenance) {
   return {
     hUnit: meta.hUnit, vUnit: meta.vUnit, dt: meta.dt, t0: segments[0]?.t0 ?? null,
     count, segments: segments.length > 1 ? segments : [],
+    ...(provenance && { format: meta.format }),
     ...(provenance && segments.length === 1 && segments[0].origin !== undefined && { sequencePart: segments[0] }),
     ...(meta.source2Resampled !== undefined && { source2Resampled: meta.source2Resampled }),
     ...(provenance && meta.sweep && { sweep: meta.sweep }),

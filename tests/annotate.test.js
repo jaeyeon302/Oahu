@@ -1442,6 +1442,20 @@ test('annotationTraces and mergeSessionAnnotations: time anchors name the window
   assert.deepEqual(mergeSessionAnnotations([], items, ['C1']), items);
 });
 
+test('Session Fc filtering detaches division labels and clears leaders in obsolete units', () => {
+  const items = [
+    { id: 'division', kind: 'divlabel', trace: 'Zc1' },
+    { id: 'scope', kind: 'scopelabel', trace: 'Fc2', t: 3 },
+    { id: 'skipped', kind: 'scopelabel', trace: 'Fc1', t: 0 },
+    { id: 'arrow', kind: 'arrow', from: { space: 'time', window: 'Zc1' } },
+  ];
+  const skipped = new Set(['Fc1', 'Zc1']);
+  const wrongAxis = new Set(['Fc2']);
+  const merged = mergeSessionAnnotations([], items, ['Fc2'], undefined, (n) => skipped.has(n) || wrongAxis.has(n),
+    { skipped, wrongAxis });
+  assert.deepEqual(merged, [{ ...items[0], trace: null }, { ...items[1], t: null }]);
+});
+
 test('mergeSessionAnnotations: items placed in another horizontal unit than this file draws them in go', () => {
   const rect = (id, from, to) => ({ id, kind: 'rect', from, to, fill: null });
   const items = [

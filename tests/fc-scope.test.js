@@ -650,7 +650,7 @@ test('FFT axis edit restores Fc and Zc windows, frames and anchors in one undo s
   const items = [
     { id: 'arrow', kind: 'arrow', color: '#FFFFFF', from: { space: 'data', pane: 0, trace: 'Fc1', t: 1, v: 2 },
       to: { space: 'time', pane: 0, window: 'Zc1', t: 2, y: 0.75 } },
-    { id: 'label', kind: 'scopelabel', color: '#FFFFFF', pane: 0, trace: 'Fc1', text: 'Tone', t: null,
+    { id: 'label', kind: 'scopelabel', color: '#FFFFFF', pane: 0, trace: 'Fc1', text: 'Tone', t: 1,
       at: { space: 'pane', pane: 0, x: 0.4, y: 0.6 } },
     { id: 'division', kind: 'divlabel', axis: 'x', color: '#FFFFFF', pane: 0, trace: 'Zc1', text: null,
       at: { space: 'pane', pane: 0, x: 0.4, y: 0.6 } },
@@ -680,12 +680,14 @@ test('FFT axis edit restores Fc and Zc windows, frames and anchors in one undo s
   const original = annotations.list();
   assert.deepEqual(await commands.edit('Fc1', def('fft', ['C1'], { output: 'powerSpectrum' })), { ok: true });
   assert.deepEqual(display, {
-    Fc1: { window: whole, home: whole, frame: null }, Zc1: { window: whole, home: whole, frame: null },
+    Fc1: { window: whole, home: whole, frame: null }, Zc1: { window: whole, home: null, frame: null },
   });
+  assert.deepEqual(display.Zc1.home ?? currentRecord, whole);
   const arrow = annotations.get('arrow');
   assert.deepEqual(arrow.from, { space: 'pane', pane: 0, x: 0.5, y: 0.25 });
   assert.deepEqual(arrow.to, { space: 'pane', pane: 0, x: 0.75, y: 0.75 });
-  assert.deepEqual(annotations.list().slice(1), original.slice(1));
+  assert.deepEqual(annotations.get('label'), { ...original[1], t: null });
+  assert.deepEqual(annotations.list().slice(2), original.slice(2));
   assert.equal((await runs.ensure('Fc1')).trace.vUnit, 'W');
   assert.ok(history.undo());
   assert.deepEqual(display.Zc1, { window, home, frame });
@@ -699,6 +701,25 @@ test('FFT axis edit restores Fc and Zc windows, frames and anchors in one undo s
   runs.dispose();
 });
 
+test('Resizing an FFT refreshes its record home and preserves a Zc home equal to the old record', () => {
+  const old = { hUnit: 'Hz', vUnit: 'V', t0: 0, dt: 1, count: 3 };
+  const meta = { ...old, dt: 0.5, count: 5 };
+  const window = { tStart: 0, tEnd: 3 };
+  const recipe = def('fft');
+  const { after } = planFcAxisEdit(recipe, [{ name: 'Fc1', old, meta }], {
+    recipe, recordOf: () => window, claimOf: () => undefined,
+    familyOf: () => ['Fc1', 'Zc1', 'Zc2'],
+    displayOf: (n) => ({ window, home: n === 'Zc2' ? null : window, frame: null }),
+  });
+  const [{ record, displays }] = after.families;
+  const shown = Object.fromEntries(displays);
+  assert.deepEqual(record, { tStart: 0, tEnd: 2.5 });
+  assert.deepEqual(shown.Fc1.home, record);
+  assert.deepEqual(shown.Zc1.home, window);
+  assert.deepEqual(shown.Zc2.home ?? record, record);
+  assert.ok(Object.values(shown).every((display) => display.window === window));
+});
+
 test('FFT edit refuses a time-only dependent before mutating the parent', async () => {
   const { commands, history, runs } = rig({ defs: {
     Fc1: def('absolute'), Fc2: def('derivative', ['Fc1'], {}, 'Fc2'),
@@ -710,6 +731,18 @@ test('FFT edit refuses a time-only dependent before mutating the parent', async 
   assert.equal(runs.result('Fc2'), original);
   assert.equal(history.canUndo(), false);
   runs.dispose();
+});
+
+test('Fc editor metadata reports the format of an envelope before its samples are loaded', async () => {
+  const inputs = { C1: source([0, 1, 0, 2], { segments: [
+    { first: 0, count: 2, t0: 0 }, { first: 2, count: 2, t0: 0 },
+  ] }) };
+  const { commands, runs } = rig({ inputs, defs: { Fc1: def('envelope') }, fftSourceData: (n) => inputs[n] });
+  const fft = def('fft', ['Fc1']);
+  await commands.check(fft).loading;
+  assert.equal(commands.describe(def('envelope')).meta.format, 'envelope');
+  assert.equal(commands.check(fft).issues[0].key, 'fc.domain');
+  assert.equal(runs.revision('Fc1'), 0);
 });
 
 test('FFT create refuses retained and work shortages before reading saved samples', async () => {

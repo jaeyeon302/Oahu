@@ -385,15 +385,21 @@ export function parseTrcHeader(head, totalSize, opts = {}) {
  * for them (long user text, many sequence segments).
  * @param {(length:number) => Promise<Uint8Array>} read
  * @param {number} totalSize
- * @param {{name?: string}} [opts]
+ * @param {{name?: string, headerOnly?: boolean}} [opts]  headerOnly avoids reading waveform bytes
  * @param {number} [first]
  */
 export async function readTrcHeader(read, totalSize, opts = {}, first = 64 * 1024) {
-  let length = Math.min(first, totalSize);
+  let length = Math.min(opts.headerOnly ? DESC_LEN : first, totalSize);
+  const searchBytes = Math.min(MARKER_SEARCH_LIMIT + MARKER.length, totalSize);
   for (let attempt = 0; ; attempt++) {
     try {
       return parseTrcHeader(await read(length), totalSize, opts);
     } catch (e) {
+      if (opts.headerOnly && e.issue?.code === 'trc.noMarker' && length < searchBytes) {
+        // The descriptor starts beyond the first read, so the longer search still stops before samples.
+        length = searchBytes;
+        continue;
+      }
       // needBytes grows with each answer (descriptor, then the blocks it declares): a few rounds.
       if (!e.needBytes || e.needBytes <= length || attempt >= 3) throw e;
       length = e.needBytes;

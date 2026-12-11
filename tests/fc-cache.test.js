@@ -421,3 +421,31 @@ test('A cold FFT detail tile keeps the pyramid when work is held and retries onc
   sameValues(trace.rawRange(0, 2), spectrum(raw, C1.dt).values.subarray(0, 2));
   dispose();
 });
+
+test('An FFT view joins an in-flight detail read when the view cache is full', async () => {
+  const raw = Float64Array.from({ length: 41 }, (_, i) => Math.sin(i));
+  const reads = [];
+  const C1 = source(raw, { reads });
+  const def = { name: 'Fc1', op: 'fft', sources: ['C1'] };
+  const { trace, dispose } = await createFcTrace(def, { C1 }, { tileSize: 7, block: 5, cacheBudget: 56 });
+  const readsPerTransform = reads.length;
+  assert.equal(trace.rawTiles.limit, 1);
+  trace.rawRange(0, 1);
+  await idle();
+  assert.ok(trace.rawRange(0, 1, { fetch: false }));
+  reads.length = 0;
+  const detail = trace.readRawRange(7, 8);
+  trace.rawRange(7, 8);
+  await idle();
+  const values = spectrum(raw, C1.dt).values.subarray(7, 8);
+  sameValues(await detail, values);
+  sameValues(trace.rawRange(7, 8, { fetch: false }), values);
+  assert.equal(reads.length, readsPerTransform);
+
+  trace.rawRange(14, 15);
+  const stillReading = trace.readRawRange(14, 15);
+  trace.cancelPending();
+  sameValues(await stillReading, spectrum(raw, C1.dt).values.subarray(14, 15));
+  assert.ok(trace.rawRange(7, 8, { fetch: false }), 'the cancelled view did not replace its cache');
+  dispose();
+});
