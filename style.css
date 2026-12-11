@@ -413,6 +413,12 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 .kv dd { text-align: right; overflow-wrap: anywhere; }
 .kv-mono { font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
 
+.saved-math dt { overflow-wrap: anywhere; }
+.saved-measurements { margin-top: 12px; font-size: 12px; }
+.saved-measurements summary { cursor: pointer; font-weight: 700; }
+.saved-measurements .traces { max-width: 600px; margin-top: 6px; }
+.saved-measurements tbody :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
+
 /* ----- Original screen ---------------------------------------------------------------------- */
 
 .screen-message { margin: 16px 0; }

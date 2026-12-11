@@ -33,6 +33,8 @@ import { withUnit, decimalBytes } from './format.js';
 import { APP_VERSION } from './version.js';
 import { chooseFiles, skippedReason, uniqueTraceNames } from './open-files.js';
 import { I18N as PARSER_I18N, parserMessage, issueVars, undrawableWarning } from './parser-messages.js';
+import { I18N as LSS_I18N } from './lss-defs.js';
+import { I18N as LSS_DETAILS_I18N, savedTraceDefinitions, savedMathDefinition } from './lss-details.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -52,6 +54,7 @@ const GPU = hasWebGL2();
 // serve them through the app's t().
 for (const table of [
   ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
+  LSS_I18N, LSS_DETAILS_I18N,
 ]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
@@ -981,7 +984,11 @@ function render(s, prev) {
   $('tabs').hidden = !s.doc;
   if (!s.doc) return;
 
-  if (s.doc !== prev.doc) buildTraceRows(s.doc);
+  if (s.doc !== prev.doc) {
+    const saved = savedTraceDefinitions(s.setup);
+    buildTraceRows(s.doc, saved.math);
+    buildSavedMeasurements(saved.measurements);
+  }
   // No WebGL 2: the Scope tab shows why instead of plots (its tools and Layout stay disabled).
   if (!s.gpu && (langChanged || s.doc !== prev.doc)) {
     $('scope-root').replaceChildren(gpuMessage());
@@ -1149,9 +1156,10 @@ const COLUMNS = ['label', 'points', 'segments', 'dt', 't0', 'unit', 'gain', 'off
 const NUMERIC = new Set(['points', 'segments', 'dt', 't0', 'gain', 'offset']);
 const CLIPPED = new Set(['label', 'warnings']); // long free text, cut with an ellipsis (full text in the tooltip)
 
-function buildTraceRows(doc) {
+function buildTraceRows(doc, math) {
   rows = doc.traces.map((entry, i) => {
-    const toggle = el('button', { type: 'button', className: 'row-toggle', textContent: traceName(entry) });
+    const name = traceName(entry);
+    const toggle = el('button', { type: 'button', className: 'row-toggle', textContent: name });
     toggle.setAttribute('aria-controls', `trace-detail-${i}`);
     const tds = [el('th', { scope: 'row' }, [toggle])];
     const cells = {}; // column -> element that receives the text
@@ -1164,7 +1172,7 @@ function buildTraceRows(doc) {
     row.dataset.index = String(i);
     const detailCell = el('td', { colSpan: COLUMNS.length + 1 });
     const detail = el('tr', { className: 'trace-detail', id: `trace-detail-${i}`, hidden: true }, [detailCell]);
-    return { row, toggle, cells, detail, detailCell, state: null };
+    return { row, toggle, cells, detail, detailCell, math: savedMathDefinition(math, name), state: null };
   });
   $('trace-rows').replaceChildren(...rows.flatMap((r) => [r.row, r.detail]));
 }
@@ -1203,7 +1211,7 @@ function renderTraceRows(s, force) {
     r.cells.warnings.title = warnings;
 
     r.detail.hidden = !tr.expanded;
-    if (tr.expanded) r.detailCell.replaceChildren(traceDetail(entry, s.kind, lss, tr));
+    if (tr.expanded) r.detailCell.replaceChildren(traceDetail(entry, s.kind, lss, tr, r.math));
   });
 }
 
@@ -1222,8 +1230,8 @@ function gridText(useGrid) {
   return useGrid === 'NotOnGrid' ? t('cell.notOnGrid') : useGrid;
 }
 
-/** Expanded row: where the trace sits in the file, its Setup.lss display values and every WAVEDESC field. */
-function traceDetail(entry, kind, lss, tr) {
+/** Expanded row: position in the file, saved settings and every WAVEDESC field. */
+function traceDetail(entry, kind, lss, tr, math) {
   const pairs = [
     [t('detail.size'), `${formatBytes(entry.size)} (${withUnit(formatInt(entry.size), 'B')})`],
     // Loose .trc files are joined only in memory, so a position means something in an .lnb only.
@@ -1233,6 +1241,7 @@ function traceDetail(entry, kind, lss, tr) {
     [t('detail.verOffset'), lss?.verOffset != null ? String(lss.verOffset) : ''],
   ].filter(([, v]) => v);
   const parts = [keyValues(pairs, 'kv')];
+  if (math) parts.push(savedMathDetail(math));
 
   if (tr.status === 'loading') parts.push(el('p', { className: 'muted', textContent: t('cell.reading') }));
   if (tr.status === 'error') {
@@ -1250,6 +1259,47 @@ function traceDetail(entry, kind, lss, tr) {
 
 function keyValues(pairs, className) {
   return el('dl', { className }, pairs.map(([k, v]) => el('div', {}, [el('dt', { textContent: k }), el('dd', { textContent: v })])));
+}
+
+function savedMathDetail({ operators, sources, equation, settings }) {
+  const pairs = [
+    [t('lss.details.operator'), operators.join(' → ')],
+    [t('lss.details.sources'), sources.join(', ')],
+    [t('lss.details.equation'), equation],
+  ].filter(([, value]) => value);
+  for (const { stage, setting, value } of settings) {
+    const label = operators.length > 1 || stage !== '1' ? t('lss.details.stageSetting', { stage, setting }) : setting;
+    const text = typeof value === 'boolean' ? t(value ? 'cell.on' : 'cell.off') : String(value);
+    pairs.push([label, text]);
+  }
+  return el('div', { className: 'saved-math' }, [
+    el('h3', { textContent: t('lss.details.math') }),
+    keyValues(pairs, 'kv'),
+  ]);
+}
+
+function buildSavedMeasurements(measurements) {
+  const slotList = $('saved-measurements');
+  if (!measurements.length) {
+    slotList.replaceChildren();
+    return;
+  }
+  const translated = (tag, key, props = {}) => {
+    const node = el(tag, { ...props, textContent: t(key) });
+    node.dataset.i18n = key;
+    return node;
+  };
+  const summary = translated('summary', 'lss.details.measurements');
+  const headings = ['lss.details.slot', 'lss.details.engine', 'lss.details.sources', 'lss.details.view'];
+  const head = el('thead', {}, [el('tr', {}, headings.map((key) => translated('th', key, { scope: 'col' })))]);
+  const body = el('tbody', {}, measurements.map(({ slot, engine, sources, view }) => el('tr', {}, [
+    el('th', { scope: 'row', textContent: slot }),
+    el('td', { textContent: engine ?? DASH }),
+    el('td', { textContent: sources.join(', ') || DASH }),
+    view === null ? el('td', { textContent: DASH }) : translated('td', view ? 'cell.on' : 'cell.off'),
+  ])));
+  const table = el('table', { className: 'traces' }, [head, body]);
+  slotList.replaceChildren(el('details', { className: 'saved-measurements' }, [summary, table]));
 }
 
 function renderScreen(s) {
