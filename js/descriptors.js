@@ -75,6 +75,7 @@ export const I18N = {
   },
 };
 
+const FILTER_INK = '#212121';
 const MISSING = '—';
 
 /** Strip geometry in CSS px (shared by the DOM strip, the canvas drawing and the layout). */
@@ -611,7 +612,7 @@ const CSS = `
 .oahu-desc-status[hidden]{display:none}
 .oahu-desc-status.is-error{background:#FFD400;color:#000}
 .oahu-desc-status:not([hidden]) ~ .oahu-desc-line:last-child{margin-left:18px}
-.oahu-desc-filter{position:absolute;z-index:2;left:3px;bottom:2px;display:grid;place-items:center;width:18px;height:18px;padding:0;border:1px solid #606060;border-radius:2px;background:#fff;color:${COLOR.bodyText};font:700 12px/1 ${FAMILY};cursor:pointer}
+.oahu-desc-filter{position:absolute;z-index:2;left:3px;bottom:2px;display:grid;place-items:center;width:18px;height:18px;padding:0;border:1px solid #606060;border-radius:2px;background:#fff;color:${FILTER_INK};font:700 12px/1 ${FAMILY};cursor:pointer}
 .oahu-desc-filter:hover{background:#e9eff8}
 .oahu-desc-filter:focus-visible{outline:2px solid ${COLOR.focus};outline-offset:0}
 .oahu-desc-filter[hidden]{display:none}
@@ -1328,10 +1329,10 @@ export async function drawDescriptorStrip(ctx, model, { x = 0, y = 0, width, sca
       if (tr.filterBits != null) {
         g.fillStyle = '#fff';
         g.fillRect(b.x + 3, b.y + b.h - 20, 18, 18);
-        g.strokeStyle = COLOR.bodyText;
+        g.strokeStyle = FILTER_INK;
         g.lineWidth = 1;
         g.strokeRect(b.x + 3.5, b.y + b.h - 19.5, 17, 17);
-        gl('F', b.x + 12, b.y + b.h - 20, { align: 'center', font: '700 12px ' + FAMILY, color: COLOR.bodyText });
+        gl('F', b.x + 12, b.y + b.h - 20, { align: 'center', font: '700 12px ' + FAMILY, color: FILTER_INK });
       } else if (tr.status) {
         const cx = b.x + G.textL + 7, cy = b.y + G.headH + G.bodyPad + G.line + 7;
         g.beginPath();
