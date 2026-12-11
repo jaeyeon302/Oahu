@@ -53,10 +53,19 @@ function tiledBudget(range, slots = 2) {
 
 async function comparePassAndTiles(def, sources, options) {
   const range = await prepareFcRange(def, sources, options);
-  const firstPass = await createFcTrace(def, sources, options);
+  let ready;
+  const viewUpdated = new Promise((resolve) => { ready = resolve; });
+  const firstPass = await createFcTrace(def, sources, { ...options, onUpdate: ready });
   const lazy = await createFcTrace(def, sources, { ...options, ...tiledBudget(range) });
-  const expected = firstPass.trace.rawRange(0, firstPass.trace.count);
-  assert.equal(firstPass.trace.resident, true);
+  let expected = firstPass.trace.rawRange(0, firstPass.trace.count, { fetch: false });
+  if (def.op === 'eres') {
+    expected = new range.ArrayType(range.meta.count);
+    for await (const { first, data } of range.firstPass(null)) expected.set(data.values, first);
+    assert.equal(firstPass.plan.raw, 0);
+    firstPass.trace.rawRange(0, 1);
+    await viewUpdated;
+  }
+  assert.equal(firstPass.trace.resident, def.op !== 'eres');
   assert.equal(lazy.trace.resident, false);
   assert.equal(lazy.plan.checkpoints, range.checkpointBytes);
   // Out of order, ending with a repeated tile to catch checkpoint mutation.

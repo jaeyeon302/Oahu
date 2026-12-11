@@ -100,7 +100,7 @@ test('Fc summaries and filename tags cover every operator', () => {
     envelope: ['Envelope C1', 'Envelope'], fft: ['FFT C1 · Rectangular · Magnitude', 'FFT-Rectangular-Mag'],
     fftAverage: ['FFT Average C1 · Rectangular · Power Spectrum', 'FFTAverage-Rectangular-Power'],
     fir: ['FIR C1', 'FIR'], iir: ['IIR C1', 'IIR'], eres: ['ERes +0.5 bit (approx.)', 'ERes-0p5bit'],
-    zoom: ['Zoom C1', 'Zoom'], deskew: ['Deskew C1', 'Deskew'], segment: ['Segment C1', 'Segment'],
+    zoom: ['Zoom C1', 'Zoom'], deskew: ['Deskew C1', 'Deskew'], segment: ['Segment 1 of C1', 'Segment'],
     sparse: ['Sparse C1', 'Sparse'], interpolate: ['Interpolate C1 · Linear ×2', 'Interpolate-Linear-x2'], sinx: ['Sin(x)/x C1', 'Sinx'],
     histogram: ['Histogram C1', 'Histogram'], trend: ['Trend C1', 'Trend'], track: ['Track C1', 'Track'],
     correlate: ['Correlate C1, C2', 'Correlate'], phaseShift: ['Phase Shift C1, C2 · 0°', 'PhaseShift-0deg'], spack: ['SPACK C1', 'SPACK'],
@@ -119,6 +119,8 @@ test('Fc summaries and filename tags cover every operator', () => {
   assert.equal(fcExportTitle(unary('fftAverage', '../../C1', { window: 'flatTop', output: 'powerDensity' })),
     'FFTAverage-FlatTop-PSD');
   assert.equal(fcSummary(unary('eres', 'C1', { bits: 1.5 }), ko), 'ERes +1.5 bit (근사)');
+  assert.equal(fcSummary(unary('segment', 'C3', { index: 1 })), 'Segment 2 of C3');
+  assert.equal(fcSummary(unary('segment', 'C3', { index: 1 }), ko), 'C3 세그먼트 2');
   assert.equal(fcSummary(unary('rescale', 'C1'), ko), '스케일 조정 C1');
 });
 
@@ -164,6 +166,17 @@ test('Fc validation and metadata handle a large grid without reading or allocati
   assert.deepEqual(resultMeta(unary('sparse', 'Long', { factor: 10, phase: 8 }), { traces }),
     grid(300_000_000, 10, 6));
   assert.equal(resultMeta(unary('square', 'Bad'), { traces: { Bad: grid(2, 1, 1e20) } }), null);
+});
+
+test('Fc metadata handles exact and rounded integer strides on a common grid origin', () => {
+  const count = 3_000_000_000;
+  const fine = 1 + 2 ** -51;
+  const recipe = def('sum', ['Coarse', 'Fine']);
+  const exact = { traces: { Coarse: grid(count, 3 * fine), Fine: grid(3 * count, fine) } };
+  assert.deepEqual(resultMeta(recipe, exact), binaryGrid(false, count, 3 * fine));
+  const rounded = 1 + 2 ** -52;
+  const rounding = { traces: { Coarse: grid(20, 3 * rounded), Fine: grid(60, rounded) } };
+  assert.deepEqual(resultMeta(recipe, rounding), binaryGrid(true, 20, 3 * rounded));
 });
 
 test('Fc preserves horizontal units for Hz arithmetic and computes vertical unit algebra', () => {

@@ -15,7 +15,7 @@ import { detachTraceEdits } from './annotate.js';
 import { PANE_AXES } from './panes.js';
 
 const VERSION = 1;
-const MAX_DEFS = 1000;
+export const MAX_FC_DEFS = 1000;
 const MAX_TEXT = 255;
 const MAX_COEFFICIENTS = 1024;
 const MAX_BINS = 1_000_000;
@@ -31,7 +31,7 @@ const nameKey = (name) => name.toLowerCase();
 const safeText = (v) => typeof v === 'string' && v.length <= MAX_TEXT && !/[\x00-\x1f\x7f]/.test(v);
 const traceName = (v) => safeText(v) && v.length > 0 && !['__proto__', 'constructor'].includes(nameKey(v));
 const index = (v) => Number.isSafeInteger(v) && v >= 0;
-const issue = (key, vars = {}) => ({ key: 'fc.' + key, vars });
+const issue = (key, vars = {}) => ({ key: `fc.${key}`, vars });
 
 export function isFcName(name) {
   return typeof name === 'string' && /^Fc[1-9]\d*$/.test(name);
@@ -98,6 +98,7 @@ const normalizeLabels = {
   none: ['None', '없음'], mean: ['Mean', '평균'], coefficient: ['Coefficient', '상관계수', 'Coef'],
 };
 const summaryLabels = {
+  segment: ['{operator} {index} of {source1}', '{source1} {operator} {index}'],
   unary: ['{operator} {source1}', '{operator} {source1}'],
   binary: ['{operator} {source1}, {source2}', '{operator} {source1}, {source2}'],
   infix: ['{source1} {symbol} {source2}', '{source1} {symbol} {source2}'],
@@ -108,12 +109,52 @@ const summaryLabels = {
   correlate: ['{operator} {source1}, {source2} · {normalize}', '{operator} {source1}, {source2} · {normalize}'],
 };
 
+const issueLabels = {
+  definition: ['The function trace definition is not valid.', '함수 트레이스 정의가 올바르지 않습니다.'],
+  name: ['Invalid function trace name “{name}” (Fc1, Fc2, …).', '함수 트레이스 이름이 올바르지 않습니다 “{name}” (Fc1, Fc2, …).'],
+  operator: ['{name}: unknown operator “{op}”.', '{name}: 알 수 없는 연산 “{op}”'],
+  arity: ['{name} needs {expected} sources.', '{name}: 소스가 {expected}개 필요합니다.'],
+  'source-name': ['{name}: a source name is not valid.', '{name}: 소스 이름이 올바르지 않습니다.'],
+  params: ['{name}: the settings are not valid.', '{name}: 설정이 올바르지 않습니다.'],
+  parameter: ['{name}: “{param}” is not valid.', '{name}: “{param}” 값이 올바르지 않습니다.'],
+  collision: ['The name {name} is already in use.', '이미 쓰고 있는 이름입니다 {name}'],
+  cycle: ['{name} would depend on itself.', '{name}: 자기 자신에 의존하게 됩니다.'],
+  source: ['{name}: source {source} is not available.', '{name}: 소스 {source} 사용 불가'],
+  'source-read': ['{name}: source {source} could not be read.', '{name}: 소스 {source} 읽기 실패'],
+  'source-grid': ['{name}: source {source} has no valid sample grid.', '{name}: 소스 {source}의 샘플 격자가 올바르지 않습니다.'],
+  domain: ['{name}: this operator cannot use source {source}.', '{name}: 이 연산에 쓸 수 없는 소스 {source}'],
+  units: ['{name}: the units of the sources do not fit this operator.', '{name}: 소스 단위가 이 연산에 맞지 않습니다.'],
+  pairing: ['{name}: choose which segments to pair.', '{name}: 짝지을 세그먼트를 고르세요.'],
+  empty: ['{name} has no samples to compute.', '{name}: 계산할 샘플이 없습니다.'],
+  grid: ['{name}: the result has no valid sample grid.', '{name}: 결과의 샘플 격자가 올바르지 않습니다.'],
+  'short-segment': ['{name}: Every segment needs more than {trim} samples for this ERes setting.',
+    '{name}: 이 ERes 설정을 사용하려면 세그먼트마다 샘플이 {trim}개보다 많아야 합니다.'],
+  'fft-segments': ['{name}: FFT averaging needs segments of equal length.', '{name}: FFT 평균에는 길이가 같은 세그먼트가 필요합니다.'],
+  'session-display': ['{name}: a saved display setting was ignored ({field}).', '{name}: 저장된 표시 설정을 무시했습니다({field}).'],
+  'session-operator': ['{name}: This operator is unavailable in the function editor.',
+    '{name}: 함수 편집기에서 이 연산을 사용할 수 없습니다.'],
+  'session-shape': ['The function traces in the session could not be read.', '세션의 함수 트레이스를 읽을 수 없습니다.'],
+  'session-version': ['Unsupported function trace version {version}.', '지원하지 않는 함수 트레이스 버전 {version}'],
+  'session-limit': ['Only the first {limit} function traces were read.', '함수 트레이스는 처음 {limit}개만 읽었습니다.'],
+  memory: ['{name}: not enough memory ({need} needed, {available} free). Delete function traces you no longer need, then try again.',
+    '{name}: 메모리 부족({need} 필요, {available} 남음). 필요 없는 함수 트레이스를 지운 뒤 다시 시도하세요.'],
+  'memory-size': ['{name} is too large to keep in memory.', '{name}: 메모리에 둘 수 없을 만큼 큽니다.'],
+  failed: ['{name} could not be computed.', '{name}: 계산하지 못했습니다.'],
+  worker: ['{name}: The compute worker stopped. Turn the trace off and on to retry.',
+    '{name}: 계산 작업이 중단되었습니다. 트레이스를 껐다 켜서 다시 시도하세요.'],
+  'read-result': ['{name}: Could not read detail samples.', '{name}: 상세 샘플을 읽지 못했습니다.'],
+  'waiting': ['Computing {name}.', '{name} 계산 중.'],
+  ready: ['{name} is ready.', '{name} 계산 완료.'],
+  'eres-source': ['Source: {source}.', '소스: {source}.'],
+};
+
 export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) => [lang, {
   ...Object.fromEntries(Object.entries({ op: operatorLabels, window: windowLabels, output: outputLabels,
     method: methodLabels, normalize: normalizeLabels, summary: summaryLabels }).flatMap(([group, labels]) => Object.entries(labels).map(([id, label]) =>
     [`fc.${group}.${id}`, label[i]]))),
-  'fc.session-notebook': ['Function traces were skipped because the session belongs to a different notebook.',
-    '다른 노트북의 세션이므로 함수 트레이스를 복원하지 않았습니다.'][i],
+  ...Object.fromEntries(Object.entries(issueLabels).map(([id, label]) => ['fc.' + id, label[i]])),
+  'fc.session-notebook': ['Function traces were skipped because the session could not be matched to the open notebook.',
+    '세션이 열린 노트북과 일치하는지 확인할 수 없어 함수 트레이스를 복원하지 않았습니다.'][i],
   'fc.source2-resampled': ['Source 2 was linearly interpolated.', '소스 2를 선형 보간했습니다.'][i],
 }]));
 
@@ -151,7 +192,7 @@ function horizontal(unit) {
 function operator(id, arity, kind, accepts, params = {}, format = 'real') {
   return Object.freeze({
     id, arity, kind, input: accepts, params: Object.freeze(params), format,
-    nameKey: 'fc.op.' + id,
+    nameKey: `fc.op.${id}`,
     // srcUnits is an array of {hUnit, vUnit}. Throws on incompatible units.
     unit(srcUnits, settings = {}) {
       const hUnit = horizontal(srcUnits[0].hUnit);
@@ -239,10 +280,11 @@ export function fcSummary(def, t = english) {
   const [source1, source2] = def.sources;
   if (Object.hasOwn(infix, op.id)) return t('fc.summary.infix', { source1, source2, symbol: infix[op.id] });
   const operator = t(op.nameKey);
+  if (op.id === 'segment') return t('fc.summary.segment', { operator, source1, index: paramOf(def, op, 'index') + 1 });
   if (op.id === 'eres') return t('fc.summary.eres', { operator, bits: paramOf(def, op, 'bits') });
   if (isSpectrum(op)) return t('fc.summary.fft', {
-    operator, source1, window: t('fc.window.' + paramOf(def, op, 'window')),
-    output: t('fc.output.' + paramOf(def, op, 'output')),
+    operator, source1, window: t(`fc.window.${paramOf(def, op, 'window')}`),
+    output: t(`fc.output.${paramOf(def, op, 'output')}`),
   });
   if (op.id === 'interpolate') return t('fc.summary.interpolate', {
     operator, source1, method: t(`fc.method.${paramOf(def, op, 'method')}`),
@@ -254,7 +296,7 @@ export function fcSummary(def, t = english) {
   if (op.id === 'correlate') {
     const normalize = paramOf(def, op, 'normalize');
     if (normalize !== 'none') return t('fc.summary.correlate', {
-      operator, source1, source2, normalize: t('fc.normalize.' + normalize),
+      operator, source1, source2, normalize: t(`fc.normalize.${normalize}`),
     });
   }
   return op.arity === 2 ? t('fc.summary.binary', { operator, source1, source2 })
@@ -482,6 +524,7 @@ export function deletePlan(defs, name, { zooms, measureSlots, paneAxes, annotati
   const removed = ancestors(graph.outgoing, [name]);
   const restoreOrder = ordered(graph).filter((trace) => removed.has(trace) && (trace !== name || derivedRoot));
   const slots = Array.isArray(measureSlots) ? measureSlots.map((entry) => [entry.slot, entry]) : entries(measureSlots);
+  // Scope uses its live windows, frames and panes when detaching anchors.
   const annotationEdits = new Map();
   for (const trace of removed) {
     const spec = aliases.get(trace) ?? recipes.get(trace);
@@ -541,7 +584,8 @@ function sourceMeta(raw, name) {
     total += count;
     segments.push({
       count, t0: part.t0 ?? (parts.length > 1 ? part.triggerOffset : raw.t0) ?? raw.t0,
-      origin: name, index: i, triggerTime: finite(part.triggerTime), sequence,
+      origin: traceName(part.origin) ? part.origin : name, index: index(part.index) ? part.index : i,
+      triggerTime: finite(part.triggerTime), sequence: part.sequence ?? sequence,
     });
   }
   if (total !== raw.count || !validGrid(raw.dt, segments)) return null;
@@ -589,9 +633,10 @@ function verifiedPair(a, b) {
 }
 
 class MetadataError extends Error {
-  constructor(key, param) {
+  constructor(key, param, vars = {}) {
     super(key);
     this.param = param;
+    this.vars = vars;
   }
 }
 
@@ -620,9 +665,14 @@ function alignPair(left, dt, right, otherDt) {
   };
   const first = exactIndex(aligned.t0);
   if (first < 0 || aligned.count === 1) return { ...aligned, resampled: first < 0 };
-  const stride = dt / otherDt;
-  if (left.t0 === right.t0 && stride === 2 ** Math.round(Math.log2(stride)) &&
-      stride >= 1 && dt === stride * otherDt) return { ...aligned, resampled: false };
+  const stride = Math.round(dt / otherDt);
+  if (left.t0 === right.t0 && Number.isSafeInteger(stride) && stride >= 1 && dt === stride * otherDt) {
+    // Test the product on the fine step's binary quantum. A rounded product can land off-grid.
+    const quantum = 2 ** Math.max(-1074, Math.floor(Math.log2(otherDt)) - 53);
+    if (BigInt(dt / quantum) === BigInt(otherDt / quantum) * BigInt(stride)) {
+      return { ...aligned, resampled: false };
+    }
+  }
   const from = boundary(left, dt, aligned.t0);
   const end = from + aligned.count - 1;
   const last = exactIndex(sampleAt(left, dt, end));
@@ -701,7 +751,8 @@ function operationGrid(def, p, a, b) {
       }) };
     case 'eres': {
       const { trimSamples, delaySamples } = getEresFilter(p.bits, p.model);
-      if (segments.length === 0 || segments.some((s) => s.count <= trimSamples)) throw new MetadataError('short-segment');
+      if (!segments.some((s) => s.count > 0)) throw new MetadataError('grid');
+      if (segments.some((s) => s.count <= trimSamples)) throw new MetadataError('short-segment', null, { trim: trimSamples });
       return { dt, segments: segments.map((s) => ({
         ...s, count: s.count - trimSamples, t0: sampleAt(s, dt, delaySamples),
       })) };
@@ -801,16 +852,17 @@ function describe(def, found) {
   try {
     const grid = operationGrid(def, settings, a, b);
     if (!validGrid(grid.dt, grid.segments)) throw new MetadataError('grid');
+    const segments = grid.segments.filter((s) => s.count > 0);
     return {
       errors,
-      meta: { ...units, dt: grid.dt, segments: grid.segments.filter((s) => s.count > 0),
+      meta: { ...units, dt: grid.dt, segments,
         domain: grid.domain ?? a.domain, format: op.format === 'source' ? a.format : op.format,
         ...(b && { source2Resampled: grid.segments.some((s) => s.resampled) }),
         ...(grid.fft && { fft: grid.fft }) },
     };
   } catch (error) {
     if (!(error instanceof MetadataError)) throw error;
-    const vars = error.param ? { name, param: error.param } : { name };
+    const vars = error.param ? { name, param: error.param } : { name, ...error.vars };
     return { errors: [issue(error.message, vars)] };
   }
 }
@@ -900,22 +952,29 @@ export function validateFcDefinition(def, ctx) {
   return { ok: errors.length === 0, errors };
 }
 
-/** Null means the definition is invalid. An empty result has count 0 and t0 null. */
-export function resultMeta(def, ctx) {
-  const { meta } = inspect(def, ctx);
-  if (!meta) return null;
+/** Check and describe a recipe in one metadata pass. */
+export function inspectFcDefinition(def, ctx, { provenance = false } = {}) {
+  const { meta, errors } = inspect(def, ctx);
+  if (!meta) return { meta: null, errors };
   let count = 0;
   const segments = meta.segments.map((segment) => {
     const first = count;
     count += segment.count;
-    return { first, count: segment.count, t0: segment.t0 };
+    const { t0, origin, index, triggerTime, sequence } = segment;
+    return { first, count: segment.count, t0, ...(provenance && { origin, index, triggerTime, sequence }) };
   });
-  return {
+  return { errors, meta: {
     hUnit: meta.hUnit, vUnit: meta.vUnit, dt: meta.dt, t0: segments[0]?.t0 ?? null,
     count, segments: segments.length > 1 ? segments : [],
+    ...(provenance && segments.length === 1 && segments[0].origin !== undefined && { sequencePart: segments[0] }),
     ...(meta.source2Resampled !== undefined && { source2Resampled: meta.source2Resampled }),
     ...(meta.fft && { fft: meta.fft }),
-  };
+  } };
+}
+
+/** Null means the definition is invalid. An empty result has count 0 and t0 null. */
+export function resultMeta(def, ctx) {
+  return inspectFcDefinition(def, ctx).meta;
 }
 
 const boolOf = (value) => typeof value === 'boolean' ? value : null;
@@ -941,7 +1000,10 @@ const displayFields = {
 
 function sessionEntry(recipe, raw, warnings, legacy = false) {
   const { name, op, params } = recipe;
-  if (op === 'eres') params.model ??= legacy ? ERES_MODELS[1] : ERES_MODELS[0];
+  if (op === 'eres') {
+    params.bits ??= FC_OPERATORS.eres.params.bits.default;
+    params.model ??= legacy ? ERES_MODELS[1] : ERES_MODELS[0];
+  }
   if (op === 'fft' || op === 'fftAverage') {
     params.lengthMode ??= legacy || params.length != null ? 'exact' : 'scope';
   }
@@ -958,7 +1020,7 @@ function sessionEntry(recipe, raw, warnings, legacy = false) {
 export function serializeFcs(defs) {
   const clean = [];
   const seen = new Set();
-  for (const def of recipeValues(defs).slice(0, MAX_DEFS)) {
+  for (const def of recipeValues(defs).slice(0, MAX_FC_DEFS)) {
     const recipe = readDefinition(def, []);
     if (recipe && !seen.has(nameKey(recipe.name))) {
       seen.add(nameKey(recipe.name));
@@ -981,12 +1043,12 @@ export function parseFcs(json, ctx) {
   }
   const list = own(json, 'defs');
   if (!Array.isArray(list)) return { defs, warnings: [issue('session-shape')] };
-  if (list.length > MAX_DEFS) warnings.push(issue('session-limit', { limit: MAX_DEFS }));
+  if (list.length > MAX_FC_DEFS) warnings.push(issue('session-limit', { limit: MAX_FC_DEFS }));
 
   const context = contextOf(ctx);
   const wanted = new Map();
   const seen = new Set();
-  for (let i = 0; i < Math.min(list.length, MAX_DEFS); i++) {
+  for (let i = 0; i < Math.min(list.length, MAX_FC_DEFS); i++) {
     const errors = [];
     const raw = own(list, i);
     const recipe = readDefinition(raw, errors);

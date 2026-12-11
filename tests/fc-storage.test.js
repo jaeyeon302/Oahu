@@ -407,8 +407,8 @@ test('DAT export of Fc traces: tiled floats read tile by tile, ERES codes with g
   const C2 = source(codes, { sizes, times, dt: 0.29, gain: -0.003, offset: 0.19 });
   const eres = { name: 'Fc2', op: 'eres', sources: ['C2'], params: { bits: 1.5 } };
   const { trace } = await createFcTrace(eres, { C2 }, options);
-  assert.ok(trace.header && trace.resident && trace.segments.sequence);
-  const stored = trace.rawRange(0, trace.count);
+  assert.ok(trace.header && !trace.resident && trace.segments.sequence);
+  const stored = await trace.readRawRange(0, trace.count);
   const dt = nominalInterval(trace.dt);
   let want = '';
   for (const part of trace.segments.parts) {
@@ -418,7 +418,9 @@ test('DAT export of Fc traces: tiled floats read tile by tile, ERES codes with g
       time += dt;
     }
   }
-  assert.equal([...datChunks(trace)].join(''), want);
+  text = '';
+  for await (const chunk of datChunks(trace)) text += chunk;
+  assert.equal(text, want);
   const lazy = await smallestFc(eres, { C2 }, options);
   assert.equal(lazy.trace.resident, false);
   text = '';

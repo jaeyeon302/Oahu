@@ -2,6 +2,7 @@
 // the page. Blob reads stay in the Worker, while custom sources can supply bounded ranges.
 import { createBudget, createRunner, keysFor, trcSampleReader } from './compute-jobs.js';
 import { budgetError } from './compute-budget.js';
+import { createComputeWorkerHost } from './compute-host.js';
 import { fromFile } from './lnb.js';
 import { checkAborted, createAbort } from './range-decode.js';
 
@@ -38,7 +39,7 @@ function resultBuffers(result) {
 
 /** The public runner API, backed by one module Worker and a budget owned by the caller. */
 export function createWorkerRunner({ readSource, budget = createBudget(), block, concurrency, onProgress,
-  createWorker = () => new Worker(new URL('./compute.worker.js', import.meta.url), { type: 'module' }) } = {}) {
+  createWorker = () => createComputeWorkerHost().connect('runner') } = {}) {
   if (typeof readSource !== 'function') throw new TypeError('Invalid compute runner options');
   const requests = new Map(); // private request id -> job; public ids can be reused after cancel
   const jobs = new Map();
@@ -223,11 +224,14 @@ export function createWorkerRunner({ readSource, budget = createBudget(), block,
 /** Attach the runner to the Worker global (or to a port connected to it). */
 export function serveComputeWorker(port) {
   const calls = new Map();
+  const jobs = new Set();
   let next = 0;
   let runner;
-  const send = (data, transfer = []) => port.postMessage(data, transfer);
+  let closed = false;
+  const send = (data, transfer = []) => { if (!closed) port.postMessage(data, transfer); };
 
   function ask(id, method, data = {}, transfer, waitOnCancel = false) {
+    if (closed) return Promise.reject(stopped());
     return new Promise((resolve, reject) => {
       const call = ++next;
       calls.set(call, { id, resolve, reject, waitOnCancel });
@@ -283,9 +287,20 @@ export function serveComputeWorker(port) {
         const transfer = Object.values(value).filter(ArrayBuffer.isView).map((field) => field.buffer);
         return ask(job.id, 'block', { value }, transfer);
       } : undefined;
+      jobs.add(job.id);
       runner.submit(job, { onBlock })
         .then((value) => send({ type: 'done', id: job.id, value }, resultBuffers(value)))
-        .catch((error) => send({ type: 'done', id: job.id, error: packError(error) }));
+        .catch((error) => send({ type: 'done', id: job.id, error: packError(error) }))
+        .finally(() => { jobs.delete(job.id); });
     }
+  };
+
+  return () => {
+    closed = true;
+    port.onmessage = null;
+    for (const id of jobs) runner?.cancel(id);
+    for (const { reject } of calls.values()) reject(stopped());
+    jobs.clear();
+    calls.clear();
   };
 }

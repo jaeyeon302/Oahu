@@ -2,7 +2,7 @@ import { test, assert } from './harness.js';
 import {
   I18N, issueMessage, normalizeColor, validatePreset, presetFromState, applyPreset,
   saveLastPreset, loadLastPreset, presetApplies, PRESET_STORAGE_KEY, validateSession, sessionFromState,
-  applySession, sessionMatchesFile, sessionMatchMessage, sha256, fileFingerprint, FINGERPRINT_EDGE, readJsonFile,
+  applySession, prepareSessionFcs, sessionMatchesFile, sessionMatchMessage, sha256, fileFingerprint, FINGERPRINT_EDGE, readJsonFile,
   presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE, LEGEND_ARRANGEMENTS,
   PANE_FONT_NAMES, GRID_DOTS_RANGE, DEFAULT_PANE_FONT, DEFAULT_GRID_DOTS, DECIMATION_NOTE,
 } from '../js/preset.js';
@@ -1295,4 +1295,172 @@ test('preset measures only visibility and statistics, and applies them only when
   const next = { show: true, stats: false };
   assert.deepEqual(presetFromState(state, 'en', { base: p, measureTable: next }).measureTable, next);
   assert.deepEqual(presetFromState(state, 'en', { base: p }).measureTable, measureTable);
+});
+
+test('preset and session notebook maps omit live functions while preserving real Fc-shaped names', () => {
+  const window = { tStart: 0, tEnd: 1 };
+  const frame = { center: 2, perDiv: 0.5 };
+  const state = { ...scopeState(), fc: { Fc1: { name: 'Fc1', op: 'absolute', sources: ['C1'], params: {} } },
+    zoom: { Zc1: { source: 'Fc1' } }, window: { Fc1: window, Zc1: window },
+    alias: { Fc1: 'Computed', Fc2: 'Saved' }, lineWidth: { Fc1: 3 }, lineMode: { Fc1: 'dots' } };
+  Object.assign(state.color, { Fc1: '#112233', Fc2: '#223344', Zc1: '#112233' });
+  Object.assign(state.paneOf, { Fc1: 3, Fc2: 1, Zc1: 2 });
+  Object.assign(state.visible, { Fc1: false, Fc2: true, Zc1: true });
+  state.frame.Fc1 = frame;
+  const remembered = { schema: 'oahu.preset/1', traces: { Fc1: { color: '#FFFFFF', lineWidth: 2 } } };
+  const preset = presetFromState(state, 'en');
+  assert.equal(preset.traces.Fc1, undefined);
+  assert.equal(preset.traces.Zc1, undefined);
+  assert.equal(preset.traces.Fc2.color, '#223344');
+  assert.equal(presetApplies(remembered, state), false);
+  assert.equal(applyPreset(remembered, state).color.Fc1, '#112233');
+  assert.equal(applyPreset(remembered, state).lineWidth.Fc1, 3);
+
+  const session = sessionFromState(state, { units: { Fc1: 'Hz', Fc2: 's' } });
+  for (const map of ['aliases', 'colors', 'frames', 'paneOf', 'visible', 'lineWidths', 'lineModes', 'windows', 'units']) {
+    assert.equal(Object.hasOwn(session[map] ?? {}, 'Fc1'), false, map);
+  }
+  assert.equal(session.colors.Fc2, '#223344');
+  assert.equal(session.zooms[0].source, 'Fc1');
+  for (const zooms of [session.zooms, null]) {
+    const patch = applySession({ ...session, grid: { rows: 2, cols: 1 }, zooms,
+      colors: { Fc1: '#888888' }, panes: { 0: { kind: 'xy', x: 'Fc1', y: 'Zc1' } },
+    }, state);
+    assert.equal(patch.color.Fc1, '#112233');
+    assert.equal(patch.paneOf.Fc1, 1);
+    assert.equal(patch.visible.Fc1, false);
+    assert.equal(patch.alias.Fc1, 'Computed');
+    assert.equal(patch.lineWidth.Fc1, 3);
+    assert.equal(patch.lineMode.Fc1, 'dots');
+    assert.deepEqual(patch.frame.Fc1, frame);
+    assert.deepEqual(patch.window.Fc1, window);
+    assert.deepEqual(patch.paneKind[0], { kind: 'xy', x: null, y: null });
+    if (zooms) assert.deepEqual(patch.zooms, []);
+  }
+});
+
+test('preset keeps notebook trace styles from its base when live traces reuse their names', () => {
+  const base = { schema: 'oahu.preset/1', traces: { Fc1: { color: '#AB1234' }, Zc1: { color: '#CD1234' } } };
+  const state = { ...scopeState(), fc: { Fc1: { op: 'absolute', sources: ['C1'] } },
+    zoom: { Zc1: { source: 'C1' } } };
+  Object.assign(state.color, { Fc1: '#112233', Zc1: '#223344' });
+  const saved = presetFromState(state, 'en', { base });
+  assert.deepEqual(saved.traces.Fc1, base.traces.Fc1);
+  assert.deepEqual(saved.traces.Zc1, base.traces.Zc1);
+  const next = scopeState();
+  Object.assign(next.color, { Fc1: '#334455', Zc1: '#445566' });
+  assert.equal(applyPreset(saved, next).color.Fc1, '#AB1234');
+  assert.equal(applyPreset(saved, next).color.Zc1, '#CD1234');
+});
+
+test('session application keeps a live Fc zoom source when saved zooms replace the other zooms', () => {
+  const state = scopeState();
+  const window = { tStart: 0, tEnd: 2 };
+  state.fc = { Fc1: { name: 'Fc1', op: 'absolute', sources: ['Zc1'], params: {} } };
+  state.zoom = { Zc1: { source: 'C1' }, Zc2: { source: 'C2' } };
+  state.window = { Zc1: window, Zc2: window };
+  state.color.Zc1 = '#112233';
+  state.color.Zc2 = '#223344';
+  const replacement = { ...state, zoom: { Zc1: { source: 'C2' } } };
+  const patch = applySession(sessionFromState(replacement), state);
+  assert.deepEqual(patch.zooms, []);
+  assert.equal(patch.color.Zc1, '#112233');
+  assert.equal(patch.color.Zc2, undefined);
+  assert.deepEqual(patch.window.Zc1, window);
+});
+
+test('ERes sessions restore recipes, display fields and Fc-backed zooms on the matching notebook', async () => {
+  const state = scopeState();
+  const window = { tStart: -1, tEnd: 3 };
+  state.fc = {
+    Fc2: { name: 'Fc2', op: 'eres', sources: ['Zc1'], params: { bits: 1, model: 'gaussian-v1' } },
+    Fc1: { name: 'Fc1', op: 'eres', sources: ['C1'], params: {} },
+  };
+  state.zoom = { Zc1: { source: 'Fc1' } };
+  Object.assign(state.color, { Fc1: '#112233', Fc2: '#223344', Zc1: '#334455' });
+  Object.assign(state.paneOf, { Fc1: 1, Fc2: 0, Zc1: 0 });
+  state.window = { Fc1: window, Zc1: window };
+  state.alias = { Fc1: 'Invented filter' };
+  state.lineWidth = { Fc1: 3 };
+  state.lineMode = { Fc1: 'dots' };
+  state.paneKind = { 0: { kind: 'xy', x: 'C1', y: 'Zc1' } };
+  const file = { name: 'Synthetic-ERes.lnb', size: 200, fingerprint: 'a'.repeat(64) };
+  const saved = sessionFromState(state, { file, chosen: { Fc1: 3 } });
+  assert.equal(saved.schema, 'oahu.session/1');
+  assert.equal(saved.fcs.defs[1].params.model, 'noise-matched-v2');
+  assert.equal(saved.fcs.defs[1].params.bits, 0.5);
+  assert.equal(saved.fcs.defs[0].params.model, 'gaussian-v1');
+  assert.equal(saved.colors.Fc1, undefined);
+  assert.equal(presetFromState(state).traces.Fc1, undefined);
+  assert.equal(presetFromState(state).fcs, undefined);
+  assert.equal(presetFromState(state, 'en', { base: { fcs: saved.fcs } }).fcs, undefined);
+
+  const legacy = roundTrip(saved);
+  delete legacy.fcs.defs[1].params.model;
+  const session = validateSession(legacy).value;
+  const received = [];
+  const readMeta = (name) => {
+    received.push(name);
+    return { count: 200, dt: 1, t0: -2, hUnit: 's', vUnit: 'V' };
+  };
+  const notebook = scopeState();
+  const same = await prepareSessionFcs(session, notebook, { match: sessionMatchesFile(session, file), readMeta });
+  assert.deepEqual(received, ['C1']);
+  assert.deepEqual(same.warnings, []);
+  assert.deepEqual(same.order, ['Fc1', 'Zc1', 'Fc2']);
+  const patch = applySession(session, notebook, { fcRestore: same });
+  const [first, second] = patch.fcs;
+  assert.deepEqual(first.params, { bits: 0.5, model: 'gaussian-v1' });
+  assert.deepEqual(second.params, { bits: 1, model: 'gaussian-v1' });
+  assert.equal(first.color, '#112233');
+  assert.deepEqual(first.window, window);
+  assert.equal(first.lineWidth, 3);
+  assert.equal(first.mode, 'dots');
+  assert.equal(first.alias, 'Invented filter');
+  assert.equal(first.chosen, 3);
+  assert.equal(patch.zooms[0].source, 'Fc1');
+  assert.equal(patch.paneKind[0].y, null);
+
+  const different = await prepareSessionFcs(session, state, { match: 'different', readMeta });
+  const differentPatch = applySession(session, state, { fcRestore: different });
+  assert.deepEqual(received, ['C1']);
+  assert.deepEqual(different.warnings.map(({ key }) => key), ['fc.session-notebook']);
+  assert.deepEqual([...different.skipped].sort(), ['Fc1', 'Fc2', 'Zc1']);
+  assert.deepEqual(differentPatch.fcs, []);
+  assert.deepEqual(differentPatch.zooms, []);
+  assert.equal(differentPatch.color.Fc1, undefined);
+  const old = validateSession({ schema: 'oahu.session/1' }).value;
+  const without = await prepareSessionFcs(old, state, { match: 'match', readMeta });
+  assert.deepEqual(applySession(old, state, { fcRestore: without }).fcs, []);
+  assert.deepEqual(without.warnings, []);
+});
+
+test('ERes session recipes never bind a colliding zoom alias to a notebook trace', async () => {
+  const notebook = scopeState();
+  notebook.color.Zc1 = '#112233';
+  const window = { tStart: 0, tEnd: 4 };
+  const recipes = [
+    { name: 'Fc1', op: 'eres', sources: ['Zc1'] },
+    { name: 'Fc2', op: 'eres', sources: ['Zc2'] },
+  ];
+  const readMeta = (name) => {
+    assert.ok(['C1', 'Zc1'].includes(name));
+    return { count: 8, dt: 1, t0: 0, hUnit: 's', vUnit: 'V' };
+  };
+  const session = validateSession({
+    schema: 'oahu.session/1',
+    fcs: { version: 1, defs: recipes },
+    zooms: [
+      { name: 'Zc1', source: 'C1', window },
+      { name: 'Zc2', source: 'Zc1', window },
+      { name: 'Zc3', source: 'Fc1', window },
+    ],
+  }).value;
+  const restored = await prepareSessionFcs(session, notebook, { match: 'match', readMeta });
+  assert.deepEqual(restored.order, []);
+  assert.deepEqual(restored.warnings.map(({ key }) => key), ['fc.source', 'fc.source']);
+  assert.deepEqual([...restored.skipped].sort(), ['Fc1', 'Fc2', 'Zc1', 'Zc2', 'Zc3']);
+  const native = await prepareSessionFcs({ fcs: { version: 1, defs: [recipes[0]] } }, notebook,
+    { match: 'match', readMeta });
+  assert.deepEqual(native.order, ['Fc1']);
 });

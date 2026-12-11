@@ -34,6 +34,9 @@ export const I18N = {
     'descriptors.traceOff': '{label} (off)',
     // In a box's body when its samples could not be read (as the pane legend: scope.readFailed).
     'descriptors.readFailed': 'read failed',
+    'descriptors.calcFailed': 'calc failed',
+    'descriptors.add': 'New function trace',
+    'descriptors.addHint': 'Make a function trace (Fc) from other traces.',
     'descriptors.timebase': 'Timebase',
     'descriptors.timebaseHint': 'Click to change the time/div and the center time.',
     'descriptors.trigger': 'Trigger',
@@ -54,6 +57,9 @@ export const I18N = {
     'descriptors.traceLabel': '{name} {alias}: {line1}, {line2}',
     'descriptors.traceOff': '{label} (꺼짐)',
     'descriptors.readFailed': '읽기 실패',
+    'descriptors.calcFailed': '계산 실패',
+    'descriptors.add': '새 함수 트레이스',
+    'descriptors.addHint': '다른 트레이스로 함수 트레이스(Fc)를 만듭니다.',
     // Instrument terms: the headings stay as on the scope.
     'descriptors.timebase': 'Timebase',
     'descriptors.timebaseHint': '클릭하면 시간/div와 중앙 시간을 바꿉니다.',
@@ -74,7 +80,7 @@ const G = {
   font: 15, line: 18,             // every text line: 15 px text on an 18 px line
   textL: 5, textR: 3,             // text inset from the left / right box edge
   headPad: 1, bodyPad: 3,         // vertical padding of headers / bodies
-  traceW: 85, selectedW: 125,     // trace box widths
+  traceW: 85, selectedW: 125, eresW: 192, // trace box widths
   gap: 3, rowGap: 3,              // between boxes, between wrapped rows (canvas only)
   padX: 4, padY: 4,               // around the strip
   clusterGap: 8,                  // least space between the trace boxes and the right cluster
@@ -298,7 +304,8 @@ const TRIGGER_MODES = { stopped: 'Stop', auto: 'Auto', normal: 'Normal', single:
  */
 export function buildDescriptorModel({
   names = [], lss = null, traces = {}, frames = {}, colors = {}, aliases = {}, view = null, selected = null,
-  visible = null, progress = {}, failed = {}, windows = {}, sources = {}, hUnits = {},
+  visible = null, progress = {}, failed = {}, windows = {}, sources = {}, hUnits = {}, summaries = {}, status = {},
+  eres = new Set(),
 } = {}) {
   const get = lssReader(lss);
   const acq = (path) => get(`XStreamDSO.Acquisition.${path}`);
@@ -325,7 +332,9 @@ export function buildDescriptorModel({
     const unit = unitOf(name);
     const lt = lssTrace(name);
     const userAlias = own(aliases, name);
-    const alias = typeof userAlias === 'string' && userAlias.trim() ? userAlias : lt?.alias || lt?.label || '';
+    const summary = own(summaries, name);
+    const label = typeof userAlias === 'string' && userAlias.trim() ? userAlias : lt?.alias || lt?.label;
+    const alias = eres.has(name) && label ? `${summary} · ${label}` : label || summary || '';
     // Channels: V/div and offset as set on the scope (Setup.lss VerScale / VerOffset, which the
     // host also uses for the initial frame; the frame wins so a rescale in Oahu shows here).
     // Other traces: the frame's V/div (math zoom included) and the shown time/div.
@@ -360,9 +369,11 @@ export function buildDescriptorModel({
       header: [name, alias],
       body,
       selected: isSelected,
+      ...(eres.has(name) && { width: G.eresW }),
       off: visible !== null && typeof visible === 'object' ? !own(visible, name) : false,
       progress: loading,
       failed: loading === null && own(failed, name) === true,
+      ...(own(status, name) && { status: own(status, name) }),
     };
   });
 
@@ -462,13 +473,13 @@ export function layoutDescriptorStrip(model, width) {
   // The first row ends before the cluster; rows below it (the cluster is shorter) use the width.
   let limit = cx - G.clusterGap;
   let y = G.padY;
-  if (limit - G.padX < G.selectedW) { // no room beside the cluster: start below it
+  if (limit - G.padX < Math.max(G.selectedW, model.traces[0]?.width ?? 0)) {
     y += G.clusterH + G.rowGap;
     limit = width - G.padX;
   }
   let x = G.padX;
   const boxes = [];
-  for (const w of model.traces.map((tr) => (tr.selected ? G.selectedW : G.traceW))) {
+  for (const w of model.traces.map((tr) => tr.width ?? (tr.selected ? G.selectedW : G.traceW))) {
     if (x > G.padX && x + w > limit) {
       x = G.padX;
       y += G.traceH + G.rowGap;
@@ -494,8 +505,8 @@ function fill(template, vars) {
 }
 
 /** The two body lines a box shows: its values, or "read failed" when its samples could not be read. */
-function bodyLines(trace, tx) {
-  return trace.failed ? [tx('descriptors.readFailed'), ''] : trace.body;
+export function bodyLines(trace, tx) {
+  return trace.failed ? [tx(trace.status?.level === 'error' ? 'descriptors.calcFailed' : 'descriptors.readFailed'), ''] : trace.body;
 }
 
 /** Host t(key, vars) with a fallback to this module's English strings for unknown keys. */
@@ -567,6 +578,7 @@ async function loadFonts(doc, sample) {
 const rawMath = (seg) => (seg.type === 'display' ? `$$${seg.value}$$` : `$${seg.value}$`);
 const hasMath = (segments) => segments.some((s) => s.type !== 'text');
 /** Shown text of a name without formulas: "\$" is a literal "$", as it is beside a formula. */
+
 const plainText = (segments) => segments.map((s) => s.value).join('');
 
 // ---------------------------------------------------------------------------------------------
@@ -589,6 +601,12 @@ const CSS = `
 .oahu-desc-line{display:block;height:${G.line}px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .oahu-desc-name{padding-right:${G.power + G.powerInset - G.textR}px}
 .oahu-desc-body{display:block;height:${G.bodyH}px;padding:${G.bodyPad}px ${G.textR}px ${G.bodyPad}px ${G.textL}px;text-align:right}
+.oahu-desc-status{position:absolute;left:${G.textL}px;top:${G.headH + G.bodyPad + G.line}px;display:grid;place-items:center;width:14px;height:14px;border:1px solid currentColor;border-radius:50%;background:#fff;font:italic bold 10px/1 serif}
+.oahu-desc-status[hidden]{display:none}
+.oahu-desc-status.is-error{background:#FFD400;color:#000}
+.oahu-desc-status:not([hidden]) ~ .oahu-desc-line:last-child{margin-left:18px}
+.oahu-desc-add{flex:none;width:32px;height:${G.traceH}px;border:1px dashed currentColor;background:${COLOR.body};color:${COLOR.bodyText};font:20px ${FAMILY};cursor:pointer}
+.oahu-desc-add:focus-visible{outline:2px solid ${COLOR.focus};outline-offset:1px}
 .oahu-desc-power{position:absolute;z-index:2;top:${G.powerInset}px;right:${G.powerInset}px;display:grid;place-items:center;width:${G.power}px;height:${G.power}px;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:${COLOR.headText};cursor:pointer;-webkit-appearance:none;appearance:none}
 .oahu-desc-power:hover{background:rgba(255,255,255,.45)}
 .oahu-desc-power:focus{outline:none}
@@ -658,7 +676,7 @@ function setAttr(el, name, value) {
  *            setDropTarget: (name: string|null) => void, dragImage: (name: string) => HTMLElement|null,
  *            setDragCopy: (ghost: HTMLElement, on: boolean) => void, dispose: () => void}}
  */
-export function createDescriptorStrip(container, { t, onSelect, onToggle, onPointerDown, onTimebase } = {}) {
+export function createDescriptorStrip(container, { t, onSelect, onToggle, onPointerDown, onTimebase, onAdd } = {}) {
   const doc = container.ownerDocument;
   const tx = translator(t);
   ensureStyle(doc);
@@ -669,6 +687,17 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
   const list = doc.createElement('div');
   list.className = 'oahu-desc-list';
   list.setAttribute('role', 'list');
+  const add = onAdd ? doc.createElement('button') : null;
+  if (add) {
+    add.className = 'oahu-desc-add';
+    add.type = 'button';
+    add.setAttribute('aria-haspopup', 'dialog');
+    add.textContent = '+';
+    const item = doc.createElement('div');
+    item.setAttribute('role', 'listitem');
+    item.append(add);
+    list.append(item);
+  }
 
   const cluster = doc.createElement('div');
   cluster.className = 'oahu-desc-cluster';
@@ -805,7 +834,9 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
     const body = span('oahu-desc-body');
     item.body1 = span('oahu-desc-line');
     item.body2 = span('oahu-desc-line');
-    body.append(item.body1, item.body2);
+    item.badge = span('oahu-desc-status', 'i');
+    item.badge.setAttribute('aria-hidden', 'true');
+    body.append(item.badge, item.body1, item.body2);
     item.button.append(item.head, body);
     item.power.type = 'button';
     item.power.className = 'oahu-desc-power';
@@ -816,6 +847,7 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
   }
 
   function fillItem(item, trace) {
+    item.button.style.width = trace.width ? `${trace.width}px` : '';
     item.root.classList.toggle('is-off', Boolean(trace.off));
     // The selected box (Shift+wheel scales it): the current one, not a pressed toggle.
     setAttr(item.button, 'aria-current', String(Boolean(trace.selected)));
@@ -824,10 +856,13 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
       name: trace.header[0], alias: plain(trace.header[1]), line1: body[0], line2: body[1],
     }).replace(/\s+:/, ':').replace(/,\s*$/, ''); // no alias: "C6 :" -> "C6:"; loading: no empty line 2
     if (trace.off) label = tx('descriptors.traceOff', { label });
-    setAttr(item.button, 'aria-label', label);
+    const status = trace.status;
+    item.badge.hidden = !status;
+    item.badge.classList.toggle('is-error', status?.level === 'error');
+    setAttr(item.button, 'aria-label', status ? `${label}. ${status.text}` : label);
     // The tooltip starts with the full name: a long one is cut with "…" in the box.
     const alias = plain(trace.header[1]);
-    setAttr(item.button, 'title', `${alias ? `${trace.header[0]} ${alias}\n` : ''}${tx('descriptors.traceHint')}`);
+    setAttr(item.button, 'title', `${alias ? `${trace.header[0]} ${alias}\n` : ''}${tx('descriptors.traceHint')}${status ? `\n${status.text}` : ''}`);
     item.head.style.background = trace.color;
     item.head.style.color = trace.textColor ?? COLOR.headText; // formulas use currentColor
     setText(item.line1, trace.header[0]);
@@ -849,6 +884,10 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
   function fillCluster(m) {
     setAttr(root, 'aria-label', tx('descriptors.strip'));
     setAttr(list, 'aria-label', tx('descriptors.traces'));
+    if (add) {
+      setAttr(add, 'aria-label', tx('descriptors.add'));
+      setAttr(add, 'title', tx('descriptors.addHint'));
+    }
     setText(hdTitle, m.hd.title);
     hd.head.classList.toggle('is-plain', !m.hd.title);
     setText(hdBody, m.hd.body);
@@ -925,6 +964,7 @@ export function createDescriptorStrip(container, { t, onSelect, onToggle, onPoin
   };
 
   root.addEventListener('click', (e) => {
+    if (add?.contains(e.target)) { onAdd(add); return; }
     const power = powerOf(e.target);
     if (power) {
       onToggle?.(power.dataset.trace);
@@ -1252,8 +1292,19 @@ export async function drawDescriptorStrip(ctx, model, { x = 0, y = 0, width, sca
       drawRuns(g, runs[i], b.x + G.textL, top + G.line, inner(b), headColor(tr), digit[FONT]);
       bodyLines(tr, tx).forEach((text, k) => {
         gl(text, b.x + b.w - G.textR, b.y + G.headH + G.bodyPad + k * G.line,
-          { align: 'right', maxWidth: inner(b), color: COLOR.bodyText });
+          { align: 'right', maxWidth: inner(b) - (k === 1 && tr.status ? 18 : 0), color: COLOR.bodyText });
       });
+      if (tr.status) {
+        const cx = b.x + G.textL + 7, cy = b.y + G.headH + G.bodyPad + G.line + 7;
+        g.beginPath();
+        g.arc(cx, cy, 6.5, 0, Math.PI * 2);
+        g.fillStyle = tr.status.level === 'error' ? '#FFD400' : '#fff';
+        g.fill();
+        g.strokeStyle = COLOR.bodyText;
+        g.lineWidth = 1;
+        g.stroke();
+        gl('i', cx + 1.5, cy - 6, { align: 'right', lineH: 12, font: 'italic bold 10px serif', color: COLOR.bodyText });
+      }
       if (tr.selected) {
         g.strokeStyle = COLOR.selectedOutline;
         g.lineWidth = G.outline;

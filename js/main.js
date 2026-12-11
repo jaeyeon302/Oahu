@@ -15,10 +15,13 @@ import { I18N as XY_I18N } from './xyview.js';
 import { I18N as XYZ_I18N } from './xyzpane.js';
 import { I18N as PLOT3D_I18N } from './plot3d.js';
 import { I18N as DESCRIPTORS_I18N } from './descriptors.js';
+import { I18N as FC_I18N } from './fc-model.js';
+import { FC_EDITOR_OPS, I18N as FC_EDITOR_I18N } from './fc-editor.js';
+import { I18N as ERES_DETAIL_I18N, eresDetail } from './eres-detail.js';
 import { I18N as TEXTBOX_I18N } from './textbox.js';
 import {
   I18N as PRESET_I18N, presetFromState, applyPreset, validatePreset, saveLastPreset, loadLastPreset, presetApplies,
-  sessionFromState, applySession, validateSession, sessionMatchesFile, sessionMatchMessage,
+  sessionFromState, applySession, prepareSessionFcs, validateSession, sessionMatchesFile, sessionMatchMessage,
   fileFingerprint, presetFileName, sessionFileName, imageFileName, downloadJson, readJsonFile, issueMessage,
 } from './preset.js';
 import { createScopeView, screenColors } from './scope.js';
@@ -59,6 +62,7 @@ for (const table of [
   ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
   LSS_I18N, LSS_DETAILS_I18N,
   MEASURE_I18N, MEASURE_EDITOR_I18N, MEASURE_CORE_I18N,
+  FC_I18N, FC_EDITOR_I18N, ERES_DETAIL_I18N,
 ]) {
   for (const lang of Object.keys(table)) Object.assign(dictionaries[lang] ??= {}, table[lang]);
 }
@@ -705,6 +709,8 @@ let fileReady = Promise.resolve(); // settles when sessionFile is known
 let loadedSession = null; // the LNB session opened for this very file: its fields from newer versions are saved again
 let loadedPreset = null;  // the display preset opened or saved last in this tab
 let pendingJson = null;   // 'session' | 'preset' while the file picker is open
+let jsonOpenId = 0;
+const sessionFcOperators = new Set(FC_EDITOR_OPS.flatMap(({ ops }) => ops));
 
 /**
  * Record which file(s) the scope view shows, for LNB sessions: name, size and fingerprint of the
@@ -781,9 +787,11 @@ async function openJson(file) {
   pendingJson = null;
   const view = scope;
   if (!file || !view) return;
+  const id = ++jsonOpenId;
+  const current = () => scope === view && id === jsonOpenId;
   const r = await readJsonFile(file);
   await fileReady; // the open file's record, to tell whether a session belongs to it
-  if (view !== scope) return; // another file was opened meanwhile
+  if (!current()) return;
   // Problems with the file itself are shown on their own (not as a waveform error: the plots
   // are unchanged); each message is a whole sentence in the language of the page. The banners
   // of a file of this kind go when another one is applied: they would contradict it.
@@ -812,14 +820,19 @@ async function openJson(file) {
     showNotice((tr) => issueMessage({ code: 'bad-annotations' }, tr), undefined, from);
     return;
   }
-  // A session replaces the annotations: unsaved ones are asked about first.
-  if (!(await confirmDiscard()) || scope !== view) return;
   const match = sessionMatchesFile(v.value, sessionFile);
+  const fcRestore = await prepareSessionFcs(v.value, view.state, {
+    match, operators: sessionFcOperators, readMeta: (name) => current() ? view.sessionTraceMeta(name) : null,
+  });
+  // A session replaces the annotations: unsaved ones are asked about first.
+  if (!current() || !(await confirmDiscard()) || !current()) return;
   clearNotices(from);
   if (sessionMatchMessage(match, v.value, t)) showNotice((tr) => sessionMatchMessage(match, v.value, tr), undefined, from);
-  showIgnored(v.warnings, from);
+  const skipped = fcRestore.warnings.find(({ key }) => key === 'fc.session-notebook');
+  if (skipped) showNotice((tr) => issueMessage(skipped, tr), undefined, from);
+  showIgnored([...v.warnings, ...fcRestore.warnings.filter((w) => w !== skipped)], from);
   closeDisplay();
-  scope.applyState(applySession(v.value, scope.state)); // aliases are validated and filtered to the file
+  scope.applyState(applySession(v.value, scope.state, { fcRestore }));
   scope.plot3d.load(v.value.plot3d);                     // 3D cameras, after the pane kinds
   syncLayoutSelect();
   if (v.value.annotations) {
@@ -827,13 +840,15 @@ async function openJson(file) {
     // file's keeps this notebook's trace labels it has none for, and drops items on traces this
     // file lacks, or has in another horizontal unit (mergeSessionAnnotations, zoom.js unitMoved);
     // labels of zoom traces stay unless it replaced them.
-    const traces = Object.keys(scope.state.color);
+    const traces = Object.keys(scope.state.color).filter((n) => !fcRestore.skipped.has(n));
     const own = labelTracesKept(traces, (n) => Object.hasOwn(scope.state.zoom ?? {}, n), !!v.value.zooms);
     const sourceOf = Object.fromEntries([...Object.entries(scope.state.zoom ?? {}).map(([n, z]) => [n, z?.source]),
       ...(v.value.zooms ?? []).map((z) => [z.name, z.source])]);
     const moved = unitMoved(v.value.units, scope.units(), sourceOf, traces);
-    scope.annotations.load(match === 'match' ? v.value.annotations
-      : { ...incoming.serialize(), items: mergeSessionAnnotations(scope.annotations.list(), incoming.list(), traces, own, moved) });
+    const kept = match === 'match' ? [] : scope.annotations.list();
+    scope.annotations.load(match === 'match' && !fcRestore.skipped.size ? v.value.annotations
+      : { ...incoming.serialize(), items: mergeSessionAnnotations(kept, incoming.list(), traces, own,
+        (n) => fcRestore.skipped.has(n) || moved(n)) });
   }
   // Restore measurements after their sources and the annotations.
   scope.measure.load(v.value.measure ?? null, { slots: match !== 'different' });
@@ -1273,6 +1288,9 @@ function traceDetail(entry, kind, lss, tr, math) {
     if (tr.info.warnings.length) {
       parts.push(el('ul', { className: 'detail-warnings' }, warningTexts(tr.info).map((w) => el('li', { textContent: w }))));
     }
+    const saved = eresDetail(traceName(entry), tr.info, t, DASH);
+    parts.push(el('h3', { textContent: t('eresDetail.title') }), keyValues(saved.rows, 'kv'));
+    for (const note of saved.notes) parts.push(el('p', { className: 'muted', textContent: note }));
     parts.push(el('h3', { textContent: t('detail.wavedesc', { template: tr.info.template }) }));
     parts.push(keyValues(Object.entries(tr.info.header).map(([k, v]) => [k, formatHeaderValue(v)]), 'kv kv-mono'));
   }

@@ -2,7 +2,7 @@ import { test, assert } from './harness.js';
 import {
   defaultXYZAxes, axisCandidates, changedPaneKinds, fillAxes,
   PANE_KINDS, SELECTABLE_PANE_KINDS, paneKindsOf, paneKindOf, isTimePane, keepPaneKinds, setPaneKind, assignAxis,
-  keepPaneTraces, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate, gatherOnTimePane,
+  keepPaneTraces, restorePaneAxes, defaultXYAxes, xySlots, slotAt, xyToPane, nearestPoint, formatValue, createLoadGate, gatherOnTimePane,
   plotArea, legendRoom, PLOT_GAP, SIDE_GAIN,
 } from '../js/panes.js';
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
@@ -13,6 +13,17 @@ import { reassignPanes } from '../js/layout.js';
 
 const roundTrip = (v) => JSON.parse(JSON.stringify(v));
 const XY = (x, y) => ({ kind: 'xy', x, y });
+
+test('panes: axes restored after deletion follow layout changes and leave occupied axes alone', () => {
+  const saved = [[0, 'x', 'Zc1'], [1, 'y', 'Zc1'], [2, 'z', 'Zc1']];
+  const aside = {};
+  const original = { 0: XY('C1', 'C2'), 1: XY('C2', null), 2: XY(null, null) };
+  const active = keepPaneKinds(original, 1, aside);
+  assert.deepEqual(restorePaneAxes(active, saved), { 0: XY('C1', 'C2') });
+  assert.deepEqual(restorePaneAxes(aside, saved), { 1: XY('C2', 'Zc1'), 2: XY(null, null) });
+  assert.deepEqual(restorePaneAxes(keepPaneKinds(active, 3, aside), saved),
+    { ...original, 1: XY('C2', 'Zc1') });
+});
 
 test('panes: kinds; a pane not listed (or listed as yt or garbage) is a time pane', () => {
   assert.deepEqual(PANE_KINDS, ['yt', 'xy', 'xyz']);

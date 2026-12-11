@@ -1,6 +1,6 @@
 // Fc storage (decision #49): reserve the retained data before starting a pass, then stream into
 // TraceData. Every Fc keeps its pyramid; raw samples stay resident only when they fit in free
-// memory (planLoad). Otherwise tiles of `tileSize` samples are recomputed from the sources on demand:
+// memory (planLoad) and the caller allows it. Otherwise tiles of `tileSize` samples are recomputed from the sources on demand:
 // - One tile cache per Fc holds whole tiles (both channels of a complex or envelope Fc in one
 //   entry, computed and reported once). It takes up to VIEW_TILES + 1 tiles of free memory (never
 //   more than the record has, nor than cacheBudget), at least EDGE_TILES where memory allows (a
@@ -23,7 +23,7 @@ import { BUDGET_KEY, createBudget } from './compute-jobs.js';
 import { HELD_TILES, prepareFcRange } from './fc-range.js';
 import { LOD_FACTOR, pairCount, PyramidBuilder } from './lod.js';
 import { checkAborted, createAbort } from './range-decode.js';
-import { computedSegmentTable, OverlayBuilder, overlayLayout, overlayPyramid } from './segments.js';
+import { computedSegmentBounds, computedSegmentTable, OverlayBuilder, overlayLayout, overlayPyramid } from './segments.js';
 import { createLoadQueue, planLoad, TRACE_TILE_SAMPLES } from './trace-store.js';
 
 const MiB = 2 ** 20;
@@ -59,13 +59,18 @@ function levelBytes(count, factor, width, first, last) {
 function segmentLayout(meta, ArrayType) {
   const segments = computedSegmentTable(meta.segments ?? [], meta.count);
   if (!segments?.sequence) return { segments, layout: null };
-  for (const [i, part] of segments.parts.entries()) part.triggerTime = meta.segments[i].triggerTime;
+  for (const [i, part] of segments.parts.entries()) {
+    const { origin, index, sequence } = meta.segments[i];
+    Object.assign(part, { origin, index, sequence });
+  }
+  return { segments, layout: segmentOverlay(segments, meta.dt, ArrayType.BYTES_PER_ELEMENT, true) };
+}
+
+function segmentOverlay(segments, dt, valueBytes, withShifts) {
   // A common overlay grid can be unrepresentable even when each segment's grid is valid.
   let end = 0;
-  for (const part of segments.parts) end = Math.max(end, (part.t0 - segments.tMin) / meta.dt + part.count);
-  const layout = end <= Number.MAX_SAFE_INTEGER
-    ? overlayLayout(segments, meta.dt, { valueBytes: ArrayType.BYTES_PER_ELEMENT }) : null;
-  return { segments, layout };
+  for (const part of segments.parts) end = Math.max(end, (part.t0 - segments.tMin) / dt + part.count);
+  return end <= Number.MAX_SAFE_INTEGER ? overlayLayout(segments, dt, { valueBytes, withShifts }) : null;
 }
 
 /**
@@ -78,54 +83,60 @@ function segmentLayout(meta, ArrayType) {
 export function planFcMemory(meta, {
   budget = DEFAULT_BUDGET, used = 0, ArrayType = Float64Array, checkpointBytes = 0,
   tileSize = TRACE_TILE_SAMPLES, cacheBudget = Number.MAX_SAFE_INTEGER, residentOnly = false, channels = 1,
-  reclaimable = 0,
+  reclaimable = 0, tiled = false, forceTiled = false,
 } = {}) {
   if (!supported.has(ArrayType) || ![meta.count, budget, used, checkpointBytes, cacheBudget, tileSize, channels,
     reclaimable].every(sizeOf) || !channels || !tileSize) throw new RangeError('Invalid Fc memory options');
+  if (forceTiled && residentOnly) throw new RangeError('Fc cannot require both tiled and resident output');
   const bytes = ArrayType.BYTES_PER_ELEMENT;
   const size = meta.count * bytes;
   const raw = size * channels;
   const available = Math.max(0, budget - used);
   const room = available + reclaimable;
   if (!sizeOf(raw)) return memoryError(Infinity, room);
-  const { segments, layout } = segmentLayout(meta, ArrayType);
+  const parts = meta.segments ?? [];
+  const segments = computedSegmentBounds(parts, meta.count);
+  const layout = segments?.sequence ? segmentOverlay({ ...segments, parts }, meta.dt, bytes, false) : null;
   const overlay = layout ? levelBytes(layout.length, layout.factor, bytes, layout.base,
     Math.max(layout.base, topLevel(layout.length, layout.factor))) : 0;
   const top = topLevel(meta.count, LOD_FACTOR);
   const pyramidSize = (count, keepFrom) => levelBytes(count, LOD_FACTOR, bytes, Math.min(keepFrom, top), top);
   const tables = segments?.sequence ? segments.S * SEGMENT_BYTES : 0;
-  const summary = overlay + (segments?.starts.byteLength ?? 0) + tables;
+  const summary = overlay + (segments?.S ?? 0) * Float64Array.BYTES_PER_ELEMENT + tables;
   const load = (fixed, free = available) =>
     planLoad(size, 0, Math.floor((free - fixed) / channels), bytes, summary, pyramidSize);
-  const resident = load(checkpointBytes);
   const plan = (loadPlan, raw, cache) => ({
     keepFrom: Math.min(loadPlan.keepFrom, top), keepRaw: cache === 0, pyramid: loadPlan.pyramid * channels,
     raw, checkpoints: checkpointBytes, cache, tileSize,
     bytes: loadPlan.pyramid * channels + raw + checkpointBytes + cache,
   });
 
-  if (resident.keepRaw) return plan(resident, raw, 0);
+  if (!forceTiled && (!tiled || residentOnly || !meta.count)) {
+    const resident = load(checkpointBytes);
+    if (resident.keepRaw) return plan(resident, raw, 0);
+  }
   if (residentOnly) {
     const required = load(checkpointBytes + raw, room);
     const result = plan(required, raw, 0);
     return result.bytes <= room ? result : memoryError(result.bytes, room);
   }
   const slot = Math.min(tileSize, meta.count) * bytes * channels;
-  const tiled = load(checkpointBytes + slot, room);
-  const base = tiled.pyramid * channels + checkpointBytes;
+  const tilePlan = load(checkpointBytes + slot, room);
+  const base = tilePlan.pyramid * channels + checkpointBytes;
   if (base + slot > room) return memoryError(base + slot, room);
   const most = Math.max(1, Math.min(VIEW_TILES + 1, Math.ceil(meta.count / tileSize), Math.floor(cacheBudget / slot)));
   let tiles = Math.min(most, Math.max(EDGE_TILES, Math.floor((available - base) / slot)));
   while (tiles > 1 && base + tiles * slot > room) tiles--;
-  return plan(tiled, 0, tiles * slot);
+  return plan(tilePlan, 0, tiles * slot);
 }
 
 /**
- * Recomputed tiles of every channel (`keys`) of a tiled trace. computeTile(index, signal)
- * resolves to {key: samples}. `budget` bytes hold whole tiles of the view (an LRU); the tile an
- * awaited read without `hold` computed last is kept only in room the view leaves free.
+ * Recomputed tiles of every channel (`keys`) of a tiled trace. computeTile hands {key: samples}
+ * to a synchronous publisher before releasing work memory. `budget` bytes hold the view's tiles.
+ * A tile computed for an awaited read without `hold` stays only when the view leaves room.
  */
-function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, onUpdate, onReadError) {
+function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, onUpdate, onReadError,
+  reportBudgetError = false) {
   const width = ArrayType.BYTES_PER_ELEMENT;
   const entry = Math.min(tileSize, count) * width * keys.length;
   if (typeof computeTile !== 'function' || !(budget >= entry)) {
@@ -261,26 +272,27 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
   function fetchTile(index, signal) {
     if (failed.has(index)) return Promise.reject(failed.get(index));
     return share(pending, index, signal, async (aborted, active) => {
-      let tile = read?.index === index ? read.tile : null; // just computed by a read
-      if (!tile) {
-        try {
-          tile = checked(index, await computeTile(index, aborted));
-          active();
-        } catch (error) {
-          active();
-          if (error?.name !== 'AbortError' && error?.key !== BUDGET_KEY) {
-            failed.set(index, error);
-            if (!reported) {
-              reported = true;
-              onReadError(error);
-            }
+      const publish = (tile) => {
+        active();
+        if (!disposed) insert(index, tile);
+        return tile;
+      };
+      let tile;
+      try {
+        tile = read?.index === index ? publish(read.tile)
+          : await computeTile(index, aborted, undefined, (output) => publish(checked(index, output)));
+      } catch (error) {
+        active();
+        if (error?.name !== 'AbortError' && (reportBudgetError || error?.key !== BUDGET_KEY)) {
+          failed.set(index, error);
+          if (!reported) {
+            reported = true;
+            onReadError(error);
           }
-          throw error;
         }
+        throw error;
       }
-      if (disposed) return tile;
-      insert(index, tile);
-      onUpdate();
+      if (!disposed) onUpdate();
       return tile;
     });
   }
@@ -320,16 +332,18 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
 
   // An awaited read: errors go to the caller. The caller's `hold` keeps the tiles it used last;
   // a tile computed for a read without one is kept only where the budget has room.
-  async function readTile(index, signal, hold) {
+  async function readTile(index, signal, hold, workPool) {
     const kept = hold?.get(info)?.find((item) => item.index === index);
     const tile = kept?.tile ?? inMemory(index) ?? await share(reading, index, signal, async (aborted, active) => {
       const ready = inMemory(index); // computed while this read waited
       if (ready) return ready;
-      const computed = checked(index, await computeTile(index, aborted));
-      active();
-      const size = bytesOf(computed);
-      if (!disposed) read = bytes + size <= budget ? { index, tile: computed, size } : null;
-      return computed;
+      return computeTile(index, aborted, workPool, (output) => {
+        const tile = checked(index, output);
+        active();
+        const size = bytesOf(tile);
+        if (!disposed) read = bytes + size <= budget ? { index, tile, size } : null;
+        return tile;
+      });
     });
     checkAborted(signal);
     if (hold) {
@@ -339,7 +353,7 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
     return tile;
   }
 
-  async function readRawRange(key, start, end, { signal, hold } = {}) {
+  async function readRawRange(key, start, end, { signal, hold, workPool } = {}) {
     checkAborted(signal);
     if (start === end) return new ArrayType(0);
     lastUse = ++clock;
@@ -347,12 +361,12 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
     const last = Math.floor((end - 1) / tileSize);
     if (first === last) {
       const offset = start - first * tileSize;
-      return (await readTile(first, signal, hold))[key].subarray(offset, offset + end - start);
+      return (await readTile(first, signal, hold, workPool))[key].subarray(offset, offset + end - start);
     }
     const out = new ArrayType(end - start);
     for (let index = first; index <= last; index++) {
       const base = index * tileSize;
-      const tile = (await readTile(index, signal, hold))[key];
+      const tile = (await readTile(index, signal, hold, workPool))[key];
       out.set(tile.subarray(Math.max(0, start - base), end - base), Math.max(0, base - start));
     }
     return out;
@@ -365,6 +379,11 @@ function createTileStore(count, ArrayType, tileSize, budget, keys, computeTile, 
 
   return {
     info, rawRange, readRawRange, cancelPending,
+    retry() {
+      cancelPending();
+      failed.clear();
+      reported = false;
+    },
     get tiles() { return Math.floor(budget / entry); },
     get lastUse() { return lastUse; },
     /** Give back one tile of the budget, never the last one: the bytes given back. */
@@ -392,7 +411,8 @@ export function createComputedTraceBuilder(meta, plan, {
 } = {}) {
   checkGrid(meta, ArrayType);
   const tiles = plan.keepRaw ? null : createTileStore(meta.count, ArrayType, plan.tileSize, plan.cache, ['values'],
-    typeof computeTile === 'function' ? async (index, signal) => ({ values: await computeTile(index, signal) }) : null,
+    typeof computeTile === 'function'
+      ? async (index, signal, _pool, publish) => publish({ values: await computeTile(index, signal) }) : null,
     onUpdate, onReadError);
   return channelBuilder(meta, plan, ArrayType, gain, offset, tiles, 'values');
 }
@@ -440,6 +460,7 @@ function channelBuilder(meta, plan, ArrayType, gain, offset, tiles, key) {
       const header = ArrayType === Int16Array ? { word: true, gain, offset, segmentCount: segments?.S ?? 1 } : null;
       trace = {
         name, count, dt, t0, hUnit, vUnit, gain, offset, header, segments,
+        ...(meta.sequencePart && { fcSequencePart: meta.sequencePart }),
         sampleBytes: ArrayType.BYTES_PER_ELEMENT, resident: !tiles, rawTiles: tiles?.info ?? null,
         pyramid: pyramid.finish().result(),
         overlay: overlay ? overlayPyramid(overlay.finish(), { topPairs: TOP_PAIRS }) : null,
@@ -453,6 +474,7 @@ function channelBuilder(meta, plan, ArrayType, gain, offset, tiles, key) {
           return raw ? raw.subarray(start, end) : tiles.readRawRange(key, start, end, options);
         },
         cancelPending() { tiles?.cancelPending(); },
+        retryTiles() { tiles?.retry(); },
         dispose() {
           disposed = true;
           tiles?.dispose();
@@ -488,57 +510,81 @@ function takeBack(caches, bytes) {
  * or {code: 'fc.memory', need, available}. A shared createBudget pool is held until dispose;
  * the tile caches of the Fcs of one pool give tiles back to later Fcs (takeBack).
  * Work buffers for the first pass and recomputations use the separate compute budget.
+ * onPlanned(plan) runs with both reservations held, before allocation or the first pass.
  */
 export async function createFcTrace(definition, sources, {
-  budget = DEFAULT_BUDGET, used = 0, workBudget = defaultWorkBudget, cacheBudget,
-  onUpdate, onReadError, onProgress, ...rangeOptions
+  budget = DEFAULT_BUDGET, used = 0, workBudget = defaultWorkBudget, cacheBudget, tiled = false,
+  onUpdate, onReadError, onProgress, onPlanned, onTileWorkReleased, computeClient, revision, ...rangeOptions
 } = {}) {
-  const range = await prepareFcRange(definition, sources, rangeOptions);
-  const { meta, fields, format, ArrayType, tileSize, residentOnly, checkpointBytes } = range;
+  const forceTiled = definition.op === 'eres';
   const shared = typeof budget !== 'number';
-  const caches = shared ? poolCaches.get(budget) ?? new Set() : null;
-  let reclaimable = 0;
-  for (const cache of caches ?? []) reclaimable += (cache.tiles - 1) * cache.info.bytes;
-  const plan = planFcMemory(meta, { budget: shared ? budget.available : budget, used, ArrayType,
-    tileSize, cacheBudget, checkpointBytes, residentOnly, channels: fields.length, reclaimable });
-  if (plan.code) return plan;
   let token = null;
-  let reserved = plan.bytes;
   let member = null; // this Fc's tile cache in `caches`
-  let checkpoints, work;
+  let caches, checkpoints, planning, work, tiles, backend;
   const { signal } = rangeOptions;
   let disposed = false;
-  const tileWorkBytes = range.workBytes + Math.min(tileSize, meta.count) * ArrayType.BYTES_PER_ELEMENT * fields.length;
-  const computeTile = residentOnly ? null : async (index, signal) => {
-    if (disposed) throw new Error('Computed trace has been disposed');
-    const reservation = workBudget.reserve(tileWorkBytes);
-    try {
-      const output = await range.computeTile(index, checkpoints, signal);
-      if (disposed) throw new Error('Computed trace has been disposed');
-      return output;
-    } finally {
-      workBudget.release(reservation);
-    }
-  };
   const release = () => {
     caches?.delete(member);
     if (shared) budget.release(token);
   };
   try {
     checkAborted(signal);
-    work = workBudget.reserve(range.workBytes);
+    if (forceTiled) {
+      const [name] = definition.sources;
+      const source = sources instanceof Map ? sources.get(name) : sources[name];
+      const segments = (source?.trace ?? source)?.segments;
+      const count = Array.isArray(segments) ? segments.length : segments?.sequence ? segments.S : 0;
+      // Planning builds indexed source and result grids before their retained size is known.
+      if (count) planning = workBudget.reserve(count * SEGMENT_BYTES);
+    }
+    const range = await prepareFcRange(definition, sources, rangeOptions);
+    backend = range;
+    checkAborted(signal);
+    const { meta, fields, format, ArrayType, tileSize, residentOnly, checkpointBytes } = range;
+    caches = shared ? poolCaches.get(budget) ?? new Set() : null;
+    let reclaimable = 0;
+    for (const cache of caches ?? []) reclaimable += (cache.tiles - 1) * cache.info.bytes;
+    const plan = planFcMemory(meta, { budget: shared ? budget.available : budget, used, ArrayType,
+      tileSize, cacheBudget, checkpointBytes, residentOnly, channels: fields.length, reclaimable, tiled, forceTiled });
+    if (plan.code) return plan;
+    let reserved = plan.bytes;
+    const tileBytes = Math.min(tileSize, meta.count) * fields.length * ArrayType.BYTES_PER_ELEMENT;
+    const passBytes = range.workBytes + range.sourceWorkBytes;
+    const tileWorkBytes = passBytes + tileBytes;
+    work = workBudget.reserve(plan.keepRaw ? passBytes : tileWorkBytes);
     if (shared) {
       takeBack(caches, plan.bytes + used - budget.available);
       token = budget.reserve(plan.bytes);
     }
-    checkpoints = new Float64Array(checkpointBytes / Float64Array.BYTES_PER_ELEMENT);
+    if (planning != null) {
+      workBudget.release(planning);
+      planning = null;
+    }
     checkGrid(meta, ArrayType);
+    onPlanned?.(plan);
+    checkAborted(signal);
+    if (forceTiled && computeClient) {
+      const named = sources instanceof Map ? sources : new Map(Object.entries(sources));
+      backend = computeClient.openRange({ definition, sources: named, range, revision });
+    }
+    // A parent tile runs under the consumer's reservation, even if other jobs start in between.
+    const sourcePool = () => range.sourceWorkBytes ? createBudget(range.sourceWorkBytes) : undefined;
+    const computeTile = residentOnly ? null : async (index, signal, pool = workBudget, publish) => {
+      if (disposed) throw new Error('Computed trace has been disposed');
+      const token = pool.reserve(tileWorkBytes);
+      try {
+        const output = await backend.computeTile(index, checkpoints, signal, sourcePool());
+        if (disposed) throw new Error('Computed trace has been disposed');
+        return publish ? publish(format === 'real' ? { values: output } : output) : output;
+      } finally {
+        pool.release(token);
+        if (pool === workBudget) onTileWorkReleased?.();
+      }
+    };
+    checkpoints = new Float64Array(checkpointBytes / Float64Array.BYTES_PER_ELEMENT);
     // The channels share one tile cache: each tile is computed once for all of them.
-    const tiles = plan.keepRaw ? null : createTileStore(meta.count, ArrayType, plan.tileSize, plan.cache, fields,
-      async (index, signal) => {
-        const output = await computeTile(index, signal);
-        return format === 'real' ? { values: output } : output;
-      }, onUpdate ?? noop, onReadError ?? noop);
+    tiles = plan.keepRaw ? null : createTileStore(meta.count, ArrayType, plan.tileSize, plan.cache, fields,
+      computeTile, onUpdate ?? noop, onReadError ?? noop, forceTiled);
     if (shared && tiles) {
       member = {
         info: tiles.info,
@@ -558,7 +604,7 @@ export async function createFcTrace(definition, sources, {
       poolCaches.set(budget, caches);
     }
     const builders = fields.map((key) => channelBuilder(meta, plan, ArrayType, range.gain, range.offset, tiles, key));
-    for await (const { first, data } of range.firstPass(checkpoints, signal)) {
+    for await (const { first, data } of backend.firstPass(checkpoints, signal, sourcePool())) {
       for (const [i, key] of fields.entries()) builders[i].push(data[key], first);
       onProgress?.(first + data[fields[0]].length, meta.count);
     }
@@ -566,6 +612,7 @@ export async function createFcTrace(definition, sources, {
     const channels = Object.fromEntries(fields.map((key, i) => [key, builders[i].finish()]));
     if (tiles) {
       for (const trace of Object.values(channels)) {
+        trace.fcTileWorkBytes = tileWorkBytes;
         trace.reserveRawRead = () => {
           const token = workBudget.reserve(tiles.info.bytes);
           return () => workBudget.release(token);
@@ -576,15 +623,19 @@ export async function createFcTrace(definition, sources, {
       dispose() {
         if (disposed) return;
         disposed = true;
+        backend.dispose?.();
         for (const trace of Object.values(channels)) trace.dispose();
         checkpoints = null;
         release();
       },
     };
   } catch (error) {
+    backend?.dispose?.();
+    tiles?.dispose();
     release();
     throw error;
   } finally {
+    if (planning != null) workBudget.release(planning);
     if (work != null) workBudget.release(work);
   }
 }

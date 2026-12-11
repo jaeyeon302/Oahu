@@ -249,7 +249,7 @@ export function popoverKept({ side, edge }, rect, h, { width: vw, height: vh }, 
  * @returns {{close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
  *   reposition: (anchor: DOMRect) => void}}
  */
-function mountPopover(o, form, first, info) {
+export function mountPopover(o, form, first, info) {
   open?.close({ restoreFocus: false });
   const doc = o.container.ownerDocument;
   const win = doc.defaultView;
@@ -385,7 +385,6 @@ function mountPopover(o, form, first, info) {
   return handle;
 }
 
-export { mountPopover, showError };
 
 /**
  * What the focus leaving a popover's form does (mountPopover): 'stay' open (it went nowhere, into
@@ -422,7 +421,7 @@ let errorNumber = 0;
  * Inline error under the fields; the field with the problem gets the focus, aria-invalid and the
  * message as its description, until it is typed in again.
  */
-function showError(form, input, message) {
+export function showError(form, input, message) {
   const error = form.querySelector('.trace-editor-error');
   error.id ||= `trace-editor-error-${++errorNumber}`;
   error.textContent = message;
@@ -524,8 +523,14 @@ export function openTraceEditor(o) {
       <button type="button" class="trace-editor-whole" data-act="whole" hidden></button>
     </fieldset>
     <fieldset class="trace-editor-color"><legend></legend></fieldset>
+    <div class="trace-editor-function" hidden>
+      <button type="button" data-act="newFunction" hidden></button>
+      <button type="button" data-act="editFunction" hidden></button>
+      <button type="button" data-act="eres.apply" hidden></button>
+    </div>
     <p class="trace-editor-hint"></p>
     <p class="trace-editor-error" role="alert" hidden></p>
+    <p class="trace-editor-confirm" role="alert" hidden></p>
     <div class="trace-editor-actions">
       <button type="button" class="trace-editor-delete" data-act="delete" hidden></button>
       <button type="button" data-act="cancel"></button>
@@ -635,11 +640,41 @@ export function openTraceEditor(o) {
     colorSet.append(picker.element);
   }
 
+  for (const [act, openFunction] of [
+    ['newFunction', o.onNewFunction], ['editFunction', o.onEditFunction], ['eres.apply', o.onApplyEres],
+  ]) {
+    if (!openFunction) continue;
+    const button = form.querySelector(`[data-act="${act}"]`);
+    button.parentElement.hidden = false;
+    button.hidden = false;
+    button.textContent = o.t(`fcEditor.${act}`);
+    button.addEventListener('click', () => {
+      handle.close({ restoreFocus: false });
+      openFunction();
+    });
+  }
+
   const remove = form.querySelector('[data-act="delete"]');
   if (o.onDelete) {
+    const label = o.t(o.deleteLabel ?? 'trace.deleteZoom');
+    const confirmation = form.querySelector('.trace-editor-confirm');
+    const disarm = () => {
+      confirmation.hidden = true;
+      remove.textContent = label;
+    };
     remove.hidden = false;
-    remove.textContent = o.t('trace.deleteZoom');
+    disarm();
+    form.addEventListener('input', disarm);
+    form.addEventListener('change', disarm);
+    form.addEventListener('click', (e) => { if (e.target !== remove) disarm(); });
     remove.addEventListener('click', () => {
+      const text = o.deleteConfirm?.();
+      if (text && (confirmation.hidden || confirmation.textContent !== text)) {
+        confirmation.textContent = text;
+        confirmation.hidden = false;
+        remove.textContent = o.t('fcEditor.deleteAll');
+        return;
+      }
       handle.close({ restoreFocus: false });
       o.onDelete();
     });
