@@ -279,6 +279,8 @@ export function createScopeView(container, o) {
     isReserved: (point, e) => legendAt(point.x, point.y) >= 0 || e?.altKey === true,
     keysEnabled: o.keysEnabled, // the host: Scope tab shown, no popover or menu open
     fontFamily: () => paneFamily, // trace labels and text boxes, in the panes' font
+    // The font chosen, drawn once its faces are loaded (usePaneFont): a session's texts were placed in it.
+    fontChosen: () => paneFontFamily(state.paneFont),
   });
 
   // ---- time windows ---------------------------------------------------------------------------

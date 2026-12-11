@@ -152,6 +152,12 @@ function copyItem(item) {
  * The annotation list with undo. Every change is one step in `history` (history.js), which the
  * host may share with its own undoable commands (the scope view does): undo() and redo() then act
  * on the most recent step of either kind. Without one, a private 200-step history is used.
+ * Listeners (subscribe) are told what kind of change it was:
+ *   'edit'     add, update, remove, clear or replace (a new state, made in the drawing as it is now)
+ *   'restore'  undo or redo of a step: a list a step recorded, also when a host step puts it back
+ *              with those calls while the shared history undoes or redoes it (history.restoring)
+ *   'adjust'   adjust (no undo step)
+ *   'load'     load (a new timeline)
  * @param {Object[]} [items]
  * @param {{history?: ReturnType<typeof createHistory>}} [o]
  */
@@ -182,13 +188,13 @@ export function createAnnotations(items = [], { history = createHistory() } = {}
 
   let current = readItems(items);
 
-  function notify() {
-    for (const listener of [...listeners]) listener();
+  function notify(change) {
+    for (const listener of [...listeners]) listener(change);
   }
 
-  function set(items) {
+  function set(items, change = 'restore') {
     current = items;
-    notify();
+    notify(change);
   }
 
   function commit(next) {
@@ -196,7 +202,7 @@ export function createAnnotations(items = [], { history = createHistory() } = {}
     current = next;
     // Recorded before the listeners run, so they see canUndo() already true.
     history.push({ undo: () => set(before), redo: () => set(next) });
-    notify();
+    notify(history.restoring?.() === true ? 'restore' : 'edit');
   }
 
   return {
@@ -247,7 +253,7 @@ export function createAnnotations(items = [], { history = createHistory() } = {}
      */
     adjust(items) {
       const next = readItems(items);
-      if (JSON.stringify(next) !== JSON.stringify(current)) set(next);
+      if (JSON.stringify(next) !== JSON.stringify(current)) set(next, 'adjust');
     },
     // The shared timeline: the most recent step may be another kind of change (see above).
     undo: () => history.undo(),
@@ -259,8 +265,9 @@ export function createAnnotations(items = [], { history = createHistory() } = {}
       requireValue(isObject(json) && json.schema === SCHEMA, 'unsupported schema');
       current = readItems(json.items);
       history.clear(); // a loaded session starts a new timeline (scope steps included)
-      notify();
+      notify('load');
     },
+    /** fn(change) after every change: 'edit' | 'restore' | 'adjust' | 'load' (see above). */
     subscribe(fn) {
       requireValue(typeof fn === 'function', 'subscriber must be a function');
       listeners.add(fn);

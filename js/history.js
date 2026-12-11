@@ -6,6 +6,7 @@
 // Steps pushed while a step is being undone or redone are ignored (the replay re-applies state; it
 // must not record it again). transaction(fn) joins every step fn pushes into one undo step.
 // perform(step) does a step that is not applied yet (its redo), recording only that step.
+// restoring() tells listeners of what a step changes whether undo() or redo() is running it.
 
 /** Undo steps kept (the oldest is dropped beyond this). */
 export const HISTORY_LIMIT = 200;
@@ -18,6 +19,7 @@ export const HISTORY_LIMIT = 200;
  *   transaction: <T>(fn: () => T) => T,
  *   undo: () => boolean, redo: () => boolean,
  *   canUndo: () => boolean, canRedo: () => boolean,
+ *   restoring: () => boolean,
  *   clear: () => void,
  *   subscribe: (fn: () => void) => () => void,
  * }}
@@ -28,6 +30,7 @@ export function createHistory({ limit = HISTORY_LIMIT } = {}) {
   const future = [];
   const listeners = new Set();
   let replaying = false;
+  let restoring = false; // undo() or redo() is running a step (perform's first run is not)
   let depth = 0;       // nesting of transaction() calls
   let collected = null; // steps of the open transaction
 
@@ -54,7 +57,7 @@ export function createHistory({ limit = HISTORY_LIMIT } = {}) {
     if (depth > 0 || replaying || !from.length) return false;
     const step = from.pop();
     to.push(step);
-    replaying = true;
+    replaying = restoring = true;
     try {
       run(step);
     } catch (error) {
@@ -62,7 +65,7 @@ export function createHistory({ limit = HISTORY_LIMIT } = {}) {
       from.push(step);
       throw error;
     } finally {
-      replaying = false;
+      replaying = restoring = false;
     }
     notify();
     return true;
@@ -124,6 +127,8 @@ export function createHistory({ limit = HISTORY_LIMIT } = {}) {
     redo: () => replay(future, past, (step) => step.redo()),
     canUndo: () => past.length > 0,
     canRedo: () => future.length > 0,
+    /** True while undo() or redo() runs a step: a change made then puts back an earlier state. */
+    restoring: () => restoring,
     clear() {
       if (!past.length && !future.length) return;
       past.length = 0;

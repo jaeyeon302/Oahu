@@ -1627,28 +1627,75 @@ test('fontRefit: texts a wider font pushes past the edge move; undo and redo kee
   const over = text('o', 70, 4);    // 102: put past the edge on purpose
   const other = { id: 'r', kind: 'rect', from: paneAt(0, 0), to: paneAt(1, 1) };
   const xs = (items) => items.map((item) => item.at?.x);
-  const refit = (items, family, previous) => fontRefit(items, { family, previous, shown, fits, fit: fitIn(family) });
-  assert.equal(refit([first, over, other], 'narrow'), null, 'shown in narrow: nothing moves');
-  assert.equal(refit([before, over, other], 'narrow'), null);
-  assert.equal(refit([near, over, other], 'narrow'), null);
+  // As the layer calls it: after each change, with the texts the list had before it.
+  let listed = new Set();
+  const refit = (items, family, change, previous) => {
+    const next = fontRefit(items, { family, previous, shown, fits, fit: fitIn(family), change, listed });
+    listed = new Set((next ?? items).filter((item) => item.kind === 'text').map((item) => JSON.stringify(item)));
+    return next;
+  };
+  assert.equal(refit([first, over, other], 'narrow', 'edit'), null, 'placed in narrow: nothing moves');
+  assert.equal(refit([before, over, other], 'narrow', 'edit'), null);
+  assert.equal(refit([near, over, other], 'narrow', 'edit'), null);
   // narrow -> wide: the text that fit moves left to fit; the one over the edge stays.
-  const wide = refit([near, over, other], 'wide', 'narrow');
+  const wide = refit([near, over, other], 'wide', 'font', 'narrow');
   assert.deepEqual(xs(wide), [50, 70, undefined]);
   assert.equal(wide[2], other);
-  assert.equal(refit(wide, 'wide'), null, 'then it stays');
+  assert.equal(refit(wide, 'wide', 'restore'), null, 'then it stays (a step that did not change it)');
   // Undo or redo of a step around it brings the text back as it was before the move: where it
   // moved to. One of its own steps brings back a state from before (52), which fit in narrow: it
   // moves to fit as well.
-  assert.deepEqual(xs(refit([near, over], 'wide')), [50, 70]);
-  assert.deepEqual(xs(refit([before, over], 'wide')), [50, 70]);
+  assert.deepEqual(xs(refit([near, over], 'wide', 'restore')), [50, 70]);
+  assert.deepEqual(xs(refit([before, over], 'wide', 'restore')), [50, 70]);
   // A text made in wide that does not fit (placed so) stays.
-  assert.equal(refit([text('n', 60, 5)], 'wide'), null);
+  assert.equal(refit([text('n', 60, 5)], 'wide', 'edit'), null);
   // Back to narrow: nothing moves (it fits); a step undone there does not move it back either, and
   // a state from before its own steps that no move replaced comes back as it was (it fits there).
-  assert.equal(refit([wide[0], over], 'narrow', 'wide'), null);
-  assert.deepEqual(xs(refit([near, over], 'narrow')), [50, 70]);
-  assert.deepEqual(xs(refit([before, over], 'narrow')), [50, 70]);
-  assert.equal(refit([first, over], 'narrow'), null);
+  assert.equal(refit([wide[0], over], 'narrow', 'font', 'wide'), null);
+  assert.deepEqual(xs(refit([near, over], 'narrow', 'restore')), [50, 70]);
+  assert.deepEqual(xs(refit([before, over], 'narrow', 'restore')), [50, 70]);
+  assert.equal(refit([first, over], 'narrow', 'restore'), null);
   // A text that is not drawn (fits is false in every font) stays.
-  assert.equal(refit([text('h', -1, 5)], 'wide', 'narrow'), null);
+  assert.equal(refit([text('h', -1, 5)], 'wide', 'font', 'narrow'), null);
+});
+
+test('fontRefit: a text dropped where a move once took it from stays; a loaded list stays as it is', () => {
+  const width = (family, item) => item.box.text.length * (family === 'wide' ? 10 : 8);
+  const fits = (item, family) => item.at.x >= 0 && item.at.x + width(family, item) <= 100;
+  const fitIn = (family) => (item) => (fits(item, family) ? item : { ...item, at: { ...item.at, x: Math.max(0, 100 - width(family, item)) } });
+  const text = (id, x, chars) => ({ id, kind: 'text', at: { space: 'pane', pane: 0, x, y: 0 }, box: { text: 'x'.repeat(chars) } });
+  const shown = new Map();
+  let listed = new Set();
+  const refit = (items, family, change, previous) => {
+    const next = fontRefit(items, { family, previous, shown, fits, fit: fitIn(family), change, listed });
+    listed = new Set((next ?? items).filter((item) => item.kind === 'text').map((item) => JSON.stringify(item)));
+    return next;
+  };
+  const xs = (items) => items.map((item) => item.at?.x);
+  const inside = text('t', 50, 5);  // 90 in narrow, 100 in wide
+  const past = text('t', 55, 5);    // 95 in narrow, 105 in wide: dragged past the edge in wide
+  // Typed in wide, dragged past the edge on purpose; narrow, then wide again: it moves back in.
+  assert.equal(refit([inside], 'wide', 'edit'), null);
+  assert.equal(refit([past], 'wide', 'edit'), null, 'dragged past the edge: stays');
+  assert.equal(refit([past], 'narrow', 'font', 'wide'), null);
+  assert.deepEqual(xs(refit([past], 'wide', 'font', 'narrow')), [50], 'it fit in narrow: moves in');
+  // Dragged to the same spot again: it stays there (no move undone at once), and undo and redo of
+  // that drag bring back what it recorded.
+  assert.equal(refit([past], 'wide', 'edit'), null);
+  assert.equal(refit([inside], 'wide', 'restore'), null, 'undo: where it was before the drag');
+  assert.equal(refit([past], 'wide', 'restore'), null, 'redo: where it was dropped');
+  // A step undone or redone moves no text it did not change, even one shown in another font.
+  shown.set(JSON.stringify(text('k', 55, 5)), { font: 'narrow' });
+  listed = new Set([JSON.stringify(text('k', 55, 5))]);
+  assert.equal(refit([text('k', 55, 5), text('n', 0, 1)], 'wide', 'restore'), null);
+  // A loaded list (an LNB session): what was known of earlier states is gone, nothing moves, and
+  // its texts are taken as placed in the font given (the one chosen, while its faces load).
+  shown.set(JSON.stringify(past), { font: 'narrow', to: inside });
+  assert.equal(refit([past], 'narrow', 'load'), null, 'no earlier move is followed');
+  assert.deepEqual([...shown], [[JSON.stringify(past), { font: 'narrow' }]]);
+  assert.equal(refit([past], 'wide', 'load'), null, 'loaded while wide is chosen, narrow still drawn');
+  assert.equal(refit([past], 'wide', 'font', 'narrow'), null, 'wide shows: the text stays as the session has it');
+  // Loaded while narrow is chosen: a change to wide afterwards is a font change for it.
+  assert.equal(refit([past], 'narrow', 'load'), null);
+  assert.deepEqual(xs(refit([past], 'wide', 'font', 'narrow')), [50]);
 });

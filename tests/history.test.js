@@ -234,3 +234,32 @@ test('history: perform runs a step now, records only it, and its redo works from
   assert.equal(c.value, 11, 'the failed step did not clear the redo list');
   assert.throws(() => h.perform({ redo: () => {} }), /undo\(\) and redo\(\)/);
 });
+
+test('history: restoring() is true only while undo() or redo() runs a step; annotations tell listeners so', () => {
+  const h = createHistory();
+  const notes = createAnnotations([], { history: h });
+  const seen = [];
+  notes.subscribe((change) => seen.push([change, h.restoring()]));
+  assert.equal(h.restoring(), false);
+  notes.add(arrow('a'));
+  // A scope step whose undo puts the annotations back with replace (as deleting a zoom trace does);
+  // its first run (perform) is a new change.
+  let before = null;
+  h.perform({
+    redo: () => { before = notes.list(); notes.remove('a'); },
+    undo: () => notes.replace(before),
+  });
+  h.undo();
+  h.redo();
+  h.undo();
+  h.undo();
+  notes.adjust([arrow('b')]);
+  notes.load({ schema: notes.serialize().schema, items: [arrow('c')] });
+  assert.deepEqual(seen, [
+    ['edit', false], ['edit', false], ['restore', true], ['restore', true], ['restore', true], ['restore', true],
+    ['adjust', false], ['load', false],
+  ]);
+  assert.equal(h.restoring(), false);
+  assert.throws(() => h.perform({ redo: () => { throw new Error('boom'); }, undo: () => {} }), /boom/);
+  assert.equal(h.restoring(), false, 'after a step that throws');
+});
