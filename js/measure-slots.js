@@ -69,16 +69,22 @@ const editable = (s) => JSON.stringify([s.param, s.source, s.source2, s.range, s
 export function editSlot(slots, name, patch) {
   const i = slots.findIndex((s) => s.slot === name);
   const kind = kindOf(patch.param);
+  const source2 = kind === 'pair' ? patch.source2 ?? null : slots[i]?.source2 ?? null;
   const next = { ...emptySlot(name), kind, param: patch.param, mnemonic: MNEMONIC[patch.param],
-    source: patch.source, sources: [patch.source, ...(kind === 'pair' ? [patch.source2] : [])].filter(Boolean),
-    ...(kind === 'pair' && pairSettings(patch)), ...(kind === 'histogram' && { args: histogramArgs(patch.param, patch.args) }),
+    source: patch.source, sources: [patch.source, source2].filter(Boolean),
+    ...(kind === 'pair' && pairSettings(patch)), source2,
+    ...(kind === 'histogram' && { args: histogramArgs(patch.param, patch.args) }),
     range: patch.range ?? WINDOW, segment: patch.segment ?? 'all',
     thd: patch.param === 'thd' && patch.thd ? { ...patch.thd } : null };
   if (i >= 0 && editable(slots[i]) === editable(next)) return slots;
+  return withSlot(slots, i, next);
+}
+
+function withSlot(slots, i, next) {
   const out = slots.slice();
   if (i >= 0) out[i] = next;
   else {
-    const before = out.findIndex((s) => slotNumber(s.slot) > slotNumber(name));
+    const before = out.findIndex((s) => slotNumber(s.slot) > slotNumber(next.slot));
     out.splice(before < 0 ? out.length : before, 0, next);
   }
   return out;
@@ -90,6 +96,40 @@ export function removeSlot(slots, name) {
   const out = slots.slice();
   out[i] = emptySlot(name);
   return out;
+}
+
+/** Copy computation settings while keeping the destination's input links. */
+export function copySlotSetup(slots, from, to) {
+  if (from === to || !Number.isFinite(slotNumber(to))) return slots;
+  const original = slots.find((s) => s.slot === from);
+  if (!original || original.kind === 'empty' || original.hidden === true) return slots;
+  const i = slots.findIndex((s) => s.slot === to);
+  const target = slots[i];
+  // Parameter math needs two operand slots. The source slot's operands are input links as well.
+  if (original.kind === 'calc' && (!target?.calc?.a || !target.calc?.b)) return slots;
+  const source = target?.source ?? null, source2 = target?.source2 ?? null;
+  const next = {
+    ...original, slot: to, source, source2,
+    sources: original.kind === 'other' ? [...(target?.sources ?? [])] : [source, source2].filter(Boolean),
+    gate: [...original.gate], range: { ...original.range }, thd: original.thd ? { ...original.thd } : null,
+    ...(original.levels && { levels: original.levels.map((level) => ({ ...level })) }),
+    ...(original.args && { args: { ...original.args } }),
+    ...(original.kind === 'calc' && { calc: { ...target.calc, op: original.calc.op } }),
+  };
+  const sameCalc = original.kind !== 'calc' || target.calc.op === next.calc.op;
+  return target && sameCalc && !changedSlots([target], [next]).length ? slots : withSlot(slots, i, next);
+}
+
+/** Set Source 1 of a configured measurement, leaving Source 2 and all settings alone. */
+export function assignSlotSource(slots, name, source) {
+  const i = slots.findIndex((s) => s.slot === name);
+  const current = slots[i];
+  if (!current || current.kind === 'empty' || current.kind === 'calc' ||
+      typeof source !== 'string' || !source || current.source === source) return slots;
+  const sources = current.kind === 'other'
+    ? [source, ...current.sources.filter((value, index) => index !== 0 || value !== current.source)]
+    : [source, current.source2].filter(Boolean);
+  return withSlot(slots, i, { ...current, source, sources });
 }
 
 /** Fill gaps, then append one empty column when every shown column is in use. */
@@ -132,10 +172,10 @@ export function entryOf(s) {
   // Imported engines outside this version's parameter set round-trip by engine text.
   const out = { slot: s.slot, param: validParam(s.param) ? s.param : null };
   if (s.source != null) out.source = s.source;
+  if (s.source2 != null) out.source2 = s.source2;
   if (s.engine != null) out.engine = s.engine;
   if (s.kind === 'other' && s.sources.length) out.sources = s.sources;
   if (s.kind === 'pair') {
-    if (s.source2 != null) out.source2 = s.source2;
     if (s.levels) out.levels = s.levels;
     if (s.skewAtLevel) out.skewAtLevel = true;
     if (s.pairing === 'byIndex') out.pairing = s.pairing;
@@ -163,9 +203,10 @@ export function slotFromEntry(e) {
   const source = e.source ?? (legacySources.length > 1 ? legacySources[0] : null);
   const pair = kind === 'pair' ? pairSettings({ ...e, param, source2: e.source2 ??
     legacySources[source && legacySources[0] === source ? 1 : 0] }) : null;
+  const source2 = pair?.source2 ?? e.source2 ?? null;
   return { ...emptySlot(e.slot), kind, param, engine, mnemonic: MNEMONIC[param] ?? engine?.toLowerCase() ?? null,
-    guess: e.guess === true || (legacy && imported.confidence === 'guess'), source,
-    sources: kind === 'other' ? e.sources ?? [] : [source, pair?.source2].filter(Boolean), ...pair,
+    guess: e.guess === true || (legacy && imported.confidence === 'guess'), source, source2,
+    sources: kind === 'other' ? e.sources ?? [] : [source, source2].filter(Boolean), ...pair,
     ...(kind === 'histogram' && { args: e.args ?? null }),
     gate: e.gate ?? [null, null], range: e.range ?? WINDOW, segment: e.segment ?? 'all', thd: e.thd ?? null };
 }
@@ -205,6 +246,8 @@ function savedSlot(e, path, warn, isName, seen) {
   const out = { slot, param };
   if (isName(e.source)) out.source = e.source;
   else if (e.source != null) warn(`${path}.source`, e.source);
+  if (isName(e.source2)) out.source2 = e.source2;
+  else if (e.source2 != null) warn(`${path}.source2`, e.source2);
   const engine = typeof e.engine === 'string' ? e.engine.trim() : '';
   if (engine && engine.length <= 200) out.engine = engine;
   else if (e.engine != null) warn(`${path}.engine`, e.engine);
@@ -221,8 +264,6 @@ function savedSlot(e, path, warn, isName, seen) {
     } else warn(`${path}.sources`, e.sources);
   }
   if (kindOf(param) === 'pair') {
-    if (isName(e.source2)) out.source2 = e.source2;
-    else if (e.source2 != null) warn(`${path}.source2`, e.source2);
     if (e.levels != null) {
       const levels = Array.isArray(e.levels) && e.levels.length === 2 ? Array.from(e.levels, savedLevel) : null;
       if (levels?.every(Boolean)) out.levels = levels;
@@ -314,6 +355,8 @@ export function createSlotState({ slots: initial, history, onChange }) {
   return {
     slots: () => slots,
     edit: (name, patch) => commit(editSlot(slots, name, patch)),
+    copy: (from, to) => commit(copySlotSetup(slots, from, to)),
+    assignSource: (name, source) => commit(assignSlotSource(slots, name, source)),
     remove: (name) => commit(removeSlot(slots, name)),
     clear(slotNames) {
       if (!slotNames.length) return null;

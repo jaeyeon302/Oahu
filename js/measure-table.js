@@ -20,6 +20,7 @@ import { HISTOGRAM_PARAMS, HISTOGRAM_CODES, isHistogramSource, histogramSummary 
 import { AT_LEVEL, I18N as PARAMS_I18N } from './measure-params.js';
 import { I18N as EVENTS_I18N } from './fc-events.js';
 import { createMeasureMenus, eventMenuState } from './measure-menu.js';
+import { bindMeasureDrag } from './measure-drag.js';
 import { histiconPath } from './histicon.js';
 import { MNEMONIC, EDGE_PARAMS, MEASURE_PROFILES, MAX_COLUMNS, WINDOW, kindOf, emptySlot, createSlotState, columnsOf, nextFree, slotsUsing,
   writtenSources, serializeMeasure, slotFromEntry } from './measure-slots.js';
@@ -226,7 +227,7 @@ function column(slot, s) {
     slot, kind, param, engine,
     mnemonic: Object.hasOwn(MNEMONIC, param) ? MNEMONIC[param] : engine.toLowerCase(),
     guess: ['scalar', 'edge', 'pair', 'histogram'].includes(kind) && s.engineConfidence === 'guess',
-    source, source2: kind === 'pair' || kind === 'other' ? written2 : null,
+    source, source2: written2,
     sources: [source, written2].filter(Boolean),
     ...(kind === 'pair' && { levels: null, skewAtLevel: false, pairing: 'verified' }),
     gate: [rawNumber(s, 'gatestart'), rawNumber(s, 'gatestop')],
@@ -934,7 +935,29 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
   function headerOf(name) {
     return heads.find((th) => th.dataset.slot === name)?.firstElementChild ?? null;
   }
+  const measureDrag = bindMeasureDrag(table, {
+    canCopy(from, to) {
+      const source = state.slots().find((s) => s.slot === from);
+      const target = state.slots().find((s) => s.slot === to);
+      return from !== to && source && source.kind !== 'empty' &&
+        (source.kind !== 'calc' || Boolean(target?.calc?.a && target.calc.b));
+    },
+    onCopy: state.copy,
+  });
+  function canDropTrace(slot, trace) {
+    if (!shown || disposed || !headerOf(slot) || !context.names().includes(trace)) return false;
+    const target = state.slots().find((s) => s.slot === slot);
+    return target?.kind !== 'calc' && target?.source !== trace;
+  }
+  function dropTrace(slot, trace) {
+    if (!canDropTrace(slot, trace)) return false;
+    const target = state.slots().find((s) => s.slot === slot);
+    if (target && target.kind !== 'empty') return state.assignSource(slot, trace);
+    onEditSlot(slot, headerOf(slot), { source: trace });
+    return true;
+  }
   function build(cols) {
+    measureDrag.setDropTarget(null);
     hideTip();
     const active = doc.activeElement;
     const focused = active?.closest?.('[data-slot]')?.dataset.slot
@@ -966,7 +989,11 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       onMakeFc: onMakeFc && ((op, slot) => onMakeFc({ op, col: colOf(slot), profile, level })),
     });
     for (const [r, tr] of Object.entries(rows)) {
-      cells[r] = cols.map(() => make('td'));
+      cells[r] = cols.map(({ slot }) => {
+        const cell = make('td');
+        cell.dataset.slot = slot;
+        return cell;
+      });
       tr.replaceChildren(tr.firstElementChild, ...cells[r]);
     }
     icons = cols.map((c, i) => {
@@ -1204,7 +1231,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     if (on === shown) return shown;
     shown = on;
     host.hidden = !on;
-    if (!on) { hideTip(); menus?.close(); jobs.pause(); announcer.reset(); clearLive(); }
+    if (!on) { measureDrag.reset(); hideTip(); menus?.close(); jobs.pause(); announcer.reset(); clearLive(); }
     onLayout();
     return shown;
   }
@@ -1242,6 +1269,10 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
       paint();
     },
     toggle,
+    canDropTrace,
+    dropTrace,
+    slotAt: measureDrag.slotAt,
+    setDropTarget: measureDrag.setDropTarget,
     slot: (name) => state.slots().find((s) => s.slot === name) ?? null,
     slots: state.slots,
     edit: state.edit,
@@ -1274,6 +1305,7 @@ export function createMeasureTable(host, { t, defs, profile = 'hdo', runner, con
     sync,
     dispose() {
       disposed = true;
+      measureDrag.dispose();
       menus?.dispose();
       pairsShown.clear();
       if (flashTimer !== null) clearTimer(flashTimer);

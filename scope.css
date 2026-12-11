@@ -81,6 +81,11 @@
 .measure-table th > button { all: unset; box-sizing: border-box; display: block; width: 100%; cursor: pointer;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .measure-table th > button:hover { text-decoration: underline; }
+.measure-table th > .measure-head { cursor: grab; touch-action: none; user-select: none; }
+:is(.measure-table th, .measure-table td).measure-copy-target {
+  background: #fff4f4;
+  box-shadow: inset 2px 0 var(--accent), inset -2px 0 var(--accent);
+}
 .measure-table th > button:focus-visible { outline: 2px solid #ff0000; outline-offset: -2px; }
 .measure-table th > button[aria-expanded="true"] { background: #212121; color: #fff; }
 .scope-measure-bar:not([hidden]) { display: flex; align-items: center; padding: 2px 8px 0; font-size: 11px; }

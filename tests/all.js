@@ -65,6 +65,7 @@ import './float-render-edge.test.js';
 import './fc-trace.test.js';
 import './measure-table.test.js';
 import './measure-slots.test.js';
+import './measure-slot-drop.test.js';
 import './measure-editor.test.js';
 import './fc-storage.test.js';
 import './fc-scope.test.js';
