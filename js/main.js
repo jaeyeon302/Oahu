@@ -1488,9 +1488,10 @@ function scopeOwnsKeys() {
 }
 
 /**
- * Landing: "O‘ahu / LeCroy Labnote Viewer" for about 1 s in all: shown from the start of the page
- * (index.html) until 0.8 s after it, or until the app's modules have loaded if that takes longer,
- * then a 0.25 s fade into the app.
+ * Landing: "O‘ahu / LeCroy Labnote Viewer" and its credit lines, long enough to read them all
+ * (about 30 English words or 90 Korean characters): shown from the start of the page (index.html)
+ * until 4.5 s after it, or until the app's modules have loaded if that takes longer, then a 0.4 s
+ * fade into the app. A click or any key skips it.
  */
 function dismissLanding() {
   const landing = $('landing');
@@ -1501,10 +1502,10 @@ function dismissLanding() {
     if (reduce) { remove(); return; }
     landing.classList.add('is-leaving');
     landing.addEventListener('transitionend', remove, { once: true });
-    setTimeout(remove, 400); // in case transitionend never fires (style.css .landing: 250 ms fade)
+    setTimeout(remove, 600); // in case transitionend never fires (style.css .landing: 400 ms fade)
   };
-  // performance.now() counts from the start of the page; the title and subtitle finish fading in at 780 ms.
-  const timer = setTimeout(leave, reduce ? 0 : Math.max(0, 800 - performance.now()));
+  // performance.now() counts from the start of the page.
+  const timer = setTimeout(leave, reduce ? 0 : Math.max(0, 4500 - performance.now()));
   const skip = () => { clearTimeout(timer); leave(); };
   landing.addEventListener('pointerdown', skip, { once: true });
   addEventListener('keydown', skip, { once: true });
