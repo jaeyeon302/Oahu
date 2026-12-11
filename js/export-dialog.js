@@ -97,7 +97,7 @@ export const I18N = {
     'export.fcNoteSegments': '{summary} · {segments}개 세그먼트, {points}점',
     'export.fcPending': '계산 중: {names}. 완료 후 내보내기를 다시 여세요.',
     'export.fcUnavailable': '계산 결과 없음: {names}.',
-    'export.warn.padded': '{name}: MAT 파일에서 짧은 세그먼트의 빈 칸을 NaN으로 채웁니다.',
+    'export.warn.padded': '{name}: MAT 파일에서 짧은 세그먼트의 끝을 NaN으로 채웁니다.',
     'export.range': '범위',
     'export.range.view': '현재 화면, {start}부터 {end}까지',
     'export.range.viewEach': '현재 화면 (트레이스별 표시 범위)',
