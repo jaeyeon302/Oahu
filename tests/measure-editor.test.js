@@ -43,9 +43,9 @@ test('measurement editor counts segments from one and checks THD input', () => {
     assert.equal(parse({ ...one, segment }, { segments: null }).error.key, 'measure.invalidSegmentAny');
   }
   assert.equal(parse(one, { segments: 1 }).patch.segment, 'all');
-  assert.deepEqual(parse({ param: 'thd' }).patch.thd, { frequency: 50, window: 'hann' });
+  assert.deepEqual(parse({ param: 'thd' }).patch.thd, { frequency: 50, window: 'hann', f0From: 'entered' });
   assert.deepEqual(parse({ param: 'thd', f0: '1.2 kHz', thdWindow: 'rectangular' }).patch.thd,
-    { frequency: 1200, window: 'rectangular' });
+    { frequency: 1200, window: 'rectangular', f0From: 'entered' });
   assert.equal(parse({ param: 'thd', thdWindow: '' }).patch.thd.window, 'hann');
   for (const f0 of ['0', 'abc']) assert.equal(parse({ param: 'thd', f0 }).error.key, 'measure.invalidFrequency');
 });
@@ -54,7 +54,7 @@ test('measurement editor strings have matching parameters and placeholders in En
   const { en, ko } = I18N;
   const vars = (str) => [...str.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
   assert.deepEqual(Object.keys(en).sort(), Object.keys(ko).sort());
-  for (const id of EDIT_PARAMS) assert.ok(en[`measure.param.${id}`]);
+  for (const id of EDIT_PARAMS) assert.ok(en[id === 'calc' ? 'measure.calc.param' : `measure.param.${id}`]);
   for (const key of Object.keys(en)) {
     assert.deepEqual(vars(en[key]), vars(ko[key]), key);
     for (const term of Object.keys(FORBIDDEN_KO_TERMS)) assert.ok(!ko[key].includes(term), key);

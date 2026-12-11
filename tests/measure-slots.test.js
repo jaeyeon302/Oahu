@@ -30,6 +30,29 @@ test('measure slots fill gaps and offer one trailing slot up to P64', () => {
   assert.ok(Number.isNaN(slotNumber('P65')));
 });
 
+test('Add skips hidden occupied slots while keeping their columns blank', () => {
+  const hidden = { ...mean('P2'), hidden: true };
+  const slots = [mean('P1'), hidden];
+  assert.deepEqual(columnsOf(slots), [slots[0], emptySlot('P2'), emptySlot('P3')]);
+  assert.equal(nextFree(slots), 'P3');
+  assert.equal(nextFree(slots, 2), null);
+  assert.equal(nextFree([hidden]), 'P1');
+  const history = createHistory();
+  const state = createSlotState({ slots, history, onChange() {} });
+  state.edit(nextFree(state.slots()), { param: 'calc', calc: { op: 'add', a: 'P1', b: 'P2' } });
+  history.undo();
+  history.redo();
+  assert.equal(state.slots()[1], hidden);
+  assert.deepEqual(state.slots()[2].calc, { op: 'add', a: 'P1', b: 'P2' });
+});
+
+test('Legacy imported header engines recover their source from a saved source list', () => {
+  const { value } = checked(session([{ slot: 'P70', param: null, engine: 'DTRIG', hidden: true, sources: ['C2'] }]));
+  const [saved] = value.slots;
+  assert.deepEqual(saved, { slot: 'P70', param: 'dtrig', source: 'C2', engine: 'DTRIG', hidden: true });
+  assert.deepEqual(writtenSources(slotFromEntry(saved)), ['C2']);
+});
+
 test('measure edits preserve an unchanged import and replace metadata on a real edit', () => {
   const p3 = slotFromEntry({ slot: 'P3', param: 'numPoints', source: 'C1', engine: 'NumPoints', guess: true, gate: [1, 9] });
   const old = [p3, mean('P9'), mean('P11')];
@@ -38,7 +61,7 @@ test('measure edits preserve an unchanged import and replace metadata on a real 
   assert.deepEqual(updated[0], mean('P3'));
   assert.equal(editSlot(updated, 'P3', edit), updated);
   assert.deepEqual(editSlot(updated, 'P10', edit).map((s) => s.slot), ['P3', 'P9', 'P10', 'P11']);
-  const thd = { frequency: 50, window: 'hann' };
+  const thd = { frequency: 50, window: 'hann', f0From: 'entered' };
   const edited = editSlot(updated, 'P3', { param: 'thd', source: 'C1', thd });
   assert.deepEqual([edited[0].kind, edited[0].mnemonic, edited[0].thd], ['thd', 'thd', thd]);
   const removed = removeSlot(updated, 'P9');
@@ -114,7 +137,7 @@ test('measure session entries normalize, sort and round-trip all kinds', () => {
 });
 
 test('measure validation drops bad slots and warns for invalid settings', () => {
-  const bad = ['Q1', 'p1', 'P0', 'P65', 'P1\n'].map((slot) => ({ slot, param: 'mean' }));
+  const bad = ['Q1', 'p1', 'P0', 'P9007199254740992', 'P1\n'].map((slot) => ({ slot, param: 'mean' }));
   const { value, warnings } = checked(session([
     { slot: 'P1', param: 'mean', source: '__proto__', range: { mode: 'fixed', tStart: 5, tEnd: 4, unit: 's' },
       segment: -1, gate: [1], engine: ' ' },
@@ -123,7 +146,7 @@ test('measure validation drops bad slots and warns for invalid settings', () => 
     { slot: 'P1', param: 'mean' }, { slot: 'P4', param: 'missing' }, null, ...bad,
   ]));
   assert.deepEqual(value.slots, [{ slot: 'P1', param: 'mean' }, { slot: 'P2', param: 'thd' },
-    { slot: 'P3', param: 'thd', thd: { frequency: 60, window: 'hann' } }]);
+    { slot: 'P3', param: 'thd', thd: { frequency: 60, window: 'hann', f0From: 'entered' } }]);
   assert.equal(slotFromEntry(value.slots[0]).source, null);
   assert.deepEqual(warnings, ['0.source', '0.engine', '0.gate', '0.range', '0.segment', '1.segment', '1.thd.frequency',
     '2.thd.window', '3.slot', '4.param', '5', '6.slot', '7.slot', '8.slot', '9.slot', '10.slot'].map((s) => `measure.slots.${s}`));

@@ -1,4 +1,5 @@
 import { HISTOGRAM_PARAMS } from '../js/histogram-params.js';
+import { HEADER_PARAMS } from '../js/measure-derived.js';
 import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
@@ -161,7 +162,7 @@ test('LSS definitions: level, edge and two-source engines map to measure-edges i
   assert.deepEqual(measureDefs(lss), measureDefs(aliasForm), 'direct and alias forms read the same');
 });
 
-test('LSS definitions: every mapped engine id is a measure.js or measure-edges.js result', () => {
+test('LSS definitions: every mapped engine id has a measurement implementation', () => {
   const samples = Float64Array.from({ length: 64 }, (_, i) => (i % 16 < 8 ? 1 : -1));
   const scalar = createMeasurementAccumulator();
   scalar.push(samples);
@@ -173,6 +174,7 @@ test('LSS definitions: every mapped engine id is a measure.js or measure-edges.j
   const kernels = new Set([
     ...Object.keys(scalar.result().values), 'thd',
     ...Object.keys(single.parameters), ...Object.keys(measureEdgePair(single, single)), ...Object.keys(HISTOGRAM_PARAMS),
+    ...Object.keys(HEADER_PARAMS),
   ]);
   const mapped = new Set();
   for (const [key, { id, confidence }] of Object.entries(MEASURE_ENGINES)) {
