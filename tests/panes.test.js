@@ -8,7 +8,7 @@ import {
 import { sessionFromState, validateSession, applySession } from '../js/preset.js';
 import { I18N as XY_I18N, horizontalAxisName } from '../js/xyview.js';
 import { I18N as XYZ_I18N } from '../js/xyzpane.js';
-import { createXYPanes } from '../js/xypane.js';
+import { createXYPanes, XY_MAX_POINTS } from '../js/xypane.js';
 import { reassignPanes } from '../js/layout.js';
 
 const roundTrip = (v) => JSON.parse(JSON.stringify(v));
@@ -156,6 +156,71 @@ test('panes: XY legend and drawing: zoom traces load through their source, seque
   xy.clear();
   xy.draw(1, rect);
   assert.deepEqual(calls.at(-1).style, { width: 1, mode: 'dots' }, 'the pane option: 2 px dots of a 1 px trace');
+});
+
+test('panes: an XY pane plots on the whole pane (its legend is drawn over it); its decimation note can be turned off', () => {
+  // 300,000 X samples in the window: every 2nd is kept. X and Y read -1..1 V along a diagonal.
+  const N = 300000;
+  assert.ok(N > XY_MAX_POINTS && N <= 2 * XY_MAX_POINTS);
+  const ramp = { count: N, dt: 1, t0: 0, gain: 1e-3, offset: 0, vUnit: 'V', pyramid: null,
+    rawRange: (a, b) => Int16Array.from({ length: b - a }, (_, k) => ((a + k) % 2001) - 1000) };
+  const t = (key, vars) => `${key}${vars ? ` ${JSON.stringify(vars)}` : ''}`;
+  const state = {
+    paneKind: { 0: XY('C1', 'C2') },
+    // (1 V, 1 V) is at 90 % of the width and 8 % of the height: where a top-right legend sits.
+    frame: { C1: { center: 0, perDiv: 0.25 }, C2: { center: 0, perDiv: 0.3 } },
+    color: { C1: '#FF0000', C2: '#00FF00' }, lineWidth: {}, lineMode: {}, progress: {},
+  };
+  const rects = [];
+  const renderer = { drawRaw: (rect) => rects.push(rect) };
+  let note = true;
+  const make = (extra) => createXYPanes({
+    renderer, ctx: null, state, t, font: () => '12px sans-serif',
+    windowOf: () => ({ tStart: 0, tEnd: N - 1 }),
+    displayName: (n) => n,
+    load: () => {},
+    names: () => ['C1', 'C2'],
+    traceData: () => ramp,
+    ...extra,
+  });
+  const xy = make({ decimationNote: () => note });
+  const rect = { x: 8.5, y: 20.25, w: 600, h: 300 };
+  xy.draw(0, rect);
+  assert.ok(rects.length > 0);
+  for (const r of rects) assert.deepEqual(r, rect, 'the curve on the whole pane: no band left for the legend');
+  // The read-out's point and the axis slots: in the whole pane too.
+  const top = xyToPane(rect, state.frame.C1, state.frame.C2, 1, 1);
+  assert.ok(Math.abs(top.px - (rect.x + 0.9 * rect.w)) < 1e-9 && top.py < rect.y + 0.1 * rect.h, JSON.stringify(top));
+  assert.equal(xy.hoverAt(0, rect, top.px, top.py), true, 'a point under the legend is picked');
+  assert.equal(xy.hoverAt(0, rect, top.px, top.py), false, 'the same point: no change');
+  const slots = xySlots(rect);
+  assert.equal(xy.slotAt(0, rect, slots.x.x + 1, slots.x.y + 1), 'x');
+  assert.equal(xy.slotAt(0, rect, slots.y.x + 1, slots.y.y + 1), 'y');
+  // A legend in a bottom corner over the X slot: the slot is hit-tested above it (xySlots).
+  const legend = { x: rect.x + 200, y: rect.y + rect.h - 30, w: 396, h: 26 };
+  const under = make({ legendBox: (p) => (p === 0 ? legend : null) });
+  const moved = xySlots(rect, legend);
+  assert.ok(moved.x.y + moved.x.h <= legend.y && moved.x.y < slots.x.y, JSON.stringify(moved.x));
+  assert.equal(under.slotAt(0, rect, moved.x.x + 1, moved.x.y + 1), 'x');
+  assert.equal(under.slotAt(0, rect, slots.x.x + 1, slots.x.y + slots.x.h - 1), null, 'not under the legend');
+  assert.equal(under.slotAt(0, rect, slots.y.x + 1, slots.y.y + 1), 'y');
+  // The note: on by default and while the setting is on, gone while it is off; the other lines stay.
+  const texts = (o) => o.legend(0).map((l) => l.text);
+  const on = texts(xy);
+  assert.ok(on.includes('xy.decimated {"n":2}'), JSON.stringify(on));
+  note = false;
+  const off = texts(xy);
+  assert.deepEqual(off, on.filter((text) => !text.startsWith('xy.decimated')));
+  assert.ok(off.length >= 2, 'the time/div and the caption stay');
+  note = true;
+  assert.deepEqual(texts(xy), on);
+  const plain = make({});
+  plain.draw(0, rect);
+  assert.deepEqual(texts(plain), on, 'without the option: the note shows');
+  // Below XY_MAX_POINTS there is nothing to note, whatever the setting.
+  const few = make({ decimationNote: () => true, windowOf: () => ({ tStart: 0, tEnd: 999 }) });
+  few.draw(0, rect);
+  assert.ok(!texts(few).some((text) => text.startsWith('xy.decimated')));
 });
 
 test('panes: an XY pane may draw dots; 3D keeps time on one axis only', () => {
@@ -363,7 +428,41 @@ test('panes: axis slots sit inside the pane (X bottom centre, Y left middle) and
   assert.ok(tiny.x.x + tiny.x.w <= 60 && tiny.y.y + tiny.y.h <= 40);
 });
 
-test('panes: the plot area of an XY or 3D pane leaves out the bands of what is drawn over it', () => {
+test('panes: an XY pane\'s axis slots move clear of its legend (drawn over the plot), inside the pane', () => {
+  const r = { x: 10, y: 20, w: 683, h: 281 };
+  const s0 = xySlots(r);
+  const inside = (b) => b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h;
+  const apart = (a, b) => a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+  // A legend that covers neither slot: they stay where they are.
+  assert.deepEqual(xySlots(r, { x: r.x + 400, y: r.y + 4, w: 279, h: 22 }), s0);
+  assert.deepEqual(xySlots(r, null), s0);
+  // A one-line legend in the bottom right corner over the X slot: X just above it, still centred; Y stays.
+  const br = { x: r.x + 260, y: r.y + r.h - 26, w: 419, h: 22 };
+  const s = xySlots(r, br);
+  assert.ok(apart(s.x, br) && inside(s.x), JSON.stringify(s.x));
+  assert.ok(Math.abs(s.x.y + s.x.h - br.y) <= 6 && s.x.y < s0.x.y, 'just above the legend');
+  assert.equal(s.x.x, s0.x.x);
+  assert.deepEqual(s.y, s0.y);
+  assert.equal(slotAt(r, s.x.x + 1, s.x.y + 1, 'xy', br), 'x', 'hit-tested where it is drawn');
+  assert.equal(slotAt(r, s0.x.x + 1, s0.x.y + s0.x.h - 1, 'xy', br), null, 'not under the legend');
+  // A legend at the top over the Y slot of a low pane: Y moves down, clear of the legend and of X.
+  const low = { x: 0, y: 0, w: 300, h: 140 };
+  const tl = { x: 4, y: 4, w: 200, h: 62 };
+  const t = xySlots(low, tl);
+  assert.ok(apart(t.y, tl) && apart(t.y, t.x), JSON.stringify(t));
+  assert.ok(t.y.y >= tl.y + tl.h && t.y.y + t.y.h <= t.x.y, 'between the legend and X');
+  assert.deepEqual(t.x, xySlots(low).x, 'X: not under the legend, stays');
+  // A small pane with a bottom legend: X goes up over Y's place, so Y goes up clear of it.
+  const small = { x: 0, y: 0, w: 340, h: 120 };
+  const bl = { x: 4, y: 94, w: 330, h: 22 };
+  const u = xySlots(small, bl);
+  assert.ok(apart(u.x, bl) && apart(u.y, bl) && apart(u.x, u.y), JSON.stringify(u));
+  for (const b of [u.x, u.y]) assert.ok(b.y >= 0 && b.y + b.h <= small.h, JSON.stringify(b));
+  // A legend over the whole pane: no place clear of it, the slots stay.
+  assert.deepEqual(xySlots(r, { ...r }), s0);
+});
+
+test('panes: the plot area of a 3D pane leaves out the bands of what is drawn over it', () => {
   const r = { x: 8.5, y: 20.25, w: 600, h: 300 };
   assert.deepEqual(plotArea(r, []), r, 'nothing over it: the pane');
   assert.deepEqual(plotArea(r, [null, { x: 0, y: 0, w: 0, h: 0 }]), r, 'no box, an empty box');
@@ -418,7 +517,7 @@ test('panes: in a wide, low pane the legend and the toolbar take columns at its 
   assert.deepEqual(left, { x: 4 + 268 + PLOT_GAP, y: 0, w: 1374 - (4 + 268 + PLOT_GAP), h: 65 });
 });
 
-test('panes: an XY or 3D legend may take the whole pane, leaving the menu room at the top', () => {
+test('panes: a 3D legend may take the whole pane, leaving the menu room at the top', () => {
   const r = { x: 10, y: 20, w: 600, h: 300 };
   assert.deepEqual(legendRoom(r, 'tr'), r, 'all its lines: the plot area leaves the legend out');
   assert.deepEqual(legendRoom(r, 'bl'), r);

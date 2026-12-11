@@ -374,7 +374,10 @@ export function camerasOf(v) {
 
 // ---- XY pane geometry -------------------------------------------------------------------------
 
-/** Distance (CSS px) between the plot area of an XY or 3D pane and what is drawn beside it. */
+/**
+ * Distance (CSS px) between the plot area of a 3D pane and what is drawn beside it. (An XY pane
+ * plots on the whole pane, its legend over it like a time pane's.)
+ */
 export const PLOT_GAP = 4;
 /**
  * How much larger (plotArea's measure) a plot must be with a box in a column at the pane's side
@@ -383,7 +386,7 @@ export const PLOT_GAP = 4;
 export const SIDE_GAIN = 1.25;
 
 /**
- * Where the legend of an XY or 3D pane may go (CSS px; layout.js legendLayout lays it out in a
+ * Where the legend of a 3D pane may go (CSS px; layout.js legendLayout lays it out in a
  * corner of this rect): the pane, so that the legend keeps all its lines (its axes and notes;
  * the plot area leaves it out, plotArea), without `reserve` px at the top on the side opposite the
  * legend's corner when the legend is at the top, or (`high`) in a bottom corner but reaching up
@@ -399,8 +402,8 @@ export function legendRoom(rect, corner, { reserve = 0, high = false } = {}) {
 }
 
 /**
- * Plot area of an XY or 3D pane (CSS px): the pane without the boxes the app draws over it (its
- * legend, a 3D pane's toolbar), PLOT_GAP px away from them, so that none of them covers the plot.
+ * Plot area of a 3D pane (CSS px): the pane without the boxes the app draws over it (its
+ * legend, its toolbar), PLOT_GAP px away from them, so that none of them covers the plot.
  * Each box is left out with a band across the pane at its top or bottom (the half its middle is
  * in), or with a column at its left or right side; of these, the largest plot by `measure`
  * (default its area; a 3D pane: what sets the size of its box, xyzpane.js), a column only
@@ -440,18 +443,34 @@ const SLOT = { w: 150, h: 22, inset: 6 };
 /**
  * Axis slots of an XY pane (CSS px, inside the pane): X centred on the bottom edge, Y centred on
  * the left edge. They show the trace of each axis while a descriptor is dragged (or the axis has
- * none) and are the drop targets that assign a trace to the axis.
+ * none) and are the drop targets that assign a trace to the axis. The pane's legend is drawn over
+ * the plot: a slot it would cover moves up or down, the least it can, clear of it (and Y clear of
+ * X), inside the pane; with no such place it stays.
  * @param {{x:number, y:number, w:number, h:number}} rect
+ * @param {{x:number, y:number, w:number, h:number}|null} [legend]  the pane's legend box, if any
  * @returns {{x: {x:number,y:number,w:number,h:number}, y: {x:number,y:number,w:number,h:number}}}
  */
-export function xySlots(rect) {
+export function xySlots(rect, legend = null) {
   const w = Math.max(24, Math.min(SLOT.w, rect.w / 2 - 2 * SLOT.inset));
   const h = Math.max(12, Math.min(SLOT.h, rect.h / 4));
   const inset = Math.min(SLOT.inset, rect.h / 16, rect.w / 16);
-  return {
-    x: { x: rect.x + (rect.w - w) / 2, y: rect.y + rect.h - h - inset, w, h },
-    y: { x: rect.x + inset, y: rect.y + (rect.h - h) / 2, w, h },
-  };
+  const x = { x: rect.x + (rect.w - w) / 2, y: rect.y + rect.h - h - inset, w, h };
+  const y = { x: rect.x + inset, y: rect.y + (rect.h - h) / 2, w, h };
+  if (!legend) return { x, y };
+  const placedX = { ...x, y: clearTop(rect, x, [legend], inset) };
+  return { x: placedX, y: { ...y, y: clearTop(rect, y, [legend, placedX], inset) } };
+}
+
+/**
+ * Top of box b in rect, moved up or down the least (from b.y) so that it overlaps none of `boxes`,
+ * `gap` px from them and from the edges of rect; b.y when there is no such place.
+ */
+function clearTop(rect, b, boxes, gap) {
+  const hits = (top) => boxes.some((o) => b.x < o.x + o.w && o.x < b.x + b.w && top < o.y + o.h && o.y < top + b.h);
+  if (!hits(b.y)) return b.y;
+  const lo = rect.y + gap, hi = rect.y + rect.h - gap - b.h;
+  const tops = boxes.flatMap((o) => [o.y - gap - b.h, o.y + o.h + gap]).filter((top) => top >= lo && top <= hi && !hits(top));
+  return tops.reduce((best, top) => (best === null || Math.abs(top - b.y) < Math.abs(best - b.y) ? top : best), null) ?? b.y;
 }
 
 /**
@@ -469,9 +488,12 @@ export function xyzSlots(rect) {
   return Object.fromEntries(PANE_AXES.xyz.map((axis, i) => [axis, { x: left + i * (w + gap), y, w, h }]));
 }
 
-/** Axis slot at (px, py) of an XY pane (kind 'xy', the default) or a 3D pane ('xyz'), or null. */
-export function slotAt(rect, px, py, kind = 'xy') {
-  const s = kind === 'xyz' ? xyzSlots(rect) : xySlots(rect);
+/**
+ * Axis slot at (px, py) of an XY pane (kind 'xy', the default; `legend`: its legend box, xySlots)
+ * or a 3D pane ('xyz'), or null.
+ */
+export function slotAt(rect, px, py, kind = 'xy', legend = null) {
+  const s = kind === 'xyz' ? xyzSlots(rect) : xySlots(rect, legend);
   for (const axis of Object.keys(s)) {
     const b = s[axis];
     if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) return axis;

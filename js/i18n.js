@@ -122,6 +122,7 @@ export const dictionaries = {
     'legend.fontSmaller': 'Decrease font size',
     'legend.fontLarger': 'Increase font size',
     'legend.fontNote': 'Applies to all panes',
+    'legend.decimationNote': 'Show XY decimation note',
     'legend.invalidFont': 'Enter a whole number from {min} to {max}.',
     // Scope tab toolbar: Display ▾ (js/trace-editor.js openDisplayEditor), for all panes at once.
     'display.button': 'Display',
@@ -327,6 +328,7 @@ export const dictionaries = {
     'legend.fontSmaller': '글자 크기 줄이기',
     'legend.fontLarger': '글자 크기 키우기',
     'legend.fontNote': '모든 Pane에 적용됩니다',
+    'legend.decimationNote': 'XY 샘플 생략 안내 표시',
     'legend.invalidFont': '{min}부터 {max}까지의 정수를 입력하세요.',
     'display.button': '표시',
     'display.buttonTitle': '모든 Pane의 표시 설정: 글꼴, 격자 점선',

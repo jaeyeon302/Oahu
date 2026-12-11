@@ -284,6 +284,16 @@ export const LEGEND_CORNERS = ['tl', 'tr', 'bl', 'br'];
 /** Font size (px) of the pane legends: one setting for all panes. */
 export const LEGEND_FONT_RANGE = { min: 8, max: 24 };
 export const LEGEND_FONT_SIZE = 12;
+/**
+ * Whether the legends of XY panes note that their curve is decimated ("Decimated: 1 in n
+ * samples"): one setting for all panes, on by default.
+ */
+export const DECIMATION_NOTE = true;
+
+/** A decimation-note setting (true or false), or null. */
+export function decimationNoteOf(v) {
+  return typeof v === 'boolean' ? v : null;
+}
 
 /**
  * Arrangements of a pane legend's items (the time/div first, then one per trace): "1xN" one row,

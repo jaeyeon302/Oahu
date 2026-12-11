@@ -12,8 +12,8 @@
 //                         the screen. Opened by clicking the Timebase box.
 //   openLegendEditor()    a pane's legend: the pane's type (Time, XY, 3D and their axes; xypane.js
 //                         paneTypeSection), its corner, its arrangement (one row, two rows, one
-//                         column), the pane's zero-level markers, and the font size of every
-//                         legend. Opened by clicking the legend.
+//                         column), the pane's zero-level markers, and for every legend the font
+//                         size and the XY decimation note. Opened by clicking the legend.
 //   openZoomEditor()      a zoom area dragged on a pane (R15): the waveforms to zoom and the time
 //                         pane to show them in (XY and 3D panes are listed but cannot be chosen).
 //   openDisplayEditor()   the display options of all panes (Scope toolbar ▸ Display ▾): the font of
@@ -870,8 +870,9 @@ const ARRANGEMENTS = [['1xN', '1 × N'], ['2xN', '2 × N/2'], ['Nx1', 'N × 1']]
 /**
  * Settings of a pane's legend: its corner (2 x 2 choice), its arrangement (three segmented
  * buttons; a change is shown at once through o.onPreview and undone by Cancel), the pane's
- * zero-level markers, and the font size of every pane legend (with a note that it applies to all
- * panes; shown at once in every pane through o.onFontPreview and undone by Cancel).
+ * zero-level markers, and for every pane legend the font size (shown at once in every pane through
+ * o.onFontPreview and undone by Cancel) and whether XY legends note a decimated curve (with a
+ * note that these two apply to all panes).
  * @param {Object} o
  * @param {HTMLElement} o.container
  * @param {DOMRect} o.anchor                 the legend (viewport coordinates)
@@ -887,10 +888,12 @@ const ARRANGEMENTS = [['1xN', '1 × N'], ['2xN', '2 × N/2'], ['Nx1', 'N × 1']]
  * @param {boolean} o.zeroLevels
  * @param {number} o.fontSize                px
  * @param {{min:number, max:number}} o.fontRange
+ * @param {boolean} [o.decimationNote]       the XY legends note a decimated curve (default true)
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {{element:HTMLElement, value:() => Object}} [o.paneType]  the pane's type section (xypane.js
  *        paneTypeSection), shown first; its value() is reported as paneType
- * @param {(v:{corner:string, arrangement:string, zeroLevels:boolean, fontSize:number, paneType?:Object}) => void} o.onApply
+ * @param {(v:{corner:string, arrangement:string, zeroLevels:boolean, fontSize:number, decimationNote:boolean,
+ *   paneType?:Object}) => void} o.onApply
  * @param {() => void} [o.onClose]
  * @param {() => void} [o.onClosed]
  * @returns {{kind:'legend', pane:number, close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
@@ -927,6 +930,7 @@ export function openLegendEditor(o) {
         <input id="${id}-size" name="fontSize" type="number" min="${min}" max="${max}" step="1" inputmode="numeric" aria-describedby="${id}-note">
         <button type="button" data-act="larger">+</button>
       </div>
+      <div><label class="trace-editor-check"><input name="decimationNote" type="checkbox" aria-describedby="${id}-note"><span data-k="legend.decimationNote"></span></label></div>
       <p class="trace-editor-hint" id="${id}-note" data-k="legend.fontNote"></p>
     </div>
     <p class="trace-editor-error" role="alert" hidden></p>
@@ -969,6 +973,7 @@ export function openLegendEditor(o) {
     o.onPreview?.(shown);
   });
   form.zeroLevels.checked = Boolean(o.zeroLevels);
+  form.decimationNote.checked = o.decimationNote !== false;
   form.fontSize.value = String(o.fontSize);
   // Like the arrangement, a font size is shown at once (every pane) and undone without Apply.
   let shownSize = o.fontSize;
@@ -1002,6 +1007,7 @@ export function openLegendEditor(o) {
     handle.close();
     o.onApply({
       corner: next, arrangement: nextArrangement, zeroLevels: form.zeroLevels.checked, fontSize,
+      decimationNote: form.decimationNote.checked,
       ...(o.paneType ? { paneType: o.paneType.value() } : {}),
     });
   });

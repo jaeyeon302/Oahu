@@ -80,7 +80,8 @@ show again when you choose **Time**. The **Pane types…** dialog opens below th
 as the window allows; a map that does not fit scrolls inside it.
 
 - To put a trace on an axis, drag its box from the descriptor strip onto that axis's slot: X at the
-  bottom and Y at the left edge of an XY pane, X, Y and Z side by side at the bottom of a 3D pane.
+  bottom and Y at the left edge of an XY pane (a slot the pane's legend would cover moves up or
+  down clear of it), X, Y and Z side by side at the bottom of a 3D pane.
   The slots show while a box is dragged, and dashed for an axis that has no trace yet. `Esc`
   cancels the drag. Zoom traces work as axes too, and the traces on the axes need not be on.
 - **XY**: Y against X, in the Y trace's color, on the X trace's scale across the 10 divisions and
@@ -129,9 +130,11 @@ as the window allows; a map that does not fit scrolls inside it.
   alone does not, even while a view button turns it), each view is framed so that the axis labels
   fit, again when the pane changes size. In a very small pane the tick labels that do not fit are
   left out.
-- In XY and 3D panes the legend and the 3D buttons have room of their own beside the plot, so they
+- In 3D panes the legend and the view buttons have room of their own beside the plot, so they
   never cover it or each other: a strip above the plot (below it for a legend in a bottom corner),
-  or in a wide, low pane a column at its side.
+  or in a wide, low pane a column at its side. An XY pane plots on the whole pane, with its legend
+  over the plot in its corner as in a time pane; the decimation note can be turned off in the
+  legend settings ([Legends and zero levels](#legends-and-zero-levels)).
 - Of a sequence (segmented) trace, XY and 3D panes use the first segment only; the legend says so.
 - 3D panes use three.js, which is loaded the first time a 3D pane opens.
 - Pane types stay with their panes when the layout changes; a pane that disappears gets its type
@@ -284,6 +287,7 @@ set:
 | Arrangement | 1 × N (one row), 2 × N/2 (two rows), N × 1 (one column) |
 | Show zero levels | Marks the zero level of each trace in this pane (time panes) |
 | Font size | In px, for the legends of all panes |
+| Show XY decimation note | On (the default): an XY pane whose curve is decimated says so in its legend (`Decimated: 1 in n samples`). Off: no such note, on the screen and in **Save ▾ ▸ Image**. For all panes; the other notes stay |
 
 ### Annotations
 
@@ -387,10 +391,10 @@ keyboard (drawing a zoom area or an annotation needs a pointer):
 
 | Save ▾ | What you get |
 |---|---|
-| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own windows (an FFT's in Hz, with the unit each trace's windows are in; a window saved in another unit than the open file's trace has is left out, a window saved without its unit, as by older versions, counts as seconds, and one whose unit cannot be read is kept in the trace's own unit, with a note that the unit was ignored), zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends, zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so; of its annotations it leaves out those on a trace that file lacks, or that it has in another horizontal unit (seconds there, Hz here, or the reverse), and those that follow the window of such a trace (of one it lacks: when that window was in Hz). |
-| **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size, the display options (font and grid dots) and the language. Open it with **Open ▾ ▸ Display preset…**. |
+| **LNB session…** | `<notebook>.oahu.json` (for `.trc` files, named after the first one): how this notebook is arranged. Layout, pane and on/off of each trace, colors, line widths and drawing modes, scales and centers, signal names, the timebase window and own windows (an FFT's in Hz, with the unit each trace's windows are in; a window saved in another unit than the open file's trace has is left out, a window saved without its unit, as by older versions, counts as seconds, and one whose unit cannot be read is kept in the trace's own unit, with a note that the unit was ignored), zoom traces, pane types (with the XY and 3D axes and each 3D pane's view), legends (with the decimation note setting), zero levels, the display options (font and grid dots) and annotations, and what a smaller layout hides: the pane each trace goes back to and the pane types set aside, so that a larger layout or Original brings them back after the session is opened again. It also records the file it belongs to: the notebook's file name, size and fingerprint (for `.trc` files: the first file's name, and the size and fingerprint of the files together). Open it again with **Open ▾ ▸ LNB session…**. A session saved for another file restores only the traces with the same names (and the zoom traces of those) and says so; of its annotations it leaves out those on a trace that file lacks, or that it has in another horizontal unit (seconds there, Hz here, or the reverse), and those that follow the window of such a trace (of one it lacks: when that window was in Hz). |
+| **Display preset…** | `<name>.preset.json`, with the name of the display preset in use (the one opened or saved last) when it has one, else the notebook's title (`oahu.preset.json` when there is neither, as for loose .trc files): the look, for any notebook. Trace colors, line widths and drawing modes (not of zoom traces), the current layout as rows × columns (the scope's original layout is saved as its grid, for example 2 × 2), the legend font size and decimation note setting, the display options (font and grid dots) and the language. A session or preset saved before the decimation note setting existed shows the note. Open it with **Open ▾ ▸ Display preset…**. |
 | **Data (.mat, .dat, original files)…** | The export dialog (below). |
-| **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |
+| **Image (PNG, 2×)** | What the Scope tab shows (panes, XY and 3D panes included, with annotations, legends and zero levels, the XY decimation note only when **Show XY decimation note** is on, and the descriptor strip; without the 3D view buttons, the read-outs under the pointer and the empty axis slots) at twice the screen resolution, named after the notebook. |
 
 When a notebook opens, the last display preset you saved or opened is applied to it as its Scope
 tab first shows (so not without WebGL 2), and a note at the top of the notebook says so. Undo does
@@ -503,11 +507,11 @@ Firefox; Ubuntu: Chrome, Firefox). Use your own notebook; never commit it.
 | 10 | Click a legend: Pane type XY; in another pane, 3D (with **Pane types…** next to Layout). Drop trace boxes on their axis slots; in the 3D pane drag, wheel, the view buttons, double-click. | The XY pane plots Y against X with a read-out under the pointer; the 3D pane loads, rotates, zooms (one step per wheel step), turns to each view and back to ISO, and the time panes do not move. |
 | 11 | Open a notebook or `.trc` with a sequence (segmented) record; wheel in and out. | Each segment starts at its own trigger time on one time axis and is not joined to the next; with more than 64 segments in view they show as one band. |
 | 12 | Annotate: arrow, line, rectangle, circle, text with `$…$` and Korean; move, change properties, delete; Undo, Redo. Draw a rectangle around a pulse, then wheel and pan in time. | Each step works and undoes. Korean input is not cut off. The rectangle stays around the pulse. |
-| 13 | Click a legend: corner, arrangement, zero levels, font size. | The legend moves and changes; zero levels appear. |
+| 13 | Click a legend: corner, arrangement, zero levels, font size; in an XY pane with a decimated curve, turn **Show XY decimation note** off, Save ▾ ▸ Image, turn it on. | The legend moves and changes; zero levels appear; the XY legend sits over the plot in its corner and the decimation note goes and comes back, the PNG without it. |
 | 14 | Save ▾ ▸ Image (PNG, 2×). | The PNG matches the screen, XY and 3D panes and strip included (without the 3D view buttons, the read-outs and empty axis slots). |
 | 15 | Save ▾ ▸ Data (.mat, .dat, original files)…: `.mat`, `.dat`, original files; current view and full record. | The files open in MATLAB or SciPy; several files come as one ZIP. A trace range over 256 MiB of samples asks for Current view instead. |
 | 16 | Save ▾ ▸ LNB session; reload, open the notebook, Open ▾ ▸ LNB session. | Layout, scales, names, the timebase window, own time windows, zoom traces, XY and 3D panes and annotations come back. |
-| 17 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. Then open a third notebook. | Colors, line widths, layout, legend font size, display options and language are applied, and the Layout menu shows the new layout. The third notebook opens with the preset applied and a note that says so. |
+| 17 | Save ▾ ▸ Display preset; open another notebook, Open ▾ ▸ Display preset. Then open a third notebook. | Colors, line widths, layout, legend font size and decimation note setting, display options and language are applied, and the Layout menu shows the new layout. The third notebook opens with the preset applied and a note that says so. |
 | 18 | Switch to 한국어; reload. | The menus, tabs, editors and dialogs are in Korean (instrument terms such as Timebase stay as on the scope); the choice is kept. |
 | 19 | Open several `.trc` files at once. | They open together as one notebook. |
 | 20 | Without the mouse: `Tab` through the legends, the annotations (arrow keys), the trace boxes and power buttons and the Timebase box; `Enter` on a trace box, choose another **Pane**, `Enter`. | Each stop shows a red focus ring; the trace moves; `Tab` or `Shift`+`Tab` out of an editor closes it. |

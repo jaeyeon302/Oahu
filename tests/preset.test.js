@@ -4,7 +4,7 @@ import {
   saveLastPreset, loadLastPreset, presetApplies, PRESET_STORAGE_KEY, validateSession, sessionFromState,
   applySession, sessionMatchesFile, sessionMatchMessage, sha256, fileFingerprint, FINGERPRINT_EDGE, readJsonFile,
   presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE, LEGEND_ARRANGEMENTS,
-  PANE_FONT_NAMES, GRID_DOTS_RANGE, DEFAULT_PANE_FONT, DEFAULT_GRID_DOTS,
+  PANE_FONT_NAMES, GRID_DOTS_RANGE, DEFAULT_PANE_FONT, DEFAULT_GRID_DOTS, DECIMATION_NOTE,
 } from '../js/preset.js';
 import { paneFontOf, gridDotsOf, snapGridDots } from '../js/display-options.js';
 
@@ -313,6 +313,7 @@ test('preset: sessionFromState and validateSession round-trip', () => {
     legendCorners: null,
     legendArrangements: null,
     legendFontSize: null,
+    decimationNote: null,
     paneFont: null,
     gridDots: null,
     annotations: NOTES,
@@ -834,6 +835,78 @@ test('preset: display options in LNB sessions: saved, read back, restored; older
   assert.deepEqual([bad.ok, paths(bad.warnings), bad.value.paneFont, bad.value.gridDots], [true, ['paneFont', 'gridDots'], null, null]);
   const fixed = applySession(bad.value, scopeState());
   assert.deepEqual([fixed.paneFont, fixed.gridDots], ['sans', 100]);
+});
+
+test('preset: the XY decimation note setting in display presets: saved, read back, applied; older presets show the note', () => {
+  assert.equal(DECIMATION_NOTE, true, 'on by default');
+  const p = presetFromState({ ...scopeState(), decimationNote: false }, 'en', { name: 'for images' });
+  assert.equal(p.decimationNote, false);
+  assert.deepEqual(validatePreset(roundTrip(p)), { ok: true, errors: [], warnings: [], value: p });
+  assert.equal(applyPreset(p, { ...scopeState(), decimationNote: true }).decimationNote, false);
+  assert.equal(applyPreset(presetFromState({ ...scopeState(), decimationNote: true }, 'en'), scopeState()).decimationNote, true);
+  // Written from the state only (a state without it leaves it out, also over a base that had it).
+  assert.equal(Object.hasOwn(presetFromState(scopeState(), 'en', { base: p }), 'decimationNote'), false);
+  // A preset saved before it existed shows the note, as it was made with it.
+  const old = validatePreset({ schema: 'oahu.preset/1', traces: { C1: { color: '#1D966B' } } });
+  assert.deepEqual([old.warnings, Object.hasOwn(old.value, 'decimationNote')], [[], false]);
+  assert.equal(applyPreset(old.value, { ...scopeState(), decimationNote: false }).decimationNote, true);
+  // An invalid value is ignored with the usual note, which gives the default too; null is "not set".
+  for (const v of ['false', 0, 1, 'off', {}, [false]]) {
+    const bad = validatePreset({ schema: 'oahu.preset/1', decimationNote: v });
+    assert.deepEqual([bad.ok, paths(bad.warnings), codes(bad.warnings)], [true, ['decimationNote'], ['invalid-value']], String(v));
+    assert.equal(Object.hasOwn(bad.value, 'decimationNote'), false);
+    assert.equal(applyPreset(bad.value, { ...scopeState(), decimationNote: false }).decimationNote, true);
+  }
+  assert.equal(issueMessage(validatePreset({ schema: 'oahu.preset/1', decimationNote: 'no' }).warnings[0]),
+    'Ignored an invalid value at decimationNote.');
+  assert.deepEqual(validatePreset({ schema: 'oahu.preset/1', decimationNote: null }).warnings, []);
+  // Prototype-safe: a key named like it inside traces or a pane map is just a name.
+  const proto = validatePreset(JSON.parse('{"schema":"oahu.preset/1","__proto__":{"decimationNote":false}}'));
+  assert.equal(Object.hasOwn(proto.value, 'decimationNote'), false);
+  assert.equal(applyPreset(proto.value, scopeState()).decimationNote, true);
+  assert.equal({}.decimationNote, undefined, 'nothing polluted');
+});
+
+test('preset: a preset applies when its decimation note setting differs from the panes\'', () => {
+  const state = { color: { C1: '#ffff00' }, lineWidth: {}, paneFont: 'sans', gridDots: 100, decimationNote: true };
+  const applies = (fields, s = state) => presetApplies(validatePreset({ schema: 'oahu.preset/1', ...fields }).value, s);
+  assert.equal(applies({}), false, 'an older preset on panes that show the note');
+  assert.equal(applies({ decimationNote: true }), false);
+  assert.equal(applies({ decimationNote: false }), true);
+  assert.equal(applies({ decimationNote: 'no' }), false, 'an ignored value gives the default');
+  // On panes without the note, an older preset (or one that shows it) turns it back on.
+  assert.equal(applies({}, { ...state, decimationNote: false }), true);
+  assert.equal(applies({ decimationNote: true }, { ...state, decimationNote: false }), true);
+  assert.equal(applies({ decimationNote: false }, { ...state, decimationNote: false }), false);
+  // A state without the field is a state with the default.
+  const { decimationNote, ...bare } = state;
+  assert.equal(decimationNote, true);
+  assert.equal(applies({}, bare), false);
+  assert.equal(applies({ decimationNote: false }, bare), true);
+});
+
+test('preset: the XY decimation note setting in LNB sessions: saved, read back, restored; older sessions show the note', () => {
+  const s = sessionFromState({ ...scopeState(), decimationNote: false }, { version: '0.1.0' });
+  assert.equal(s.decimationNote, false);
+  const back = validateSession(roundTrip(s));
+  assert.deepEqual([back.warnings, back.value], [[], s]);
+  const patch = applySession(back.value, { ...scopeState(), decimationNote: true });
+  assert.equal(patch.decimationNote, false);
+  // Saved again from the restored state: the same.
+  assert.equal(sessionFromState({ ...scopeState(), ...patch }, { version: '0.1.0' }).decimationNote, false);
+  assert.equal(sessionFromState({ ...scopeState(), decimationNote: true }).decimationNote, true);
+  // A session saved before it existed shows the note, as it was drawn then.
+  const old = validateSession({ schema: 'oahu.session/1', grid: { rows: 2, cols: 1 } });
+  assert.deepEqual([old.warnings, old.value.decimationNote], [[], null]);
+  assert.equal(applySession(old.value, { ...scopeState(), decimationNote: false }).decimationNote, true);
+  // Invalid: ignored with a warning (the note), the default restored.
+  const bad = validateSession({ schema: 'oahu.session/1', decimationNote: 'false' });
+  assert.deepEqual([bad.ok, paths(bad.warnings), bad.value.decimationNote], [true, ['decimationNote'], null]);
+  assert.equal(applySession(bad.value, { ...scopeState(), decimationNote: false }).decimationNote, true);
+  // Prototype-safe.
+  const proto = validateSession(JSON.parse('{"schema":"oahu.session/1","__proto__":{"decimationNote":false}}'));
+  assert.equal(proto.value.decimationNote, null);
+  assert.equal(applySession(proto.value, scopeState()).decimationNote, true);
 });
 
 test('preset: pane legend arrangements: in sessions per pane, validated, not in presets', () => {

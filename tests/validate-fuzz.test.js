@@ -45,6 +45,11 @@ const DISPLAY = presetModule.PANE_FONT_NAMES ? {
   isDots: (v) => Number.isInteger(v) && v >= 0 && v <= 100 && v % 5 === 0 && !Object.is(v, -0),
 } : null;
 /**
+ * The XY legends' decimation note setting (decimationNote in presets, sessions and patches: true
+ * or false, missing or invalid gives DECIMATION_NOTE), or null before it existed.
+ */
+const DECIMATION = typeof presetModule.DECIMATION_NOTE === 'boolean' ? { note: presetModule.DECIMATION_NOTE } : null;
+/**
  * Whether the session validator knows zooms[i].follow (R15 stage 2: a zoom trace that follows the
  * global view). Before that it keeps follow as an unknown field, so a bad value stays.
  */
@@ -201,7 +206,7 @@ const KEYS = ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty
   'from', 'to', 'at', 'box', 'space', 'pane', 'trace', 't', 'v', 'width', 'heads', 'fill', 'axis', 'text',
   'fontSize', 'hidden', 'boxed', 'stacked', 'dash', 'unit', 'legendArrangements', 'windows', 'zooms', 'source',
   'window', 'home', 'frame', 'alias', 'Zc1', 'Zc2', 'zc2', 'C16', 'C17', 'k'.repeat(200), 'panes', 'z', 'mode',
-  'range', 'chosenPanes', 'panesAside', 'chosen', 'paneFont', 'gridDots', 'units'];
+  'range', 'chosenPanes', 'panesAside', 'chosen', 'paneFont', 'gridDots', 'units', 'decimationNote'];
 
 const PRESET_SCHEMAS = ['oahu.preset/1', ' oahu.preset/1 ', 'oahu.preset/01', 'oahu.preset/2', 'oahu.preset/0',
   'oahu.preset/99999999999999999999', 'OAHU.preset/1', 'oahu.Preset/1', 'oahu.preset/1x', 'oahu.preset/-1',
@@ -264,6 +269,7 @@ const BOUNDARIES = {
   legendFontSize: [7, 8, 24, 25, 12.5, '12', -0, null],
   paneFont: ['sans', 'latex', 'times', 'Times', ' latex', 'serif', '', 0, null, '__proto__'],
   gridDots: [0, -0, 5, 50, 95, 100, 105, -5, 3, 2.5, 100.0000001, '50', Infinity, NaN, null],
+  decimationNote: [true, false, 'true', 'false', 0, 1, -0, '', null, {}, [false]],
   fontSize: [5, 6, 7, 8, 72, 73, 96, 97, 8.5, '8'],
   lineWidth: [0.24, 0.25, 16, 16.01, -0, '1'],
   width: [0, -0, 5e-324, -1, 1e308, '2'],
@@ -523,7 +529,7 @@ const PRESET_DOCS = [
   () => ({ schema: 'oahu.preset/1', name: 'My lab default', language: 'en',
     traces: { C1: { color: '#00DBDB', lineWidth: 1.25 } }, defaultLayout: '4x1' }),
   () => ({ schema: 'oahu.preset/1', name: 'Bench 3', language: 'ko', defaultLayout: '2x2', legendFontSize: 18,
-    paneFont: 'latex', gridDots: 35,
+    paneFont: 'latex', gridDots: 35, decimationNote: false,
     traces: { C1: { color: '#00DBDB', lineWidth: 1 }, C2: { color: '#CCCC00', lineWidth: 2.5, mode: 'dots' },
       F1: { color: '#FF0080', lineWidth: 1 }, TP01: { color: '#336699', lineWidth: 16 } } }),
   () => ({ schema: ' oahu.preset/1 ', name: ' 실험실 기본 ', defaultLayout: ' 2×2 ', markers: { size: 3 }, traces: {
@@ -540,7 +546,7 @@ const SESSION_DOCS = [
     colors: { C1: '#00DBDB', C2: '#CCCC00', F1: '#FF0080', TP01: '#336699' }, lineWidths: { C1: 2 },
     frames: { C1: { center: 0, perDiv: 0.5 }, C2: { center: -1.5, perDiv: 2 } }, view: { tStart: -5e-3, tEnd: 5e-3 },
     zeroLevels: [0, 2], legendCorners: { 0: 'tl', 2: 'br' }, legendFontSize: 15, annotations: annotationDoc(),
-    paneFont: 'times', gridDots: 0,
+    paneFont: 'times', gridDots: 0, decimationNote: false,
     plot3d: clone(CAMERA), aliases: { C1: 'V_{in}' }, legendArrangements: { 0: '2xN', 3: '1xN' },
     lineModes: { C1: 'dots', F1: 'line' },
     panes: { 1: { kind: 'xy', x: 'C1', y: 'C2', mode: 'points' }, 3: { kind: 'xyz', x: 't', y: 'C1', z: 'F1', range: 'all' } },
@@ -614,6 +620,7 @@ function fullState() {
     frame: { C1: { center: 0, perDiv: 1 } }, data: {}, progress: {}, view: null, homeView: null, selected: null,
     alias: { C1: 'V_{in}', C2: '', C3: '', C4: '', F1: '' }, dropTarget: -1, zeroLevels: [1],
     legendCorners: { 3: 'bl' }, legendArrangements: { 0: '1xN' }, legendFontSize: 12, window: {}, homeWindow: {},
+    decimationNote: true,
   };
 }
 
@@ -632,7 +639,7 @@ function zoomState() {
     zoom: { Zc1: { source: 'C1' }, Zc4: { source: 'F1' } }, selected: null,
     alias: { C1: 'Vin', C2: '', F1: '$\\alpha$', zc2: '', Zc1: 'Vin zoom', Zc4: '' }, dropTarget: -1,
     zeroLevels: [0], legendCorners: { 1: 'bl' }, legendArrangements: { 0: '2xN' }, legendFontSize: 12,
-    paneKind: { 3: { kind: 'xy', x: 'C1', y: 'Zc1' } },
+    paneKind: { 3: { kind: 'xy', x: 'C1', y: 'Zc1' } }, decimationNote: false,
   };
 }
 
@@ -804,6 +811,10 @@ function checkPresetValue(v) {
     expect(!Object.hasOwn(v, 'paneFont') || DISPLAY.fonts.includes(v.paneFont), code, () => `paneFont ${brief(v.paneFont)}`);
     expect(!Object.hasOwn(v, 'gridDots') || DISPLAY.isDots(v.gridDots), code, () => `gridDots ${brief(v.gridDots)}`);
   }
+  if (DECIMATION) {
+    expect(!Object.hasOwn(v, 'decimationNote') || typeof v.decimationNote === 'boolean', code,
+      () => `decimationNote ${brief(v.decimationNote)}`);
+  }
 }
 
 const isPaneList = (v, count) => Array.isArray(v) &&
@@ -891,6 +902,10 @@ function checkSessionValue(v) {
     expect(v.paneFont === null || DISPLAY.fonts.includes(v.paneFont), code, () => `paneFont ${brief(v.paneFont)}`);
     expect(v.gridDots === null || DISPLAY.isDots(v.gridDots), code, () => `gridDots ${brief(v.gridDots)}`);
   }
+  if (DECIMATION) {
+    expect(v.decimationNote === null || typeof v.decimationNote === 'boolean', code,
+      () => `decimationNote ${brief(v.decimationNote)}`);
+  }
   expect(v.annotations !== undefined && v.plot3d !== undefined, code, 'annotations or plot3d undefined');
   if (v.legendArrangements !== null) checkCorners(v.legendArrangements, panes, code, 'legendArrangements', LEGEND_ARRANGEMENTS);
   expect(v.panes === null || paneKindsOk(v.panes, panes, isTraceName), code, () => `panes ${brief(v.panes)}`);
@@ -926,17 +941,22 @@ function paneKindsOk(map, count, isName) {
 // Properties of applyPreset / applySession patches (property 2) and of the round trip (property 3)
 
 // lineMode: line modes (lines track); paneKind: the session's pane kinds (panes track); paneFont
-// and gridDots: the Display options.
-const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf', 'paneFont', 'gridDots'];
+// and gridDots: the Display options; decimationNote: the XY legends' decimation note.
+const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf', 'paneFont', 'gridDots',
+  'decimationNote'];
 const SESSION_PATCH_KEYS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame', 'grid', 'view',
   'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize', 'alias', 'window', 'zooms', 'paneKind',
-  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots', 'units'];
+  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots', 'units', 'decimationNote'];
 
 /**
- * The Display options of a patch: always there, the file's (validated) or the defaults (a file
- * saved before they existed).
+ * The Display options and the decimation note of a patch: always there, the file's (validated) or
+ * the defaults (a file saved before they existed).
  */
 function checkDisplayPatch(patch, file, code) {
+  if (DECIMATION) {
+    expect(patch.decimationNote === (file.decimationNote ?? DECIMATION.note) && typeof patch.decimationNote === 'boolean',
+      code, () => `decimationNote ${brief(patch.decimationNote)} for ${brief(file.decimationNote)}`);
+  }
   if (!DISPLAY) return;
   expect(patch.paneFont === (file.paneFont ?? DISPLAY.font) && DISPLAY.fonts.includes(patch.paneFont), code,
     () => `paneFont ${brief(patch.paneFont)} for ${brief(file.paneFont)}`);
@@ -1202,7 +1222,8 @@ function checkBothValidators(input, kind, stats, before = snap(input)) {
 }
 
 const FILES = [undefined, { name: 'run 12.lnb', size: 123456789, fingerprint: FP }, { name: 'C1.trc', size: 5 }];
-const PRESET_FIELDS = ['name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'paneFont', 'gridDots'];
+const PRESET_FIELDS = ['name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'paneFont', 'gridDots',
+  'decimationNote'];
 
 function checkPreset(input, rng, stats) {
   const before = snap(input);
@@ -1241,6 +1262,8 @@ function checkPreset(input, rng, stats) {
     if (DISPLAY && (saved.paneFont !== (v.paneFont ?? DISPLAY.font) || saved.gridDots !== (v.gridDots ?? DISPLAY.dots))) {
       throw lost('paneFont or gridDots');
     }
+    // The decimation note: the file's, or the default it gave.
+    if (DECIMATION && saved.decimationNote !== (v.decimationNote ?? DECIMATION.note)) throw lost('decimationNote');
     for (const [n, e] of Object.entries(v.traces)) {
       const s = saved.traces[n];
       if (Object.hasOwn(state.color, n)) {
@@ -1330,6 +1353,8 @@ function checkSession(input, rng, stats) {
     if (DISPLAY && (saved.paneFont !== (v.paneFont ?? DISPLAY.font) || saved.gridDots !== (v.gridDots ?? DISPLAY.dots))) {
       throw lost('paneFont or gridDots');
     }
+    // The decimation note: the file's, or the default it gave.
+    if (DECIMATION && saved.decimationNote !== (v.decimationNote ?? DECIMATION.note)) throw lost('decimationNote');
     if (v.zeroLevels && json(saved.zeroLevels) !== json(v.zeroLevels.filter((p) => p < count))) {
       throw lost('zeroLevels');
     }

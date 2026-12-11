@@ -13,7 +13,7 @@ import { TraceStore } from './trace-store.js';
 import {
   initialView, paneRects, headerVerticalFrame, autoVerticalFrame, reassignPanes, wantedPanes, choosePanes, copyFrame,
   timebaseView, zeroLevelMarkers, legendLayout, legendLineRoom, LEGEND_CORNERS, LEGEND_ARRANGEMENTS, LEGEND_ARRANGEMENT,
-  LEGEND_FONT_RANGE, LEGEND_FONT_SIZE, timePaneTraces,
+  LEGEND_FONT_RANGE, LEGEND_FONT_SIZE, DECIMATION_NOTE, decimationNoteOf, timePaneTraces,
 } from './layout.js';
 import { defaultColor, recoverColors } from './colors.js';
 import { readEntry } from './lnb.js';
@@ -165,6 +165,7 @@ export function createScopeView(container, o) {
     legendCorners: {},      // pane index -> 'tl' | 'tr' | 'bl' | 'br' of its legend (absent: 'tr')
     legendArrangements: {}, // pane index -> '1xN' | '2xN' | 'Nx1' of its legend (absent: 'Nx1')
     legendFontSize: LEGEND_FONT_SIZE, // px, every pane legend and the zero-level names
+    decimationNote: DECIMATION_NOTE, // the XY legends note a decimated curve (all panes)
     paneKind: {},           // pane index -> {kind: 'xy', x, y} (panes.js); absent: a time pane
     gridDots: DEFAULT_GRID_DOTS, // % opacity of the dotted division lines of time and XY panes (display-options.js)
     paneFont: DEFAULT_PANE_FONT, // font of every text on the panes (pane-font.js): 'sans' | 'latex' | 'times'
@@ -193,7 +194,8 @@ export function createScopeView(container, o) {
     traceData: (n) => dataOf(n),
     progressOf: (n) => progressOf(n),
     names: () => names,
-    legendBox: (p) => legendBounds[p] ?? null, // its grid and curve keep clear of it
+    decimationNote: () => state.decimationNote !== false, // the legend setting of all panes
+    legendBox: (p) => legendBounds[p] ?? null, // its axis slots keep clear of it
   });
   // 3D panes (xyzpane.js): a plot3d.js view over each, fed with aligned data; cameras in sessions.
   const xyz = createXYZPanes({
@@ -912,25 +914,18 @@ export function createScopeView(container, o) {
     // zoom traces share one tile cache, so their windows must not evict each other's tiles.
     const frameTiles = new Map();
     rs.forEach((r, p) => {
+      if (!glLost) renderer.drawGrid(r, { dotOpacity: gridDots() / 100 });
       const inPane = paneTraces(p);
-      // An XY pane: Y against X instead of time traces. Its pairs first: its legend notes them.
-      const isXY = xy.isXY(p);
-      const pair = isXY ? xy.pairs(p) : null;
-      if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
-      drawLegend(r, p, inPane, dpr);
-      // (The GPU canvas is under the overlay: drawn after the legend, as its plot area needs it.)
-      // A time pane's legend is drawn over its traces; an XY pane's grid and curve keep clear of
-      // it (xypane.js plot area), in the pane's frame.
-      if (!glLost) renderer.drawGrid(isXY ? xy.area(p, r) : r, { dotOpacity: gridDots() / 100 });
-      if (isXY) {
-        if (!glLost) xy.draw(p, r, pair);
-        paneFrame(r, dpr);
-      }
+      // An XY pane: Y against X instead of time traces, on the whole pane; its legend is drawn
+      // over it like a time pane's.
+      if (xy.isXY(p) && !glLost) xy.draw(p, r);
       for (const n of inPane) {
         const d = dataOf(n);   // a zoom trace: its source's samples
         const w = windowOf(n); // its own time window, else the global view
         if (d && w && !glLost) drawTrace(renderer, r, d, w, state.frame[n], hexToRgba(state.color[n]), lineStyleOf(state, n), frameTiles);
       }
+      if (state.zeroLevels.includes(p)) drawZeroLevels(r, inPane, dpr);
+      drawLegend(r, p, inPane, dpr);
       const slots = { dragging: xyDrop !== null, hot: xyDrop?.pane === p ? xyDrop.axis : null, exporting, size: legendSize() };
       if (xy.isXY(p)) xy.drawOverlay(p, r, slots);
       else if (xyz.isXYZ(p)) xyz.drawOverlay(p, r, slots);
@@ -954,22 +949,6 @@ export function createScopeView(container, o) {
     syncLegendButtons();
     layer.render();                      // after the legends: stacked labels step around them
     checkFonts();
-  }
-
-  /**
-   * The frame of pane r on the overlay, one device pixel wide on the pixels of a grid's frame
-   * (plot.js drawGrid rounds the pane the same way): an XY pane's grid is framed lower, under its
-   * legend.
-   */
-  function paneFrame(r, dpr) {
-    const x = Math.round(r.x * dpr), y = Math.round(r.y * dpr);
-    const w = Math.round((r.x + r.w) * dpr) - x, h = Math.round((r.y + r.h) * dpr) - y;
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.strokeStyle = '#666666';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    ctx.restore();
   }
 
   // ---- pane legends -------------------------------------------------------------------------
@@ -1182,12 +1161,12 @@ export function createScopeView(container, o) {
       arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
       gap: size, ellipsisWidth: ctx.measureText('…').width,
     });
-    // An XY or 3D pane's plot keeps clear of its legend (panes.js plotArea), which keeps all its
-    // lines; at the top it leaves room for a 3D pane's view menu (xyzpane.js), and so does one at
-    // the bottom that reaches up there (a short pane).
+    // A 3D pane's view keeps clear of its legend (panes.js plotArea), which keeps all its lines; at
+    // the top it leaves room for the pane's view menu (xyzpane.js), and so does one at the bottom
+    // that reaches up there (a short pane). Time and XY panes: drawn over the pane.
     const reserve = xyz.isXYZ(p) ? xyz.menuRoom() : 0;
     const layoutOf = (items) => {
-      if (!special) return layoutIn(r, items);
+      if (!xyz.isXYZ(p)) return layoutIn(r, items);
       const box = layoutIn(legendRoom(r, cornerOf(p), { reserve }), items);
       const high = Boolean(reserve > 0 && cornerOf(p)[0] === 'b' && box && box.y < r.y + xyz.menuBand());
       return high ? layoutIn(legendRoom(r, cornerOf(p), { reserve, high }), items) : box;
@@ -1274,7 +1253,8 @@ export function createScopeView(container, o) {
 
   /**
    * Legend settings of pane p: corner, arrangement (shown at once while the settings are open),
-   * the pane's zero levels, the legends' font size (all panes). Not undoable, like the others.
+   * the pane's zero levels, the legends' font size and the XY decimation note (all panes). Not
+   * undoable, like the others.
    */
   function editLegend(p) {
     const button = legendButtons[p];
@@ -1300,9 +1280,10 @@ export function createScopeView(container, o) {
       zeroLevels: state.zeroLevels.includes(p),
       fontSize: state.legendFontSize,
       fontRange: LEGEND_FONT_RANGE,
+      decimationNote: state.decimationNote !== false,
       paneType: paneTypeSection(document, paneTypeOptions(p)),
       t,
-      onApply: ({ corner: next, arrangement, zeroLevels, fontSize, paneType }) => {
+      onApply: ({ corner: next, arrangement, zeroLevels, fontSize, decimationNote, paneType }) => {
         const before = legendSettings(p);
         if (paneType) setPaneType(p, paneType);
         if (next === 'tr') delete state.legendCorners[p];
@@ -1312,6 +1293,7 @@ export function createScopeView(container, o) {
         setArrangement(p, arrangement);
         setZeroLevels(p, zeroLevels);
         state.legendFontSize = fontSize;
+        state.decimationNote = decimationNote;
         schedule();
         if (legendSettings(p) !== before) o.onTraceChange?.(null); // an edit (unsaved work)
       },
@@ -1381,12 +1363,12 @@ export function createScopeView(container, o) {
 
   /**
    * Pane p's legend settings as stored (not a preview), with its type (time, XY, 3D and their
-   * axes), to tell whether an Apply changed them.
+   * axes) and the settings of all panes, to tell whether an Apply changed them.
    */
   function legendSettings(p) {
     return JSON.stringify([
       cornerOf(p), state.legendArrangements?.[p] ?? null, state.zeroLevels.includes(p), state.legendFontSize,
-      paneKindOf(state.paneKind, p),
+      state.decimationNote, paneKindOf(state.paneKind, p),
     ]);
   }
 
@@ -1401,6 +1383,7 @@ export function createScopeView(container, o) {
     if (!(Number.isInteger(size) && size >= LEGEND_FONT_RANGE.min && size <= LEGEND_FONT_RANGE.max)) {
       state.legendFontSize = LEGEND_FONT_SIZE;
     }
+    if (decimationNoteOf(state.decimationNote) === null) state.decimationNote = DECIMATION_NOTE;
   }
 
   // ---- display options ----------------------------------------------------------------------
@@ -2458,8 +2441,9 @@ export function createScopeView(container, o) {
     /**
      * Apply a saved state patch (session/preset, preset.js applySession/applyPreset): grid, panes,
      * visibility, colours, frames, view, aliases, zero levels and legend corners and arrangements
-     * (kept only for panes the grid has), legend font size, the grid dots' opacity (`gridDots`;
-     * not valid: the default), pane font; then (R15 sessions) the own time
+     * (kept only for panes the grid has), legend font size, the XY legends' decimation note
+     * (`decimationNote`; not valid: the default), the grid dots' opacity (`gridDots`; not valid:
+     * the default), pane font; then (R15 sessions) the own time
      * windows (`window`: authoritative for the notebook's non-channel traces) and last the zoom
      * traces (`zooms`: the current ones are dropped, these added; a missing frame comes from the
      * source when it loads). A session's `chosenPane` (trace -> pane) and `paneKindsAside` (pane ->
@@ -2565,7 +2549,10 @@ export function createScopeView(container, o) {
     paneFontReady: () => fontShown(),
     /** Open the editor for a trace (name, scale, center, label). */
     editTrace: (name) => editTrace(name),
-    /** Open the settings of pane p's legend (pane type, corner, arrangement, zero levels, font size). */
+    /**
+     * Open the settings of pane p's legend (pane type, corner, arrangement, zero levels, font size,
+     * decimation note).
+     */
     editLegend: (p) => editLegend(p),
     /** Kind of pane p (a copy): {kind: 'yt'}, {kind: 'xy', x, y} or {kind: 'xyz', x, y, z} (panes.js). */
     paneKind: (p) => ({ ...xy.kindOf(p) }),
