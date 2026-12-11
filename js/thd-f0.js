@@ -1,5 +1,5 @@
 // Spectral fundamental-frequency suggestions for a single, uniformly sampled THD range.
-import { fft, fftTwiddleBytes, windowWeights } from './fft.js';
+import { fftSteps, fftTwiddleBytes, windowWeights } from './fft.js';
 import { BLOCK_SAMPLES, checkAborted } from './range-decode.js';
 
 export const F0_DEFAULTS = Object.freeze({
@@ -31,6 +31,39 @@ const {
   acceptRatio, wideOverrideRatio,
 } = F0_DEFAULTS;
 const TAU = 2 * Math.PI;
+const SAMPLE_BATCH = 16384;
+const PEAK_BATCH = 1024;
+
+function finish(work) {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
+}
+
+function synchronous(target) {
+  return {
+    push: (...args) => finish(target.push(...args)),
+    result: () => finish(target.result()),
+  };
+}
+
+async function runSteps(work, signal, pause) {
+  let start = Date.now();
+  let steps = 0;
+  for (;;) {
+    checkAborted(signal);
+    const step = work.next();
+    if (step.done) return step.value;
+    if (++steps === 8 || Date.now() - start >= 12) {
+      await pause();
+      start = Date.now();
+      steps = 0;
+    }
+  }
+}
+
+const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function gammaUpperQuantile(blocks, logTail) {
   // Work in logarithms so even a very small false-alarm probability stays representable.
@@ -148,14 +181,16 @@ function blockSpectra(length, window) {
   let peak = 0;
   return {
     // The assembly buffer doubles as the FFT input and is overwritten here.
-    add(buffer, inputUnit = 1) {
+    *add(buffer, inputUnit = 1) {
       const reference = buffer[0];
       let inputPeak = 0;
       let span = 0;
-      for (const value of buffer) {
+      for (let i = 0; i < length; i++) {
+        const value = buffer[i];
         if (!Number.isFinite(value)) return false;
         inputPeak = Math.max(inputPeak, Math.abs(value));
         span = Math.max(span, Math.abs(value - reference));
+        if ((i + 1) % SAMPLE_BATCH === 0) yield;
       }
       blocks++;
       peak = Math.max(peak, inputPeak);
@@ -165,7 +200,10 @@ function blockSpectra(length, window) {
       if (!Number.isFinite(span)) {
         differenceUnit = 2;
         span = 0;
-        for (const value of buffer) span = Math.max(span, Math.abs(difference(value, reference, 2)));
+        for (let i = 0; i < length; i++) {
+          span = Math.max(span, Math.abs(difference(buffer[i], reference, 2)));
+          if ((i + 1) % SAMPLE_BATCH === 0) yield;
+        }
       }
       const blockUnit = inputUnit * differenceUnit;
       if (blockUnit > unit) {
@@ -175,7 +213,10 @@ function blockSpectra(length, window) {
       const blockScale = span * (blockUnit / unit);
       if (blockScale > scale) {
         const factor = (scale / blockScale) ** 2;
-        for (let k = 1; k < power.length; k++) power[k] *= factor;
+        for (let k = 1; k < power.length; k++) {
+          power[k] *= factor;
+          if (k % SAMPLE_BATCH === 0) yield;
+        }
         scale = blockScale;
       }
       if (!blockScale) return true;
@@ -185,19 +226,27 @@ function blockSpectra(length, window) {
         const normalized = difference(buffer[i], reference, differenceUnit) / span;
         buffer[i] = normalized;
         weighted += weights[i] * normalized;
+        if ((i + 1) % SAMPLE_BATCH === 0) yield;
       }
       const mean = weighted / sum;
-      for (let i = 0; i < length; i++) buffer[i] = (buffer[i] - mean) * weights[i];
-      const { real, imaginary } = fft(buffer);
+      for (let i = 0; i < length; i++) {
+        buffer[i] = (buffer[i] - mean) * weights[i];
+        if ((i + 1) % SAMPLE_BATCH === 0) yield;
+      }
+      const { real, imaginary } = yield* fftSteps(buffer);
       const factor = 2 / (length * energy) * (blockScale / scale) ** 2;
       for (let k = 1; k < power.length; k++) {
         power[k] += (real[k] ** 2 + imaginary[k] ** 2) * factor;
+        if (k % SAMPLE_BATCH === 0) yield;
       }
       return true;
     },
-    decide(plan, stage, warnings, rawPeak = peak) {
-      for (let k = 1; k < power.length; k++) power[k] /= blocks || 1;
-      return decideSpectrum(plan, stage, warnings, blocks, power, scale, unit, rawPeak);
+    *decide(plan, stage, warnings, rawPeak = peak) {
+      for (let k = 1; k < power.length; k++) {
+        power[k] /= blocks || 1;
+        if (k % SAMPLE_BATCH === 0) yield;
+      }
+      return yield* decideSpectrum(plan, stage, warnings, blocks, power, scale, unit, rawPeak);
     },
   };
 }
@@ -281,7 +330,7 @@ function byScore(a, b) {
     ? a.bin - b.bin : b.score - a.score;
 }
 
-function decideSpectrum(plan, stage, warnings, blocks, power, scale, unit, rawPeak) {
+function* decideSpectrum(plan, stage, warnings, blocks, power, scale, unit, rawPeak) {
   const result = resultFor(plan, blocks, stage, warnings);
   if (!blocks || !scale) return result;
   const { df, thresholdDb } = result;
@@ -297,6 +346,7 @@ function decideSpectrum(plan, stage, warnings, blocks, power, scale, unit, rawPe
   let strongest = null;
   const top = [];
   for (let k = 1; k <= half; k++) {
+    if (k % PEAK_BATCH === 0) yield;
     const candidate = peak(k);
     if (!candidate) continue;
     if (!strongest || byPower(candidate, strongest) < 0) strongest = candidate;
@@ -373,6 +423,10 @@ function decideSpectrum(plan, stage, warnings, blocks, power, scale, unit, rawPe
 }
 
 export function createF0Detector(plan) {
+  return synchronous(detectorSteps(plan));
+}
+
+function detectorSteps(plan) {
   const { length, blocks } = plan;
   const expected = length * blocks.length;
   const warnings = new Set();
@@ -382,7 +436,7 @@ export function createF0Detector(plan) {
   let spectra = expected ? blockSpectra(length, hann(length)) : null;
   let output;
   return {
-    push(samples, { clipped = false } = {}) {
+    *push(samples, { clipped = false } = {}) {
       checkSamples(samples);
       if (samples.length > expected - received) fail('f0.overrun');
       if (samples.length && clipped) warnings.add('clipped');
@@ -392,16 +446,16 @@ export function createF0Detector(plan) {
         first += count;
         offset += count;
         if (offset === length) {
-          if (!spectra.add(buffer)) warnings.add('partial-data');
+          if (!(yield* spectra.add(buffer))) warnings.add('partial-data');
           offset = 0;
         }
       }
       received += samples.length;
     },
-    result() {
+    *result() {
       if (received !== expected) fail('f0.incomplete');
       if (!output) {
-        output = spectra ? spectra.decide(plan, 'blocks', warnings) : resultFor(plan, 0, 'blocks', warnings);
+        output = spectra ? (yield* spectra.decide(plan, 'blocks', warnings)) : resultFor(plan, 0, 'blocks', warnings);
         buffer = spectra = null;
       }
       return output;
@@ -579,6 +633,10 @@ function createRefiner(plan, coarse, { weights, sum }) {
 }
 
 export function createF0WholePass(plan, coarse) {
+  return synchronous(wholeSteps(plan, coarse));
+}
+
+function wholeSteps(plan, coarse) {
   if (!plan.whole || coarse?.stage !== 'blocks') throw new RangeError('invalid f0 whole pass');
   const { length, whole } = plan;
   const { count, factor } = whole;
@@ -596,7 +654,7 @@ export function createF0WholePass(plan, coarse) {
   let output;
 
   return {
-    push(samples, { clipped = false } = {}) {
+    *push(samples, { clipped = false } = {}) {
       checkSamples(samples);
       if (samples.length > count - received) fail('f0.overrun');
       if (samples.length && clipped) warnings.add('clipped');
@@ -615,7 +673,10 @@ export function createF0WholePass(plan, coarse) {
             // Preserve the contributions already accumulated when extreme finite
             // samples require more headroom for the mean.
             unit = 4;
-            for (let i = 0; i <= group; i++) decimated[i] /= unit;
+            for (let i = 0; i <= group; i++) {
+              decimated[i] /= unit;
+              if ((i + 1) % SAMPLE_BATCH === 0) yield;
+            }
             diff = difference(value, reference, unit);
             sum = decimated[group] + diff / factor;
           }
@@ -628,11 +689,12 @@ export function createF0WholePass(plan, coarse) {
         }
         if (refiner) refiner.push(value, reference, received, local);
         received++;
+        if (received % SAMPLE_BATCH === 0) yield;
         local++;
         if (local === length) local = 0;
       }
     },
-    result() {
+    *result() {
       if (received !== count) fail('f0.incomplete');
       if (output) return output;
       let final = coarse;
@@ -648,8 +710,8 @@ export function createF0WholePass(plan, coarse) {
         // Keep the original dt and count for calculating cycles over the full gate.
         const widePlan = { ...plan, df, limits: frequencyLimits(length, df) };
         const spectra = blockSpectra(length, window);
-        spectra.add(decimated, unit);
-        const wide = spectra.decide(widePlan, 'wide', warnings, rawPeak);
+        yield* spectra.add(decimated, unit);
+        const wide = yield* spectra.decide(widePlan, 'wide', warnings, rawPeak);
         if (wide.strongest && wide.strongest.f < coarse.limits.minF0
             && (!coarse.strongest || wide.strongest.amplitude >= wideOverrideRatio * coarse.strongest.amplitude)) {
           final = wide;
@@ -670,7 +732,7 @@ function anyClipped(flags) {
   return false;
 }
 
-export async function* f0Job(read, plan, { signal, chunk = Math.max(1, plan.length) } = {}) {
+export async function* f0Job(read, plan, { signal, chunk = Math.max(1, plan.length), pause = nextTask } = {}) {
   if (!Number.isSafeInteger(chunk) || chunk < 1 || chunk > Math.max(1, plan.length)) {
     throw new RangeError('invalid f0 chunk size');
   }
@@ -685,24 +747,24 @@ export async function* f0Job(read, plan, { signal, chunk = Math.max(1, plan.leng
       const values = isSamples(data) ? data : data?.values;
       checkSamples(values);
       if (values.length !== count) fail('f0.short-read', { first, count });
-      target.push(values, { clipped: anyClipped(data.clipped) });
+      await runSteps(target.push(values, { clipped: anyClipped(data.clipped) }), signal, pause);
+      checkAborted(signal);
       offset += count;
       done += count;
       yield { phase, done, total: plan.total };
     }
   }
 
-  const detector = createF0Detector(plan);
-  if (!plan.blocks.length) return detector.result();
+  const detector = detectorSteps(plan);
+  if (!plan.blocks.length) return runSteps(detector.result(), signal, pause);
   for (const block of plan.blocks) yield* readRange(block, detector, 'f0-blocks');
   checkAborted(signal);
-  const coarse = detector.result();
+  const coarse = await runSteps(detector.result(), signal, pause);
   if (!plan.whole) return coarse;
 
-  const whole = createF0WholePass(plan, coarse);
+  const whole = wholeSteps(plan, coarse);
   yield* readRange(plan.whole, whole, 'f0-whole');
-  checkAborted(signal);
-  return whole.result();
+  return runSteps(whole.result(), signal, pause);
 }
 
 export function detectF0(samples, dt, options) {

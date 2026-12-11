@@ -556,3 +556,20 @@ test('THD f0 job benchmarks bounded synthetic reads (10^6 unless OAHU_BENCH=1)',
   assert.close((result.f0 - frequency) * count * dt, 0, 1e-4);
   if (BENCH) console.log(`THD f0 benchmark: ${(performance.now() - start).toFixed(1)} ms, ${plan.bytes} reserved bytes`);
 });
+
+
+test('THD f0 job can abort between compute batches before reporting a read as complete', async () => {
+  const length = 32768;
+  const input = Float64Array.from({ length }, (_, i) => Math.sin(i / 91));
+  const plan = planF0(length, 1 / 32768);
+  const controller = createAbort();
+  let reads = 0, turns = 0;
+  const job = f0Job(async () => { reads++; return input; }, plan, {
+    signal: controller.signal,
+    async pause() { turns++; controller.abort(); },
+  });
+  await assert.rejects(() => job.next(), /aborted/);
+  assert.equal(turns, 1);
+  assert.equal(reads, 1);
+  assert.equal((await job.next()).done, true);
+});
