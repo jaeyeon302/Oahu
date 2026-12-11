@@ -51,6 +51,7 @@ function putStr(u8, off, len, s) {
  * @param {string} [o.traceLabel='']
  * @param {number} [o.nominalBits]
  * @param {number} [o.waveSource=0]
+ * @param {number} [o.acqDuration=0]          ACQ_DURATION.
  * @param {number} [o.recordType=0]
  * @param {number} [o.timebase=31]
  * @returns {Uint8Array}
@@ -104,6 +105,7 @@ export function buildTrc(o = {}) {
   dv.setUint8(306, 1);                           //   days
   dv.setUint8(307, 1);                           //   months
   dv.setInt16(308, 2026, le);                    //   year
+  dv.setFloat32(312, o.acqDuration ?? 0, le);     // ACQ_DURATION
   dv.setUint16(316, o.recordType ?? 0, le);      // RECORD_TYPE
   dv.setUint16(324, o.timebase ?? 31, le);       // TIMEBASE
   dv.setFloat32(328, 1, le);                     // PROBE_ATT

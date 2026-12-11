@@ -51,3 +51,20 @@ test('trc header: readTrcHeader reads the first bytes, then more while the heade
   // Not a trace: the parser's error.
   await assert.rejects(() => readTrcHeader(async (n) => new Uint8Array(n), 4000), /not found/);
 });
+
+test('trc header: a metadata-only read stops before samples even with a late marker', async () => {
+  const raw = buildTrc({ raw: [1, 2, 3, 4], segments: 2, trigTimes: [[0, 0], [1, 1e-6]], acqDuration: 2 });
+  for (const padding of [0, 10, 490]) {
+    const bytes = new Uint8Array(raw.length + padding);
+    bytes.set(raw, padding);
+    const dataStart = raw.length + padding - 8, reads = [];
+    const result = await readTrcHeader(async (length) => {
+      reads.push(length);
+      assert.ok(length <= dataStart, 'read reached sample bytes');
+      return bytes.subarray(0, length);
+    }, bytes.length, { headerOnly: true });
+    assert.equal(reads.at(-1), dataStart);
+    assert.deepEqual([result.dataStart, result.header.ACQ_DURATION, result.segments.length], [dataStart, 2, 2]);
+  }
+  await assert.rejects(() => readTrcHeader(async (n) => new Uint8Array(n), 1000, { headerOnly: true }), /not found/);
+});

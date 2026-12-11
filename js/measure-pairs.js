@@ -135,7 +135,7 @@ export function pairSummary(col, input, result1, result2, profile) {
   const status = !per.length ? 'no-data' : !last ? 'last-segment-empty'
     : value === null ? (last.status === 'ok' ? 'no-pairs' : last.status)
     : input.warning ?? (last.status !== 'ok' ? last.status : quality?.metric.status ?? earlier?.metric.status ?? 'ok');
-  return { value, ...mergeStats(per.map((p) => p.metric)), status };
+  return { value, ...mergeStats(per.map((p) => p.metric)), status, segments: per };
 }
 /** Memo: WeakMap(result1) → WeakMap(result2) → Map(settings key), like B1's summaryCache. */
 export function pairSummaryCache(fn = pairSummary) {

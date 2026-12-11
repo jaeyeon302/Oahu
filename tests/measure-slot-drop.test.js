@@ -37,7 +37,7 @@ test('copying a paired measurement into a blank slot does not assign any source'
 });
 
 test('copying a one-source setup retains dormant Source 2 through sessions and edits', () => {
-  const thd = { frequency: 50, window: 'hann' };
+  const thd = { frequency: 50, window: 'hann', f0From: 'entered' };
   const first = slotFromEntry({ slot: 'P1', param: 'thd', source: 'C1', thd, range });
   const second = configured('P2', 'C3', 'C4');
   const out = copySlotSetup([first, second], 'P1', 'P2');
