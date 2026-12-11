@@ -432,6 +432,18 @@ function findTraces(values, read) {
   return traces;
 }
 
+// MAUI Remote Control and Automation manual pp. 4-20 and 4-22: app.Math.Functions("Fn") is an alias of
+// app.Math.Fn, and app.Measure.Measure("Pn") of app.Measure.Pn. Only these two are rewritten.
+const COLLECTION_ITEM =
+  /(^|\.)(?:(Math)\.Functions\(\s*"(F\d+)"\s*\)|(Measure)\.Measure\(\s*"(P\d+)"\s*\))(?=\.|$)/gi;
+
+/** "X.Measure.Measure("P1").View" -> "X.Measure.P1.View", likewise Math.Functions("F1"). */
+function collectionItems(path) {
+  return path.replace(COLLECTION_ITEM, (_, dot, math, f, measure, p) => `${dot}${math ?? measure}.${f ?? p}`);
+}
+
+const callCount = (path) => path.split('(').length - 1;
+
 /**
  * Read a MAUI Setup.lss. Every "Object.Property = literal" statement is stored under its full dotted
  * path, with "Set Alias = Parent.Child" aliases (and chains of them) resolved in file order. Values
@@ -439,8 +451,10 @@ function findTraces(values, read) {
  * RGB(r,g,b) colours (as "#rrggbb" strings). Comments, On Error, CreateObject, method calls
  * (WebEditor.AddProcessor ..., RecallSetupLocker.Unlock) and any other syntax are skipped. Paths
  * are case-insensitive (VBScript): a property keeps the spelling of its first assignment, and one
- * assigned twice, in any case, keeps its last value. The serial number in the header comment is never
- * stored. `traces` is a prototype-free object (see findTraces).
+ * assigned twice, in any case, keeps its last value. The documented collection items Math.Functions("Fn")
+ * and Measure.Measure("Pn") are stored under their short paths Math.Fn and Measure.Pn (see
+ * collectionItems); a statement with any other call in its path is skipped. The serial number in the
+ * header comment is never stored. `traces` is a prototype-free object (see findTraces).
  * @param {string} text
  * @returns {import('./types.js').LssSetup}
  */
@@ -471,15 +485,17 @@ export function parseLss(text) {
         // Target: a path whose last part may be a call, e.g. WebEditor.GetProcessor("WebEditorProc1").
         const target = /^([a-z_]\w*)((?:\.[a-z_]\w*(?:\([^()]*\))?)*)$/i.exec(m[2]);
         if (/^CreateObject\s*\(/i.test(m[2])) aliases.set(name.toLowerCase(), name); // a root object
-        else if (target) aliases.set(name.toLowerCase(), resolve(target[1]) + target[2]);
+        else if (target) aliases.set(name.toLowerCase(), collectionItems(resolve(target[1]) + target[2]));
         else aliases.delete(name.toLowerCase()); // e.g. "Set X = Nothing"
         continue;
       }
-      m = /^([a-z_]\w*)((?:\.[a-z_]\w*)+)\s*=\s*(.*)$/i.exec(statement);
+      m = /^([a-z_]\w*)((?:\.[a-z_]\w*(?:\(\s*"\w+"\s*\))?)+)\s*=\s*(.*)$/i.exec(statement);
       if (m) {
         const value = parseLssValue(m[3]);
         if (value === undefined) continue;
-        const path = resolve(m[1]) + m[2];
+        const base = resolve(m[1]);
+        const path = collectionItems(base + m[2]);
+        if (callCount(path) > callCount(base)) continue; // e.g. Foo.Item("x").Bar = 1
         const folded = path.toLowerCase();
         const key = propertyKeys.get(folded) ?? path;
         propertyKeys.set(folded, key);

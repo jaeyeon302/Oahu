@@ -65,19 +65,82 @@ export const MEASURE_ENGINES = Object.freeze({
   'std dev': manual('sdev'),
   'ac rms': manual('sdev'),
 
-  // Two-source engines without a kernel in measure.js. MAUI p. 7-61 and HDO p. 51.
-  phase: manual(null),
-  'phase difference': manual(null),
-  skew: manual(null),
-  dtlev: manual(null),
-  'delta time @ level': manual(null),
-  'dtime@level': manual(null),
-  'dt@lv': manual(null),
+  // Level and edge engines: ids are the keys of createEdgeAccumulator(...).result().parameters
+  // in measure-edges.js. Keys are MAUI PACU mnemonics and captions (MAUI pp. 7-60 to 7-63),
+  // HDO4000 captions and their short names in brackets (HDO pp. 51-53) and WaveSurfer 4000HD
+  // captions (WS pp. 64-66). The page list on each line is MAUI, then HDO, then WS.
+  ampl: manual('amplitude'), amplitude: manual('amplitude'), // 7-60; 51; 64
+  base: manual('base'), // 7-60; 51; 64
+  top: manual('top'), // 7-61; 52; 66
+  dly: manual('delay'), delay: manual('delay'), // 7-60; 51; 64
+  duty: manual('duty'), 'duty cycle': manual('duty'), // 7-60; 51; 64
+  fall: manual('fall'), 'fall time': manual('fall'), 'fall time 90% to 10%': manual('fall'), // 7-60; 51; 64
+  fall82: manual('fall80To20'), 'fall time 80% to 20%': manual('fall80To20'), // 7-60
+  'fall 80-20%': manual('fall80To20'), fall8020: manual('fall80To20'), // -; 51; 64
+  freq: manual('frequency'), frequency: manual('frequency'), // 7-60; 51; 65
+  ovsn: manual('overshootMinus'), 'overshoot negative': manual('overshootMinus'), // 7-60
+  'overshoot-': manual('overshootMinus'), // -; 52; 65
+  ovsp: manual('overshootPlus'), 'overshoot positive': manual('overshootPlus'), // 7-60
+  'overshoot+': manual('overshootPlus'), // -; 52; 65
+  per: manual('period'), period: manual('period'), // 7-61; 52; 65
+  rise: manual('rise'), 'rise time': manual('rise'), 'rise time 10% to 90%': manual('rise'), // 7-61; 52; 66
+  rise28: manual('rise20To80'), 'rise time 20% to 80%': manual('rise20To80'), // 7-61
+  'rise 20-80%': manual('rise20To80'), rise2080: manual('rise20To80'), // -; 52; 65
+  wid: manual('width'), width: manual('width'), 'width 50% positive slope': manual('width'), // 7-61; 53; 66
+  widn: manual('widthN'), widthn: manual('widthN'), 'width 50% negative slope': manual('widthN'), // 7-61; 53; 66
+  hper: manual('halfPeriod'), 'half period': manual('halfPeriod'), // 7-62
+  cycl: manual('cycles'), 'cycles on screen': manual('cycles'), // 7-62
+  tlev: manual('timeAtLevel'), 'time @ level': manual('timeAtLevel'), // 7-61
+  'time@level': manual('timeAtLevel'), 'time@lv': manual('timeAtLevel'), // -; 52
+  edlev: manual('edgeAtLevel'), 'edge @ level': manual('edgeAtLevel'), // 7-61
+  'edge@level': manual('edgeAtLevel'), 'edge@lv': manual('edgeAtLevel'), // -; 51
+  plev: manual('periodAtLevel'), 'period @ level': manual('periodAtLevel'), // 7-61
+  'period@level': manual('periodAtLevel'), 'per@lv': manual('periodAtLevel'), // -; 52
+  freqlev: manual('freqAtLevel'), 'frequency @ level': manual('freqAtLevel'), // 7-61
+  'freq@level': manual('freqAtLevel'), 'freq@lv': manual('freqAtLevel'), // -; 51
+  dulev: manual('dutyAtLevel'), 'duty cycle @ level': manual('dutyAtLevel'), // 7-61
+  'duty@level': manual('dutyAtLevel'), 'duty@lv': manual('dutyAtLevel'), // -; 51
+  widlv: manual('widthAtLevel'), 'width @ level': manual('widthAtLevel'), // 7-63
+
+  // Two-source engines: ids are the keys of measureEdgePair()'s result in measure-edges.js.
+  phase: manual('phase'), 'phase difference': manual('phase'), // 7-61; 52; 65
+  skew: manual('skew'), 'time clock to clock edge': manual('skew'), // 7-61; 52; 66
+  dtlev: manual('dtimeAtLevel'), 'delta time @ level': manual('dtimeAtLevel'), // 7-61
+  'dtime@level': manual('dtimeAtLevel'), 'dt@lv': manual('dtimeAtLevel'), // -; 51
+  setup: manual('setup'), 'data edge to clock edge': manual('setup'), // 7-63
+  holdlev: manual('hold'), holdtime: manual('hold'), 'time clock edge to data edge @ level': manual('hold'), // 7-62
+
+  // Documented level, edge and two-source engines without a kernel in measure-edges.js.
+  dplev: manual(null), 'delta period @ level': manual(null), // 7-61
+  'dperiod@level': manual(null), 'dper@lv': manual(null), // -; 51
+  ddly: manual(null), 'delta delay': manual(null), // 7-62
+  dwidlev: manual(null), 'delta width @ level': manual(null), // 7-62
+  flev: manual(null), 'fall @ level': manual(null), // 7-62
+  rlev: manual(null), 'rise time @ level': manual(null), // 7-63
 
   numpoints: guess('numPoints'),
   peaktopeak: guess('peakToPeak'),
   stddev: guess('sdev'),
   thd: guess('thd'),
+
+  // Joined Automation-style spellings that no manual lists. Kept as guesses until a saved
+  // Setup.lss confirms them.
+  overshootpositive: guess('overshootPlus'),
+  overshootnegative: guess('overshootMinus'),
+  risetime: guess('rise'),
+  falltime: guess('fall'),
+  dutycycle: guess('duty'),
+  widthnegative: guess('widthN'),
+  cycles: guess('cycles'),
+  timeatlevel: guess('timeAtLevel'),
+  edgeatlevel: guess('edgeAtLevel'),
+  periodatlevel: guess('periodAtLevel'),
+  frequencyatlevel: guess('freqAtLevel'),
+  freqatlevel: guess('freqAtLevel'),
+  dutyatlevel: guess('dutyAtLevel'),
+  widthatlevel: guess('widthAtLevel'),
+  deltatimeatlevel: guess('dtimeAtLevel'),
+  hold: guess('hold'),
 });
 
 export const MATH_OPERATORS = Object.freeze({

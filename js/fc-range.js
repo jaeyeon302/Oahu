@@ -9,6 +9,11 @@ const residentOps = new Set([
   'fft', 'fftAverage', 'average', 'floor', 'roof', 'envelope', 'histogram', 'trend', 'track', 'correlate',
 ]);
 const ERES_TRIGGER = new Float64Array(1);
+/**
+ * Tiles of each tiled source a pass keeps in its read session (`hold`, see fc-trace.js
+ * readRawRange): a block that reaches back over a tile edge finds both tiles.
+ */
+export const HELD_TILES = 2;
 
 function copySettings(params) {
   return Object.fromEntries(Object.entries(params ?? {}).map(([key, value]) => [key,
@@ -38,13 +43,13 @@ function sourceTrace(source, codeScale) {
   })) : [];
   return {
     count, dt, t0, hUnit, vUnit, format, segments,
-    async read(first, length, { signal }) {
+    async read(first, length, { signal, hold }) {
       checkAborted(signal);
       const end = first + length;
       // Together: the channels of a tiled Fc source share one tile computation.
       const keys = keysFor(format);
       const reads = await Promise.all(keys.map((key) => channels[key].readRawRange
-        ? channels[key].readRawRange(first, end, { signal })
+        ? channels[key].readRawRange(first, end, { signal, hold })
         : channels[key].rawRange(first, end, { fetch: false })));
       checkAborted(signal);
       const result = {};
@@ -202,6 +207,12 @@ export async function prepareFcRange(definition, sources, {
   const offset = codeScale ? trace.offset : 0;
   const fields = keysFor(format);
   const tileCount = Math.ceil(meta.count / tileSize);
+  // A pass keeps HELD_TILES tiles of each source that is not resident (counted as work memory).
+  let heldBytes = 0;
+  for (const name of new Set(definition.sources)) {
+    const input = sourceOf(name)?.trace ?? sourceOf(name);
+    if (input?.resident === false) heldBytes += HELD_TILES * (input.rawTiles?.bytes ?? 0);
+  }
   const checkpointLength = Math.max(0, tileCount - 1) * state.width;
 
   function checkCheckpoints(checkpoints) {
@@ -273,7 +284,8 @@ export async function prepareFcRange(definition, sources, {
 
   async function* firstPass(checkpoints, signal) {
     checkCheckpoints(checkpoints);
-    const context = { signal };
+    // One read session for the pass: each tile of a tiled source is computed once.
+    const context = { signal, hold: new Map() };
     const pause = yieldToHost(signal);
     if (residentOnly) {
       let first = 0;
@@ -312,6 +324,7 @@ export async function prepareFcRange(definition, sources, {
     checkCheckpoints(checkpoints);
     checkAborted(signal);
     const pause = yieldToHost(signal);
+    const context = { signal, hold: new Map() };
     const start = tile * tileSize;
     const end = Math.min(start + tileSize, meta.count);
     const output = Object.fromEntries(fields.map((key) => [key, new ArrayType(end - start)]));
@@ -329,7 +342,7 @@ export async function prepareFcRange(definition, sources, {
       let firHalo = op === 'fir' && !!previous;
       while (at < stop) {
         const count = Math.min(block, stop - at);
-        const next = await evaluate(part, at, count, previous, { signal }, firHalo);
+        const next = await evaluate(part, at, count, previous, context, firHalo);
         checkAborted(signal);
         await pause();
         const data = stored(next.data);
@@ -344,6 +357,6 @@ export async function prepareFcRange(definition, sources, {
 
   return { meta, format, fields, ArrayType, gain, offset, tileSize, residentOnly, firstPass, computeTile,
     checkpointBytes: checkpointLength * Float64Array.BYTES_PER_ELEMENT,
-    workBytes: reservation(job, prepared, block, true),
+    workBytes: reservation(job, prepared, block, true) + heldBytes,
   };
 }

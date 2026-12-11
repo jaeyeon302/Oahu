@@ -127,11 +127,11 @@ test('float precision: a small variation on a large Float64 level keeps its plac
     const scale = { gain: 1, offset: 0, center: level, perDiv: amp / 4 };   // ±amp fills the pane
     const g = floatRawGeometry(new Float32Array([0, 0.25, 0.5, 0.75]), samples, 4, scale, { mode: 'dots', width: 1 });
     const ys = [...g.y.subarray(0, g.segments)].filter((_, i) => i % 2 === 0);
-    ys.forEach((y, i) => assert.close(y, [1, 0, -1, 0.5][i], 1e-6, `${level} ± ${amp}`));
+    ys.forEach((y, i) => assert.close(y / g.half, [1, 0, -1, 0.5][i], 1e-6, `${level} ± ${amp}`));
     // Uploading the values themselves as float32 would move them by over a tenth of the variation.
     assert.ok(Math.abs(Math.fround(level + amp) - level - amp) > amp / 10);
     const env = floatEnvelopeGeometry(new Float64Array([level - amp, level + amp]), 1, 0, 1, scale, HAIR);
-    assert.deepEqual([...env.y.subarray(0, 2)], [-1, 1]);
+    [...env.y.subarray(0, 2)].forEach((y, i) => assert.close(y / env.half, [-1, 1][i], 1e-6));
   }
 });
 
@@ -189,7 +189,7 @@ test('float frame and drawing: ±Infinity is left out of the auto frame and draw
     assert.equal(envs.length, 1);
     const g = envs[0];
     assert.equal(litColumns(g, 100).size, 100);
-    for (let i = 0; i < g.segments + g.ends; i++) assert.ok(Number.isFinite(g.y[i]) && Math.abs(g.y[i]) <= 1e6);
+    for (let i = 0; i < g.segments + g.ends; i++) assert.ok(Number.isFinite(g.y[i]) && Math.abs(g.y[i]) <= Math.fround(1e6 * g.half));
   }
 });
 

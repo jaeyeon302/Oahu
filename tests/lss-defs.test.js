@@ -1,8 +1,12 @@
 import { test, assert } from './harness.js';
 import { buildLss } from './fixtures.js';
 import { decodeText, parseLss } from '../js/lnb.js';
-import { channelDefs, fcRecipes, mathDefs, measureDefs, profileForModel } from '../js/lss-defs.js';
+import {
+  MEASURE_ENGINES, channelDefs, fcRecipes, mathDefs, measureDefs, profileForModel,
+} from '../js/lss-defs.js';
 import { parseFcs, resultMeta, serializeFcs } from '../js/fc-model.js';
+import { createMeasurementAccumulator } from '../js/measure.js';
+import { createEdgeAccumulator, createLevelAccumulator, measureEdgePair } from '../js/measure-edges.js';
 
 const setup = (extra) => parseLss(decodeText(buildLss({ extra })));
 const emptyMeasure = {
@@ -100,7 +104,7 @@ test('LSS definitions: My Measure with mixed engines, aliases, reassignment and 
         raw: { ParamEngine: 'Null', View: false } },
       { slot: 'P5', view: null, engine: 'FutureEngine', sources: ['TP01'], param: null, confidence: 'guess', engineConfidence: 'guess',
         raw: { ParamEngine: 'FutureEngine', Source2: 'TP01' } },
-      { slot: 'P21', view: true, engine: 'Skew', sources: ['F3', 'C8'], param: null, confidence: 'guess', engineConfidence: 'manual',
+      { slot: 'P21', view: true, engine: 'Skew', sources: ['F3', 'C8'], param: 'skew', confidence: 'guess', engineConfidence: 'manual',
         raw: { pArAmEnGiNe: 'Skew', Source2: 'C8', source1: 'F3', view: true,
           'Operator.Slope': 'Positive', 'Accept.Level': 0.25 } },
     ],
@@ -127,6 +131,71 @@ test('LSS definitions: HalfPeriod maps and Null stays distinguishable from unkno
   // HDO "None" is a cleared slot, like Null (PLAN §4.1).
   assert.equal(none.empty, true);
   assert.equal(none.param, null);
+});
+
+test('LSS definitions: level, edge and two-source engines map to measure-edges ids', () => {
+  const engines = [
+    'Rise', 'Fall 80-20%', 'Overshoot+', 'WidthN', 'Time@level', 'DTLEV', 'Setup', 'HOLDTIME', 'DDLY',
+    'TimeAtLevel', 'OvershootPositive', 'Mean', 'AMPL', 'per@lv', 'Phase', 'Rise Time 20% to 80%',
+  ];
+  const lss = setup([
+    'Set Measure = XStreamDSO.Measure',
+    ...engines.map((engine, i) => `Measure.Measure("P${i + 1}").ParamEngine = "${engine}"`),
+    'Measure.P6.Source1 = "C1" : Measure.P6.Source2 = "C2"',
+  ]);
+  assert.deepEqual(measureDefs(lss).slots.map(({ slot, param, engineConfidence }) => [slot, param, engineConfidence]), [
+    ['P1', 'rise', 'manual'], ['P2', 'fall80To20', 'manual'], ['P3', 'overshootPlus', 'manual'],
+    ['P4', 'widthN', 'manual'], ['P5', 'timeAtLevel', 'manual'], ['P6', 'dtimeAtLevel', 'manual'],
+    ['P7', 'setup', 'manual'], ['P8', 'hold', 'manual'], ['P9', null, 'manual'],
+    ['P10', 'timeAtLevel', 'guess'], ['P11', 'overshootPlus', 'guess'], ['P12', 'mean', 'manual'],
+    ['P13', 'amplitude', 'manual'], ['P14', 'periodAtLevel', 'manual'], ['P15', 'phase', 'manual'],
+    ['P16', 'rise20To80', 'manual'],
+  ]);
+  assert.deepEqual(measureDefs(lss).slots[5].sources, ['C1', 'C2']);
+  const aliasForm = setup([
+    'Set Measure = XStreamDSO.Measure',
+    ...engines.map((engine, i) => `Set P${i + 1} = Measure.P${i + 1}\r\nP${i + 1}.ParamEngine = "${engine}"`),
+    'Set P6 = Measure.P6', 'P6.Source1 = "C1" : P6.Source2 = "C2"',
+  ]);
+  assert.deepEqual(measureDefs(lss), measureDefs(aliasForm), 'direct and alias forms read the same');
+});
+
+test('LSS definitions: every mapped engine id is a measure.js or measure-edges.js result', () => {
+  const samples = Float64Array.from({ length: 64 }, (_, i) => (i % 16 < 8 ? 1 : -1));
+  const scalar = createMeasurementAccumulator();
+  scalar.push(samples);
+  const level = createLevelAccumulator();
+  level.push(samples);
+  const edges = createEdgeAccumulator(level.result());
+  edges.push(samples);
+  const single = edges.result();
+  const kernels = new Set([
+    ...Object.keys(scalar.result().values), 'thd',
+    ...Object.keys(single.parameters), ...Object.keys(measureEdgePair(single, single)),
+  ]);
+  const mapped = new Set();
+  for (const [key, { id, confidence }] of Object.entries(MEASURE_ENGINES)) {
+    assert.ok(['manual', 'guess'].includes(confidence), key);
+    if (id === null) continue;
+    assert.ok(kernels.has(id), `${key} -> ${id}`);
+    if (confidence === 'manual') mapped.add(id);
+  }
+  for (const id of [...Object.keys(single.parameters), ...Object.keys(measureEdgePair(single, single))]) {
+    assert.ok(mapped.has(id), `${id} has a documented engine name`);
+  }
+  const scalarIds = new Set(Object.keys(scalar.result().values));
+  assert.deepEqual(Object.entries(MEASURE_ENGINES).filter(([, { id }]) => scalarIds.has(id))
+    .map(([key, { id, confidence }]) => `${key}:${id}:${confidence}`), [
+    'area:area:manual', 'max:max:manual', 'maximum value:max:manual', 'mean:mean:manual',
+    'mean value:mean:manual', 'min:min:manual', 'minimum value:min:manual', 'pkpk:peakToPeak:manual',
+    'peak to peak:peakToPeak:manual', 'rms:rms:manual', 'root mean square:rms:manual', 'sdev:sdev:manual',
+    'standard deviation:sdev:manual', 'frst:first:manual', 'first:first:manual', 'last:last:manual',
+    'pnts:numPoints:manual', 'number of points:numPoints:manual', 'xmax:xMax:manual',
+    'pos of max. data value:xMax:manual', 'xmin:xMin:manual', 'pos of min. data value:xMin:manual',
+    'maximum:max:manual', 'minimum:min:manual', 'npoints:numPoints:manual', 'num points:numPoints:manual',
+    'std dev:sdev:manual', 'ac rms:sdev:manual', 'numpoints:numPoints:guess', 'peaktopeak:peakToPeak:guess',
+    'stddev:sdev:guess',
+  ], 'the scalar mappings the measure table computes are unchanged');
 });
 
 test('LSS definitions: MathMode activates only the chosen stages and groups named settings', () => {

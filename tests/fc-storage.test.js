@@ -68,27 +68,34 @@ async function smallestFc(def, sources, options) {
   return createFcTrace(def, sources, { ...options, budget: need });
 }
 
-test('Fc plan: a tile cache takes a bounded share of the free budget, at least one tile', () => {
+test('Fc plan: a tile cache of at most five tiles, two where memory allows, idle tiles of other Fcs as free', () => {
   const tile = TRACE_TILE_SAMPLES * 8;
   const meta = { count: 1e8, dt: 1e-9, t0: 0 };
-  const pool = 512 * MiB;
-  const first = planFcMemory(meta, { budget: pool });
+  const first = planFcMemory(meta, { budget: 512 * MiB });
   assert.equal(first.keepRaw, false);
   assert.equal(first.cache, 5 * tile, 'four tiles one drawing reads, one for awaited reads');
-  let used = 0, count = 0, plan;
-  for (; !(plan = planFcMemory(meta, { budget: pool, used })).code; count++) {
-    assert.ok(plan.cache >= tile && plan.cache <= Math.max(tile, (pool - used) / 8), `Fc${count + 1} cache`);
-    used += plan.bytes;
-  }
-  assert.ok(count >= 12, `${count} Fcs of a 1e8-sample source fit 512 MiB`);
-  assert.ok(plan.need > plan.available && plan.available === pool - used);
-  // A pool for two pyramids: the first Fc no longer takes it all with an idle cache.
+  // Free memory for the pyramid and one tile: a second one only from other Fcs' idle tiles.
+  const base = first.bytes - first.cache;
+  assert.equal(planFcMemory(meta, { budget: base + tile }).cache, tile);
+  assert.equal(planFcMemory(meta, { budget: base + tile, reclaimable: tile }).cache, 2 * tile);
+  assert.equal(planFcMemory(meta, { budget: base + 1.5 * tile, reclaimable: 4 * tile }).cache, 2 * tile,
+    'tiles beyond two: free memory only');
+  // The pyramid level and the refusal count idle tiles as free.
+  const refused = planFcMemory(meta, { budget: 4 * MiB });
+  assert.equal(refused.code, 'fc.memory');
+  const taken = planFcMemory(meta, { budget: 0, reclaimable: base + tile });
+  assert.equal(taken.keepFrom, first.keepFrom);
+  assert.equal(taken.bytes, base + tile);
+  assert.deepEqual(planFcMemory(meta, { budget: 0, reclaimable: 4 * MiB }), { ...refused, available: 4 * MiB });
+  // A pool for two pyramids: the first Fc's idle cache is no reason to refuse the second.
   const small = { count: 6e6, dt: 1e-9, t0: 0 };
   const a = planFcMemory(small, { budget: 48 * MiB });
-  const b = planFcMemory(small, { budget: 48 * MiB, used: a.bytes });
-  assert.equal(a.cache, tile);
+  assert.equal(a.cache, 4 * tile);
+  const b = planFcMemory(small, { budget: 48 * MiB, used: a.bytes, reclaimable: a.cache - tile });
   assert.equal(b.cache, tile);
-  assert.equal(planFcMemory(small, { budget: 48 * MiB, used: a.bytes + b.bytes }).code, 'fc.memory');
+  assert.equal(b.keepFrom, a.keepFrom);
+  const rest = a.bytes - a.cache + tile + b.bytes;
+  assert.equal(planFcMemory(small, { budget: 48 * MiB, used: rest }).code, 'fc.memory');
   // A cacheBudget below one tile still plans one tile, and `need` is the budget that plans.
   const odd = { count: TRACE_TILE_SAMPLES + 5000, dt: 1e-9, t0: 0 };
   const options = { cacheBudget: 4 * MiB };
@@ -119,7 +126,7 @@ test('tiled Fc rawRange serves at most its tile limit and never computes or asse
   let updates = 0;
   const trace = tiledTrace(samples, { tileSize: T, calls, onUpdate: () => updates++ });
   assert.equal(trace.rawTiles.limit, 4);
-  assert.equal(trace.rawTiles.cacheBytes, 4 * T * 8);
+  assert.equal(trace.rawTiles.cacheBytes, 5 * T * 8);
   for (let i = 0; i < 3; i++) assert.equal(trace.rawRange(0, 12 * T), null);
   assert.equal(trace.rawRange(T - 1, 4 * T + 1), null, 'five tiles');
   await idle();
@@ -350,12 +357,12 @@ test('unequal segments: tile count, one-segment test and a tiled Fc drawn withou
     assert.ok(count >= read.size && count <= read.size + ranges.length, `${count} tiles for ${read.size} read`);
   }
 
-  // Raw zoom over six segments in six tiles, a cache for one: the pyramid is drawn, nothing fetched.
+  // Raw zoom over six segments in six tiles, a cache for two: the pyramid is drawn, nothing fetched.
   const samples = Float64Array.from({ length: first }, (_, i) => Math.sin(i / 5));
   const calls = [];
   let updates = 0;
   const fc = tiledTrace(samples, { tileSize: tile, tiles: 2, segments: parts, calls, onUpdate: () => updates++ });
-  assert.equal(fc.rawTiles.limit, 1);
+  assert.equal(fc.rawTiles.limit, 2);
   const drawn = { raw: 0, envelope: 0 };
   const renderer = { paneColumns: (r) => r.w, drawRaw() { drawn.raw++; }, drawEnvelope() { drawn.envelope++; } };
   for (let i = 0; i < 5; i++) {

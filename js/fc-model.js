@@ -6,6 +6,7 @@
 
 import { combineUnits, resultUnit, sameUnits } from './functions.js';
 import { spectrumPlan } from './fft.js';
+import { correlationGrid, MAX_CORRELATION_LENGTH } from './correlate.js';
 import { ERES_MODELS, getEresFilter } from './eres.js';
 import { sameUnit } from './zoom.js';
 import { MAX_ALIAS_LENGTH, MAX_GRID, normalizeColor } from './preset.js';
@@ -90,17 +91,26 @@ const outputLabels = {
   phase: ['Phase', '위상'], powerSpectrum: ['Power Spectrum', '전력 스펙트럼', 'Power'],
   powerDensity: ['Power Spectral Density', '전력 스펙트럼 밀도', 'PSD'],
 };
+const methodLabels = {
+  linear: ['Linear', '선형'], quadratic: ['Quadratic', '2차'], sinc: ['Sin(x)/x', 'Sin(x)/x', 'Sinx'],
+};
+const normalizeLabels = {
+  none: ['None', '없음'], mean: ['Mean', '평균'], coefficient: ['Coefficient', '상관계수', 'Coef'],
+};
 const summaryLabels = {
   unary: ['{operator} {source1}', '{operator} {source1}'],
   binary: ['{operator} {source1}, {source2}', '{operator} {source1}, {source2}'],
   infix: ['{source1} {symbol} {source2}', '{source1} {symbol} {source2}'],
   eres: ['{operator} +{bits} bit (approx.)', '{operator} +{bits} bit (근사)'],
   fft: ['{operator} {source1} · {window} · {output}', '{operator} {source1} · {window} · {output}'],
+  interpolate: ['{operator} {source1} · {method} ×{factor}', '{operator} {source1} · {method} ×{factor}'],
+  phaseShift: ['{operator} {source1}, {source2} · {degrees}°', '{operator} {source1}, {source2} · {degrees}°'],
+  correlate: ['{operator} {source1}, {source2} · {normalize}', '{operator} {source1}, {source2} · {normalize}'],
 };
 
 export const I18N = Object.fromEntries(['en', 'ko'].map((lang, i) => [lang, {
   ...Object.fromEntries(Object.entries({ op: operatorLabels, window: windowLabels, output: outputLabels,
-    summary: summaryLabels }).flatMap(([group, labels]) => Object.entries(labels).map(([id, label]) =>
+    method: methodLabels, normalize: normalizeLabels, summary: summaryLabels }).flatMap(([group, labels]) => Object.entries(labels).map(([id, label]) =>
     [`fc.${group}.${id}`, label[i]]))),
   'fc.session-notebook': ['Function traces were skipped because the session belongs to a different notebook.',
     '다른 노트북의 세션이므로 함수 트레이스를 복원하지 않았습니다.'][i],
@@ -154,6 +164,7 @@ function operator(id, arity, kind, accepts, params = {}, format = 'real') {
       if (id === 'histogram') return { hUnit: resultUnit('rescale', first), vUnit: 'count' };
       if (id === 'trend') return { hUnit: 'measurement', vUnit: resultUnit(id, first) };
       if (id === 'track') return { hUnit: 's', vUnit: resultUnit(id, first) };
+      if (id === 'correlate' && settings.normalize === 'coefficient') return { hUnit, vUnit: '' };
       const verticalOp = id === 'phaseShift' ? 'sum' : id;
       return { hUnit, vUnit: resultUnit(verticalOp, first, second,
         { horizontal: hUnit, override: settings.override ?? undefined }) };
@@ -194,7 +205,7 @@ export const FC_OPERATORS = Object.freeze(Object.fromEntries([
   operator('segment', 1, 'pointwise', sequence, { index: integer(0) }),
   operator('sparse', 1, 'pointwise', anyAxis, { factor: integer(2, 1), phase: integer(0) }),
   operator('interpolate', 1, 'pointwise', anyAxis, {
-    method: choice('linear', 'linear', 'quadratic', 'sinc'), factor: integer(2, 1),
+    method: choice('linear', 'linear', 'quadratic', 'sinc'), factor: integer(2, 1, 100),
   }),
   operator('sinx', 1, 'pointwise', anyAxis),
   operator('histogram', 1, 'stream', anyAxis, {
@@ -206,8 +217,11 @@ export const FC_OPERATORS = Object.freeze(Object.fromEntries([
     ...measurement, eventTimes: list('numbers', [], 0, MAX_EVENT_TIMES),
     t0: number(0), dt: number(1, Number.MIN_VALUE), count: integer(1, 1),
   }),
-  operator('correlate', 2, 'whole', time, { ...pairing, length: integer(null, 1), start: integer(0) }),
-  operator('phaseShift', 2, 'pointwise', anyAxis, { ...pairing, degrees: number(0) }, 'complex'),
+  operator('correlate', 2, 'whole', time, {
+    ...pairing, length: integer(null, 1, MAX_CORRELATION_LENGTH), start: integer(0),
+    templateStart: integer(0), lags: integer(null, 1), normalize: choice('none', 'none', 'mean', 'coefficient'),
+  }),
+  operator('phaseShift', 2, 'pointwise', anyAxis, { ...pairing, degrees: number(0, -1e6, 1e6) }, 'complex'),
   operator('spack', 1, 'pointwise', input(['time', 'frequency', 'other'], 'allowed', ['complex'])),
 ].map((op) => [op.id, op])));
 
@@ -230,6 +244,19 @@ export function fcSummary(def, t = english) {
     operator, source1, window: t('fc.window.' + paramOf(def, op, 'window')),
     output: t('fc.output.' + paramOf(def, op, 'output')),
   });
+  if (op.id === 'interpolate') return t('fc.summary.interpolate', {
+    operator, source1, method: t(`fc.method.${paramOf(def, op, 'method')}`),
+    factor: String(paramOf(def, op, 'factor')),
+  });
+  if (op.id === 'phaseShift') return t('fc.summary.phaseShift', {
+    operator, source1, source2, degrees: String(paramOf(def, op, 'degrees')).replace(/^-/, '−'),
+  });
+  if (op.id === 'correlate') {
+    const normalize = paramOf(def, op, 'normalize');
+    if (normalize !== 'none') return t('fc.summary.correlate', {
+      operator, source1, source2, normalize: t('fc.normalize.' + normalize),
+    });
+  }
   return op.arity === 2 ? t('fc.summary.binary', { operator, source1, source2 })
     : t('fc.summary.unary', { operator, source1 });
 }
@@ -243,6 +270,18 @@ export function fcExportTitle(def) {
   if (op.id === 'eres') return `${tag}-${String(paramOf(def, op, 'bits')).replace('.', 'p')}bit`;
   if (isSpectrum(op)) return [tag, fileTag(windowLabels[paramOf(def, op, 'window')]),
     fileTag(outputLabels[paramOf(def, op, 'output')])].join('-');
+  if (op.id === 'interpolate') {
+    const method = fileTag(methodLabels[paramOf(def, op, 'method')]);
+    return `${tag}-${method}-x${paramOf(def, op, 'factor')}`;
+  }
+  if (op.id === 'phaseShift') {
+    const angle = String(paramOf(def, op, 'degrees')).replace(/^-/, 'm').replace('.', 'p');
+    return `${tag}-${angle}deg`;
+  }
+  if (op.id === 'correlate') {
+    const normalize = paramOf(def, op, 'normalize');
+    if (normalize !== 'none') return `${tag}-${fileTag(normalizeLabels[normalize])}`;
+  }
   return tag;
 }
 
@@ -721,11 +760,9 @@ function operationGrid(def, p, a, b) {
     case 'correlate': {
       const aligned = alignedSegments(a, b, p);
       return { dt, segments: aligned.map((s) => {
-        const length = p.length ?? s.count;
-        requireParam(length <= s.count, 'length');
-        requireParam(p.start <= s.count, 'start');
-        const count = length ? Math.max(0, s.count - length + 1 - p.start) : 0;
-        return { ...s, count, t0: p.start * dt };
+        const { count, firstLag, error } = correlationGrid(s.count, p);
+        requireParam(!error, error);
+        return { ...s, count, t0: firstLag * dt };
       }) };
     }
     default:

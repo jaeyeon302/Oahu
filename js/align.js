@@ -20,7 +20,9 @@
 // spanning their stored blocks copies samples, even when only a few output instants are needed;
 // a float trace that is not resident (a tiled Fc) reads raw only where its span fits the tiles
 // one drawing may read (rawTiles.limit, at most 4), else it uses the pyramid like code traces,
-// so a redraw never refetches tiles the previous one evicted.
+// so a redraw never refetches tiles the previous one evicted. A tiled Fc also answers null where
+// the tiles would not fit its cache with those of the frame's other drawings (fc-trace.js), so
+// an XY or 3D pane drawn before a time pane of the same Fc does not evict its tiles either.
 
 /** @typedef {import('./view.js').TraceData} TraceData */
 /** @typedef {{tStart: number, tEnd: number}} TimeWindow  Closed interval [tStart, tEnd] in seconds. */

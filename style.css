@@ -140,7 +140,8 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 [aria-disabled="true"] > .menu-key { color: inherit; }
 .menu-separator { height: 1px; margin: 4px 0; background: var(--chrome-line); }
 
-/* Landing: big "Oahu" with the subtitle, then a fade into the app (skipped for reduced motion). */
+/* Landing: big "Oahu" with the subtitle, then a fade into the app. Shown and animated also with
+   prefers-reduced-motion (the owner's choice: Windows turns it on when "Animation effects" is off). */
 .landing {
   position: fixed;
   inset: 0;
@@ -183,9 +184,6 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 .landing-credit a { color: inherit; }
 .landing.is-leaving { opacity: 0; visibility: hidden; }
 @keyframes landing-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) {
-  .landing { display: none; }
-}
 
 .status {
   justify-self: end;
