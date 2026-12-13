@@ -187,7 +187,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 
 .status {
   justify-self: end;
-  max-width: calc(50vw - 240px); /* right of the centred tabs */
+  max-width: var(--status-room, 100%); /* the space between the tabs and the language switch */
   overflow: hidden;
   font-size: 12px;
   color: var(--chrome-muted);
@@ -365,7 +365,22 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   left: 50%;
   transform: translateX(-50%);
   display: flex;
+  width: max-content;
+  max-width: 100%;
   gap: var(--gutter);
+}
+.topbar.tabs-below {
+  height: auto;
+  grid-template-rows: var(--topbar-height) 36px;
+}
+.tabs-below .tabs {
+  position: static;
+  transform: none;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: center;
+  align-self: stretch;
+  margin-bottom: -1px;
 }
 .tabs[hidden] { display: none; }
 .tabs [role="tab"] {
@@ -524,13 +539,6 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   .empty h1 { font-size: 36px; }
 }
 
-/* Give the centered tabs their own row before they reach the Open, Save and Help group. */
-@media (max-width: 880px) {
-  .topbar { height: auto; min-height: var(--topbar-height); grid-template-rows: var(--topbar-height) auto; }
-  .tabs { position: static; transform: none; grid-column: 1 / -1; grid-row: 2; justify-content: center; height: 36px; margin-bottom: -1px; }
-  .status { max-width: none; }
-}
-
 @media (max-width: 640px) {
   .help-header { padding: 10px 14px; }
   .help-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
@@ -559,7 +567,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 
 /* 400% zoom (320 px): keep the first row within the viewport with narrower gaps. */
 @media (max-width: 420px) {
-  .topbar { gap: 0 8px; padding: 0 8px; }
+  .topbar { gap: 0 4px; padding: 0 8px; }
   .file-menus { gap: 4px; }
   .file-menus .button { padding-left: 6px; padding-right: 6px; }
   .lang button { padding: 4px 6px; }

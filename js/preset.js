@@ -17,7 +17,7 @@
 //   note that their curve is decimated (layout.js DECIMATION_NOTE), for all panes; written like
 //   paneFont and gridDots, and a preset without it, or with an invalid one, gives the default (true).
 //   paneTextbox: pane text frames and fills (default off), and white glyph outlines (default on
-//   at 1 CSS px).
+//   at 2 CSS px).
 //   measureTable?: {show?, stats?}; applied when a preset is opened explicitly. Setup.lss decides at notebook open.
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
 //   { schema: "oahu.session/2", createdWith: "oahu <version>", file: {name, size, fingerprint},

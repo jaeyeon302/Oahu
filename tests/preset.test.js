@@ -839,7 +839,7 @@ test('preset: display options in LNB sessions: saved, read back, restored; older
 });
 
 test('preset: pane textbox options round-trip in both file formats and default for older files', () => {
-  assert.deepEqual(DEFAULT_PANE_TEXTBOX, { border: false, background: false, textBorder: true, textBorderWidth: 1 });
+  assert.deepEqual(DEFAULT_PANE_TEXTBOX, { border: false, background: false, textBorder: true, textBorderWidth: 2 });
   const paneTextbox = { border: true, background: true, textBorder: false, textBorderWidth: 3 };
   const state = { ...scopeState(), paneTextbox };
   const formats = [
@@ -856,7 +856,7 @@ test('preset: pane textbox options round-trip in both file formats and default f
     const { textBorderWidth, ...previous } = paneTextbox;
     const older = validate({ schema, paneTextbox: previous });
     assert.deepEqual(older.warnings, []);
-    assert.deepEqual(apply(older.value, state).paneTextbox, { ...previous, textBorderWidth: 1 });
+    assert.deepEqual(apply(older.value, state).paneTextbox, { ...previous, textBorderWidth: 2 });
     for (const invalidFields of [{ textBorder: 'off' }, { textBorderWidth: 0 }, { textBorderWidth: 5 }, { textBorderWidth: 1.5 }]) {
       const invalid = validate({ schema, paneTextbox: { ...paneTextbox, ...invalidFields } });
       assert.deepEqual(paths(invalid.warnings), ['paneTextbox']);

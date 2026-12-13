@@ -1202,6 +1202,27 @@ function renderTabs(s) {
   }
 }
 
+/** Keep the tabs centered on the top row only while both control groups leave room for them. */
+function watchTopbarTabs(tabs) {
+  const bar = tabs.closest('.topbar');
+  const brand = bar.querySelector('.brand');
+  const menus = bar.querySelector('.file-menus');
+  const language = bar.querySelector('.lang');
+  const resize = new ResizeObserver(() => {
+    const { left, right } = bar.getBoundingClientRect();
+    const center = (left + right) / 2;
+    const halfTabs = tabs.getBoundingClientRect().width / 2;
+    const gap = parseFloat(getComputedStyle(bar).columnGap);
+    const leftRoom = center - halfTabs - menus.getBoundingClientRect().right;
+    const rightRoom = language.getBoundingClientRect().left - center - halfTabs;
+    const below = !tabs.hidden && Math.min(leftRoom, rightRoom) < gap;
+    bar.classList.toggle('tabs-below', below);
+    if (below || tabs.hidden) bar.style.removeProperty('--status-room');
+    else bar.style.setProperty('--status-room', `${Math.max(0, rightRoom - 2 * gap)}px`);
+  });
+  for (const node of [bar, brand, menus, language, tabs]) resize.observe(node);
+}
+
 // One <tr> plus a detail <tr> per trace, created once per document and then updated in place.
 let rows = [];
 
@@ -1538,10 +1559,12 @@ function bindEvents() {
     e.returnValue = '';
   });
 
-  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const tablist = $('tabs');
+  const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+  watchTopbarTabs(tablist);
   for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
   // Arrow keys move between tabs (WAI-ARIA tabs pattern with automatic activation).
-  document.querySelector('[role="tablist"]').addEventListener('keydown', (e) => {
+  tablist.addEventListener('keydown', (e) => {
     const i = tabs.indexOf(document.activeElement);
     const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
     if (i < 0 || next === undefined) return;

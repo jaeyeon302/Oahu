@@ -15,7 +15,7 @@ export const DEFAULT_GRID_DOTS = 100;
 
 /** Visible white halo around the glyph, in CSS px. */
 export const TEXT_BORDER_RANGE = Object.freeze({ min: 1, max: 4 });
-export const DEFAULT_PANE_TEXTBOX = Object.freeze({ border: false, background: false, textBorder: true, textBorderWidth: 1 });
+export const DEFAULT_PANE_TEXTBOX = Object.freeze({ border: false, background: false, textBorder: true, textBorderWidth: 2 });
 
 /** A complete set of global text settings, or null for a missing or malformed value. */
 export function paneTextboxOf(value) {
