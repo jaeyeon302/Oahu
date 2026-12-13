@@ -285,18 +285,17 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 .help-content dt { margin-bottom: 3px; font-weight: 700; }
 .help-content dd { line-height: 1.6; }
 .help-file-options {
+  margin: 10px 0 6px;
+  border-block: 1px solid var(--chrome-line);
+}
+.help-file-options > div {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
-  gap: 8px;
-  margin: 12px 0 6px;
+  grid-template-columns: minmax(8rem, 28%) minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 16px;
 }
-.help-content .help-file-options > div {
-  padding: 10px 12px;
-  border: 1px solid var(--chrome-line);
-  background: var(--chrome-hover);
-}
-.help-file-options dt { color: var(--chrome-muted); }
-.help-file-options strong { display: block; margin-bottom: 4px; font-size: 14px; }
+.help-file-options dt { margin-bottom: 0; color: var(--chrome-muted); }
+.help-file-options strong { display: block; margin-bottom: 2px; }
 
 .browser-list {
   display: flex;
@@ -552,6 +551,10 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
     background: var(--chrome-bg);
   }
   .help-content { padding: 12px 14px; }
+}
+
+@media (max-width: 480px) {
+  .help-file-options > div { grid-template-columns: minmax(0, 1fr); row-gap: 3px; }
 }
 
 /* 400% zoom (320 px): keep the first row within the viewport with narrower gaps. */
