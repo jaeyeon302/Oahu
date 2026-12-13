@@ -195,10 +195,9 @@ void main() {
 
 const VS_GRID = `#version 300 es
 in vec2 a_pos;
-uniform float u_pointSize;
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
-  gl_PointSize = u_pointSize;
+  gl_PointSize = 1.0;
 }`;
 
 // One quad per instance: the segment from end a to end b (a_xa/a_ra, a_xb/a_rb), a_corner says
@@ -282,62 +281,45 @@ function uniforms(gl, p, names) {
 const TICK_HALF_CSS = 2;
 /** Fewest device px between two 1/5-division ticks; closer ticks would merge into a bar (8x1, 4x4). */
 const TICK_MIN_SPACING = 4;
-/** Fewest CSS px between two dots of a dotted division line (closer, it reads as a solid line). */
-const DOT_SPACING_CSS = 6;
-/** Dotted division lines: darker than the frame, dots of about 1.5 CSS px (2 device px at least). */
-const DOT_COLOR = '#444444';
-const dotSizeFor = (dpr) => Math.max(2, Math.round(1.5 * dpr));
+const GRID_COLOR = '#666666';
+/** MAUI's printed grid uses alternating filled and empty device pixels along each division line. */
+const DOT_SPACING = 2;
 
 /**
- * Colour of the dotted division lines at `opacity` (0..1, Display ▸ Grid dots): DOT_COLOR over the
+ * Colour of the dotted division lines at `opacity` (0..1, Display ▸ Grid dots): GRID_COLOR over the
  * panes' white, mixed here (the grid is drawn first, on white, and the renderer does not blend).
  * @returns {number[]} rgba 0..1, alpha 1
  */
 export function gridDotColor(opacity) {
   const a = Math.min(1, Math.max(0, Number.isFinite(opacity) ? opacity : 1));
-  const full = hexToRgba(DOT_COLOR);
+  const full = hexToRgba(GRID_COLOR);
   return a === 1 ? full : full.map((c, i) => (i === 3 ? 1 : 1 - (1 - c) * a));
-}
-
-/**
- * Dots per division of a dotted division line `cssPerDiv` CSS px long: 10, 5 or 2 (so the dots
- * stay on tenths, fifths or halves of a division), the most that keeps them DOT_SPACING_CSS apart
- * and at most `max`; 1 in a very small pane.
- */
-export function dotsPerDivision(cssPerDiv, max = 10) {
-  for (const n of [10, 5, 2]) if (n <= max && cssPerDiv / n >= DOT_SPACING_CSS) return n;
-  return 1;
 }
 
 /**
  * Grid geometry in clip space for a 10 x 8 division MAUI-style grid, snapped to the device pixels
  * of a w x h viewport so every line is exactly one pixel wide (unsnapped lines straddle two pixel
- * rows and look thick and grey). Returns three ranges: dots, frame + centre axes, ticks. `sub`: the
- * most dots per division (dotsPerDivision picks fewer in a small pane); dotSize device px, centred
- * on the division line's pixel.
+ * rows and look thick and grey). The dots use device pixels at any scale, including PNG export.
+ * Returns three ranges: dots, frame + centre axes, ticks.
  */
-export function gridGeometry(divX, divY, sub, w, h, dpr = 1, dotSize = 1) {
+export function gridGeometry(divX, divY, w, h, dpr = 1) {
   const col = (f) => Math.min(w - 1, Math.max(0, Math.floor(f * w)));   // pixel column at fraction f
   const row = (f) => Math.min(h - 1, Math.max(0, Math.floor(f * h)));
   const X = (px) => (2 * px) / w - 1;                                     // pixel edge -> clip
   const Y = (px) => (2 * px) / h - 1;
-  // Centre of a dotSize-pixel point covering pixel p (and as many on each side as fit).
-  const dot = (p) => p - Math.floor((dotSize - 1) / 2) + dotSize / 2;
   const dots = [];
   const lines = [];
   const ticks = [];
-  // Dotted division lines (except the centre axes), dots every 1/n division along each line.
-  const nY = dotsPerDivision(h / dpr / divY, sub); // along the vertical lines
-  const nX = dotsPerDivision(w / dpr / divX, sub); // along the horizontal lines
+  // Dotted division lines (except the centre axes), with one empty pixel between dots.
   for (let i = 1; i < divX; i++) {
     if (i * 2 === divX) continue;
-    const x = X(dot(col(i / divX)));
-    for (let k = 0; k <= divY * nY; k++) dots.push(x, Y(dot(row(k / (divY * nY)))));
+    const x = X(col(i / divX) + 0.5);
+    for (let y = 0; y < h; y += DOT_SPACING) dots.push(x, Y(y + 0.5));
   }
   for (let j = 1; j < divY; j++) {
     if (j * 2 === divY) continue;
-    const y = Y(dot(row(j / divY)));
-    for (let k = 0; k <= divX * nX; k++) dots.push(X(dot(col(k / (divX * nX)))), y);
+    const y = Y(row(j / divY) + 0.5);
+    for (let x = 0; x < w; x += DOT_SPACING) dots.push(X(x + 0.5), y);
   }
   // Frame and solid centre axes: one pixel column/row each, edge to edge.
   const vline = (c) => lines.push(X(c + 0.5), -1, X(c + 0.5), 1);
@@ -408,7 +390,7 @@ export function createPlotRenderer(canvas, opts = {}) {
   const quadProg = program(gl, VS_QUAD, FS_COLOR);
   const quadU = uniforms(gl, quadProg, ['u_gain', 'u_offset', 'u_center', 'u_halfSpan', 'u_color', 'u_size', 'u_width', 'u_dots']);
   const gridProg = program(gl, VS_GRID, FS_COLOR);
-  const gridU = uniforms(gl, gridProg, ['u_pointSize', 'u_color']);
+  const gridU = uniforms(gl, gridProg, ['u_color']);
 
   // Trace buffers are reused every frame (small: a few thousand vertices per pane).
   const xBuf = gl.createBuffer();
@@ -588,16 +570,15 @@ export function createPlotRenderer(canvas, opts = {}) {
      * ticks, and the dotted division lines at `dotOpacity` (0..1; 0 leaves them out).
      */
     drawGrid(rect, { dotOpacity = 1 } = {}) {
-      const color = hexToRgba('#666666');
+      const color = hexToRgba(GRID_COLOR);
       const tickColor = hexToRgba('#B0B0B0');
       gl.enable(gl.SCISSOR_TEST);
       const w = usePane(rect);
       const h = paneH;
-      const dotSize = dotSizeFor(dpr);
       const key = `${w}x${h}@${dpr}`;
       gl.bindVertexArray(gridVao);
       if (key !== gridKey) {
-        grid = gridGeometry(10, 8, 10, w, h, dpr, dotSize);
+        grid = gridGeometry(10, 8, w, h, dpr);
         gridKey = key;
         const data = new Float32Array(grid.dots.length + grid.lines.length + grid.ticks.length);
         data.set(grid.dots, 0);
@@ -607,7 +588,6 @@ export function createPlotRenderer(canvas, opts = {}) {
         gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
       }
       gl.useProgram(gridProg);
-      gl.uniform1f(gridU.u_pointSize, dotSize);
       const nDots = grid.dots.length / 2, nLines = grid.lines.length / 2;
       if (dotOpacity > 0) {
         gl.uniform4fv(gridU.u_color, gridDotColor(dotOpacity));

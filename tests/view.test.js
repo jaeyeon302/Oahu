@@ -3,7 +3,7 @@ import { drawEnvelope, formatPerDiv } from '../js/view.js';
 import { createFcTrace } from '../js/fc-trace.js';
 import { topLevelFrame } from '../js/scope.js';
 import { anchored } from '../js/annotate-layer.js';
-import { watchPixelRatio, dotsPerDivision, gridGeometry, gridDotColor, hexToRgba } from '../js/plot.js';
+import { watchPixelRatio, gridGeometry, gridDotColor, hexToRgba } from '../js/plot.js';
 
 test('view: Envelope uses one tile admission and draws both bounds in a union frame', async () => {
   const raw = Float64Array.from({ length: 24 }, (_, i) => i < 12 ? i - 12 : i * 3);
@@ -106,10 +106,10 @@ test('plot: watchPixelRatio reports a device pixel ratio change and watches the 
 });
 
 test('plot: the grid dots\' opacity mixes their colour with the panes\' white', () => {
-  assert.deepEqual(gridDotColor(1), hexToRgba('#444444'), '100 %: as before');
+  assert.deepEqual(gridDotColor(1), hexToRgba('#666666'), '100 %: the original printed grid gray');
   assert.deepEqual(gridDotColor(0), [1, 1, 1, 1], '0 %: white (drawGrid then leaves them out)');
   const half = gridDotColor(0.5);
-  const dark = 0x44 / 255;
+  const dark = 0x66 / 255;
   for (const c of half.slice(0, 3)) assert.ok(Math.abs(c - (1 + dark) / 2) < 1e-12, String(c));
   assert.equal(half[3], 1, 'opaque: the renderer does not blend');
   assert.deepEqual(gridDotColor(2), gridDotColor(1), 'kept within 0..1');
@@ -117,20 +117,17 @@ test('plot: the grid dots\' opacity mixes their colour with the panes\' white', 
   assert.deepEqual(gridDotColor(NaN), gridDotColor(1), 'not a number: the full look');
 });
 
-test('plot: dotted division lines keep their dots at least 6 CSS px apart, on tenths, fifths or halves', () => {
-  assert.equal(dotsPerDivision(80), 10);
-  assert.equal(dotsPerDivision(60), 10);
-  assert.equal(dotsPerDivision(59), 5);
-  assert.equal(dotsPerDivision(30), 5);
-  assert.equal(dotsPerDivision(29), 2);
-  assert.equal(dotsPerDivision(11), 1, 'a very small pane: one dot per division');
-  assert.equal(dotsPerDivision(80, 5), 5, 'at most max');
-  // 800 x 640 CSS px at dpr 2: 80 CSS px per division both ways -> 10 dots per division.
-  const g = gridGeometry(10, 8, 10, 1600, 1280, 2, 3);
-  // 8 vertical and 6 horizontal division lines (the centre axes are solid).
-  assert.equal(g.dots.length / 2, 8 * (8 * 10 + 1) + 6 * (10 * 10 + 1));
-  // A dot of 3 device px is centred on the line's pixel: its centre is the pixel's centre.
-  const x = g.dots[0];
-  const px = ((x + 1) / 2) * 1600;
-  assert.ok(Math.abs(px - (Math.floor(0.1 * 1600) + 0.5)) < 1e-3, `dot centre ${px}`);
+test('plot: division lines place dots on alternating device pixels at screen and PNG scales', () => {
+  for (const [w, h, dpr] of [[101, 77, 1], [1600, 1280, 2]]) {
+    const g = gridGeometry(10, 8, w, h, dpr);
+    const columnDots = Math.ceil(h / 2);
+    // 8 vertical and 6 horizontal division lines (the centre axes are solid).
+    assert.equal(g.dots.length / 2, 8 * columnDots + 6 * Math.ceil(w / 2));
+    const rowStart = 2 * 8 * columnDots;
+    const clipToPixel = (value, length) => Math.round((value + 1) * length - 1) / 2 + 0.5;
+    assert.equal(clipToPixel(g.dots[0], w), Math.floor(w / 10) + 0.5);
+    assert.deepEqual([g.dots[1], g.dots[3]].map(y => clipToPixel(y, h)), [0.5, 2.5]);
+    assert.deepEqual([g.dots[rowStart], g.dots[rowStart + 2]].map(x => clipToPixel(x, w)), [0.5, 2.5]);
+    assert.equal(clipToPixel(g.dots[rowStart + 1], h), Math.floor(h / 8) + 0.5);
+  }
 });
