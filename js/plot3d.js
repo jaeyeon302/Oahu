@@ -1,4 +1,6 @@
 import { withUnit } from './format.js';
+import { drawText, drawTextboxFrame } from './textbox.js';
+import { paneTextOutline } from './display-options.js';
 
 const AXES = ['x', 'y', 'z'];
 const BOX_EXTENTS = [1.25, 1, 1];
@@ -661,6 +663,7 @@ export async function createPlot3D({
   onStateChange,
   onHover,
   fontFamily = () => FONT_FAMILY, // CSS font family of the labels, asked again by render() (call it after a change)
+  textboxStyle,
 }) {
   const [THREE, { OrbitControls }] = await Promise.all([
     import('three'),
@@ -1304,12 +1307,17 @@ export async function createPlot3D({
   }
 
   function drawLabels(context, w, h) {
+    const textbox = textboxStyle?.();
+    const outline = paneTextOutline(textbox);
     context.font = FONT;
     context.fillStyle = TEXT_COLOR;
     if (data?.title) {
       context.textAlign = 'left';
       context.textBaseline = 'top';
-      context.fillText(translate('title', { title: data.title }), 8, 8, Math.max(1, w - 16));
+      const title = translate('title', { title: data.title });
+      const maxWidth = Math.max(1, w - 16);
+      drawTextboxFrame(context, textbox, 6, 6, Math.min(context.measureText(title).width, maxWidth) + 4, LABEL_LINE + 4);
+      drawText(context, title, 8, 8, outline, maxWidth);
     }
     if (!axes) return;
     // Laid out again when the view, its size, the data or the font changed (not for the pointer's
@@ -1334,16 +1342,20 @@ export async function createPlot3D({
     context.stroke();
     context.textAlign = 'center';
     context.textBaseline = 'middle';
+    const drawLabel = (text, x, y) => {
+      drawTextboxFrame(context, textbox, x - text.w / 2 - 1, y - LABEL_LINE / 2, text.w + 2, LABEL_LINE);
+      drawText(context, text.text, x, y, outline);
+    };
     for (const text of texts) {
       if (!text.rotated) {
-        context.fillText(text.text, text.x, text.y);
+        drawLabel(text, text.x, text.y);
         continue;
       }
       // A title turned to run along a steep axis (placeAxisTitle), read from the bottom up.
       context.save();
       context.translate(text.x, text.y);
       context.rotate(-Math.PI / 2);
-      context.fillText(text.text, 0, 0);
+      drawLabel(text, 0, 0);
       context.restore();
     }
   }
@@ -1426,18 +1438,17 @@ export async function createPlot3D({
     if (boxWidth <= 2 * side || boxHeight <= 2 * pad) return;
     const left = Math.min(width - boxWidth - 1, Math.max(1, pointer.x + 12));
     const top = Math.min(height - boxHeight - 1, Math.max(1, pointer.y + 12));
-    visible.fillStyle = WHITE;
-    visible.fillRect(left, top, boxWidth, boxHeight);
-    visible.strokeStyle = TEXT_COLOR;
-    visible.lineWidth = 1;
-    visible.strokeRect(left, top, boxWidth, boxHeight);
+    const textbox = textboxStyle?.() ?? { border: true, background: true };
+    const outline = paneTextOutline(textbox);
+    drawTextboxFrame(visible, textbox, left, top, boxWidth, boxHeight);
     visible.fillStyle = TEXT_COLOR;
     visible.textAlign = 'left';
     visible.textBaseline = 'middle';
     let column = left + side;
     box.colWidths.forEach((colWidth, c) => {
       lines.slice(c * box.rows, (c + 1) * box.rows).forEach((line, i) => {
-        visible.fillText(line, column, top + pad + (i + 0.5) * lineHeight, Math.max(1, left + boxWidth - side - column));
+        drawText(visible, line, column, top + pad + (i + 0.5) * lineHeight, outline,
+          Math.max(1, left + boxWidth - side - column));
       });
       column += colWidth + 12;
     });

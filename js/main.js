@@ -514,9 +514,8 @@ function changeLayout(value) {
 
 // Display ▾ (Scope tab toolbar): the display options of all panes in a popover, each change shown
 // at once on every pane (js/trace-editor.js openDisplayEditor). The font is the scope's
-// setPaneFont/paneFont (js/pane-font.js), the grid dots' opacity its setGridDots/gridDots. Like
-// the legends' font size, a change is no undo step but is unsaved work, and both are kept in LNB
-// sessions and display presets.
+// setPaneFont/paneFont (js/pane-font.js). Like the legends' font size, these settings count as
+// unsaved work and are kept in LNB sessions and display presets without adding an undo step.
 
 let displayEditor = null; // the open popover
 
@@ -558,6 +557,7 @@ function toggleDisplay() {
     paneFont: fontIn(view),
     gridDots: view.gridDots(),
     gridDotsRange: GRID_DOTS_RANGE,
+    paneTextbox: view.state.paneTextbox,
     t,
     onPaneFont: (name) => {
       if (view !== scope) return;
@@ -569,6 +569,9 @@ function toggleDisplay() {
       if (view !== scope) return;
       const before = view.gridDots();
       if (view.setGridDots(percent) !== before) markEdited();
+    },
+    onPaneTextbox: (key, value) => {
+      if (view === scope && view.setPaneTextbox(key, value)) markEdited();
     },
     onClose: () => button.focus(),
     onClosed: () => {

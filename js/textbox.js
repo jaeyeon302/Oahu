@@ -101,6 +101,7 @@ export function makeTextBox(fields) {
     id, x, y, text = DEFAULTS.text, width = DEFAULTS.width,
     fontSize = DEFAULTS.fontSize, fontFamily = DEFAULTS.fontFamily, color = DEFAULTS.color,
     background = DEFAULTS.background, border = DEFAULTS.border, padding = DEFAULTS.padding, maxWidth = 0,
+    outlineWidth,
   } = fields;
   if (typeof id !== 'string' || id.length === 0) throw new TypeError('id must be a non-empty string');
   if (typeof text !== 'string') throw new TypeError('text must be a string');
@@ -121,15 +122,20 @@ export function makeTextBox(fields) {
   validateNumber('padding', padding, 0);
   validateNumber('maxWidth', maxWidth, 0);
   const box = { id, text, x, y, width, fontSize, fontFamily, color, background, border, padding };
+  if (outlineWidth !== undefined) {
+    validateNumber('outlineWidth', outlineWidth, 0);
+    box.outlineWidth = outlineWidth;
+  }
   // Where it is shown, not saved: the most it may take with border and padding (CSS px; 0: no
   // limit). A box wider than that wraps to it at word boundaries (its pane's right edge).
   return maxWidth > 0 ? { ...box, maxWidth } : box;
 }
 
-/** Saved form of a box (without where it is shown: maxWidth). */
+/** Saved form of a box, without its display options. */
 function saved(box) {
   const fields = makeTextBox(box);
   delete fields.maxWidth;
+  delete fields.outlineWidth;
   return fields;
 }
 
@@ -436,13 +442,96 @@ export function svgExSize(svg) {
   };
 }
 
+let outlineNumber = 0;
+
+/** Size and color an SVG formula. Pad its view for a white glyph outline without changing layout. */
+export function formulaSvg(svg, width, height, color, outline = 0) {
+  const copy = svg.cloneNode(true);
+  copy.setAttribute('width', width);
+  copy.setAttribute('height', height);
+  copy.style.verticalAlign = '';
+  copy.style.color = color;
+  if (!outline) return copy;
+
+  const doc = copy.ownerDocument;
+  const svgNode = (tag, attributes = {}) => {
+    const element = doc.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+    return element;
+  };
+  const size = { width: width + 2 * outline, height: height + 2 * outline };
+  const root = svgNode('svg', size);
+  const id = `oahu-text-outline-${++outlineNumber}`;
+  const filter = svgNode('filter', { id, filterUnits: 'userSpaceOnUse', x: 0, y: 0, ...size });
+  filter.append(
+    svgNode('feMorphology', { in: 'SourceAlpha', operator: 'dilate', radius: outline, result: 'halo' }),
+    svgNode('feFlood', { 'flood-color': '#FFFFFF', result: 'white' }),
+    svgNode('feComposite', { in: 'white', in2: 'halo', operator: 'in', result: 'outline' }),
+  );
+  const merge = svgNode('feMerge');
+  merge.append(svgNode('feMergeNode', { in: 'outline' }), svgNode('feMergeNode', { in: 'SourceGraphic' }));
+  filter.append(merge);
+  const glyphs = svgNode('g', { filter: `url(#${id})` });
+  copy.setAttribute('x', outline);
+  copy.setAttribute('y', outline);
+  glyphs.append(copy);
+  root.append(filter, glyphs);
+  return root;
+}
+
+/** Draw a fixed white outline behind Canvas text in the caller's drawing units. */
+export function drawText(ctx, text, x, y, outline = 0, maxWidth) {
+  if (outline) {
+    ctx.save();
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 2 * outline;
+    ctx.strokeText(text, x, y, maxWidth);
+    ctx.restore();
+  }
+  ctx.fillText(text, x, y, maxWidth);
+}
+
+/** Formulas with an outline are padded by the outline radius on each side. */
+export function drawFormula(ctx, image, x, y, width, height, outline = 0) {
+  ctx.drawImage(image, x - outline, y - outline, width + 2 * outline, height + 2 * outline);
+}
+
+/** Draw the global background and border inside a pane text element's bounds. */
+export function drawTextboxFrame(ctx, style, x, y, w, h, color = '#212121', opacity = 1) {
+  if (!style?.border && !style?.background) return;
+  ctx.save();
+  if (style.background) {
+    const alpha = ctx.globalAlpha;
+    ctx.globalAlpha *= opacity;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(x, y, w, h);
+    ctx.globalAlpha = alpha;
+  }
+  if (style.border) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+  }
+  ctx.restore();
+}
+
+async function svgImage(svg) {
+  svg.removeAttribute('xmlns');
+  svg.setAttributeNS(XMLNS_NS, 'xmlns', SVG_NS);
+  const image = new Image();
+  image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(svg))}`;
+  await image.decode();
+  return image;
+}
+
 /**
  * The formula as an image for canvas drawing (PNG export, pane label rows), rasterised at
  * width x height device pixels and painted in `color` (MathJax paints with currentColor). Null
  * when it cannot render.
  */
-export function inlineImage(tex, width, height, color) {
-  const key = JSON.stringify([tex, width, height, color]);
+export function inlineImage(tex, width, height, color, outline = 0) {
+  const key = JSON.stringify([tex, width, height, color, outline]);
   let entry = inlineImages.get(key);
   if (!entry) {
     bounded(inlineImages, 256);
@@ -450,17 +539,7 @@ export function inlineImage(tex, width, height, color) {
     entry.promise = (async () => {
       const svg = await inlineSvg(tex);
       if (!svg) return null;
-      const copy = svg.cloneNode(true);
-      copy.setAttribute('width', `${width}px`);
-      copy.setAttribute('height', `${height}px`);
-      copy.style.verticalAlign = '';
-      copy.style.color = color;
-      copy.removeAttribute('xmlns');
-      copy.setAttributeNS(XMLNS_NS, 'xmlns', SVG_NS);
-      const image = new Image();
-      image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(copy))}`;
-      await image.decode();
-      return image;
+      return svgImage(formulaSvg(svg, width, height, color, outline));
     })().catch(() => null).then((image) => {
       entry.image = image;
       return image;
@@ -474,8 +553,8 @@ export function inlineImage(tex, width, height, color) {
  * The settled inlineImage(...) for drawing in a frame: the image, null when it failed, undefined
  * while pending or never asked (canvas views draw raw text for one frame and redraw when it is ready).
  */
-export function inlineImageNow(tex, width, height, color) {
-  return inlineImages.get(JSON.stringify([tex, width, height, color]))?.image;
+export function inlineImageNow(tex, width, height, color, outline = 0) {
+  return inlineImages.get(JSON.stringify([tex, width, height, color, outline]))?.image;
 }
 
 /**
@@ -531,20 +610,12 @@ async function formulaImage(type, value, box, ex) {
   const width = parseFloat(svg.getAttribute('width')) * ex;
   const height = parseFloat(svg.getAttribute('height')) * ex;
   const depth = -(parseFloat(svg.style.verticalAlign) || 0) * ex;
-  svg.setAttribute('width', `${width}px`);
-  svg.setAttribute('height', `${height}px`);
-  svg.style.color = box.color;
-  svg.removeAttribute('xmlns');
-  svg.setAttributeNS(XMLNS_NS, 'xmlns', SVG_NS);
-  const data = new XMLSerializer().serializeToString(svg);
-  const image = new Image();
-  image.src = `data:image/svg+xml,${encodeURIComponent(data)}`;
-  await image.decode();
+  const image = await svgImage(formulaSvg(cleanSvg(svg), width, height, box.color, box.outlineWidth));
   return { status: 'ready', image, width, height, depth };
 }
 
 function cachedFormula(type, value, box, ex) {
-  const key = JSON.stringify([type, value, box.fontSize, box.color, ex]);
+  const key = JSON.stringify([type, value, box.fontSize, box.color, box.outlineWidth ?? 0, ex]);
   if (!formulaCache.has(key)) {
     // The cache can be shared by views and exports without retaining every edited formula.
     if (formulaCache.size >= 256) formulaCache.delete(formulaCache.keys().next().value);
@@ -588,6 +659,7 @@ function measureBox(ctx, box, segments, math) {
   const descent = sample.fontBoundingBoxDescent ?? em * 0.2;
   const step = LINE_HEIGHT * em;
   const edge = box.padding + borderWidth(box);
+  const outline = box.outlineWidth ?? 0;
   const metrics = new Map();
 
   function getMetrics(type, value) {
@@ -648,11 +720,11 @@ function measureBox(ctx, box, segments, math) {
       for (const item of items) {
         const top = baseline - (item.height - item.depth);
         placements.push({ ...item, top, baseline });
-        left = Math.min(left, item.x);
-        right = Math.max(right, item.x + item.width);
+        left = Math.min(left, item.x - outline);
+        right = Math.max(right, item.x + item.width + outline);
         for (const ink of item.ink ?? []) {
-          left = Math.min(left, item.x - (ink.actualBoundingBoxLeft ?? 0));
-          right = Math.max(right, item.x + (ink.actualBoundingBoxRight ?? ink.width));
+          left = Math.min(left, item.x - (ink.actualBoundingBoxLeft ?? 0) - outline);
+          right = Math.max(right, item.x + (ink.actualBoundingBoxRight ?? ink.width) + outline);
         }
       }
       y += height;
@@ -666,6 +738,7 @@ function measureBox(ctx, box, segments, math) {
 function paint(ctx, box, geometry, x, y, scale) {
   const { width, height, placements } = geometry;
   const border = borderWidth(box);
+  const outline = (box.outlineWidth ?? 0) * scale;
   ctx.save();
   try {
     ctx.translate(x * scale, y * scale);
@@ -683,11 +756,11 @@ function paint(ctx, box, geometry, x, y, scale) {
     ctx.textBaseline = 'alphabetic';
     for (const item of placements) {
       if (item.image) {
-        ctx.drawImage(item.image, item.x * scale, item.top * scale, item.width * scale, item.height * scale);
+        drawFormula(ctx, item.image, item.x * scale, item.top * scale, item.width * scale, item.height * scale, outline);
       } else {
         ctx.fillStyle = item.status === 'error' ? ERROR_COLOR : item.status === 'pending' ? PENDING_COLOR : box.color;
         item.lines.forEach((line, index) => {
-          ctx.fillText(line, item.x * scale, (item.baseline + index * LINE_HEIGHT * box.fontSize) * scale);
+          drawText(ctx, line, item.x * scale, (item.baseline + index * LINE_HEIGHT * box.fontSize) * scale, outline);
         });
       }
     }

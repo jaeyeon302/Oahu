@@ -3,9 +3,11 @@ import {
   paneAnchorAt, pointToAnchor, scopeLabelText, stackLabels, timeAnchorAt, traceView, withTraceWindow,
 } from './annotate.js';
 import { withUnit } from './format.js';
+import { paneTextOutline } from './display-options.js';
 import {
   createTextBox, deserialize, fontLoadWatcher, I18N as TEXTBOX_I18N, inlineImage, inlineSvg, inlineSvgNow, layoutLines,
   makeTextBox, measureTextBox, parseMath, renderToCanvas, serialize, shouldIgnoreGlobalKey, svgExSize,
+  drawText, drawFormula, formulaSvg,
 } from './textbox.js';
 
 export const I18N = {
@@ -251,7 +253,7 @@ export function wrapLabel(runs, room, measureText) {
 }
 
 /** Geometry of `item` with its labels measured in CSS font family `family` (the layer's describe). */
-function describeIn(family, item, panes, measure, valueAt, typeset) {
+function describeIn(family, item, panes, measure, valueAt, typeset, textbox) {
   if (item.from) {
     const fromPane = panes.get(item.from.pane);
     const toPane = panes.get(item.to.pane);
@@ -294,7 +296,10 @@ function describeIn(family, item, panes, measure, valueAt, typeset) {
   const font = labelFont(fontSize, family);
   measure.font = font;
   const scope = item.kind === 'scopelabel';
-  const pad = scope ? 4 : 0;
+  const border = textbox?.border ?? (scope && item.boxed === true);
+  const background = textbox?.background ?? (scope && item.boxed === true);
+  const boxed = border || background;
+  const pad = scope || boxed ? 4 : 0;
   // Box and leader follow the rendered size: text widths, and the formulas' boxes.
   const k = fontSize / DEFAULT_FONT_SIZE;
   let width = 0;
@@ -344,15 +349,15 @@ function describeIn(family, item, panes, measure, valueAt, typeset) {
   };
   const label = {
     text, runs: placedRuns, x: bounds.x + pad, y: bounds.y + base,
-    color: item.color, bounds, font,
+    color: item.color, bounds, font, outline: paneTextOutline(textbox),
   };
   const paths = [];
   const handles = [];
+  if (boxed) paths.push({
+    path: rectPath(bounds), fill: background ? '#FFFFFF' : null,
+    color: border ? item.color : null, width: WIDTH,
+  });
   if (scope) {
-    // boxed: a frame and a white background; otherwise the text and the leader only (the label is
-    // still picked by its bounds).
-    const boxed = item.boxed === true;
-    if (boxed) paths.push({ path: rectPath(bounds), fill: '#FFFFFF', color: item.color, width: WIDTH });
     if (item.t !== null && Object.hasOwn(pane.traces, item.trace)) {
       const v = valueAt(item.trace, item.t);
       if (Number.isFinite(v)) {
@@ -687,10 +692,11 @@ export function fontRefit(items, { family, previous = family, shown, fits, fit, 
  * @param {() => string} [o.fontChosen]  the one the host is about to draw in, while its faces load
  *        (default: fontFamily): the texts of a list loaded meanwhile (an LNB session) were placed
  *        in it, so they do not move when it shows (refitTexts)
+ * @param {() => {border:boolean, background:boolean, textBorder:boolean, textBorderWidth:number}} [o.textboxStyle]
  */
 export function createAnnotationLayer(container, {
   annotations, getPanes, valueAt = () => null, anchorValuesAt = valueAt, t = key => I18N.en[key] ?? key, onChange, isReserved,
-  keysEnabled = () => true, fontFamily = () => FONT_FAMILY, fontChosen = fontFamily,
+  keysEnabled = () => true, fontFamily = () => FONT_FAMILY, fontChosen = fontFamily, textboxStyle,
 }) {
   const doc = container.ownerDocument;
   const view = doc.defaultView;
@@ -718,8 +724,14 @@ export function createAnnotationLayer(container, {
   vectorFocus.hidden = true;
   const measure = doc.createElement('canvas').getContext('2d');
   // Every geometry the layer works out has its labels measured in the font they are drawn in.
-  const describe = (item, panes, measure, valueAt, typeset) =>
-    describeIn(fontFamily(), item, panes, measure, valueAt, typeset);
+  const describe = (item, panes, measure, valueAt, typeset, textbox = textboxStyle?.()) =>
+    describeIn(fontFamily(), item, panes, measure, valueAt, typeset, textbox);
+  const styledBox = (box, textbox = textboxStyle?.()) => textbox ? {
+    ...box,
+    border: textbox.border ? (hasBorder(box) ? box.border : COLOR) : null,
+    background: textbox.background ? (box.background === 'transparent' ? '#FFFFFF' : box.background) : 'transparent',
+    outlineWidth: paneTextOutline(textbox),
+  } : box;
 
   // Formulas in scope labels: typeset once per TeX (cache shared with the descriptor strip); a
   // label shows the raw "$..$" until its formula is ready, then the layer draws again.
@@ -928,14 +940,14 @@ export function createAnnotationLayer(container, {
         }
       } else {
         addFontControls();
-        if (item.kind === 'text') {
+        if (item.kind === 'text' && !textboxStyle) {
           propertyButton({ key: 'annotate.border',
             patch: ({ box }) => ({ box: { ...box, border: hasBorder(box) ? null : box.color } }),
             pressed: ({ box }) => hasBorder(box) });
           propertyButton({ key: 'annotate.background',
             patch: ({ box }) => ({ box: { ...box, background: box.background === 'transparent' ? '#FFFFFF' : 'transparent' } }),
             pressed: ({ box }) => box.background !== 'transparent' });
-        } else if (item.kind === 'scopelabel') {
+        } else if (item.kind === 'scopelabel' && !textboxStyle) {
           // The label's box: frame and white background (boxed), or the text and leader only.
           propertyButton({ key: 'annotate.border',
             patch: label => ({ boxed: label.boxed !== true }),
@@ -1034,25 +1046,29 @@ export function createAnnotationLayer(container, {
       }));
     }
     if (geometry.label) {
-      const { runs, x, y, color, bounds, font } = geometry.label;
-      if (interactive && (item.kind === 'divlabel' || (item.kind === 'scopelabel' && item.boxed !== true))) {
+      const { runs, x, y, color, bounds, font, outline } = geometry.label;
+      if (interactive) {
         group.append(svgElement('path', { d: rectPath(bounds), fill: 'transparent', 'pointer-events': 'fill' }));
       }
       for (const run of runs) {
         if (run.type === 'math') {
           // The formula's own SVG, nested at its rendered size (MathJax paints with currentColor).
-          const node = run.svg.cloneNode(true);
+          const node = formulaSvg(run.svg, run.width, run.height, color, outline);
           for (const [key, value] of Object.entries({
-            x: x + run.x, y: y + (run.dy ?? 0) - (run.height - run.depth), width: run.width, height: run.height,
+            x: x + run.x - outline, y: y + (run.dy ?? 0) - (run.height - run.depth) - outline,
             'aria-hidden': 'true', focusable: 'false', 'pointer-events': 'none',
           })) node.setAttribute(key, value);
-          node.style.verticalAlign = '';
-          node.style.color = color;
           group.append(node);
           continue;
         }
         if (!run.value) continue;
         const node = svgElement('text', { x: x + run.x, y: y + (run.dy ?? 0), fill: color, 'pointer-events': 'none' });
+        if (outline) {
+          node.setAttribute('stroke', '#FFFFFF');
+          node.setAttribute('stroke-width', 2 * outline);
+          node.setAttribute('stroke-linejoin', 'round');
+          node.setAttribute('paint-order', 'stroke fill');
+        }
         node.style.font = font;
         node.style.whiteSpace = 'pre';
         node.textContent = run.value;
@@ -1099,9 +1115,9 @@ export function createAnnotationLayer(container, {
     const { x, y, w, h } = pane.rect;
     // Wider than the room to its pane's right edge: wrapped there (textbox.js maxWidth), as shown
     // only (the item keeps its text and width, so a wider pane shows it on one line again).
-    const box = {
+    const box = styledBox({
       ...deserialize(item.box), x: at.x - x, y: at.y - y, fontFamily: fontFamily(), maxWidth: Math.max(1, x + w - at.x),
-    };
+    });
     let entry = textViews.get(item.id);
     if (entry && box.id !== entry.editor.box.id) {
       removeTextView(item.id);
@@ -1200,7 +1216,7 @@ export function createAnnotationLayer(container, {
     const pane = panes.get(item.at?.pane);
     const at = pane && anchorToPoint(item.at, pane);
     if (!at) return null;
-    const box = { ...deserialize(item.box), fontFamily: family };
+    const box = styledBox({ ...deserialize(item.box), fontFamily: family });
     const { x, y, w, h } = pane.rect;
     const whole = measureTextBox(measure, box).width;
     const need = whole <= w ? whole : fresh ? w : measureTextBox(measure, { ...box, maxWidth: 1 }).width; // its longest word
@@ -1342,8 +1358,8 @@ export function createAnnotationLayer(container, {
   }
 
   /** Items with the stacked scope labels at their place (sizes as drawn now). */
-  function arrange(items, panes) {
-    return stackLabels(items, panes, item => describe(item, panes, measure, valueAt, typeset)?.label);
+  function arrange(items, panes, textbox) {
+    return stackLabels(items, panes, item => describe(item, panes, measure, valueAt, typeset, textbox)?.label);
   }
 
   function finishOverride(commit) {
@@ -1798,7 +1814,7 @@ export function createAnnotationLayer(container, {
     getTool: () => tool,
     render,
     refitTexts,
-    async drawToCanvas(ctx, scale = 1) {
+    async drawToCanvas(ctx, scale = 1, textbox = textboxStyle?.()) {
       if (!(Number.isFinite(scale) && scale > 0)) throw new TypeError('annotate: invalid scale');
       const panes = paneMap();
       const items = annotations.list().map(item => placeLabel(item, panes)).filter(Boolean);
@@ -1819,20 +1835,21 @@ export function createAnnotationLayer(container, {
       await Promise.all(formulas.map(inlineSvg));
 
       const textBoxes = [];
-      for (const item of arrange(items, panes)) {
-        const geometry = describe(item, panes, measure, valueAt, typeset);
+      const outline = paneTextOutline(textbox);
+      for (const item of arrange(items, panes, textbox)) {
+        const geometry = describe(item, panes, measure, valueAt, typeset, textbox);
         if (!geometry) continue;
         // Formula images at the export resolution, ready before the synchronous drawing below.
         const images = new Map();
         for (const run of geometry.label?.runs ?? []) {
           if (run.type === 'math') {
-            images.set(run, await inlineImage(run.tex, run.width * scale, run.height * scale, geometry.label.color));
+            images.set(run, await inlineImage(run.tex, run.width * scale, run.height * scale, geometry.label.color, outline * scale));
           }
         }
         const clip = new view.Path2D(geometry.frames.map(frame => rectPath(frame.rect)).join(' '));
         if (item.kind === 'text') {
           const { x, w } = geometry.frames[0].rect;
-          const box = { ...deserialize(item.box), ...geometry.at, fontFamily: fontFamily() };
+          const box = styledBox({ ...deserialize(item.box), ...geometry.at, fontFamily: fontFamily() }, textbox);
           textBoxes.push({ box: { ...box, maxWidth: Math.max(1, x + w - box.x) }, clip }); // wrapped as showText
           continue;
         }
@@ -1865,9 +1882,8 @@ export function createAnnotationLayer(container, {
             for (const run of runs) {
               const image = images.get(run);
               const base = y + (run.dy ?? 0);
-              if (image) ctx.drawImage(image, x + run.x, base - (run.height - run.depth), run.width, run.height);
-              else if (run.type === 'math') ctx.fillText(rawMath({ type: 'inline', value: run.tex }), x + run.x, base);
-              else ctx.fillText(run.value, x + run.x, base);
+              if (image) drawFormula(ctx, image, x + run.x, base - (run.height - run.depth), run.width, run.height, outline);
+              else drawText(ctx, run.type === 'math' ? rawMath({ type: 'inline', value: run.tex }) : run.value, x + run.x, base, outline);
             }
           }
         } finally {

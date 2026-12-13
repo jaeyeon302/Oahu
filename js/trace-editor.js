@@ -32,7 +32,7 @@ import {
   LINE_MODES, EDITOR_LINE_WIDTH_RANGE, formatLineWidth, parseLineWidth, stepLineWidth,
 } from './line-style.js';
 import { withUnit } from './format.js';
-import { DEFAULT_PANE_FONT } from './display-options.js';
+import { DEFAULT_PANE_FONT, TEXT_BORDER_RANGE } from './display-options.js';
 import { timebaseView } from './layout.js';
 
 /** SI prefixes accepted in number fields ("500m", "2.5k", "10u", "1e-3"). */
@@ -565,6 +565,7 @@ export function openTraceEditor(o) {
   labelSet.hidden = !o.label;
   form.labelOn.checked = Boolean(o.label?.on);
   form.labelBox.checked = o.label?.box === true;
+  form.labelBox.closest('label').hidden = o.globalPaneTextbox === true;
   form.labelText.value = o.label?.text ?? '';
   // Empty label text shows the channel name: show which one, following the name being typed.
   const showFallback = () => { form.labelText.placeholder = form.alias.value.trim() || o.nameFallback || o.name; };
@@ -1258,10 +1259,8 @@ export function openZoomEditor(o) {
 
 /**
  * Display options of all panes (Scope tab toolbar ▸ Display ▾): the font of the text drawn on the
- * panes (radio buttons) and the opacity of their dotted division lines (a slider in steps of
- * gridDotsRange.step %). No Apply and no Cancel: a choice is applied at once (onPaneFont), and so
- * is every step of the slider while it is dragged or moved with the keys (onGridDots). Escape, Enter,
- * a press outside or the focus leaving close it.
+ * panes, the opacity of their dotted division lines, and textbox styling. Each change is applied
+ * at once. Escape, Enter, a press outside or the focus leaving close the popover.
  * @param {Object} o
  * @param {HTMLElement} o.container       element to position the popover in (position: relative)
  * @param {DOMRect} o.anchor              the Display button (viewport coordinates)
@@ -1273,9 +1272,11 @@ export function openZoomEditor(o) {
  * @param {string} o.paneFont             the one in use
  * @param {number} o.gridDots             % in use
  * @param {{min:number, max:number, step:number}} o.gridDotsRange
+ * @param {{border:boolean, background:boolean, textBorder:boolean, textBorderWidth:number}} o.paneTextbox
  * @param {(key:string, vars?:Object) => string} o.t
  * @param {(name:string) => void} o.onPaneFont
  * @param {(percent:number) => void} o.onGridDots
+ * @param {(key:string, value:boolean|number) => void} o.onPaneTextbox
  * @param {() => void} [o.onClose]   it closed and the focus is to go back (to the button)
  * @param {() => void} [o.onClosed]  it closed
  * @returns {{kind:'display', close: (o?: {restoreFocus?: boolean}) => void, focus: () => void,
@@ -1297,14 +1298,39 @@ export function openDisplayEditor(o) {
       <label class="trace-editor-check"><input type="radio" name="paneFont" value="${name}"><span></span></label>`).join('')}
       <p class="trace-editor-hint" id="${id}-font-note" data-k="display.fontNote"></p>
     </fieldset>
-    <div class="display-dots">
+    <fieldset>
+      <legend data-k="display.textbox"></legend>
+      <label class="trace-editor-check"><input type="checkbox" data-textbox="border"><span data-k="display.textboxBorder"></span></label>
+      <label class="trace-editor-check"><input type="checkbox" data-textbox="background"><span data-k="display.textboxBackground"></span></label>
+      <label class="trace-editor-check"><input type="checkbox" data-textbox="textBorder"><span data-k="display.textboxTextBorder"></span></label>
+      <div class="display-slider">
+        <label for="${id}-outline" data-k="display.textboxOutlineWidth"></label>
+        <div class="display-slider-row">
+          <input id="${id}-outline" name="textBorderWidth" type="range" min="${TEXT_BORDER_RANGE.min}" max="${TEXT_BORDER_RANGE.max}" step="1">
+          <output for="${id}-outline" aria-hidden="true"></output>
+        </div>
+      </div>
+    </fieldset>
+    <div class="display-slider">
       <label for="${id}-dots" data-k="display.gridDots"></label>
-      <div class="display-dots-row">
+      <div class="display-slider-row">
         <input id="${id}-dots" name="gridDots" type="range" min="${min}" max="${max}" step="${step}">
         <output for="${id}-dots" aria-hidden="true"></output>
       </div>
     </div>`;
   for (const node of form.querySelectorAll('[data-k]')) node.textContent = o.t(node.dataset.k);
+
+  const outline = bindSlider('textBorderWidth', o.paneTextbox.textBorderWidth, 'display.pixels',
+    value => o.onPaneTextbox('textBorderWidth', value));
+  outline.disabled = !o.paneTextbox.textBorder;
+  for (const input of form.querySelectorAll('[data-textbox]')) {
+    const { textbox } = input.dataset;
+    input.checked = o.paneTextbox[textbox];
+    input.addEventListener('change', () => {
+      if (textbox === 'textBorder') outline.disabled = !input.checked;
+      o.onPaneTextbox(textbox, input.checked);
+    });
+  }
 
   const radios = [...form.querySelectorAll('input[name="paneFont"]')];
   for (const r of radios) r.nextElementSibling.textContent = o.t(`display.font.${r.value}`);
@@ -1318,28 +1344,26 @@ export function openDisplayEditor(o) {
     o.onPaneFont(font);
   });
 
-  const slider = form.gridDots;
-  const output = form.querySelector('output');
-  const show = (v) => {
-    const text = o.t('display.percent', { value: v });
-    output.textContent = text;
-    slider.setAttribute('aria-valuetext', text);
-  };
-  slider.value = String(o.gridDots);
-  let dots = Number(slider.value); // the browser keeps it on a step within the range
-  show(dots);
-  // 'input': every step while the thumb is dragged or moved with the arrow, Page and Home/End keys.
-  slider.addEventListener('input', () => {
-    const v = Number(slider.value);
-    if (!Number.isFinite(v) || v === dots) return;
-    dots = v;
-    show(v);
-    o.onGridDots(v);
-  });
-  // Enter closes it there too, as on a radio button (mountPopover).
-  slider.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitForm(form); }
-  });
+  function bindSlider(name, initial, unit, apply) {
+    const slider = form.elements.namedItem(name);
+    const output = slider.nextElementSibling;
+    const show = () => {
+      const text = o.t(unit, { value: slider.value });
+      output.textContent = text;
+      slider.setAttribute('aria-valuetext', text);
+    };
+    slider.value = String(initial);
+    show();
+    slider.addEventListener('input', () => {
+      show();
+      apply(slider.valueAsNumber);
+    });
+    slider.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitForm(form); }
+    });
+    return slider;
+  }
+  bindSlider('gridDots', o.gridDots, 'display.percent', o.onGridDots);
 
   // Everything is applied already: submitting (Enter) only closes it, the focus back on the button.
   form.addEventListener('submit', (e) => {

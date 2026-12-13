@@ -7,7 +7,7 @@
 //   { schema: "oahu.preset/1", name, language: "en"|"ko"|null,
 //     traces: { C1: { color: "#RRGGBB", lineWidth, mode? } }, defaultLayout: "4x1"|null,
 //     legendFontSize?: 8..24, paneFont?: "sans"|"latex"|"times", gridDots?: 0..100,
-//     decimationNote?: true|false }
+//     paneTextbox?: {border, background, textBorder, textBorderWidth?}, decimationNote?: true|false }
 //   lineWidth: CSS px (line-style.js LINE_WIDTH_RANGE); mode: "line" | "dots" (a trace without
 //   one, as in presets saved before modes existed, keeps the app's). legendFontSize: font size
 //   (px) of the pane legends; only written when set. paneFont and gridDots: the Display options
@@ -16,12 +16,14 @@
 //   invalid one gives the default ("times", 100). decimationNote: whether the legends of XY panes
 //   note that their curve is decimated (layout.js DECIMATION_NOTE), for all panes; written like
 //   paneFont and gridDots, and a preset without it, or with an invalid one, gives the default (true).
+//   paneTextbox: pane text frames and fills (default off), and white glyph outlines (default on
+//   at 1 CSS px).
 //   measureTable?: {show?, stats?}; applied when a preset is opened explicitly. Setup.lss decides at notebook open.
 // Session (name.oahu.json): how one notebook was arranged, plus who it belongs to.
 //   { schema: "oahu.session/2", createdWith: "oahu <version>", file: {name, size, fingerprint},
 //     grid: {rows, cols}, paneOf, visible, colors, lineWidths, lineModes?, frames: {name: {center, perDiv}},
 //     view: {tStart, tEnd}, zeroLevels: [pane index...], legendCorners: {pane index: corner},
-//     legendArrangements: {pane index: arrangement}, legendFontSize, decimationNote, paneFont, gridDots,
+//     legendArrangements: {pane index: arrangement}, legendFontSize, decimationNote, paneFont, gridDots, paneTextbox,
 //     annotations, plot3d, windows, zooms, aliases }
 //   lineWidths, lineModes: {name: px}, {name: "line" | "dots"} of the traces that are not drawn as
 //   the default 1 px line; lineModes is only written when some trace has one. Both are
@@ -31,7 +33,7 @@
 //   legendCorners: where each pane's legend is: "tl" | "tr" | "bl" | "br" (a pane not listed has
 //   it top right); legendArrangements: how each pane's legend items are laid out: "1xN" one row |
 //   "2xN" two rows | "Nx1" one column (a pane not listed has one column); legendFontSize: as in
-//   the preset. Corners and arrangements are not in presets. decimationNote, paneFont and gridDots:
+//   the preset. Corners and arrangements are not in presets. decimationNote, paneFont, gridDots and paneTextbox:
 //   as in the preset (missing or invalid: the default).
 //   annotations and plot3d are opaque JSON owned by the annotation layer and the 3D panes.
 //   measure?: {version: 1, show, stats, slots, profile?}, restored after annotations. A different notebook
@@ -88,6 +90,7 @@ import {
 import { paneKindsOf, keepPaneKinds, keepPaneTraces, MAX_PANES } from './panes.js';
 import {
   PANE_FONT_NAMES, DEFAULT_PANE_FONT, GRID_DOTS_RANGE, DEFAULT_GRID_DOTS, paneFontOf, gridDotsOf,
+  DEFAULT_PANE_TEXTBOX, paneTextboxOf,
 } from './display-options.js';
 
 export const PRESET_SCHEMA = 'oahu.preset/1';
@@ -350,7 +353,7 @@ function warner() {
 // Preset
 
 const PRESET_KEYS = ['schema', 'name', 'language', 'traces', 'defaultLayout', 'legendFontSize', 'decimationNote',
-  'paneFont', 'gridDots', 'measureTable', 'fcs'];
+  'paneFont', 'gridDots', 'paneTextbox', 'measureTable', 'fcs'];
 const PRESET_TRACE_KEYS = ['color', 'lineWidth', 'mode'];
 
 /**
@@ -384,6 +387,7 @@ export function validatePreset(obj) {
   const decimationNote = optional('decimationNote', obj.decimationNote, decimationNoteOf);
   const paneFont = optional('paneFont', obj.paneFont, paneFontOf);
   const gridDots = optional('gridDots', obj.gridDots, gridDotsOf);
+  const paneTextbox = optional('paneTextbox', obj.paneTextbox, paneTextboxOf);
   const measureTable = optional('measureTable', obj.measureTable, measureTableOf);
   const value = {
     schema: PRESET_SCHEMA,
@@ -395,6 +399,7 @@ export function validatePreset(obj) {
     ...(decimationNote !== null ? { decimationNote } : {}),
     ...(paneFont !== null ? { paneFont } : {}),
     ...(gridDots !== null ? { gridDots } : {}),
+    ...(paneTextbox ? { paneTextbox } : {}),
     ...(measureTable ? { measureTable } : {}),
     ...extras(obj, PRESET_KEYS),
   };
@@ -438,6 +443,7 @@ export function presetFromState(state, lang, o = {}) {
     decimationNote: decimationNoteOf(state.decimationNote),
     paneFont: paneFontOf(state.paneFont),
     gridDots: gridDotsOf(state.gridDots),
+    paneTextbox: paneTextboxOf(state.paneTextbox),
     measureTable: measureTableOf(o.measureTable) ?? base?.measureTable ?? null,
   }).value;
 }
@@ -471,6 +477,7 @@ export function applyPreset(preset, state, o = {}) {
   patch.decimationNote = decimationNoteOf(preset.decimationNote) ?? DECIMATION_NOTE;
   patch.paneFont = paneFontOf(preset.paneFont) ?? DEFAULT_PANE_FONT;
   patch.gridDots = gridDotsOf(preset.gridDots) ?? DEFAULT_GRID_DOTS;
+  patch.paneTextbox = paneTextboxOf(preset.paneTextbox) ?? DEFAULT_PANE_TEXTBOX;
   if (o.layout !== false && preset.defaultLayout) {
     const grid = parsePreset(preset.defaultLayout);
     patch.grid = grid;
@@ -482,8 +489,8 @@ export function applyPreset(preset, state, o = {}) {
 
 /**
  * Whether `preset` changes anything in `state` when applied: a layout, a legend font size, a
- * decimation note setting, a font on the panes or grid dots' opacity other than the state's, or a
- * colour or line width for a trace in this file (not a zoom trace). Automatic presets ignore measureTable.
+ * decimation note setting, a pane font, grid dots' opacity, textbox styling, or a colour or line
+ * width for a trace in this file (not a zoom trace). Automatic presets ignore measureTable.
  */
 export function presetApplies(preset, state) {
   if (preset.defaultLayout || legendFontSizeOf(preset.legendFontSize) !== null) return true;
@@ -491,6 +498,9 @@ export function presetApplies(preset, state) {
   if (note(preset.decimationNote) !== note(state.decimationNote)) return true;
   if ((paneFontOf(preset.paneFont) ?? DEFAULT_PANE_FONT) !== (paneFontOf(state.paneFont) ?? DEFAULT_PANE_FONT)) return true;
   if ((gridDotsOf(preset.gridDots) ?? DEFAULT_GRID_DOTS) !== (gridDotsOf(state.gridDots) ?? DEFAULT_GRID_DOTS)) return true;
+  const nextText = paneTextboxOf(preset.paneTextbox) ?? DEFAULT_PANE_TEXTBOX;
+  const currentText = paneTextboxOf(state.paneTextbox) ?? DEFAULT_PANE_TEXTBOX;
+  if (Object.keys(DEFAULT_PANE_TEXTBOX).some(key => nextText[key] !== currentText[key])) return true;
   const isOwn = isOwnOf(state);
   return Object.entries(preset.traces ?? {}).some(([n, entry]) =>
     Object.hasOwn(state.color ?? {}, n) && !isOwn(n) && Boolean(entry?.color || entry?.lineWidth));
@@ -534,7 +544,7 @@ export function loadLastPreset(storage) {
 
 const SESSION_KEYS = ['schema', 'createdWith', 'file', 'grid', 'paneOf', 'visible', 'colors',
   'lineWidths', 'lineModes', 'frames', 'view', 'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize',
-  'decimationNote', 'paneFont', 'gridDots', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units', 'measure', 'fcs'];
+  'decimationNote', 'paneFont', 'gridDots', 'paneTextbox', 'annotations', 'plot3d', 'windows', 'zooms', 'aliases', 'panes', 'chosenPanes', 'panesAside', 'units', 'measure', 'fcs'];
 /** Most zoom traces a session may hold; later entries are dropped with a warning. */
 export const MAX_SESSION_ZOOMS = 1000;
 /** Longest alias (characters) a session may hold. */
@@ -713,6 +723,7 @@ export function validateSession(obj) {
     decimationNote: optional('decimationNote', obj.decimationNote, decimationNoteOf),
     paneFont: optional('paneFont', obj.paneFont, paneFontOf),
     gridDots: optional('gridDots', obj.gridDots, gridDotsOf),
+    paneTextbox: optional('paneTextbox', obj.paneTextbox, paneTextboxOf),
     annotations: obj.annotations ?? null,
     plot3d: obj.plot3d ?? null,
     windows: optionalMap('windows', obj.windows, w, viewOf),
@@ -836,6 +847,7 @@ export function sessionFromState(state, o = {}) {
     decimationNote: decimationNoteOf(state.decimationNote),
     paneFont: paneFontOf(state.paneFont),
     gridDots: gridDotsOf(state.gridDots),
+    paneTextbox: paneTextboxOf(state.paneTextbox),
     annotations: o.annotations ?? null,
     plot3d: o.plot3d ?? null,
     measure: o.measure ?? o.base?.measure ?? null,
@@ -1049,6 +1061,7 @@ export function applySession(session, state, { fcRestore } = {}) {
   patch.decimationNote = decimationNoteOf(session.decimationNote) ?? DECIMATION_NOTE;
   patch.paneFont = paneFontOf(session.paneFont) ?? DEFAULT_PANE_FONT;
   patch.gridDots = gridDotsOf(session.gridDots) ?? DEFAULT_GRID_DOTS;
+  patch.paneTextbox = paneTextboxOf(session.paneTextbox) ?? DEFAULT_PANE_TEXTBOX;
   // A saved axis binds only to a notebook trace or a derived name accepted for this session.
   if (session.panes) {
     const existing = session.zooms ? [...liveSources] : Object.keys(state.zoom ?? {});

@@ -961,10 +961,10 @@ function paneKindsOk(map, count, isName) {
 // lineMode: line modes (lines track); paneKind: the session's pane kinds (panes track); paneFont
 // and gridDots: the Display options; decimationNote: the XY legends' decimation note.
 const PRESET_PATCH_KEYS = ['color', 'lineWidth', 'lineMode', 'legendFontSize', 'grid', 'paneOf', 'paneFont', 'gridDots',
-  'decimationNote'];
+  'paneTextbox', 'decimationNote'];
 const SESSION_PATCH_KEYS = ['paneOf', 'visible', 'color', 'lineWidth', 'lineMode', 'frame', 'grid', 'view',
   'zeroLevels', 'legendCorners', 'legendArrangements', 'legendFontSize', 'alias', 'window', 'zooms', 'paneKind',
-  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots', 'units', 'decimationNote'];
+  'chosenPane', 'paneKindsAside', 'paneFont', 'gridDots', 'paneTextbox', 'units', 'decimationNote'];
 
 /**
  * The Display options and the decimation note of a patch: always there, the file's (validated) or

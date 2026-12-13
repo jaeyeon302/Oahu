@@ -239,11 +239,11 @@
 .display-editor { width: 250px; }
 .trace-editor .display-fonts { gap: 4px; }
 .trace-editor .display-fonts input[type="radio"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: #212121; }
-.display-dots { display: grid; gap: 3px; }
-.trace-editor .display-dots > label { display: block; }
-.display-dots-row { display: flex; align-items: center; gap: 8px; }
-.trace-editor .display-dots-row input[type="range"] { flex: 1 1 auto; min-width: 0; margin: 0; padding: 0; border: 0; accent-color: #212121; }
-.display-dots-row output { flex: 0 0 auto; min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+.display-slider { display: grid; gap: 3px; }
+.trace-editor .display-slider > label { display: block; }
+.display-slider-row { display: flex; align-items: center; gap: 8px; }
+.trace-editor .display-slider-row input[type="range"] { flex: 1 1 auto; min-width: 0; margin: 0; padding: 0; border: 0; accent-color: #212121; }
+.display-slider-row output { flex: 0 0 auto; min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
 
 /* Zoom dialog (js/trace-editor.js openZoomEditor): one check box per waveform of the pane, in a
    list with thin lines that scrolls when long, then the pane to show the zooms in. */

@@ -1,7 +1,6 @@
 // Display options of all panes (Scope tab toolbar ▸ Display ▾, js/trace-editor.js
-// openDisplayEditor): the font of every text drawn on the panes (js/pane-font.js) and the opacity
-// of the dotted division lines of the time and XY panes (js/plot.js drawGrid). Both are kept in
-// display presets and LNB sessions (js/preset.js). DOM-free.
+// openDisplayEditor): pane font, dotted division line opacity, and textbox styling.
+// These settings are kept in display presets and LNB sessions (js/preset.js). DOM-free.
 
 /**
  * Fonts of the text on the panes: 'sans' (Pretendard), 'latex' (New Computer Modern) and 'times'
@@ -13,6 +12,28 @@ export const DEFAULT_PANE_FONT = 'times';
 /** Opacity of the dotted division lines in %: 0 hides them, 100 (the default) is their full look. */
 export const GRID_DOTS_RANGE = Object.freeze({ min: 0, max: 100, step: 5 });
 export const DEFAULT_GRID_DOTS = 100;
+
+/** Visible white halo around the glyph, in CSS px. */
+export const TEXT_BORDER_RANGE = Object.freeze({ min: 1, max: 4 });
+export const DEFAULT_PANE_TEXTBOX = Object.freeze({ border: false, background: false, textBorder: true, textBorderWidth: 1 });
+
+/** A complete set of global text settings, or null for a missing or malformed value. */
+export function paneTextboxOf(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || !['border', 'background', 'textBorder'].every(key => Object.hasOwn(value, key) && typeof value[key] === 'boolean')) {
+    return null;
+  }
+  const { border, background, textBorder } = value;
+  const textBorderWidth = Object.hasOwn(value, 'textBorderWidth') ? value.textBorderWidth : DEFAULT_PANE_TEXTBOX.textBorderWidth;
+  const { min, max } = TEXT_BORDER_RANGE;
+  if (!Number.isInteger(textBorderWidth) || textBorderWidth < min || textBorderWidth > max) return null;
+  return { border, background, textBorder, textBorderWidth };
+}
+
+/** The rendered outline width, including zero when disabled. */
+export function paneTextOutline(textbox) {
+  return textbox?.textBorder ? textbox.textBorderWidth : 0;
+}
 
 /** A pane font name, or null. */
 export function paneFontOf(v) {

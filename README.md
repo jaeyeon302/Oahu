@@ -59,9 +59,10 @@ a click outside closes it.
 | Option | Choices |
 |---|---|
 | Font | The font of every text drawn on the panes: legends, zero-level names, trace labels, texts and other annotations, XY and 3D axis labels and read-outs. **Sans-serif (Pretendard)**; **LaTeX (New Computer Modern)**, the font of LaTeX documents, which matches the math (`$…$`) in signal names and texts; **Times New Roman** (the default; where it is not installed: Times, Liberation Serif or Tinos). With LaTeX and Times New Roman, Korean text uses a Korean serif font of the system (AppleMyungjo, Batang or Noto Serif CJK KR). Menus, dialogs, the descriptor strip and the rest of the page keep their font. A text annotation that fit in its pane and would cross its bottom or right edge in the new font moves up or left to fit. Like the font change, that move is not an undo step: Undo and Redo leave the text where it moved, and a text they bring back as it was earlier, when it fit in the font of that time, moves to fit too. A text you place or move stays where you drop it, even at a spot such a move once took it away from, and an LNB session opens its texts where it saved them, in its font (also while that font is still loading). |
+| Textbox | **Border**, **Background**, and **Text outline (white)** apply to legends, text annotations, and labels throughout the panes. The defaults are border off, background off, and a white text outline on at 1 px. **Outline width** sets the thickness from 1 to 4 px, including around LaTeX glyphs. |
 | Grid dots | The opacity of the dotted division lines of time and XY panes, from 0 % (hidden) to 100 % (the default) in steps of 5 %. The frame, the solid center axes and their ticks stay as they are. |
 
-Both are kept in LNB sessions and display presets (one saved before they existed gives the
+These options are kept in LNB sessions and display presets (one saved before they existed gives the
 defaults; one that has a font keeps it, so a file saved while Sans-serif was still the default,
 until 2026-12-11, keeps Sans-serif) and show in **Save ▾ ▸ Image**. Like the legends' font size
 they are not undo steps, but they count as unsaved work.

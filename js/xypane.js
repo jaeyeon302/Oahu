@@ -34,6 +34,8 @@ import {
 } from './panes.js';
 import { hexToRgba } from './plot.js';
 import { lineStyleOf, dotSize } from './line-style.js';
+import { drawText, drawTextboxFrame } from './textbox.js';
+import { paneTextOutline } from './display-options.js';
 
 /** Most XY pairs drawn per pane (X samples are decimated above this). */
 export const XY_MAX_POINTS = 262144;
@@ -294,15 +296,11 @@ export function createXYPanes(o) {
     const h = lines.length * step + 5;
     // Beside the point, inside the pane (left of it at the right edge).
     const { x: bx, y: by } = readoutBox(rect, px, py, w, h);
-    ctx.globalAlpha = 0.85;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(bx, by, w, h);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = '#E6E6E6';
-    ctx.strokeRect(bx + 0.5, by + 0.5, w - 1, h - 1);
+    const textbox = state.paneTextbox ?? { border: true, background: true };
+    drawTextboxFrame(ctx, textbox, bx, by, w, h, '#E6E6E6', 0.85);
     ctx.fillStyle = '#212121';
     ctx.textBaseline = 'middle';
-    lines.forEach((line, k) => ctx.fillText(line, bx + 4, by + 2.5 + (k + 0.5) * step));
+    lines.forEach((line, k) => drawText(ctx, line, bx + 4, by + 2.5 + (k + 0.5) * step, paneTextOutline(textbox)));
   }
 
   /**

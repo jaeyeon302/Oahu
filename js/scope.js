@@ -45,7 +45,9 @@ import { issueVars } from './parser-messages.js';
 import {
   openTraceEditor, openTimebaseEditor, openLegendEditor, openZoomEditor, openPaneTypesEditor, openEditor,
 } from './trace-editor.js';
-import { parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow, fontLoadWatcher } from './textbox.js';
+import {
+  parseMath, inlineSvg, inlineSvgNow, svgExSize, inlineImage, inlineImageNow, fontLoadWatcher, drawText, drawFormula, drawTextboxFrame,
+} from './textbox.js';
 import {
   buildDescriptorModel, createDescriptorStrip, drawDescriptorStrip, layoutDescriptorStrip, plainSignalName, stripHeight,
 } from './descriptors.js';
@@ -64,7 +66,9 @@ import {
 } from './panes.js';
 import { createXYPanes, paneTypeSection } from './xypane.js';
 import { createXYZPanes } from './xyzpane.js';
-import { DEFAULT_GRID_DOTS, gridDotsOf, snapGridDots } from './display-options.js';
+import {
+  DEFAULT_GRID_DOTS, gridDotsOf, snapGridDots, DEFAULT_PANE_TEXTBOX, paneTextboxOf, paneTextOutline,
+} from './display-options.js';
 import { DEFAULT_PANE_FONT, isPaneFont, loadPaneFont, paneFontFamily, paneFontLoaded } from './pane-font.js';
 
 /** Physical value at time t. A sequence uses the first segment with a sample there. */
@@ -264,6 +268,7 @@ export function createScopeView(container, o) {
     decimationNote: DECIMATION_NOTE, // the XY legends note a decimated curve (all panes)
     paneKind: {},           // pane index -> {kind: 'xy', x, y} (panes.js); absent: a time pane
     gridDots: DEFAULT_GRID_DOTS, // % opacity of the dotted division lines of time and XY panes (display-options.js)
+    paneTextbox: DEFAULT_PANE_TEXTBOX,
     paneFont: DEFAULT_PANE_FONT, // font of every text on the panes (pane-font.js): 'sans' | 'latex' | 'times'
   };
   // The family the panes' texts are drawn in: state.paneFont's once its faces are loaded (see
@@ -460,6 +465,7 @@ export function createScopeView(container, o) {
     fontFamily: () => paneFamily, // trace labels and text boxes, in the panes' font
     // The font chosen, drawn once its faces are loaded (usePaneFont): a session's texts were placed in it.
     fontChosen: () => paneFontFamily(state.paneFont),
+    textboxStyle: () => state.paneTextbox,
   });
 
   // ---- time windows ---------------------------------------------------------------------------
@@ -1404,7 +1410,7 @@ export function createScopeView(container, o) {
       if (svg === undefined) redrawWhen(`svg ${seg.value}`, inlineSvg(seg.value));
       if (!svg) return raw;
       const fs = formulaSize(svg, size);
-      const key = [seg.value, Math.ceil(fs.width * dpr), Math.ceil(fs.height * dpr), color];
+      const key = [seg.value, Math.ceil(fs.width * dpr), Math.ceil(fs.height * dpr), color, paneTextOutline(state.paneTextbox) * dpr];
       const image = inlineImageNow(...key);
       if (image === undefined) redrawWhen(JSON.stringify(key), inlineImage(...key));
       if (image === null) return raw;
@@ -1437,21 +1443,22 @@ export function createScopeView(container, o) {
    */
   function drawRuns(runs, x, base, right, lineTop, lineHeight) {
     let cx = x;
+    const outline = paneTextOutline(state.paneTextbox);
     const cut = (text) => {
       const shown = fitText(text, right - cx);
-      ctx.fillText(shown, cx, base);
+      drawText(ctx, shown, cx, base, outline);
       return cx + ctx.measureText(shown).width;
     };
     for (const run of runs) {
       if (run.type === 'math') {
         if (cx + run.width > right) return cut('…');
         const top = Math.max(lineTop, Math.min(base - (run.height - run.depth), lineTop + lineHeight - run.height));
-        if (run.image) ctx.drawImage(run.image, cx, top, run.width, run.height);
+        if (run.image) drawFormula(ctx, run.image, cx, top, run.width, run.height, outline);
         cx += run.width;
       } else {
         const width = ctx.measureText(run.value).width;
         if (cx + width > right) return cut(run.value);
-        ctx.fillText(run.value, cx, base);
+        drawText(ctx, run.value, cx, base, outline);
         cx += width;
       }
     }
@@ -1467,7 +1474,7 @@ export function createScopeView(container, o) {
     if (!line.tail) { drawRuns(line.runs, x, base, right, lineTop, lineHeight); return; }
     const room = legendLineRoom(runsWidth(line.runs), ctx.measureText(line.tail).width, right - x);
     const end = room.name > 0 ? drawRuns(line.runs, x, base, x + room.name, lineTop, lineHeight) : x;
-    ctx.fillText(fitText(line.tail, right - end), end, base);
+    drawText(ctx, fitText(line.tail, right - end), end, base, paneTextOutline(state.paneTextbox));
   }
 
   /** Corner of a pane's legend. */
@@ -1542,7 +1549,8 @@ export function createScopeView(container, o) {
       lines.push({ color: state.color[n], runs: labelRuns(label, state.color[n], dpr, size), tail: tail ? ` ${tail}` : '' });
     });
     const layoutIn = (room, items) => legendLayout(room, items.map((line) => runsWidth(line.runs) + (line.tail ? ctx.measureText(line.tail).width : 0)), {
-      arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight, pad: LEGEND.pad, inset: LEGEND.inset,
+      arrangement: arrangementOf(p), corner: cornerOf(p), lineHeight,
+      pad: Math.max(LEGEND.pad, paneTextOutline(state.paneTextbox)), inset: LEGEND.inset,
       gap: size, ellipsisWidth: ctx.measureText('…').width,
     });
     // A 3D pane's view keeps clear of its legend (panes.js plotArea), which keeps all its lines; at
@@ -1573,10 +1581,7 @@ export function createScopeView(container, o) {
     ctx.beginPath();
     ctx.rect(r.x, r.y, r.w, r.h);
     ctx.clip();
-    ctx.globalAlpha = LEGEND.alpha;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(box.x, box.y, box.w, box.h);
-    ctx.globalAlpha = 1;
+    drawTextboxFrame(ctx, state.paneTextbox, box.x, box.y, box.w, box.h, '#212121', LEGEND.alpha);
     ctx.beginPath();
     ctx.rect(box.x, box.y, box.w, box.h);
     ctx.clip();
@@ -1849,12 +1854,9 @@ export function createScopeView(container, o) {
       const width = ctx.measureText(m.name).width;
       const want = m.dir === 'up' ? r.y + 1 : m.dir === 'down' ? r.y + r.h - boxH - 1 : m.y - boxH / 2;
       const boxTop = Math.min(Math.max(want, r.y + 1), r.y + r.h - boxH - 1);
-      ctx.globalAlpha = LEGEND.alpha;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(nameX - 2, boxTop, width + 4, boxH);
-      ctx.globalAlpha = 1;
+      drawTextboxFrame(ctx, state.paneTextbox, nameX - 2, boxTop, width + 4, boxH, color, LEGEND.alpha);
       ctx.fillStyle = color;
-      ctx.fillText(m.name, nameX, boxTop + Math.round(size * 0.88));
+      drawText(ctx, m.name, nameX, boxTop + Math.round(size * 0.88), paneTextOutline(state.paneTextbox));
       nameX += width + 8;
     }
     ctx.restore();
@@ -2128,6 +2130,7 @@ export function createScopeView(container, o) {
       perDiv: frame.perDiv,
       center: snapCenter(frame.center, 8 * frame.perDiv),
       label: { on: Boolean(label && !label.hidden), text: label?.text ?? '', box: label?.boxed === true },
+      globalPaneTextbox: true,
       time: shownWindow ? {
         perDiv: (shownWindow.tEnd - shownWindow.tStart) / 10,
         center: windowCenter(shownWindow),
@@ -2972,7 +2975,11 @@ export function createScopeView(container, o) {
     if (!paneFontLoaded(state.paneFont)) usePaneFont();
     await fontShown();
     const tablePrep = !panesOnly && measures.shown() ? await prepareMeasureImage(measures, measureHost) : null;
-    await prepareLegends(scale);
+    let paneTextbox;
+    do {
+      paneTextbox = state.paneTextbox;
+      await prepareLegends(scale, paneTextOutline(paneTextbox));
+    } while (paneTextbox !== state.paneTextbox && !disposed);
     if (lostKey()) throw lost(lostKey()); // lost while the formulas were drawn
     const model = panesOnly ? null : stripModel();
     const table = tablePrep && measures.shown() ? measures.model() : null;
@@ -2998,14 +3005,14 @@ export function createScopeView(container, o) {
     xyz.drawTo(g, rects(), scale);  // 3D panes at their current cameras, under the legends
     g.drawImage(overlay, 0, 0);
     render();                       // back to the screen resolution
-    await layer.drawToCanvas(g, scale);
+    await layer.drawToCanvas(g, scale, paneTextbox);
     if (tableLayout) drawMeasureImage(g, tableGrid, tableLayout, tablePrep.style, { y: panesHeight, scale });
     if (model) await drawDescriptorStrip(g, model, { x: 0, y: panesHeight + tableH, width, scale, t });
     return out;
   }
 
   /** Formula images of the legends at the export scale, so render(scale) draws them at once. */
-  async function prepareLegends(scale) {
+  async function prepareLegends(scale, outline) {
     const jobs = [];
     const size = state.legendFontSize;
     // Time panes: each visible trace's name in its colour; XY and 3D panes: each axis's trace in its
@@ -3022,7 +3029,7 @@ export function createScopeView(container, o) {
         jobs.push(inlineSvg(seg.value).then((svg) => {
           if (!svg) return null;
           const fs = formulaSize(svg, size);
-          return inlineImage(seg.value, Math.ceil(fs.width * scale), Math.ceil(fs.height * scale), color);
+          return inlineImage(seg.value, Math.ceil(fs.width * scale), Math.ceil(fs.height * scale), color, outline * scale);
         }));
       }
     }
@@ -3179,6 +3186,7 @@ export function createScopeView(container, o) {
       if (rest.paneKind) paneKindsAside = isObject(aside) ? { ...aside } : {};
       // The pane font: an unknown name keeps the current one (pane-font.js).
       if (Object.hasOwn(rest, 'paneFont') && !isPaneFont(rest.paneFont)) delete rest.paneFont;
+      if (Object.hasOwn(rest, 'paneTextbox')) rest.paneTextbox = paneTextboxOf(rest.paneTextbox) ?? DEFAULT_PANE_TEXTBOX;
       Object.assign(state, rest);
       for (const k of NAME_MAPS) if (isObject(rest[k])) state[k] = nameMap(rest[k]);
       // Panes a session set are chosen, unless only moved into its grid (choosePanes); a session
@@ -3269,6 +3277,7 @@ export function createScopeView(container, o) {
       if (presetGrid) changeGrid(presetGrid);
       xy.clear();
       if (!preset) xyz.resetData();
+      if (rest.paneTextbox) xyz.restyle();
       for (const n of names) if (state.visible[n]) load(n);
       if (isObject(measureTable)) measures.setView(measureTable);
       refreshStrip();
@@ -3305,6 +3314,15 @@ export function createScopeView(container, o) {
      */
     gridDots: () => gridDots(),
     setGridDots: (percent) => setGridDots(percent),
+    setPaneTextbox(key, value) {
+      if (!Object.hasOwn(DEFAULT_PANE_TEXTBOX, key) || state.paneTextbox[key] === value) return false;
+      const textbox = paneTextboxOf({ ...state.paneTextbox, [key]: value });
+      if (!textbox) return false;
+      state.paneTextbox = textbox;
+      xyz.restyle();
+      schedule();
+      return true;
+    },
     /**
      * Cameras of the 3D panes, the session field plot3d: serialize() -> {pane: state} or null;
      * load(plot3d) after applyState(applySession(...)) (bad entries are ignored).

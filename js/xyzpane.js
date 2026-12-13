@@ -414,7 +414,9 @@ export function createXYZPanes(o) {
     sharedRenderer()
       .then((renderer) => {
         useRenderer(renderer);
-        return view.disposed ? null : createPlot3D({ canvas, renderer, t: o.t, fontFamily: o.fontFamily });
+        return view.disposed ? null : createPlot3D({
+          canvas, renderer, t: o.t, fontFamily: o.fontFamily, textboxStyle: () => state.paneTextbox,
+        });
       })
       .then((plot) => {
         if (!plot) return;

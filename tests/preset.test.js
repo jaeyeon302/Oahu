@@ -6,7 +6,7 @@ import {
   presetFileName, sessionFileName, imageFileName, downloadJson, LEGEND_FONT_RANGE, LEGEND_ARRANGEMENTS,
   PANE_FONT_NAMES, GRID_DOTS_RANGE, DEFAULT_PANE_FONT, DEFAULT_GRID_DOTS, DECIMATION_NOTE,
 } from '../js/preset.js';
-import { paneFontOf, gridDotsOf, snapGridDots } from '../js/display-options.js';
+import { paneFontOf, gridDotsOf, snapGridDots, DEFAULT_PANE_TEXTBOX } from '../js/display-options.js';
 
 const MiB = 1024 * 1024;
 const ascii = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
@@ -316,6 +316,7 @@ test('preset: sessionFromState and validateSession round-trip', () => {
     decimationNote: null,
     paneFont: null,
     gridDots: null,
+    paneTextbox: null,
     annotations: NOTES,
     plot3d: CAMERA,
     windows: null,
@@ -835,6 +836,38 @@ test('preset: display options in LNB sessions: saved, read back, restored; older
   assert.deepEqual([bad.ok, paths(bad.warnings), bad.value.paneFont, bad.value.gridDots], [true, ['paneFont', 'gridDots'], null, null]);
   const fixed = applySession(bad.value, scopeState());
   assert.deepEqual([fixed.paneFont, fixed.gridDots], ['times', 100]);
+});
+
+test('preset: pane textbox options round-trip in both file formats and default for older files', () => {
+  assert.deepEqual(DEFAULT_PANE_TEXTBOX, { border: false, background: false, textBorder: true, textBorderWidth: 1 });
+  const paneTextbox = { border: true, background: true, textBorder: false, textBorderWidth: 3 };
+  const state = { ...scopeState(), paneTextbox };
+  const formats = [
+    ['oahu.preset/1', presetFromState(state, 'en'), validatePreset, applyPreset],
+    ['oahu.session/1', sessionFromState(state), validateSession, applySession],
+  ];
+  for (const [schema, saved, validate, apply] of formats) {
+    const loaded = validate(roundTrip(saved));
+    assert.deepEqual(loaded.warnings, []);
+    assert.deepEqual(loaded.value.paneTextbox, paneTextbox);
+    assert.deepEqual(apply(loaded.value, scopeState()).paneTextbox, paneTextbox);
+    assert.deepEqual(apply(validate({ schema }).value, state).paneTextbox, DEFAULT_PANE_TEXTBOX);
+
+    const { textBorderWidth, ...previous } = paneTextbox;
+    const older = validate({ schema, paneTextbox: previous });
+    assert.deepEqual(older.warnings, []);
+    assert.deepEqual(apply(older.value, state).paneTextbox, { ...previous, textBorderWidth: 1 });
+    for (const invalidFields of [{ textBorder: 'off' }, { textBorderWidth: 0 }, { textBorderWidth: 5 }, { textBorderWidth: 1.5 }]) {
+      const invalid = validate({ schema, paneTextbox: { ...paneTextbox, ...invalidFields } });
+      assert.deepEqual(paths(invalid.warnings), ['paneTextbox']);
+      assert.deepEqual(apply(invalid.value, state).paneTextbox, DEFAULT_PANE_TEXTBOX);
+    }
+  }
+  const preset = validatePreset({ schema: 'oahu.preset/1', paneTextbox }).value;
+  assert.equal(presetApplies(preset, state), false);
+  for (const [key, value] of Object.entries(DEFAULT_PANE_TEXTBOX)) {
+    assert.equal(presetApplies(preset, { ...state, paneTextbox: { ...paneTextbox, [key]: value } }), true);
+  }
 });
 
 test('preset: the XY decimation note setting in display presets: saved, read back, applied; older presets show the note', () => {
