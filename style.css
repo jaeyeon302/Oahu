@@ -102,7 +102,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 }
 .brand:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* File menus ("Open ▾", "Save ▾"; js/menu.js). */
+/* Open, Save and Help. The file menus are handled by js/menu.js. */
 .file-menus { display: flex; align-items: center; gap: 8px; }
 .menu { position: relative; }
 .menu-button { display: inline-flex; align-items: center; gap: 6px; }
@@ -238,6 +238,66 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
 .confirm-dialog p { margin-top: 8px; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
+/* Help, with a scrollable article and a topic list that fits beside or above it. */
+.help-dialog {
+  width: min(52rem, calc(100% - 24px));
+  height: min(37rem, calc(100% - 24px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--chrome-rule);
+  color: var(--chrome-fg);
+  background: var(--chrome-bg);
+}
+.help-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.help-dialog::backdrop { background: rgb(0 0 0 / 25%); }
+.help-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--chrome-rule);
+}
+.help-header h2 { font-size: 20px; }
+.help-layout { display: grid; grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); }
+.help-nav { padding: 12px; border-right: 1px solid var(--chrome-line); }
+.help-nav, .help-content { overflow: auto; overscroll-behavior: contain; }
+.help-nav button {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.help-nav button:hover, .help-nav button[aria-current="true"] { background: var(--chrome-hover); }
+.help-nav button[aria-current="true"] { border-left-color: var(--accent); font-weight: 700; }
+.help-picker { display: none; }
+.help-content { padding: 18px 22px; overflow-wrap: anywhere; }
+.help-content:focus-visible { outline-offset: -2px; }
+.help-content h3 { margin-bottom: 6px; font-size: 18px; }
+.help-content dl > div { padding: 10px 0; }
+.help-content dl > div + div { border-top: 1px solid var(--chrome-line); }
+.help-content dt { margin-bottom: 3px; font-weight: 700; }
+.help-content dd { line-height: 1.6; }
+.help-file-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 8px;
+  margin: 12px 0 6px;
+}
+.help-content .help-file-options > div {
+  padding: 10px 12px;
+  border: 1px solid var(--chrome-line);
+  background: var(--chrome-hover);
+}
+.help-file-options dt { color: var(--chrome-muted); }
+.help-file-options strong { display: block; margin-bottom: 4px; font-size: 14px; }
+
 .browser-list {
   display: flex;
   flex-wrap: wrap;
@@ -276,7 +336,7 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   max-width: 11em;
   text-wrap: balance;
   font-size: 44px;
-  line-height: 1.05;
+  line-height: 1.24;
   font-weight: 700;
   letter-spacing: -0.025em;
 }
@@ -465,17 +525,39 @@ button { font: inherit; color: inherit; border-radius: var(--chrome-radius); }
   .empty h1 { font-size: 36px; }
 }
 
-/* Narrow windows (200% zoom of a 1280 px window is 640 px): the tabs would cover Save, so they get
-   a row of their own under the menus, still centred, their red line on the bar's bottom rule. */
-@media (max-width: 760px) {
+/* Give the centered tabs their own row before they reach the Open, Save and Help group. */
+@media (max-width: 880px) {
   .topbar { height: auto; min-height: var(--topbar-height); grid-template-rows: var(--topbar-height) auto; }
   .tabs { position: static; transform: none; grid-column: 1 / -1; grid-row: 2; justify-content: center; height: 36px; margin-bottom: -1px; }
   .status { max-width: none; }
 }
 
-/* 400% zoom (320 px): the first row (O‘ahu, Open, Save, the languages) fits with narrower gaps. */
+@media (max-width: 640px) {
+  .help-header { padding: 10px 14px; }
+  .help-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .help-nav { display: none; }
+  .help-picker {
+    display: grid;
+    gap: 4px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--chrome-line);
+  }
+  .help-picker select {
+    width: 100%;
+    padding: 5px 6px;
+    border: 1px solid var(--chrome-rule);
+    border-radius: var(--chrome-radius);
+    font: inherit;
+    color: inherit;
+    background: var(--chrome-bg);
+  }
+  .help-content { padding: 12px 14px; }
+}
+
+/* 400% zoom (320 px): keep the first row within the viewport with narrower gaps. */
 @media (max-width: 420px) {
   .topbar { gap: 0 8px; padding: 0 8px; }
-  .menu-button { padding-left: 10px; padding-right: 10px; }
+  .file-menus { gap: 4px; }
+  .file-menus .button { padding-left: 6px; padding-right: 6px; }
   .lang button { padding: 4px 6px; }
 }

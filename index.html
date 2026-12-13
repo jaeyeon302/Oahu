@@ -72,6 +72,8 @@
           <button type="button" role="menuitem" data-action="save-image-panes" data-i18n="menu.saveImagePanes">Panes only (PNG, 2×)</button>
         </div>
       </div>
+      <button type="button" class="button" id="help-button" aria-haspopup="dialog"
+              aria-controls="help-dialog" data-i18n="help.button">Help</button>
     </div>
     <input type="file" id="file-input" accept=".lnb,.trc,.zip" multiple hidden>
     <input type="file" id="session-input" accept=".json,application/json" hidden>
@@ -146,22 +148,22 @@
             <!-- Shortcuts (js/main.js): S or Esc, A, L, R, C, T. -->
             <button type="button" class="tool" data-tool="select" aria-pressed="true" aria-keyshortcuts="S Escape"
                     title="Select (S or Esc)" aria-label="Select (S or Esc)"
-                    data-i18n="annotate.select" data-i18n-title="annotate.selectTitle" data-i18n-label="annotate.selectTitle">Select</button>
+                    data-i18n-title="annotate.selectTitle" data-i18n-label="annotate.selectTitle"><span data-i18n="annotate.select">Select</span> (s)</button>
             <button type="button" class="tool" data-tool="arrow" aria-pressed="false" aria-keyshortcuts="A"
                     title="Arrow (A)" aria-label="Arrow (A)"
-                    data-i18n="annotate.arrow" data-i18n-title="annotate.arrowTitle" data-i18n-label="annotate.arrowTitle">Arrow</button>
+                    data-i18n-title="annotate.arrowTitle" data-i18n-label="annotate.arrowTitle"><span data-i18n="annotate.arrow">Arrow</span> (a)</button>
             <button type="button" class="tool" data-tool="line" aria-pressed="false" aria-keyshortcuts="L"
                     title="Line (L)" aria-label="Line (L)"
-                    data-i18n="annotate.line" data-i18n-title="annotate.lineTitle" data-i18n-label="annotate.lineTitle">Line</button>
+                    data-i18n-title="annotate.lineTitle" data-i18n-label="annotate.lineTitle"><span data-i18n="annotate.line">Line</span> (l)</button>
             <button type="button" class="tool" data-tool="rect" aria-pressed="false" aria-keyshortcuts="R"
                     title="Rectangle (R)" aria-label="Rectangle (R)"
-                    data-i18n="annotate.rect" data-i18n-title="annotate.rectTitle" data-i18n-label="annotate.rectTitle">Rectangle</button>
+                    data-i18n-title="annotate.rectTitle" data-i18n-label="annotate.rectTitle"><span data-i18n="annotate.rect">Rectangle</span> (r)</button>
             <button type="button" class="tool" data-tool="ellipse" aria-pressed="false" aria-keyshortcuts="C"
                     title="Circle (C)" aria-label="Circle (C)"
-                    data-i18n="annotate.ellipse" data-i18n-title="annotate.ellipseTitle" data-i18n-label="annotate.ellipseTitle">Circle</button>
+                    data-i18n-title="annotate.ellipseTitle" data-i18n-label="annotate.ellipseTitle"><span data-i18n="annotate.ellipse">Circle</span> (c)</button>
             <button type="button" class="tool" data-tool="text" aria-pressed="false" aria-keyshortcuts="T"
                     title="Text (T)" aria-label="Text (T)"
-                    data-i18n="annotate.text" data-i18n-title="annotate.textTitle" data-i18n-label="annotate.textTitle">Text</button>
+                    data-i18n-title="annotate.textTitle" data-i18n-label="annotate.textTitle"><span data-i18n="annotate.text">Text</span> (t)</button>
             <button type="button" class="tool tool-icon" id="annotate-undo" title="Undo" aria-label="Undo"
                     data-i18n-title="annotate.undo" data-i18n-label="annotate.undo">
               <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 17a8 8 0 0 0-14.6-4.5" /><path d="M4 7.5v5h5" /></svg>
@@ -208,6 +210,23 @@
     <p><span data-i18n="footer.before">This web Labnote viewer was prompted by </span><a href="https://jaeyeonpark.kr" target="_blank" rel="noopener">jaeyeonpark.kr</a><span data-i18n="footer.after"> and implemented by Claude.</span></p>
     <p><span data-i18n="footer.maui.before">O‘ahu is an unofficial viewer. Teledyne LeCroy’s official LabNotebook software is </span><a href="https://www.teledynelecroy.com/mauistudio/" target="_blank" rel="noopener">MAUI Studio</a><span data-i18n="footer.maui.after">.</span></p>
   </footer>
+
+  <dialog class="help-dialog" id="help-dialog" aria-labelledby="help-title">
+    <header class="help-header">
+      <h2 id="help-title" data-i18n="help.title">O‘ahu Help</h2>
+      <form method="dialog">
+        <button type="submit" class="button" data-i18n="help.close" autofocus>Close</button>
+      </form>
+    </header>
+    <div class="help-layout">
+      <nav class="help-nav" data-i18n-label="help.topics" aria-label="Help topics"></nav>
+      <label class="help-picker">
+        <span data-i18n="help.topics">Help topics</span>
+        <select id="help-topic"></select>
+      </label>
+      <div class="help-content" role="region" tabindex="0"></div>
+    </div>
+  </dialog>
 
   <!-- Window-wide drop highlight; pointer-events: none so it never intercepts the drag. -->
   <div class="drop-overlay" aria-hidden="true"><span data-i18n="drop.hint">Drop to open</span></div>

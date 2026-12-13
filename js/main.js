@@ -29,6 +29,7 @@ import { openDisplayEditor } from './trace-editor.js';
 import { PANE_FONT_NAMES, DEFAULT_PANE_FONT, GRID_DOTS_RANGE } from './display-options.js';
 import { createAnnotations, labelTracesKept, mergeSessionAnnotations, shortcutTool } from './annotate.js';
 import { createMenus, isMenuOpen } from './menu.js';
+import { I18N as HELP_I18N, bindHelpDialog } from './help-dialog.js';
 import { LAYOUT_PRESETS, parsePreset, layoutChoice } from './layout.js';
 import { unitMoved } from './zoom.js';
 import { TraceStore } from './trace-store.js';
@@ -65,6 +66,7 @@ const GPU = hasWebGL2();
 // serve them through the app's t().
 for (const table of [
   ANNOTATE_I18N, EXPORT_I18N, XY_I18N, XYZ_I18N, PLOT3D_I18N, PRESET_I18N, DESCRIPTORS_I18N, PARSER_I18N, TEXTBOX_I18N,
+  HELP_I18N,
   LSS_I18N, LSS_DETAILS_I18N,
   MEASURE_I18N, MEASURE_EDITOR_I18N, MEASURE_CORE_I18N,
   FC_I18N, FC_EDITOR_I18N, ERES_DETAIL_I18N,
@@ -1446,6 +1448,8 @@ function bindEvents() {
   const input = $('file-input');
   const pick = () => { menus?.close(); input.click(); };
   bindMenus(pick);
+  const helpDialog = $('help-dialog');
+  bindHelpDialog(helpDialog, $('help-button'));
   $('choose-button').addEventListener('click', pick);
   input.addEventListener('change', () => {
     openFiles(input.files);
@@ -1454,7 +1458,7 @@ function bindEvents() {
 
   // Ctrl/Cmd+O opens the app's file picker wherever the focus is: this listener captures, so it
   // runs before menus, popovers and text boxes that keep their keys, and the browser's own Open
-  // dialog never shows. Not while an export is being written (its modal dialog has Cancel).
+  // dialog never shows. Help and an in-progress export keep the current file in place.
   window.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing) return;
     // e.key is the typed letter (layout-aware); fall back to the physical key when an IME
@@ -1462,7 +1466,7 @@ function bindEvents() {
     const isO = e.key.toLowerCase() === 'o' || (e.code === 'KeyO' && !/^[a-z]$/i.test(e.key));
     if (!isO) return;
     e.preventDefault();
-    if (exportDialogStatus() !== 'busy') pick();
+    if (!helpDialog.open && exportDialogStatus() !== 'busy') pick();
   }, true);
 
   // Drag and drop anywhere. dragenter/dragleave fire for every child element, so count depth.
@@ -1472,6 +1476,7 @@ function bindEvents() {
   window.addEventListener('dragenter', (e) => {
     if (!carriesFiles(e)) return;
     e.preventDefault();
+    if (helpDialog.open) return;
     dragDepth++;
     setDragging(true);
   });
@@ -1490,6 +1495,7 @@ function bindEvents() {
     e.preventDefault(); // otherwise the browser navigates to the file
     dragDepth = 0;
     setDragging(false);
+    if (helpDialog.open) return;
     // A folder arrives as a File that cannot be read: open the files beside it, and say why the
     // folder was not opened (its entry is only available during this event).
     const items = [...(e.dataTransfer.items ?? [])].filter((item) => item.kind === 'file');
@@ -1592,7 +1598,7 @@ function toolShortcut(e) {
 
 /**
  * The Scope tab's keys (tool shortcuts, annotation Delete and Undo/Redo) work only while the
- * Scope tab is shown and no file menu, dialog (export) or popover (trace, Timebase or legend
+ * Scope tab is shown and no file menu, dialog or popover (trace, Timebase or legend
  * editor, Display ▾) is open: otherwise the keys belong to it, or the selection they would act on is hidden.
  */
 function scopeOwnsKeys() {
